@@ -1,0 +1,611 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mdp/qrterminal/v3"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
+	_ "modernc.org/sqlite"
+
+	"go-agent/internal/config"
+	"go-agent/internal/tools"
+)
+
+// WhatsAppDialect is the database/sql driver name registered by the pure-Go
+// modernc.org/sqlite package.
+const WhatsAppDialect = "sqlite"
+
+// whatsappChunkRunes bounds one WhatsApp text message.
+const whatsappChunkRunes = 4000
+
+// qrLoginTimeout bounds LoginWhatsAppQR when ctx carries no deadline.
+const qrLoginTimeout = 3 * time.Minute
+
+// sentIDCacheSize bounds the recently-sent message IDs remembered for
+// self-echo suppression.
+const sentIDCacheSize = 512
+
+// WhatsAppDSN builds the modernc.org/sqlite DSN for dbPath. Parent directories
+// are created by openWhatsAppStore, not here.
+func WhatsAppDSN(dbPath string) string {
+	dbPath = strings.TrimSpace(dbPath)
+	if dbPath == "" {
+		dbPath = "whatsapp.db"
+	}
+	dbPath = filepath.ToSlash(dbPath)
+	return "file:" + dbPath + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+}
+
+// openWhatsAppStore opens the SQLite session store and upgrades it. A path
+// without a scheme gets its parent directory created.
+func openWhatsAppStore(ctx context.Context, dbPath string, log waLog.Logger) (*sqlstore.Container, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dbPath = strings.TrimSpace(dbPath)
+	if dbPath != "" && !strings.HasPrefix(dbPath, "file:") {
+		if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("whatsapp: create %s: %w", dir, err)
+			}
+		}
+	}
+	container, err := sqlstore.New(ctx, WhatsAppDialect, WhatsAppDSN(dbPath), log)
+	if err != nil {
+		return nil, fmt.Errorf("whatsapp: open session store %q: %w", dbPath, err)
+	}
+	return container, nil
+}
+
+// LoginWhatsAppQR pairs a new device via the terminal. It opens the session
+// store at dbPath, prints the pairing QR code through qrterminal to out, and
+// waits for the scan. When the database already holds a paired device it
+// prints the connected JID and returns immediately. Login gives up when ctx is
+// cancelled, or after qrLoginTimeout when ctx has no deadline.
+func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if out == nil {
+		out = os.Stdout
+	}
+	container, err := openWhatsAppStore(ctx, dbPath, waLog.Noop)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = container.Close() }()
+
+	device, err := container.GetFirstDevice(ctx)
+	if err != nil {
+		return fmt.Errorf("whatsapp: load device: %w", err)
+	}
+	if device.ID != nil && !device.ID.IsEmpty() {
+		fmt.Fprintf(out, "WhatsApp already paired as %s\n", device.ID.String())
+		return nil
+	}
+
+	client := whatsmeow.NewClient(device, waLog.Noop)
+	// GetQRChannel must be subscribed before Connect.
+	qrChan, err := client.GetQRChannel(ctx)
+	if err != nil {
+		return fmt.Errorf("whatsapp: subscribe QR channel: %w", err)
+	}
+	if err := client.Connect(); err != nil {
+		return fmt.Errorf("whatsapp: connect: %w", err)
+	}
+	defer client.Disconnect()
+
+	loginCtx, cancel := ctx, func() {}
+	if _, ok := ctx.Deadline(); !ok {
+		loginCtx, cancel = context.WithTimeout(ctx, qrLoginTimeout)
+	}
+	defer cancel()
+
+	fmt.Fprintln(out, "Scan with WhatsApp > Linked devices > Link a device:")
+	for {
+		select {
+		case <-loginCtx.Done():
+			return fmt.Errorf("whatsapp: QR login: %w", loginCtx.Err())
+		case item, ok := <-qrChan:
+			if !ok {
+				return errors.New("whatsapp: QR channel closed before pairing finished")
+			}
+			switch item.Event {
+			case whatsmeow.QRChannelEventCode:
+				qrterminal.GenerateHalfBlock(item.Code, qrterminal.L, out)
+				if item.Timeout > 0 {
+					fmt.Fprintf(out, "Code expires in %s\n", item.Timeout.Round(time.Second))
+				}
+			case "success":
+				fmt.Fprintln(out, "WhatsApp pairing complete.")
+				return nil
+			case whatsmeow.QRChannelEventError:
+				return fmt.Errorf("whatsapp: pairing failed: %w", item.Error)
+			case "timeout":
+				return errors.New("whatsapp: pairing timed out")
+			default:
+				// Passkey events and future informational events: keep waiting.
+			}
+		}
+	}
+}
+
+// WhatsAppAdapter is the WhatsApp Multi-Device gateway adapter. It enforces a
+// deny-by-default allowlist and never re-processes its own outbound replies.
+type WhatsAppAdapter struct {
+	cfg     config.WhatsAppConfig
+	dbPath  string
+	broker  *ApprovalBroker
+	allowed []allowedJID
+	logger  waLog.Logger
+
+	mu        sync.Mutex
+	client    *whatsmeow.Client
+	ownJID    types.JID
+	onMessage func(context.Context, IncomingMessage)
+	stop      *stopSignal
+	started   bool
+
+	sentMu  sync.Mutex
+	sentIDs map[string]struct{}
+	sentQ   []string
+	sentPos int
+}
+
+// allowedJID is one parsed entry of WhatsAppConfig.AllowedJIDs.
+type allowedJID struct {
+	user   string
+	server string
+}
+
+// NewWhatsAppAdapter creates the adapter. It does not connect; Start does.
+func NewWhatsAppAdapter(cfg config.WhatsAppConfig, dbPath string) *WhatsAppAdapter {
+	return &WhatsAppAdapter{
+		cfg:     cfg,
+		dbPath:  strings.TrimSpace(dbPath),
+		broker:  NewApprovalBroker(DefaultApprovalTimeout),
+		allowed: parseAllowedJIDs(cfg.AllowedJIDs),
+		logger:  waLog.Noop,
+		sentIDs: make(map[string]struct{}, sentIDCacheSize),
+		sentQ:   make([]string, 0, sentIDCacheSize),
+	}
+}
+
+// SetApprovalBroker replaces the broker RequestApproval uses, so a router can
+// share one broker with the terminal command guard.
+func (a *WhatsAppAdapter) SetApprovalBroker(b *ApprovalBroker) {
+	if b != nil {
+		a.broker = b
+	}
+}
+
+// Broker exposes the approval broker.
+func (a *WhatsAppAdapter) Broker() *ApprovalBroker { return a.broker }
+
+// OwnJID reports the paired account JID, or an empty JID before Start.
+func (a *WhatsAppAdapter) OwnJID() types.JID {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ownJID
+}
+
+// Name implements Adapter.
+func (a *WhatsAppAdapter) Name() string { return "whatsapp" }
+
+// Start connects, dispatches authorized messages, and blocks until Stop is
+// called or ctx is cancelled.
+func (a *WhatsAppAdapter) Start(ctx context.Context, onMessage func(context.Context, IncomingMessage)) error {
+	if onMessage == nil {
+		return errNilFunc("whatsapp")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	container, err := openWhatsAppStore(ctx, a.dbPath, a.logger)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = container.Close() }()
+
+	device, err := container.GetFirstDevice(ctx)
+	if err != nil {
+		return fmt.Errorf("whatsapp: load device: %w", err)
+	}
+	if device.ID == nil || device.ID.IsEmpty() {
+		return errors.New("whatsapp: not paired; run LoginWhatsAppQR first")
+	}
+
+	a.mu.Lock()
+	if a.started {
+		a.mu.Unlock()
+		return errors.New("whatsapp: already started")
+	}
+	client := whatsmeow.NewClient(device, a.logger)
+	client.EnableAutoReconnect = true
+	client.AutoTrustIdentity = true
+	stop := newStopSignal()
+	a.client = client
+	a.ownJID = *device.ID
+	a.stop = stop
+	a.started = true
+	a.onMessage = onMessage
+	a.mu.Unlock()
+
+	defer func() {
+		a.mu.Lock()
+		a.started = false
+		a.client = nil
+		a.onMessage = nil
+		a.stop = nil
+		a.mu.Unlock()
+		client.Disconnect()
+	}()
+
+	client.AddEventHandler(func(evt any) { a.handleEvent(ctx, evt) })
+
+	if err := client.Connect(); err != nil {
+		return fmt.Errorf("whatsapp: connect: %w", err)
+	}
+	// Announce availability so contacts see the configured pushname.
+	_ = client.SendPresence(ctx, types.PresenceAvailable)
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-stop.done():
+		return nil
+	}
+}
+
+// Stop disconnects and releases Start. It is safe to call more than once.
+func (a *WhatsAppAdapter) Stop(ctx context.Context) error {
+	a.mu.Lock()
+	client := a.client
+	stop := a.stop
+	a.mu.Unlock()
+
+	if client != nil {
+		client.Disconnect()
+	}
+	stop.close()
+	return nil
+}
+
+// handleEvent dispatches the whatsmeow events the adapter cares about.
+func (a *WhatsAppAdapter) handleEvent(ctx context.Context, evt any) {
+	switch v := evt.(type) {
+	case *events.Message:
+		a.handleMessage(ctx, v)
+	case *events.LoggedOut:
+		// The device was unlinked from the phone: let Start return.
+		a.mu.Lock()
+		stop := a.stop
+		a.mu.Unlock()
+		stop.close()
+	}
+}
+
+// handleMessage applies the echo filter and allowlist, then dispatches.
+func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message) {
+	if evt == nil || evt.Message == nil {
+		return
+	}
+	info := evt.Info
+	msgID := string(info.ID)
+	if msgID != "" && a.isSentID(msgID) {
+		return // our own outbound reply echoing back into the self-chat
+	}
+
+	a.mu.Lock()
+	ownJID := a.ownJID
+	cb := a.onMessage
+	a.mu.Unlock()
+
+	isSelfChat := info.IsFromMe && ownJID.User != "" &&
+		info.Chat.User == ownJID.User && info.Chat.Server == ownJID.Server
+	if !a.IsAllowed(info.Sender, info.Chat, ownJID, info.IsFromMe) {
+		return
+	}
+	text := extractWhatsAppText(evt.Message)
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	if cb == nil {
+		return
+	}
+
+	userID := a.targetUserID(info.Sender, ownJID, info.IsFromMe)
+	target := Target{Platform: "whatsapp", ChatID: info.Chat.String(), UserID: userID, DisplayName: info.PushName}
+
+	if broker := a.broker; broker != nil {
+		if handled, reply := broker.TryParseTextReply(text, userID); handled {
+			if strings.TrimSpace(reply) != "" {
+				_ = a.SendText(ctx, target, reply)
+			}
+			return
+		}
+	}
+
+	timestamp := info.Timestamp
+	if timestamp.IsZero() {
+		timestamp = time.Now()
+	}
+	cb(ctx, IncomingMessage{
+		ID:          msgID,
+		Target:      target,
+		Text:        text,
+		IsDM:        !info.IsGroup,
+		IsSelfChat:  isSelfChat,
+		IsMentioned: whatsAppMentioned(evt.Message, text, ownJID),
+		Timestamp:   timestamp,
+	})
+}
+
+// whatsAppMentioned reports whether the message @mentions own, either through
+// the message's mention metadata or directly in its text.
+func whatsAppMentioned(msg *waE2E.Message, text string, own types.JID) bool {
+	if own.User == "" {
+		return false
+	}
+	if ext := msg.GetExtendedTextMessage(); ext != nil {
+		if ci := ext.GetContextInfo(); ci != nil {
+			for _, raw := range ci.GetMentionedJID() {
+				if jid, err := types.ParseJID(raw); err == nil && jid.User == own.User {
+					return true
+				}
+			}
+		}
+	}
+	return strings.Contains(text, "@"+own.User)
+}
+
+// targetUserID is the stable identity approvals are scoped to. Self-chat
+// messages are attributed to the account itself.
+func (a *WhatsAppAdapter) targetUserID(sender, ownJID types.JID, isFromMe bool) string {
+	if isFromMe && ownJID.User != "" {
+		return ownJID.ToNonAD().String()
+	}
+	return sender.ToNonAD().String()
+}
+
+// IsAllowed applies the deny-by-default allowlist:
+//
+//   - messages from other people require a matching AllowedPhones entry
+//     (digits only, punctuation-insensitive) or AllowedJIDs entry;
+//   - messages the account sent itself are allowed only when AllowSelfChat is
+//     on and the chat is the account's own self-chat, so the bot never reacts
+//     to messages it sends to other people.
+//
+// Device suffixes (:N) never affect the comparison.
+func (a *WhatsAppAdapter) IsAllowed(senderJID, chatJID, ownJID types.JID, isFromMe bool) bool {
+	if a == nil {
+		return false
+	}
+	if isFromMe {
+		if !a.cfg.AllowSelfChat || ownJID.User == "" {
+			return false
+		}
+		return chatJID.User == ownJID.User && chatJID.Server == ownJID.Server
+	}
+	sender := senderJID.ToNonAD()
+	if sender.User == "" {
+		return false
+	}
+	// Never react to status broadcasts or newsletters.
+	switch sender.Server {
+	case types.BroadcastServer, types.NewsletterServer:
+		return false
+	}
+	if containsNormalizedPhone(a.cfg.AllowedPhones, sender.User) {
+		return true
+	}
+	for _, j := range a.allowed {
+		if !strings.EqualFold(j.user, sender.User) {
+			continue
+		}
+		if j.server == "" || strings.EqualFold(j.server, sender.Server) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSentID reports whether id was recorded by SendText.
+func (a *WhatsAppAdapter) isSentID(id string) bool {
+	a.sentMu.Lock()
+	defer a.sentMu.Unlock()
+	_, ok := a.sentIDs[id]
+	return ok
+}
+
+// recordSentID remembers a message we sent, evicting the oldest once the cache
+// is full.
+func (a *WhatsAppAdapter) recordSentID(id string) {
+	if id == "" {
+		return
+	}
+	a.sentMu.Lock()
+	defer a.sentMu.Unlock()
+	if _, exists := a.sentIDs[id]; exists {
+		return
+	}
+	if len(a.sentQ) < sentIDCacheSize {
+		a.sentQ = append(a.sentQ, id)
+	} else {
+		delete(a.sentIDs, a.sentQ[a.sentPos])
+		a.sentQ[a.sentPos] = id
+		a.sentPos = (a.sentPos + 1) % sentIDCacheSize
+	}
+	a.sentIDs[id] = struct{}{}
+}
+
+// SendText chunks text and sends each part, remembering returned message IDs
+// so the self-chat echo is dropped.
+func (a *WhatsAppAdapter) SendText(ctx context.Context, target Target, text string) error {
+	a.mu.Lock()
+	client := a.client
+	a.mu.Unlock()
+	if client == nil {
+		return errors.New("whatsapp: not started")
+	}
+	jid, err := parseChatJID(target.ChatID)
+	if err != nil {
+		return fmt.Errorf("whatsapp: %w", err)
+	}
+	for _, chunk := range ChunkText(text, whatsappChunkRunes) {
+		if strings.TrimSpace(chunk) == "" {
+			continue
+		}
+		resp, err := client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(chunk)})
+		if err != nil {
+			return fmt.Errorf("whatsapp: send to %s: %w", jid.String(), err)
+		}
+		a.recordSentID(string(resp.ID))
+	}
+	return nil
+}
+
+// SendTyping reports the composing chat state, best effort.
+func (a *WhatsAppAdapter) SendTyping(ctx context.Context, target Target) error {
+	a.mu.Lock()
+	client := a.client
+	a.mu.Unlock()
+	if client == nil {
+		return errors.New("whatsapp: not started")
+	}
+	jid, err := parseChatJID(target.ChatID)
+	if err != nil {
+		return fmt.Errorf("whatsapp: %w", err)
+	}
+	return client.SendChatPresence(ctx, jid, types.ChatPresenceComposing, types.ChatPresenceMediaText)
+}
+
+// RequestApproval sends an approval prompt and waits for a typed reply.
+func (a *WhatsAppAdapter) RequestApproval(ctx context.Context, target Target, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
+	broker := a.broker
+	actor := target.UserID
+	if actor == "" {
+		a.mu.Lock()
+		actor = a.ownJID.ToNonAD().String()
+		a.mu.Unlock()
+	}
+	if broker == nil {
+		return tools.DecisionDeny, errors.New("whatsapp: no approval broker")
+	}
+	shortID, ch, cancel := broker.Register(actor)
+	defer cancel()
+
+	if err := a.SendText(ctx, target, formatApprovalPrompt(req, shortID)); err != nil {
+		return tools.DecisionDeny, err
+	}
+	return broker.Wait(ctx, shortID, ch)
+}
+
+// parseChatJID converts a Target.ChatID back to a JID.
+func parseChatJID(chatID string) (types.JID, error) {
+	chatID = strings.TrimSpace(chatID)
+	if chatID == "" {
+		return types.JID{}, errors.New("empty chat id")
+	}
+	jid, err := types.ParseJID(chatID)
+	if err != nil {
+		return types.JID{}, fmt.Errorf("parse chat id %q: %w", chatID, err)
+	}
+	if jid.Server == "" {
+		return types.JID{}, fmt.Errorf("chat id %q has no server", chatID)
+	}
+	return jid.ToNonAD(), nil
+}
+
+// extractWhatsAppText returns the plain text of a message, if any.
+func extractWhatsAppText(msg *waE2E.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if conv := msg.GetConversation(); conv != "" {
+		return conv
+	}
+	if ext := msg.GetExtendedTextMessage(); ext != nil {
+		return ext.GetText()
+	}
+	return ""
+}
+
+// parseAllowedJIDs parses config entries like "1234567890@s.whatsapp.net" or
+// bare phone numbers, ignoring malformed entries.
+func parseAllowedJIDs(entries []string) []allowedJID {
+	out := make([]allowedJID, 0, len(entries))
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if !strings.Contains(entry, "@") {
+			if digits := phoneDigits(entry); digits != "" {
+				out = append(out, allowedJID{user: digits, server: types.DefaultUserServer})
+			}
+			continue
+		}
+		j, err := types.ParseJID(entry)
+		if err != nil || j.User == "" {
+			continue
+		}
+		out = append(out, allowedJID{user: j.User, server: j.Server})
+	}
+	return out
+}
+
+// normalizePhone strips formatting characters, keeping digits and a leading
+// '+'. It returns "" when the result holds no digits.
+func normalizePhone(phone string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(phone) {
+		switch {
+		case r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == '+' && b.Len() == 0:
+			b.WriteRune(r)
+		}
+	}
+	out := b.String()
+	if strings.Trim(out, "+") == "" {
+		return ""
+	}
+	return out
+}
+
+// phoneDigits returns the digits of phone without any '+' prefix, for
+// comparison with WhatsApp JID users (which never include '+').
+func phoneDigits(phone string) string {
+	return strings.TrimPrefix(normalizePhone(phone), "+")
+}
+
+// containsNormalizedPhone reports whether list holds phone, comparing digits
+// only so "+886-912-345-678" matches "886912345678".
+func containsNormalizedPhone(list []string, phone string) bool {
+	digits := phoneDigits(phone)
+	if digits == "" {
+		return false
+	}
+	for _, candidate := range list {
+		if cd := phoneDigits(candidate); cd != "" && cd == digits {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,749 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+// preserveEnv snapshots keys and restores them when the test ends, so tests
+// that let LoadEnvFile mutate the process environment stay isolated.
+func preserveEnv(t *testing.T, keys ...string) {
+	t.Helper()
+	for _, key := range keys {
+		key := key
+		if v, ok := os.LookupEnv(key); ok {
+			t.Cleanup(func() { _ = os.Setenv(key, v) })
+		} else {
+			t.Cleanup(func() { _ = os.Unsetenv(key) })
+		}
+	}
+}
+
+func writeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func TestResolveHomeDir(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(EnvHome, dir)
+	if got := ResolveHomeDir(); got != dir {
+		t.Fatalf("ResolveHomeDir() = %q, want %q", got, dir)
+	}
+
+	// A blank override falls back to ~/.go-agent.
+	t.Setenv(EnvHome, "   ")
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("no user home: %v", err)
+	}
+	want := filepath.Join(userHome, DefaultHomeDirName)
+	if got := ResolveHomeDir(); got != want {
+		t.Fatalf("ResolveHomeDir() = %q, want %q", got, want)
+	}
+}
+
+func TestNewPathsAndEnsureDirs(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "nested", "home")
+	p := NewPaths(home)
+	if p.Home != home {
+		t.Fatalf("Home = %q", p.Home)
+	}
+	want := map[string]string{
+		"ConfigFile":  filepath.Join(home, "config.yaml"),
+		"EnvFile":     filepath.Join(home, ".env"),
+		"StateDB":     filepath.Join(home, "state.db"),
+		"WhatsAppDB":  filepath.Join(home, "whatsapp.db"),
+		"SoulFile":    filepath.Join(home, "SOUL.md"),
+		"MemoriesDir": filepath.Join(home, "memories"),
+		"SkillsDir":   filepath.Join(home, "skills"),
+	}
+	got := map[string]string{
+		"ConfigFile":  p.ConfigFile,
+		"EnvFile":     p.EnvFile,
+		"StateDB":     p.StateDB,
+		"WhatsAppDB":  p.WhatsAppDB,
+		"SoulFile":    p.SoulFile,
+		"MemoriesDir": p.MemoriesDir,
+		"SkillsDir":   p.SkillsDir,
+	}
+	for name, wantPath := range want {
+		if got[name] != wantPath {
+			t.Errorf("%s = %q, want %q", name, got[name], wantPath)
+		}
+	}
+
+	if err := p.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	for _, dir := range []string{home, p.MemoriesDir, p.SkillsDir} {
+		info, err := os.Stat(dir)
+		if err != nil || !info.IsDir() {
+			t.Fatalf("%s not created: %v", dir, err)
+		}
+	}
+	if err := p.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs second call: %v", err)
+	}
+
+	if got := NewPaths("").Home; got != DefaultHomeDirName {
+		t.Fatalf("NewPaths(\"\").Home = %q", got)
+	}
+}
+
+func TestLoadEnvFile(t *testing.T) {
+	const (
+		keyA = "GO_AGENT_TEST_ENV_A"
+		keyB = "GO_AGENT_TEST_ENV_B"
+		keyC = "GO_AGENT_TEST_ENV_C"
+		keyD = "GO_AGENT_TEST_ENV_D"
+		keyE = "GO_AGENT_TEST_ENV_E"
+		keyF = "GO_AGENT_TEST_ENV_F"
+		keyG = "GO_AGENT_TEST_ENV_G"
+		keyH = "GO_AGENT_TEST_ENV_H"
+		keyI = "GO_AGENT_TEST_ENV_I"
+		keyJ = "GO_AGENT_TEST_ENV_J"
+		keyK = "GO_AGENT_TEST_ENV_K"
+	)
+	preserveEnv(t, keyB, keyC, keyD, keyE, keyF, keyG, keyH, keyI, keyJ, keyK)
+	t.Setenv(keyA, "already-set")
+	t.Setenv(keyK, "process-wins")
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".env")
+	content := strings.Join([]string{
+		"# a comment",
+		"",
+		keyA + "=from-file",
+		`export ` + keyB + `="quoted value"`,
+		keyC + "='single quoted'",
+		"   " + keyD + " = spaced value   ",
+		keyE + "=",
+		`GO_AGENT_TEST_ENV_F="a\"b"`,
+		keyG + "=has=equals",
+		keyH + "=line1\r",
+		keyI + "=line2",
+		"not a statement",
+		"export  " + keyJ + "=tabbed",
+		keyK + "=from-file",
+	}, "\n")
+	writeFile(t, path, content)
+
+	if err := LoadEnvFile(path); err != nil {
+		t.Fatalf("LoadEnvFile: %v", err)
+	}
+
+	want := map[string]string{
+		keyA: "already-set", // pre-set variables are never overwritten
+		keyB: "quoted value",
+		keyC: "single quoted",
+		keyD: "spaced value",
+		keyE: "",
+		keyF: `a"b`,
+		keyG: "has=equals",
+		keyH: "line1",
+		keyI: "line2",
+		keyJ: "tabbed",
+		keyK: "process-wins",
+	}
+	for key, wantValue := range want {
+		if got := os.Getenv(key); got != wantValue {
+			t.Errorf("%s = %q, want %q", key, got, wantValue)
+		}
+	}
+}
+
+func TestLoadEnvFileMissingAndEmpty(t *testing.T) {
+	if err := LoadEnvFile(filepath.Join(t.TempDir(), "does-not-exist")); err != nil {
+		t.Fatalf("missing file should be nil, got %v", err)
+	}
+	if err := LoadEnvFile(""); err != nil {
+		t.Fatalf("empty path should be nil, got %v", err)
+	}
+}
+
+func TestExpandEnvString(t *testing.T) {
+	t.Setenv("GO_AGENT_TEST_EXPAND", "world")
+	got := ExpandEnvString("hello $GO_AGENT_TEST_EXPAND and ${GO_AGENT_TEST_EXPAND}")
+	if want := "hello world and world"; got != want {
+		t.Fatalf("ExpandEnvString = %q, want %q", got, want)
+	}
+}
+
+func TestExpandEnvMap(t *testing.T) {
+	if got := ExpandEnvMap(nil); got != nil {
+		t.Fatalf("ExpandEnvMap(nil) = %v, want nil", got)
+	}
+
+	t.Setenv("GO_AGENT_TEST_PORT", "8080")
+	in := map[string]string{
+		"HOST":    "example.com",
+		"BASE":    "http://${HOST}",
+		"URL":     "${BASE}:${GO_AGENT_TEST_PORT}",
+		"PLAIN":   "no refs",
+		"CYCLE_A": "${CYCLE_B}",
+		"CYCLE_B": "${CYCLE_A}",
+	}
+	out := ExpandEnvMap(in)
+	if out["BASE"] != "http://example.com" {
+		t.Errorf("BASE = %q", out["BASE"])
+	}
+	if out["URL"] != "http://example.com:8080" {
+		t.Errorf("URL = %q", out["URL"])
+	}
+	if out["PLAIN"] != "no refs" {
+		t.Errorf("PLAIN = %q", out["PLAIN"])
+	}
+	// Cycles terminate and leave a reference behind instead of looping.
+	if !strings.Contains(out["CYCLE_A"], "${CYCLE_") {
+		t.Errorf("CYCLE_A = %q, want an unresolved reference", out["CYCLE_A"])
+	}
+	// The input map is not mutated.
+	if in["URL"] != "${BASE}:${GO_AGENT_TEST_PORT}" {
+		t.Errorf("input map mutated: %q", in["URL"])
+	}
+}
+
+func TestDefaultConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Provider != "openai" || cfg.Model != "gpt-4o" {
+		t.Fatalf("provider/model = %q/%q", cfg.Provider, cfg.Model)
+	}
+	if cfg.BaseURL != "" || cfg.APIKeyEnv != "" || cfg.SummaryModel != "" {
+		t.Fatalf("optional strings should be empty: %+v", cfg)
+	}
+	if cfg.ContextWindow != 128000 || cfg.MaxTokens != 8192 {
+		t.Fatalf("context/max tokens = %d/%d", cfg.ContextWindow, cfg.MaxTokens)
+	}
+	if cfg.CompressThreshold != 0.75 {
+		t.Fatalf("compress threshold = %v", cfg.CompressThreshold)
+	}
+	if cfg.ApprovalMode != "ask" || cfg.MaxIterations != 25 {
+		t.Fatalf("approval/max iterations = %q/%d", cfg.ApprovalMode, cfg.MaxIterations)
+	}
+	if cfg.Memory.MemoryCharLimit != 2200 || cfg.Memory.UserCharLimit != 1375 || cfg.Memory.NudgeTurns != 10 {
+		t.Fatalf("memory defaults = %+v", cfg.Memory)
+	}
+	if cfg.Subagent.MaxConcurrent != 3 || cfg.Subagent.MaxDepth != 1 || cfg.Subagent.MaxIterations != 15 {
+		t.Fatalf("subagent defaults = %+v", cfg.Subagent)
+	}
+	if cfg.Web.SearchProvider != "auto" || cfg.Web.MaxExtractChars != 16000 {
+		t.Fatalf("web defaults = %+v", cfg.Web)
+	}
+	if cfg.MCPServers == nil {
+		t.Fatal("MCPServers should be an initialized (possibly empty) map")
+	}
+	if cfg.Gateway.Discord.TokenEnv != "DISCORD_BOT_TOKEN" {
+		t.Fatalf("discord token env = %q", cfg.Gateway.Discord.TokenEnv)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("defaults should validate: %v", err)
+	}
+}
+
+func TestDefaultYAML(t *testing.T) {
+	text := DefaultYAML()
+	if !strings.Contains(text, "# go-agent configuration") {
+		t.Fatalf("missing header: %q", text)
+	}
+	var cfg Config
+	if err := yaml.Unmarshal([]byte(text), &cfg); err != nil {
+		t.Fatalf("DefaultYAML is not valid YAML: %v", err)
+	}
+	cfg.applyDefaults()
+	def := DefaultConfig()
+	if cfg.Provider != def.Provider || cfg.Model != def.Model {
+		t.Fatalf("provider/model = %q/%q", cfg.Provider, cfg.Model)
+	}
+	if cfg.ContextWindow != def.ContextWindow || cfg.MaxTokens != def.MaxTokens {
+		t.Fatalf("context/max tokens = %d/%d", cfg.ContextWindow, cfg.MaxTokens)
+	}
+	if cfg.Memory.NudgeTurns != def.Memory.NudgeTurns {
+		t.Fatalf("nudges = %d", cfg.Memory.NudgeTurns)
+	}
+	if cfg.Gateway.Discord.TokenEnv != def.Gateway.Discord.TokenEnv {
+		t.Fatalf("discord token env = %q", cfg.Gateway.Discord.TokenEnv)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("DefaultYAML should validate: %v", err)
+	}
+}
+
+func TestLoadDefaults(t *testing.T) {
+	home := t.TempDir()
+	cfg, paths, err := Load(home)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if paths.Home != home {
+		t.Fatalf("paths.Home = %q", paths.Home)
+	}
+	if cfg.Provider != DefaultProvider || cfg.Model != DefaultModel {
+		t.Fatalf("provider/model = %q/%q", cfg.Provider, cfg.Model)
+	}
+	if cfg.Memory.MemoryCharLimit != DefaultMemoryCharLimit {
+		t.Fatalf("memory limit = %d", cfg.Memory.MemoryCharLimit)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("loaded defaults invalid: %v", err)
+	}
+}
+
+func TestLoadMergesPartialConfigAndEnv(t *testing.T) {
+	const key = "GO_AGENT_TEST_LOAD_KEY"
+	preserveEnv(t, key)
+	home := t.TempDir()
+	writeFile(t, filepath.Join(home, ".env"), key+"=secret-key\n")
+	writeFile(t, filepath.Join(home, "config.yaml"), `
+model: test-model
+api_key_env: GO_AGENT_TEST_LOAD_KEY
+compress_threshold: 0.5
+memory:
+  nudge_turns: 3
+skills:
+  extra_dirs:
+    - /opt/skills
+mcp_servers:
+  fs:
+    command: npx
+    args: ["-y", "server-fs"]
+    enabled: false
+gateway:
+  discord:
+    enabled: true
+    allowed_user_ids: ["123"]
+`)
+
+	cfg, _, err := Load(home)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Model != "test-model" {
+		t.Fatalf("model = %q", cfg.Model)
+	}
+	if cfg.Provider != DefaultProvider || cfg.ContextWindow != DefaultContextWindow {
+		t.Fatalf("defaults not merged: %+v", cfg)
+	}
+	if cfg.CompressThreshold != 0.5 {
+		t.Fatalf("threshold = %v", cfg.CompressThreshold)
+	}
+	if cfg.Memory.NudgeTurns != 3 || cfg.Memory.MemoryCharLimit != DefaultMemoryCharLimit {
+		t.Fatalf("memory = %+v", cfg.Memory)
+	}
+	if len(cfg.Skills.ExtraDirs) != 1 || cfg.Skills.ExtraDirs[0] != "/opt/skills" {
+		t.Fatalf("skills = %+v", cfg.Skills)
+	}
+	srv, ok := cfg.MCPServers["fs"]
+	if !ok {
+		t.Fatal("mcp server fs missing")
+	}
+	if srv.IsEnabled() {
+		t.Fatal("fs should be disabled")
+	}
+	if srv.Command != "npx" || len(srv.Args) != 2 {
+		t.Fatalf("mcp server = %+v", srv)
+	}
+	if !cfg.Gateway.Discord.Enabled || len(cfg.Gateway.Discord.AllowedUserIDs) != 1 {
+		t.Fatalf("gateway = %+v", cfg.Gateway)
+	}
+	if cfg.Gateway.Discord.TokenEnv != DefaultDiscordTokenEnv {
+		t.Fatalf("token env = %q", cfg.Gateway.Discord.TokenEnv)
+	}
+	if got := cfg.ResolveAPIKey(); got != "secret-key" {
+		t.Fatalf("ResolveAPIKey = %q", got)
+	}
+}
+
+func TestLoadRejectsInvalidConfig(t *testing.T) {
+	cases := map[string]string{
+		"bad yaml":        "provider: [unclosed\n",
+		"bad approval":    "approval_mode: sometimes\n",
+		"bad threshold":   "compress_threshold: 2.0\n",
+		"bad max tokens":  "max_tokens: -5\n",
+		"bad memory size": "memory:\n  memory_char_limit: -1\n",
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			writeFile(t, filepath.Join(home, "config.yaml"), content)
+			if _, _, err := Load(home); err == nil {
+				t.Fatalf("Load accepted invalid config %q", content)
+			}
+		})
+	}
+}
+
+func TestSaveRoundTrip(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+
+	cfg := DefaultConfig()
+	cfg.Model = "saved-model"
+	cfg.ApprovalMode = "yolo"
+	cfg.Memory.NudgeTurns = 4
+	cfg.Gateway.Discord.Enabled = true
+	cfg.Gateway.Discord.AllowedUserIDs = []string{"42", "43"}
+	cfg.MCPServers["demo"] = MCPServerConfig{Command: "demo-server", URL: "http://localhost:9000"}
+
+	if err := Save(paths.ConfigFile, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	info, err := os.Stat(paths.ConfigFile)
+	if err != nil || info.Size() == 0 {
+		t.Fatalf("saved file missing or empty: %v", err)
+	}
+	entries, err := os.ReadDir(home)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".tmp") {
+			t.Fatalf("temporary file left behind: %s", entry.Name())
+		}
+	}
+
+	loaded, _, err := Load(home)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Model != "saved-model" || loaded.ApprovalMode != "yolo" {
+		t.Fatalf("loaded = %+v", loaded)
+	}
+	if loaded.Memory.NudgeTurns != 4 {
+		t.Fatalf("nudges = %d", loaded.Memory.NudgeTurns)
+	}
+	if !loaded.Gateway.Discord.Enabled || len(loaded.Gateway.Discord.AllowedUserIDs) != 2 {
+		t.Fatalf("discord = %+v", loaded.Gateway.Discord)
+	}
+	demo, ok := loaded.MCPServers["demo"]
+	if !ok || demo.Command != "demo-server" || demo.URL != "http://localhost:9000" {
+		t.Fatalf("mcp demo = %+v (ok=%v)", demo, ok)
+	}
+
+	// Saving again atomically replaces the previous file.
+	loaded.Model = "second-model"
+	if err := Save(paths.ConfigFile, loaded); err != nil {
+		t.Fatalf("Save second time: %v", err)
+	}
+	again, _, err := Load(home)
+	if err != nil {
+		t.Fatalf("Load second time: %v", err)
+	}
+	if again.Model != "second-model" {
+		t.Fatalf("model after overwrite = %q", again.Model)
+	}
+}
+
+func TestSaveCreatesParentDirsAndValidatesInput(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a", "b", "config.yaml")
+	if err := Save(path, DefaultConfig()); err != nil {
+		t.Fatalf("Save nested: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("nested config not written: %v", err)
+	}
+	if err := Save(path, nil); err == nil {
+		t.Fatal("Save(nil) should fail")
+	}
+	if err := Save("  ", DefaultConfig()); err == nil {
+		t.Fatal("Save(empty path) should fail")
+	}
+}
+
+func TestResolveAPIKey(t *testing.T) {
+	const explicitKey = "GO_AGENT_TEST_API_KEY"
+	tests := []struct {
+		name      string
+		provider  string
+		apiKeyEnv string
+		values    map[string]string
+		want      string
+	}{
+		{
+			name:     "anthropic conventional",
+			provider: "anthropic",
+			values:   map[string]string{"ANTHROPIC_API_KEY": "sk-ant"},
+			want:     "sk-ant",
+		},
+		{
+			name:     "anthropic ignores openai",
+			provider: "anthropic",
+			values:   map[string]string{"OPENAI_API_KEY": "sk-openai"},
+			want:     "",
+		},
+		{
+			name:     "openai prefers openai key",
+			provider: "openai",
+			values:   map[string]string{"OPENAI_API_KEY": "sk-openai", "OPENROUTER_API_KEY": "sk-or"},
+			want:     "sk-openai",
+		},
+		{
+			name:     "openai falls back to openrouter",
+			provider: "openai",
+			values:   map[string]string{"OPENROUTER_API_KEY": "sk-or"},
+			want:     "sk-or",
+		},
+		{
+			name:     "openrouter prefers openrouter key",
+			provider: "openrouter",
+			values:   map[string]string{"OPENAI_API_KEY": "sk-openai", "OPENROUTER_API_KEY": "sk-or"},
+			want:     "sk-or",
+		},
+		{
+			name:      "explicit env wins",
+			provider:  "openai",
+			apiKeyEnv: explicitKey,
+			values:    map[string]string{"OPENAI_API_KEY": "sk-openai", explicitKey: "sk-explicit"},
+			want:      "sk-explicit",
+		},
+		{
+			name:      "empty explicit env falls back",
+			provider:  "openai",
+			apiKeyEnv: explicitKey,
+			values:    map[string]string{"OPENAI_API_KEY": "sk-openai"},
+			want:      "sk-openai",
+		},
+		{
+			name:     "nothing set",
+			provider: "openai",
+			want:     "",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ANTHROPIC_API_KEY", "")
+			t.Setenv("OPENAI_API_KEY", "")
+			t.Setenv("OPENROUTER_API_KEY", "")
+			t.Setenv(explicitKey, "")
+			for key, value := range tc.values {
+				t.Setenv(key, value)
+			}
+			cfg := DefaultConfig()
+			cfg.Provider = tc.provider
+			cfg.APIKeyEnv = tc.apiKeyEnv
+			if got := cfg.ResolveAPIKey(); got != tc.want {
+				t.Fatalf("ResolveAPIKey() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	var nilCfg *Config
+	if got := nilCfg.ResolveAPIKey(); got != "" {
+		t.Fatalf("nil config key = %q", got)
+	}
+}
+
+func TestSetFieldAndGetField(t *testing.T) {
+	cfg := DefaultConfig()
+	cases := []struct{ path, value, want string }{
+		{"model", "claude-sonnet-5", "claude-sonnet-5"},
+		{"provider", "anthropic", "anthropic"},
+		{"base_url", "http://localhost:11434/v1", "http://localhost:11434/v1"},
+		{"context_window", "64000", "64000"},
+		{"max_tokens", "4096", "4096"},
+		{"compress_threshold", "0.5", "0.5"},
+		{"summary_model", "small-model", "small-model"},
+		{"approval_mode", "YOLO", "yolo"},
+		{"max_iterations", "10", "10"},
+		{"memory.memory_char_limit", "3000", "3000"},
+		{"memory.nudge_turns", "5", "5"},
+		{"subagent.max_depth", "2", "2"},
+		{"web.search_provider", "brave", "brave"},
+		{"web.max_extract_chars", "9000", "9000"},
+		{"skills.extra_dirs", "a, b , c", "a,b,c"},
+		{"skills.disabled", "", ""},
+		{"gateway.whatsapp.enabled", "true", "true"},
+		{"gateway.whatsapp.allowed_phones", "+1,+2", "+1,+2"},
+		{"gateway.discord.enabled", "true", "true"},
+		{"gateway.discord.token_env", "MY_DISCORD_TOKEN", "MY_DISCORD_TOKEN"},
+		{"mcp_servers.fs.command", "npx", "npx"},
+		{"mcp_servers.fs.args", "-y,server-fs", "-y,server-fs"},
+		{"mcp_servers.fs.enabled", "false", "false"},
+		{"mcp_servers.fs.headers.Authorization", "Bearer t", "Bearer t"},
+		{"MEMORY.NudgeTurns", "7", "7"},
+	}
+	for _, tc := range cases {
+		if err := SetField(cfg, tc.path, tc.value); err != nil {
+			t.Fatalf("SetField(%q, %q): %v", tc.path, tc.value, err)
+		}
+		got, err := GetField(cfg, tc.path)
+		if err != nil {
+			t.Fatalf("GetField(%q): %v", tc.path, err)
+		}
+		if got != tc.want {
+			t.Fatalf("GetField(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+
+	if cfg.Memory.NudgeTurns != 7 {
+		t.Fatalf("nudges = %d", cfg.Memory.NudgeTurns)
+	}
+	if cfg.ApprovalMode != "yolo" {
+		t.Fatalf("approval mode = %q", cfg.ApprovalMode)
+	}
+	if got := cfg.Skills.ExtraDirs; len(got) != 3 || got[0] != "a" || got[2] != "c" {
+		t.Fatalf("extra dirs = %#v", got)
+	}
+	fs := cfg.MCPServers["fs"]
+	if fs.IsEnabled() {
+		t.Fatal("fs should be disabled")
+	}
+	if fs.Headers["Authorization"] != "Bearer t" {
+		t.Fatalf("headers = %#v", fs.Headers)
+	}
+	if len(fs.Args) != 2 {
+		t.Fatalf("args = %#v", fs.Args)
+	}
+	if cfg.Gateway.Discord.TokenEnv != "MY_DISCORD_TOKEN" {
+		t.Fatalf("discord token env = %q", cfg.Gateway.Discord.TokenEnv)
+	}
+}
+
+func TestSetFieldErrors(t *testing.T) {
+	cfg := DefaultConfig()
+	if err := SetField(nil, "model", "x"); err == nil {
+		t.Fatal("nil config should fail")
+	}
+	errCases := []struct{ path, value string }{
+		{"", "x"},
+		{"..", "x"},
+		{"nope", "x"},
+		{"memory.nope", "x"},
+		{"context_window", "abc"},
+		{"gateway.discord.enabled", "maybe"},
+		{"approval_mode", "sometimes"},
+		{"compress_threshold", "2"},
+		{"compress_threshold", "abc"},
+		{"memory", "x"},
+		{"mcp_servers", "x"},
+	}
+	for _, tc := range errCases {
+		if err := SetField(cfg, tc.path, tc.value); err == nil {
+			t.Fatalf("SetField(%q, %q) should fail", tc.path, tc.value)
+		}
+	}
+	if cfg.ApprovalMode != DefaultApprovalMode {
+		t.Fatalf("approval mode changed on error: %q", cfg.ApprovalMode)
+	}
+	if cfg.CompressThreshold != DefaultCompressThreshold {
+		t.Fatalf("threshold changed on error: %v", cfg.CompressThreshold)
+	}
+}
+
+func TestGetFieldErrors(t *testing.T) {
+	cfg := DefaultConfig()
+	errCases := []string{
+		"",
+		"..",
+		"nope",
+		"memory.nope",
+		"memory",
+		"mcp_servers",
+		"mcp_servers.absent.url",
+	}
+	for _, path := range errCases {
+		if _, err := GetField(cfg, path); err == nil {
+			t.Fatalf("GetField(%q) should fail", path)
+		}
+	}
+	if _, err := GetField(nil, "model"); err == nil {
+		t.Fatal("nil config should fail")
+	}
+	if got, err := GetField(cfg, "gateway.discord.token_env"); err != nil || got != DefaultDiscordTokenEnv {
+		t.Fatalf("token env = %q, %v", got, err)
+	}
+}
+
+func TestMCPIsEnabled(t *testing.T) {
+	on := true
+	off := false
+	cases := []struct {
+		srv  MCPServerConfig
+		want bool
+	}{
+		{MCPServerConfig{}, true},
+		{MCPServerConfig{Enabled: &on}, true},
+		{MCPServerConfig{Enabled: &off}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.srv.IsEnabled(); got != tc.want {
+			t.Fatalf("IsEnabled() = %v, want %v for %+v", got, tc.want, tc.srv)
+		}
+	}
+}
+
+func TestValidate(t *testing.T) {
+	if err := DefaultConfig().Validate(); err != nil {
+		t.Fatalf("defaults invalid: %v", err)
+	}
+	var nilCfg *Config
+	if err := nilCfg.Validate(); err == nil {
+		t.Fatal("nil config should be invalid")
+	}
+
+	mutate := []func(c *Config){
+		func(c *Config) { c.Provider = " " },
+		func(c *Config) { c.ApprovalMode = "always" },
+		func(c *Config) { c.CompressThreshold = 0 },
+		func(c *Config) { c.CompressThreshold = 1.01 },
+		func(c *Config) { c.ContextWindow = 0 },
+		func(c *Config) { c.MaxTokens = -1 },
+		func(c *Config) { c.MaxIterations = 0 },
+		func(c *Config) { c.Memory.MemoryCharLimit = 0 },
+		func(c *Config) { c.Memory.UserCharLimit = 0 },
+		func(c *Config) { c.Memory.NudgeTurns = 0 },
+		func(c *Config) { c.Subagent.MaxConcurrent = 0 },
+		func(c *Config) { c.Subagent.MaxDepth = -1 },
+		func(c *Config) { c.Subagent.MaxIterations = 0 },
+		func(c *Config) { c.Web.MaxExtractChars = 0 },
+	}
+	for i, mutateFn := range mutate {
+		cfg := DefaultConfig()
+		mutateFn(cfg)
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("mutation %d should be invalid: %+v", i, cfg)
+		}
+	}
+}
+
+func TestLoadPreservesProviderAliases(t *testing.T) {
+	// internal/llm understands several OpenAI-compatible provider kinds; the
+	// config layer must not reject them.
+	for _, provider := range []string{"openai", "anthropic", "openrouter", "ollama", "lmstudio", "custom"} {
+		home := t.TempDir()
+		writeFile(t, filepath.Join(home, "config.yaml"), "provider: "+provider+"\n")
+		cfg, _, err := Load(home)
+		if err != nil {
+			t.Fatalf("provider %q rejected: %v", provider, err)
+		}
+		if cfg.Provider != provider {
+			t.Fatalf("provider = %q, want %q", cfg.Provider, provider)
+		}
+	}
+}
+
+func TestErrorsAreWrapped(t *testing.T) {
+	// Load must surface unreadable config files rather than silently using
+	// defaults. A directory in place of config.yaml triggers a read error.
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "config.yaml"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	_, _, err := Load(home)
+	if err == nil {
+		t.Fatal("Load should fail when config.yaml is a directory")
+	}
+	if !errors.Is(err, os.ErrInvalid) && !strings.Contains(err.Error(), "config") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

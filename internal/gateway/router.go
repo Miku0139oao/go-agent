@@ -1,0 +1,949 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"go-agent/internal/agent"
+	"go-agent/internal/config"
+	"go-agent/internal/llm"
+	"go-agent/internal/memory"
+	"go-agent/internal/skills"
+	"go-agent/internal/store"
+	"go-agent/internal/tools"
+)
+
+const (
+	// DefaultTypingInterval is how often the typing indicator is refreshed
+	// while a gateway turn is running.
+	DefaultTypingInterval = 5 * time.Second
+
+	// stopTimeout bounds the graceful adapter shutdown performed by Start.
+	stopTimeout = 15 * time.Second
+
+	// typingStopGrace bounds how long a finished turn waits for a blocked
+	// typing call to return. Adapters normally observe ctx cancellation, so
+	// this is only a safety net.
+	typingStopGrace = 2 * time.Second
+
+	// shortSessionIDRunes is how much of a session UUID is shown to humans.
+	shortSessionIDRunes = 8
+)
+
+// helpText is the reply for /help.
+const helpText = `Available commands:
+/stop — cancel the active turn
+/new or /reset — start a fresh session
+/status — session, model, token and approval info
+/compress — compress conversation history now
+/model [provider:]<model> — switch model (or show the current one)
+/skills — list available skills
+/memory — show MEMORY.md and USER.md snapshots with usage
+/yolo [on|off] — toggle auto-approval for this chat
+/help — this message`
+
+// RouterConfig configures a Router. Config, Store and ProviderFactory are the
+// essentials; everything else improves the assistant's context.
+type RouterConfig struct {
+	// Config is the shared runtime configuration.
+	Config *config.Config
+	// Paths locates the go-agent home files (soul, memories, skills).
+	Paths config.Paths
+	// Store persists sessions and messages.
+	Store *store.Store
+	// Memory provides the frozen MEMORY.md/USER.md snapshots.
+	Memory *memory.Store
+	// SkillsLoader discovers skills on disk.
+	SkillsLoader *skills.Loader
+	// SkillsManager enables skill creation and patching tools.
+	SkillsManager *skills.Manager
+	// WorkingDir roots the filesystem and terminal tools.
+	WorkingDir string
+	// ExtraTools are added to every session's registry (MCP tools,
+	// cron.NewManageTool(store), ...).
+	ExtraTools []tools.Tool
+	// ProviderFactory constructs a provider for a provider kind and model. It
+	// lets the router switch models via /model and lets tests inject mocks.
+	// When nil, the router builds providers from Config.
+	ProviderFactory func(providerKind, model string) (llm.Provider, error)
+	// TypingInterval is how often SendTyping is called during a turn. A
+	// non-positive value selects DefaultTypingInterval.
+	TypingInterval time.Duration
+	// Logger receives non-fatal diagnostics. Optional.
+	Logger *slog.Logger
+}
+
+// Router is the unified messaging gateway. It owns the registered adapters and
+// one independent conversation state per platform chat. Different chats run
+// concurrently; turns inside one chat are serialized.
+type Router struct {
+	cfg     RouterConfig
+	logger  *slog.Logger
+	factory func(providerKind, model string) (llm.Provider, error)
+
+	mu       sync.RWMutex
+	adapters map[string]Adapter
+	chats    map[string]*chatState
+
+	runMu     sync.Mutex
+	runCancel context.CancelFunc
+}
+
+// chatState is one platform chat's conversation state.
+type chatState struct {
+	key      string
+	platform string
+	chatID   string
+
+	// mu serializes turns (and stateful slash commands) for this chat. It is
+	// held for the whole duration of a turn.
+	mu     sync.Mutex
+	runner *agent.SessionRunner
+	guard  *tools.CommandGuard
+
+	// targetMu guards the target of the in-flight request so approvals reach
+	// the user who asked.
+	targetMu sync.Mutex
+	target   Target
+
+	// cancelMu guards only activeCancel. It is deliberately separate from mu
+	// so /stop never blocks behind an in-flight turn.
+	cancelMu     sync.Mutex
+	activeCancel context.CancelFunc
+}
+
+// NewRouter creates a router. A nil Config falls back to the defaults, and a
+// nil ProviderFactory is replaced by one that builds providers from Config.
+func NewRouter(cfg RouterConfig) *Router {
+	if cfg.Config == nil {
+		cfg.Config = config.DefaultConfig()
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	r := &Router{
+		cfg:      cfg,
+		logger:   logger,
+		adapters: make(map[string]Adapter),
+		chats:    make(map[string]*chatState),
+	}
+	r.factory = cfg.ProviderFactory
+	if r.factory == nil {
+		r.factory = r.defaultProviderFactory
+	}
+	return r
+}
+
+// RegisterAdapter registers a by its platform name, replacing any previous
+// adapter with the same name.
+func (r *Router) RegisterAdapter(a Adapter) {
+	if a == nil {
+		return
+	}
+	name := strings.TrimSpace(a.Name())
+	if name == "" {
+		r.logf("gateway: ignoring adapter with an empty name")
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.adapters[name] = a
+}
+
+// Adapter returns the adapter registered for name.
+func (r *Router) Adapter(name string) (Adapter, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	a, ok := r.adapters[strings.TrimSpace(name)]
+	return a, ok
+}
+
+// Start starts every registered adapter concurrently and blocks until ctx is
+// cancelled, Stop is called, or an adapter fails to start. It then stops all
+// adapters gracefully. A normal shutdown returns nil; a fatal adapter error is
+// returned after the other adapters have been stopped.
+func (r *Router) Start(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	adapters := r.adapterList()
+	if len(adapters) == 0 {
+		return errors.New("gateway: no adapters registered")
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	r.runMu.Lock()
+	if r.runCancel != nil {
+		r.runMu.Unlock()
+		cancel()
+		return errors.New("gateway: router is already running")
+	}
+	r.runCancel = cancel
+	r.runMu.Unlock()
+	defer func() {
+		r.runMu.Lock()
+		r.runCancel = nil
+		r.runMu.Unlock()
+		cancel()
+	}()
+
+	errCh := make(chan error, len(adapters))
+	for _, a := range adapters {
+		go func(a Adapter) {
+			err := a.Start(runCtx, func(mctx context.Context, msg IncomingMessage) {
+				if mctx == nil {
+					mctx = runCtx
+				}
+				r.HandleMessage(mctx, a, msg)
+			})
+			// A nil return or a context error is the normal way Stop ends an
+			// adapter; only a genuine failure is fatal.
+			if err != nil && runCtx.Err() == nil {
+				select {
+				case errCh <- fmt.Errorf("gateway: adapter %s: %w", a.Name(), err):
+				default:
+				}
+			}
+		}(a)
+	}
+
+	select {
+	case err := <-errCh:
+		r.stopWithin(stopTimeout)
+		return err
+	case <-runCtx.Done():
+		r.stopWithin(stopTimeout)
+		return nil
+	}
+}
+
+// Stop cancels any active turns and stops every registered adapter. It is safe
+// to call more than once, including before Start.
+func (r *Router) Stop(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.runMu.Lock()
+	cancel := r.runCancel
+	r.runCancel = nil
+	r.runMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	r.stopChatTurns()
+
+	var errs []error
+	for _, a := range r.adapterList() {
+		if err := a.Stop(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("gateway: adapter %s: %w", a.Name(), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// stopWithin runs Stop with a bounded background context, used by Start during
+// shutdown so a hung adapter cannot block the caller forever.
+func (r *Router) stopWithin(timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_ = r.Stop(ctx)
+}
+
+// Deliver sends message to targetChatID on platform. Its signature matches
+// cron.DeliveryFunc, so a Router can be handed straight to the cron Scheduler.
+func (r *Router) Deliver(ctx context.Context, platform, targetChatID, message string) error {
+	platform = strings.TrimSpace(platform)
+	if platform == "" {
+		return errors.New("gateway: deliver: platform is required")
+	}
+	adapter, ok := r.Adapter(platform)
+	if !ok {
+		return fmt.Errorf("gateway: no adapter registered for platform %q", platform)
+	}
+	targetChatID = strings.TrimSpace(targetChatID)
+	if targetChatID == "" {
+		return fmt.Errorf("gateway: deliver: target chat id is required for platform %q", platform)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return adapter.SendText(ctx, Target{Platform: platform, ChatID: targetChatID}, message)
+}
+
+// HandleMessage processes one authorized incoming message. It is exported so
+// adapters and tests can drive the router directly. Slash commands are handled
+// here; everything else becomes an agent turn.
+func (r *Router) HandleMessage(ctx context.Context, adapter Adapter, msg IncomingMessage) {
+	if adapter == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(msg.Target.Platform) == "" {
+		msg.Target.Platform = adapter.Name()
+	}
+	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		return
+	}
+	if strings.TrimSpace(msg.Target.ChatID) == "" {
+		r.logf("gateway: dropping message without a chat id on %s", msg.Target.Platform)
+		return
+	}
+
+	ch := r.chatFor(msg.Target)
+	if strings.HasPrefix(text, "/") {
+		r.handleSlash(ctx, adapter, msg, ch, text)
+		return
+	}
+	r.runTurn(ctx, adapter, msg, ch, text)
+}
+
+// handleSlash dispatches a slash command. Every command consumes the message;
+// unknown commands get a short pointer at /help instead of reaching the model.
+func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, text string) {
+	fields := strings.Fields(text)
+	cmd := strings.ToLower(fields[0])
+	args := strings.TrimSpace(text[len(fields[0]):])
+
+	switch cmd {
+	case "/stop":
+		if ch.stopActive() {
+			r.reply(ctx, adapter, msg.Target, "Stopping the active turn.")
+		} else {
+			r.reply(ctx, adapter, msg.Target, "No active turn to stop.")
+		}
+	case "/new", "/reset":
+		r.reply(ctx, adapter, msg.Target, r.commandNew(ctx, ch, msg.Target))
+	case "/status":
+		r.reply(ctx, adapter, msg.Target, r.commandStatus(ctx, ch))
+	case "/compress":
+		r.reply(ctx, adapter, msg.Target, r.commandCompress(ctx, ch))
+	case "/model":
+		r.reply(ctx, adapter, msg.Target, r.commandModel(ctx, ch, msg.Target, args))
+	case "/skills":
+		r.reply(ctx, adapter, msg.Target, r.skillsSummary())
+	case "/memory":
+		r.reply(ctx, adapter, msg.Target, r.memorySummary())
+	case "/yolo":
+		r.reply(ctx, adapter, msg.Target, r.commandYolo(ch, args))
+	case "/help", "/?":
+		r.reply(ctx, adapter, msg.Target, helpText)
+	default:
+		r.reply(ctx, adapter, msg.Target, fmt.Sprintf("Unknown command %s. Send /help for the command list.", cmd))
+	}
+}
+
+// runTurn executes one agent turn for a chat. The whole turn, including the
+// reply, runs under ch.mu, so messages in the same chat queue up while other
+// chats proceed independently.
+func (r *Router) runTurn(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, text string) {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+
+	runner, err := r.ensureRunner(ctx, ch, msg.Target)
+	if err != nil {
+		r.reply(ctx, adapter, msg.Target, "Sorry — I could not start a session: "+err.Error())
+		return
+	}
+	ch.setTarget(msg.Target)
+
+	turnCtx, cancel := context.WithCancel(ctx)
+	ch.beginTurn(cancel)
+	defer func() {
+		cancel()
+		ch.endTurn()
+	}()
+
+	typingDone := make(chan struct{})
+	go r.typingLoop(turnCtx, adapter, msg.Target, typingDone)
+
+	result, runErr := runner.RunTurn(turnCtx, text, nil)
+
+	cancel() // stop the typing loop before replying
+	select {
+	case <-typingDone:
+	case <-time.After(typingStopGrace):
+	}
+
+	r.reply(ctx, adapter, msg.Target, turnReply(result, runErr))
+}
+
+// typingLoop reports typing immediately and then every TypingInterval until
+// ctx ends.
+func (r *Router) typingLoop(ctx context.Context, adapter Adapter, target Target, done chan<- struct{}) {
+	defer close(done)
+	if ctx.Err() != nil {
+		return
+	}
+	_ = adapter.SendTyping(ctx, target)
+
+	ticker := time.NewTicker(r.typingInterval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = adapter.SendTyping(ctx, target)
+		}
+	}
+}
+
+// turnReply renders the message sent back to the chat for one turn.
+func turnReply(result *agent.TurnResult, err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "Turn stopped."
+	case err != nil:
+		if result != nil {
+			if text := strings.TrimSpace(result.FinalText); text != "" {
+				return text + "\n\n(turn ended with an error: " + err.Error() + ")"
+			}
+		}
+		return "Sorry — that turn failed: " + err.Error()
+	case result != nil && strings.TrimSpace(result.FinalText) != "":
+		return result.FinalText
+	case result != nil && result.ToolCallsExecuted > 0:
+		return fmt.Sprintf("Done — %d tool call(s) completed.", result.ToolCallsExecuted)
+	default:
+		return "Done."
+	}
+}
+
+// ensureRunner returns the chat's runner, resuming the most recent persisted
+// session for the chat on first use. ch.mu must be held.
+func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target) (*agent.SessionRunner, error) {
+	if ch.runner != nil {
+		return ch.runner, nil
+	}
+	if r.cfg.Store == nil {
+		return nil, errors.New("router has no store")
+	}
+
+	resumeID := ""
+	sess, err := r.cfg.Store.FindLatestSessionByExternalChat(ctx, ch.platform, ch.chatID)
+	switch {
+	case err == nil && sess != nil:
+		resumeID = sess.ID
+	case errors.Is(err, store.ErrNotFound):
+		// Fresh chat: start a new session.
+	case err != nil:
+		return nil, fmt.Errorf("find session: %w", err)
+	}
+
+	runner, err := r.createRunner(ctx, ch, resumeID)
+	if err != nil {
+		return nil, err
+	}
+	ch.runner = runner
+	return runner, nil
+}
+
+// createRunner builds a session runner for the chat, optionally resuming
+// resumeID. ch.mu must be held.
+func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID string) (*agent.SessionRunner, error) {
+	cfg := r.config()
+	if r.cfg.Store == nil {
+		return nil, errors.New("router has no store")
+	}
+
+	providerKind := cfg.Provider
+	model := cfg.Model
+	if resumeID != "" {
+		sess, err := r.cfg.Store.GetSession(ctx, resumeID)
+		if err != nil {
+			return nil, fmt.Errorf("load session %s: %w", resumeID, err)
+		}
+		if p := strings.TrimSpace(sess.Provider); p != "" {
+			providerKind = p
+		}
+		if m := strings.TrimSpace(sess.Model); m != "" {
+			model = m
+		}
+	}
+
+	provider, err := r.factory(providerKind, model)
+	if err != nil {
+		return nil, fmt.Errorf("create provider %s/%s: %w", providerKind, model, err)
+	}
+
+	var holderMu sync.Mutex
+	var holder *agent.SessionRunner
+	runnerCfg := agent.RunnerConfig{
+		Config:         cfg,
+		Paths:          r.cfg.Paths,
+		Store:          r.cfg.Store,
+		Memory:         r.cfg.Memory,
+		SkillsLoader:   r.cfg.SkillsLoader,
+		SkillsManager:  r.cfg.SkillsManager,
+		Provider:       provider,
+		Guard:          ch.guard,
+		WorkingDir:     r.cfg.WorkingDir,
+		Source:         ch.platform,
+		ExternalChatID: ch.chatID,
+	}
+	if len(r.cfg.ExtraTools) > 0 {
+		runnerCfg.Registry, err = r.buildRegistry(ch, provider, model, func() string {
+			holderMu.Lock()
+			defer holderMu.Unlock()
+			if holder == nil {
+				return ""
+			}
+			return holder.SessionID()
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	runner, err := agent.NewSessionRunner(ctx, runnerCfg, resumeID)
+	if err != nil {
+		return nil, err
+	}
+	holderMu.Lock()
+	holder = runner
+	holderMu.Unlock()
+	return runner, nil
+}
+
+// buildRegistry mirrors the runner's default tool set while adding ExtraTools.
+// It also wires delegate_task so gateway sessions keep subagent support.
+func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model string, sessionID func() string) (*tools.Registry, error) {
+	cfg := r.config()
+	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
+		WorkDir:          r.cfg.WorkingDir,
+		Guard:            ch.guard,
+		Memory:           r.cfg.Memory,
+		SkillsLoader:     r.cfg.SkillsLoader,
+		SkillsManager:    r.cfg.SkillsManager,
+		Store:            r.cfg.Store,
+		ExcludeSessionID: sessionID,
+		EnableWeb:        true,
+		Extra:            r.cfg.ExtraTools,
+		MaxConcurrent:    cfg.Subagent.MaxConcurrent,
+	})
+	if cfg.Subagent.MaxDepth <= 0 {
+		return registry, nil
+	}
+
+	prompt, err := agent.BuildSystemPrompt(agent.PromptInputs{
+		SoulPath:   r.cfg.Paths.SoulFile,
+		WorkingDir: r.cfg.WorkingDir,
+		Memory:     r.cfg.Memory,
+		Skills:     r.cfg.SkillsLoader,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build system prompt: %w", err)
+	}
+	sub := agent.NewSubagentRunner(agent.SubagentConfig{
+		Provider:         provider,
+		Model:            model,
+		MaxTokens:        cfg.MaxTokens,
+		MaxConcurrent:    cfg.Subagent.MaxConcurrent,
+		MaxDepth:         cfg.Subagent.MaxDepth,
+		MaxIterations:    cfg.Subagent.MaxIterations,
+		BaseSystemPrompt: prompt,
+		BaseRegistry:     registry,
+		DefaultWorkDir:   r.cfg.WorkingDir,
+	}, 0)
+	registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
+	return registry, nil
+}
+
+// chatFor returns the persistent state for a chat, creating it on first use.
+func (r *Router) chatFor(target Target) *chatState {
+	key := chatKey(target.Platform, target.ChatID)
+	r.mu.RLock()
+	ch := r.chats[key]
+	r.mu.RUnlock()
+	if ch != nil {
+		return ch
+	}
+
+	fresh := r.newChat(target.Platform, target.ChatID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing := r.chats[key]; existing != nil {
+		return existing
+	}
+	r.chats[key] = fresh
+	return fresh
+}
+
+// newChat builds a chatState with its own approval guard. The guard's handler
+// resolves the adapter lazily so every approval reaches the platform and user
+// that triggered it.
+func (r *Router) newChat(platform, chatID string) *chatState {
+	ch := &chatState{
+		key:      chatKey(platform, chatID),
+		platform: platform,
+		chatID:   chatID,
+	}
+	ch.guard = tools.NewCommandGuard(approvalModeFromConfig(r.config().ApprovalMode), tools.ApprovalFunc(
+		func(ctx context.Context, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
+			adapter, ok := r.Adapter(platform)
+			if !ok {
+				return tools.DecisionDeny, fmt.Errorf("no adapter registered for platform %q", platform)
+			}
+			target := ch.currentTarget()
+			if strings.TrimSpace(target.Platform) == "" {
+				target.Platform = platform
+			}
+			if strings.TrimSpace(target.ChatID) == "" {
+				target.ChatID = chatID
+			}
+			return adapter.RequestApproval(ctx, target, req)
+		}))
+	return ch
+}
+
+// adapterList snapshots the registered adapters.
+func (r *Router) adapterList() []Adapter {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]Adapter, 0, len(r.adapters))
+	for _, a := range r.adapters {
+		out = append(out, a)
+	}
+	return out
+}
+
+// stopChatTurns cancels every active turn.
+func (r *Router) stopChatTurns() {
+	r.mu.RLock()
+	chats := make([]*chatState, 0, len(r.chats))
+	for _, ch := range r.chats {
+		chats = append(chats, ch)
+	}
+	r.mu.RUnlock()
+	for _, ch := range chats {
+		ch.stopActive()
+	}
+}
+
+// commandNew starts a fresh session for the chat while keeping its guard (and
+// therefore its approval mode).
+func (r *Router) commandNew(ctx context.Context, ch *chatState, target Target) string {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	runner, err := r.createRunner(ctx, ch, "")
+	if err != nil {
+		return "Could not start a new session: " + err.Error()
+	}
+	ch.runner = runner
+	ch.setTarget(target)
+	return "Started a new session " + shortSessionID(runner.SessionID()) + "."
+}
+
+// commandStatus renders /status.
+func (r *Router) commandStatus(ctx context.Context, ch *chatState) string {
+	ch.mu.Lock()
+	runner := ch.runner
+	ch.mu.Unlock()
+
+	mode := tools.ApprovalMode("unknown")
+	if ch.guard != nil {
+		mode = ch.guard.Mode()
+	}
+	if runner == nil {
+		cfg := r.config()
+		return fmt.Sprintf("No active session yet.\nProvider: %s / %s\nApproval mode: %s",
+			cfg.Provider, cfg.Model, mode)
+	}
+	stats, err := runner.Stats(ctx)
+	if err != nil {
+		return "Could not read session stats: " + err.Error()
+	}
+	return formatStatus(stats, mode)
+}
+
+// formatStatus renders an agent.SessionStats block.
+func formatStatus(stats agent.SessionStats, mode tools.ApprovalMode) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Session: %s (%s)\n", shortSessionID(stats.SessionID), stats.Source)
+	fmt.Fprintf(&b, "Provider: %s / %s\n", stats.Provider, stats.Model)
+	fmt.Fprintf(&b, "Tokens: in %d, out %d, cache read %d (%.0f%% cached)\n",
+		stats.InputTokens, stats.OutputTokens, stats.CacheReadTokens, stats.CacheHitRate*100)
+	fmt.Fprintf(&b, "Active messages: %d\n", stats.ActiveMessages)
+	fmt.Fprintf(&b, "Approval mode: %s", mode)
+	return b.String()
+}
+
+// commandCompress runs a forced compression pass.
+func (r *Router) commandCompress(ctx context.Context, ch *chatState) string {
+	ch.mu.Lock()
+	runner := ch.runner
+	ch.mu.Unlock()
+	if runner == nil {
+		return "No active session to compress."
+	}
+	res, err := runner.Compress(ctx, nil)
+	if err != nil {
+		return "Compression failed: " + err.Error()
+	}
+	if res == nil || res.CompressedCount == 0 {
+		return "Nothing to compress in the active history."
+	}
+	return fmt.Sprintf("Compressed %d message(s) into a summary; %d message(s) remain active.",
+		res.CompressedCount, res.KeptCount)
+}
+
+// commandModel shows or switches the chat's provider/model.
+func (r *Router) commandModel(ctx context.Context, ch *chatState, target Target, args string) string {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+
+	runner, err := r.ensureRunner(ctx, ch, target)
+	if err != nil {
+		return "Could not start a session: " + err.Error()
+	}
+	ch.setTarget(target)
+
+	arg := strings.TrimSpace(args)
+	if arg == "" {
+		return "Current model: " + runner.ProviderName() + " / " + runner.ModelName()
+	}
+
+	providerKind := runner.ProviderName()
+	modelName := arg
+	if k, m, ok := strings.Cut(arg, ":"); ok {
+		if k = strings.TrimSpace(k); k != "" {
+			providerKind = strings.ToLower(k)
+		}
+		modelName = strings.TrimSpace(m)
+	}
+	if providerKind == "" || modelName == "" {
+		return "Usage: /model [provider:]<model>"
+	}
+
+	provider, err := r.factory(providerKind, modelName)
+	if err != nil {
+		return fmt.Sprintf("Could not create provider %s/%s: %v", providerKind, modelName, err)
+	}
+	if err := runner.SetModel(ctx, providerKind, modelName, provider); err != nil {
+		return "Could not switch model: " + err.Error()
+	}
+	return fmt.Sprintf("Switched to %s / %s.", providerKind, modelName)
+}
+
+// commandYolo toggles the chat-local approval guard.
+func (r *Router) commandYolo(ch *chatState, args string) string {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+
+	guard := ch.guard
+	if guard == nil {
+		return "Approval guard is not configured for this chat."
+	}
+	switch strings.ToLower(strings.TrimSpace(args)) {
+	case "":
+		if guard.Mode() == tools.ApprovalYOLO {
+			guard.SetMode(tools.ApprovalAsk)
+		} else {
+			guard.SetMode(tools.ApprovalYOLO)
+		}
+	case "on", "true", "yes", "1":
+		guard.SetMode(tools.ApprovalYOLO)
+	case "off", "false", "no", "0":
+		guard.SetMode(tools.ApprovalAsk)
+	default:
+		return "Usage: /yolo [on|off]"
+	}
+	if guard.Mode() == tools.ApprovalYOLO {
+		return "Approval mode for this chat: yolo (commands run without asking)."
+	}
+	return "Approval mode for this chat: ask (commands require approval)."
+}
+
+// skillsSummary renders /skills.
+func (r *Router) skillsSummary() string {
+	if r.cfg.SkillsLoader == nil {
+		return "Skills are not configured."
+	}
+	list, err := r.cfg.SkillsLoader.List()
+	if err != nil {
+		return "Could not list skills: " + err.Error()
+	}
+	if len(list) == 0 {
+		return "No skills are installed."
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Available skills (%d):", len(list))
+	for _, meta := range list {
+		b.WriteString("\n- ")
+		b.WriteString(meta.Name)
+		if meta.Category != "" {
+			b.WriteString(" [")
+			b.WriteString(meta.Category)
+			b.WriteString("]")
+		}
+		if desc := strings.TrimSpace(meta.Description); desc != "" {
+			b.WriteString(": ")
+			b.WriteString(desc)
+		}
+	}
+	return b.String()
+}
+
+// memorySummary renders /memory.
+func (r *Router) memorySummary() string {
+	if r.cfg.Memory == nil {
+		return "Memory is not configured."
+	}
+	memContent, memStats, err := r.cfg.Memory.Read(memory.TargetMemory)
+	if err != nil {
+		return "Could not read memory: " + err.Error()
+	}
+	userContent, userStats, err := r.cfg.Memory.Read(memory.TargetUser)
+	if err != nil {
+		return "Could not read memory: " + err.Error()
+	}
+
+	var b strings.Builder
+	writeMemorySection(&b, "MEMORY.md", memContent, memStats)
+	b.WriteString("\n\n")
+	writeMemorySection(&b, "USER.md", userContent, userStats)
+	return b.String()
+}
+
+func writeMemorySection(b *strings.Builder, name, content string, stats memory.Stats) {
+	fmt.Fprintf(b, "%s: %d/%d chars (%d%%), %d entries\n",
+		name, stats.Chars, stats.Limit, stats.Percent, stats.EntryCount)
+	if content = strings.TrimSpace(content); content == "" {
+		b.WriteString("(empty)")
+	} else {
+		b.WriteString(content)
+	}
+}
+
+// reply sends text to the chat, logging failures.
+func (r *Router) reply(ctx context.Context, adapter Adapter, target Target, text string) {
+	if adapter == nil || strings.TrimSpace(text) == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := adapter.SendText(ctx, target, text); err != nil {
+		r.logf("gateway: send reply to %s/%s: %v", target.Platform, target.ChatID, err)
+	}
+}
+
+// typingInterval returns the effective typing refresh interval.
+func (r *Router) typingInterval() time.Duration {
+	if r.cfg.TypingInterval > 0 {
+		return r.cfg.TypingInterval
+	}
+	return DefaultTypingInterval
+}
+
+// config returns the configured settings.
+func (r *Router) config() *config.Config {
+	if r.cfg.Config == nil {
+		r.cfg.Config = config.DefaultConfig()
+	}
+	return r.cfg.Config
+}
+
+// defaultProviderFactory builds providers from Config when no factory was
+// supplied.
+func (r *Router) defaultProviderFactory(providerKind, _ string) (llm.Provider, error) {
+	cfg := r.config()
+	kind := strings.ToLower(strings.TrimSpace(providerKind))
+	if kind == "" {
+		kind = cfg.Provider
+	}
+	probe := *cfg
+	probe.Provider = kind
+	return llm.NewProvider(llm.ProviderConfig{
+		Kind:    kind,
+		BaseURL: cfg.BaseURL,
+		APIKey:  probe.ResolveAPIKey(),
+	})
+}
+
+// logf writes a diagnostic line.
+func (r *Router) logf(format string, args ...any) {
+	if r.logger == nil {
+		return
+	}
+	r.logger.Info(fmt.Sprintf(format, args...))
+}
+
+// chatKey identifies a conversation: adapter name plus platform chat ID.
+func chatKey(platform, chatID string) string {
+	return platform + ":" + chatID
+}
+
+// shortSessionID trims a session UUID for display.
+func shortSessionID(id string) string {
+	id = strings.TrimSpace(id)
+	if len(id) > shortSessionIDRunes {
+		return id[:shortSessionIDRunes]
+	}
+	return id
+}
+
+// approvalModeFromConfig maps a config approval mode to the guard's mode.
+func approvalModeFromConfig(mode string) tools.ApprovalMode {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case config.ApprovalYOLO:
+		return tools.ApprovalYOLO
+	case config.ApprovalDenyDangerous:
+		return tools.ApprovalDenyDangerous
+	default:
+		return tools.ApprovalAsk
+	}
+}
+
+// setTarget records the target of the current turn.
+func (c *chatState) setTarget(t Target) {
+	c.targetMu.Lock()
+	defer c.targetMu.Unlock()
+	c.target = t
+}
+
+// currentTarget returns the target of the current turn.
+func (c *chatState) currentTarget() Target {
+	c.targetMu.Lock()
+	defer c.targetMu.Unlock()
+	return c.target
+}
+
+// beginTurn records the cancel func of an in-flight turn.
+func (c *chatState) beginTurn(cancel context.CancelFunc) {
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	c.activeCancel = cancel
+}
+
+// endTurn clears the in-flight turn's cancel func.
+func (c *chatState) endTurn() {
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	c.activeCancel = nil
+}
+
+// stopActive cancels the in-flight turn, reporting whether one was active.
+func (c *chatState) stopActive() bool {
+	c.cancelMu.Lock()
+	cancel := c.activeCancel
+	c.cancelMu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
+}

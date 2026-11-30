@@ -1,0 +1,563 @@
+package tools
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+const (
+	maxReadOutputBytes = 64 * 1024
+	binarySniffLen     = 8192
+	defaultSearchLimit = 50
+	maxSearchLimit     = 1000
+	maxSearchLineLen   = 400
+)
+
+// ---------------------------------------------------------------------------
+// read_file
+// ---------------------------------------------------------------------------
+
+// ReadFileTool reads text files with line numbers.
+type ReadFileTool struct {
+	workDir string
+}
+
+// NewReadFileTool creates a read_file tool rooted at workDir.
+func NewReadFileTool(workDir string) *ReadFileTool { return &ReadFileTool{workDir: workDir} }
+
+// Name implements Tool.
+func (t *ReadFileTool) Name() string { return "read_file" }
+
+// Description implements Tool.
+func (t *ReadFileTool) Description() string {
+	return "Read a text file and return its contents with line numbers. Relative paths resolve against the workspace directory. " +
+		"Use start_line/end_line to read a slice; output is capped at 64KB. Binary files are rejected."
+}
+
+// ParametersSchema implements Tool.
+func (t *ReadFileTool) ParametersSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"path":       map[string]any{"type": "string", "description": "File path (absolute or relative to the workspace)."},
+			"start_line": map[string]any{"type": "integer", "description": "First line to return (1-based, inclusive). Defaults to 1."},
+			"end_line":   map[string]any{"type": "integer", "description": "Last line to return (1-based, inclusive). Defaults to end of file."},
+		},
+		"required":             []string{"path"},
+		"additionalProperties": false,
+	}
+}
+
+// IsReadOnly implements ReadOnlyTool.
+func (t *ReadFileTool) IsReadOnly() bool { return true }
+
+type readFileArgs struct {
+	Path      string `json:"path"`
+	StartLine int    `json:"start_line"`
+	EndLine   int    `json:"end_line"`
+}
+
+// Execute implements Tool.
+func (t *ReadFileTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+	var args readFileArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("read_file: invalid arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Path) == "" {
+		return "", errors.New("read_file: path is required")
+	}
+	path := resolvePath(args.Path, t.workDir)
+
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("read_file: %w", err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("read_file: %s is a directory (use search_files to list files)", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read_file: %w", err)
+	}
+	if isBinary(data) {
+		return "", fmt.Errorf("read_file: %s appears to be a binary file", path)
+	}
+
+	lines := splitLines(data)
+	total := len(lines)
+	start := args.StartLine
+	if start <= 0 {
+		start = 1
+	}
+	end := args.EndLine
+	if end <= 0 || end > total {
+		end = total
+	}
+	if start > total {
+		return "", fmt.Errorf("read_file: start_line %d is beyond the end of %s (%d lines)", start, path, total)
+	}
+	if end < start {
+		return "", fmt.Errorf("read_file: end_line %d is before start_line %d", end, start)
+	}
+
+	var b strings.Builder
+	truncated := false
+	for i := start - 1; i < end; i++ {
+		line := fmt.Sprintf("%d\t%s\n", i+1, lines[i])
+		if b.Len()+len(line) > maxReadOutputBytes {
+			truncated = true
+			break
+		}
+		b.WriteString(line)
+	}
+	if truncated {
+		fmt.Fprintf(&b, "... [truncated: output exceeds %d bytes; use start_line/end_line to read more]\n", maxReadOutputBytes)
+	}
+	return b.String(), nil
+}
+
+// ---------------------------------------------------------------------------
+// write_file
+// ---------------------------------------------------------------------------
+
+// WriteFileTool writes files atomically, creating parent directories.
+type WriteFileTool struct {
+	workDir string
+}
+
+// NewWriteFileTool creates a write_file tool rooted at workDir.
+func NewWriteFileTool(workDir string) *WriteFileTool { return &WriteFileTool{workDir: workDir} }
+
+// Name implements Tool.
+func (t *WriteFileTool) Name() string { return "write_file" }
+
+// Description implements Tool.
+func (t *WriteFileTool) Description() string {
+	return "Write a file, creating parent directories as needed. The write is atomic (temp file + rename), so partial files are never left behind. " +
+		"Overwrites existing files."
+}
+
+// ParametersSchema implements Tool.
+func (t *WriteFileTool) ParametersSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"path":    map[string]any{"type": "string", "description": "File path (absolute or relative to the workspace)."},
+			"content": map[string]any{"type": "string", "description": "Full file content to write."},
+		},
+		"required":             []string{"path", "content"},
+		"additionalProperties": false,
+	}
+}
+
+type writeFileArgs struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+// Execute implements Tool.
+func (t *WriteFileTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+	var args writeFileArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("write_file: invalid arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Path) == "" {
+		return "", errors.New("write_file: path is required")
+	}
+	path := resolvePath(args.Path, t.workDir)
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return "", fmt.Errorf("write_file: %s is a directory", path)
+	}
+	perm := os.FileMode(0o644)
+	if info, err := os.Stat(path); err == nil {
+		perm = info.Mode().Perm()
+	}
+	if err := writeFileAtomic(path, []byte(args.Content), perm); err != nil {
+		return "", fmt.Errorf("write_file: %w", err)
+	}
+	return fmt.Sprintf("Wrote %d bytes to %s", len(args.Content), path), nil
+}
+
+// ---------------------------------------------------------------------------
+// patch
+// ---------------------------------------------------------------------------
+
+// PatchFileTool performs exact-string replacement edits.
+type PatchFileTool struct {
+	workDir string
+}
+
+// NewPatchFileTool creates a patch tool rooted at workDir.
+func NewPatchFileTool(workDir string) *PatchFileTool { return &PatchFileTool{workDir: workDir} }
+
+// Name implements Tool.
+func (t *PatchFileTool) Name() string { return "patch" }
+
+// Description implements Tool.
+func (t *PatchFileTool) Description() string {
+	return "Edit a text file by replacing an exact old_string with new_string. " +
+		"old_string must match exactly once unless replace_all is true. Use enough surrounding context to make the match unique."
+}
+
+// ParametersSchema implements Tool.
+func (t *PatchFileTool) ParametersSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"path":        map[string]any{"type": "string", "description": "File path (absolute or relative to the workspace)."},
+			"old_string":  map[string]any{"type": "string", "description": "Exact text to replace."},
+			"new_string":  map[string]any{"type": "string", "description": "Replacement text."},
+			"replace_all": map[string]any{"type": "boolean", "description": "Replace every occurrence instead of requiring a unique match."},
+		},
+		"required":             []string{"path", "old_string", "new_string"},
+		"additionalProperties": false,
+	}
+}
+
+type patchArgs struct {
+	Path       string `json:"path"`
+	OldString  string `json:"old_string"`
+	NewString  string `json:"new_string"`
+	ReplaceAll bool   `json:"replace_all"`
+}
+
+// Execute implements Tool.
+func (t *PatchFileTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+	var args patchArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("patch: invalid arguments: %w", err)
+	}
+	if strings.TrimSpace(args.Path) == "" {
+		return "", errors.New("patch: path is required")
+	}
+	if args.OldString == "" {
+		return "", errors.New("patch: old_string must not be empty")
+	}
+	if args.OldString == args.NewString {
+		return "", errors.New("patch: old_string and new_string are identical; nothing to do")
+	}
+	path := resolvePath(args.Path, t.workDir)
+
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("patch: %w", err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("patch: %s is a directory", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("patch: %w", err)
+	}
+	if isBinary(data) {
+		return "", fmt.Errorf("patch: %s appears to be a binary file", path)
+	}
+	content := string(data)
+	count := strings.Count(content, args.OldString)
+	if count == 0 {
+		return "", fmt.Errorf("patch: old_string was not found in %s", path)
+	}
+	if !args.ReplaceAll && count > 1 {
+		return "", fmt.Errorf("patch: old_string matched %d times in %s; add more context to make it unique or set replace_all", count, path)
+	}
+	var updated string
+	if args.ReplaceAll {
+		updated = strings.ReplaceAll(content, args.OldString, args.NewString)
+	} else {
+		updated = strings.Replace(content, args.OldString, args.NewString, 1)
+	}
+	if err := writeFileAtomic(path, []byte(updated), info.Mode().Perm()); err != nil {
+		return "", fmt.Errorf("patch: %w", err)
+	}
+	return fmt.Sprintf("Patched %s (%d replacement(s))", path, count), nil
+}
+
+// ---------------------------------------------------------------------------
+// search_files
+// ---------------------------------------------------------------------------
+
+// SearchFilesTool searches file paths and contents recursively.
+type SearchFilesTool struct {
+	workDir string
+}
+
+// NewSearchFilesTool creates a search_files tool rooted at workDir.
+func NewSearchFilesTool(workDir string) *SearchFilesTool { return &SearchFilesTool{workDir: workDir} }
+
+// Name implements Tool.
+func (t *SearchFilesTool) Name() string { return "search_files" }
+
+// Description implements Tool.
+func (t *SearchFilesTool) Description() string {
+	return "Recursively search for files by glob (e.g. \"*.go\") and/or by Go regular expression content. " +
+		"Returns matching file paths or matching lines as path:line: text. Skips .git, node_modules, vendor and binary files."
+}
+
+// ParametersSchema implements Tool.
+func (t *SearchFilesTool) ParametersSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"path":        map[string]any{"type": "string", "description": "Root file or directory to search. Defaults to the workspace."},
+			"glob":        map[string]any{"type": "string", "description": "Filename or relative path glob, e.g. \"*.go\" or \"internal/**\"."},
+			"pattern":     map[string]any{"type": "string", "description": "Go regular expression matched against each line of file contents."},
+			"max_results": map[string]any{"type": "integer", "description": "Maximum number of results (default 50, max 1000)."},
+		},
+		"additionalProperties": false,
+	}
+}
+
+// IsReadOnly implements ReadOnlyTool.
+func (t *SearchFilesTool) IsReadOnly() bool { return true }
+
+type searchArgs struct {
+	Path       string `json:"path"`
+	Glob       string `json:"glob"`
+	Pattern    string `json:"pattern"`
+	MaxResults int    `json:"max_results"`
+}
+
+var skippedDirs = map[string]struct{}{
+	".git": {}, "node_modules": {}, "vendor": {},
+}
+
+// Execute implements Tool.
+func (t *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+	var args searchArgs
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", fmt.Errorf("search_files: invalid arguments: %w", err)
+	}
+	root := t.workDir
+	if strings.TrimSpace(args.Path) != "" {
+		root = resolvePath(args.Path, t.workDir)
+	} else {
+		root = workDirOrCurrent(root)
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		return "", fmt.Errorf("search_files: %w", err)
+	}
+
+	maxResults := args.MaxResults
+	if maxResults <= 0 {
+		maxResults = defaultSearchLimit
+	}
+	if maxResults > maxSearchLimit {
+		maxResults = maxSearchLimit
+	}
+
+	var re *regexp.Regexp
+	if args.Pattern != "" {
+		re, err = regexp.Compile(args.Pattern)
+		if err != nil {
+			return "", fmt.Errorf("search_files: invalid pattern: %w", err)
+		}
+	}
+
+	var results []string
+	limitReached := false
+	addResult := func(s string) bool {
+		if len(results) >= maxResults {
+			limitReached = true
+			return false
+		}
+		results = append(results, s)
+		return true
+	}
+
+	searchOne := func(path, display string) error {
+		if re == nil {
+			addResult(display)
+			return nil
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return nil // unreadable file: skip quietly
+		}
+		defer f.Close()
+		head := make([]byte, binarySniffLen)
+		n, _ := f.Read(head)
+		if bytes.IndexByte(head[:n], 0) >= 0 {
+			return nil
+		}
+		if _, err := f.Seek(0, 0); err != nil {
+			return nil
+		}
+		scanner := bufio.NewScanner(f)
+		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		lineNo := 0
+		for scanner.Scan() {
+			lineNo++
+			line := scanner.Text()
+			if !re.MatchString(line) {
+				continue
+			}
+			text := strings.TrimRight(line, " \t\r")
+			if len(text) > maxSearchLineLen {
+				text = text[:maxSearchLineLen] + "..."
+			}
+			if !addResult(fmt.Sprintf("%s:%d: %s", display, lineNo, text)) {
+				return nil
+			}
+		}
+		return nil
+	}
+
+	matchGlob := func(rel string) bool {
+		if args.Glob == "" {
+			return true
+		}
+		slashRel := filepath.ToSlash(rel)
+		base := filepath.Base(slashRel)
+		if ok, _ := filepath.Match(args.Glob, base); ok {
+			return true
+		}
+		if strings.ContainsAny(args.Glob, `/\`) {
+			if ok, _ := filepath.Match(filepath.FromSlash(args.Glob), filepath.FromSlash(slashRel)); ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !info.IsDir() {
+		display := filepath.ToSlash(filepath.Base(root))
+		if matchGlob(display) {
+			_ = searchOne(root, display)
+		}
+	} else {
+		walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if d != nil && d.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				if path != root {
+					if _, skip := skippedDirs[strings.ToLower(d.Name())]; skip {
+						return fs.SkipDir
+					}
+				}
+				return nil
+			}
+			rel, relErr := filepath.Rel(root, path)
+			if relErr != nil {
+				rel = d.Name()
+			}
+			if !matchGlob(rel) {
+				return nil
+			}
+			if err := searchOne(path, filepath.ToSlash(rel)); err != nil {
+				return nil
+			}
+			if limitReached {
+				return fs.SkipAll
+			}
+			return nil
+		})
+		if walkErr != nil {
+			return "", fmt.Errorf("search_files: %w", walkErr)
+		}
+	}
+
+	if len(results) == 0 {
+		return "No matches found.", nil
+	}
+	var b strings.Builder
+	for _, r := range results {
+		b.WriteString(r)
+		b.WriteString("\n")
+	}
+	if limitReached {
+		fmt.Fprintf(&b, "(results limited to %d)\n", maxResults)
+	}
+	return b.String(), nil
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+// resolvePath resolves p against base (or the process CWD when base is empty)
+// and cleans the result.
+func resolvePath(p, base string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	if base == "" {
+		base = workDirOrCurrent(base)
+	}
+	return filepath.Clean(filepath.Join(base, p))
+}
+
+// splitLines splits data into lines, trimming a trailing CR from CRLF input.
+func splitLines(data []byte) []string {
+	s := string(data)
+	if s == "" {
+		return nil
+	}
+	lines := strings.Split(s, "\n")
+	// A trailing newline produces a final empty element; drop it so line
+	// counts match the editor's view of the file.
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	for i, l := range lines {
+		lines[i] = strings.TrimSuffix(l, "\r")
+	}
+	return lines
+}
+
+// isBinary sniffs for NUL bytes in the head of the data.
+func isBinary(data []byte) bool {
+	n := len(data)
+	if n > binarySniffLen {
+		n = binarySniffLen
+	}
+	return bytes.IndexByte(data[:n], 0) >= 0
+}
+
+// writeFileAtomic writes data to path using a temp file and rename.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".go-agent-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}

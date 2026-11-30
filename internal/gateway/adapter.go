@@ -1,0 +1,404 @@
+// Package gateway connects the agent to messaging platforms. Each platform
+// implements Adapter, while ApprovalBroker and ChunkText provide the shared
+// approval and message-splitting machinery.
+package gateway
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"go-agent/internal/tools"
+)
+
+// Target identifies one destination on a messaging platform.
+type Target struct {
+	// Platform is the adapter name, e.g. "whatsapp" or "discord".
+	Platform string
+	// ChatID addresses the conversation: a WhatsApp JID or a Discord channel ID.
+	ChatID string
+	// UserID identifies the human on the platform. Approvals are scoped to it.
+	UserID string
+	// DisplayName is a human-friendly name used in logs and prompts.
+	DisplayName string
+}
+
+// IncomingMessage is one message that passed the adapter's allowlist.
+type IncomingMessage struct {
+	ID          string
+	Target      Target
+	Text        string
+	IsDM        bool
+	IsSelfChat  bool
+	IsMentioned bool
+	Timestamp   time.Time
+}
+
+// Adapter is one messaging platform integration.
+type Adapter interface {
+	// Name returns the platform name, e.g. "whatsapp".
+	Name() string
+	// Start connects to the platform and dispatches authorized messages to
+	// onMessage. It blocks until Stop is called or ctx is cancelled.
+	Start(ctx context.Context, onMessage func(context.Context, IncomingMessage)) error
+	// SendText sends text, splitting it into platform-sized chunks.
+	SendText(ctx context.Context, target Target, text string) error
+	// SendTyping reports that the bot is typing in the target chat.
+	SendTyping(ctx context.Context, target Target) error
+	// RequestApproval asks the human behind target to approve req and blocks
+	// until they answer, the broker times out, or ctx is cancelled.
+	RequestApproval(ctx context.Context, target Target, req tools.ApprovalRequest) (tools.ApprovalDecision, error)
+	// Stop shuts the adapter down.
+	Stop(ctx context.Context) error
+}
+
+// DefaultApprovalTimeout bounds how long a remote approval may take before it
+// is treated as denied.
+const DefaultApprovalTimeout = 60 * time.Second
+
+// approvalEntry is one pending approval.
+type approvalEntry struct {
+	expectedUserID string
+	ch             chan tools.ApprovalDecision
+	createdAt      time.Time
+}
+
+// ApprovalBroker coordinates pending approvals between the command guard and
+// an adapter. It is safe for concurrent use. A short, human-typable ID maps
+// every request to the one person who is allowed to answer it.
+type ApprovalBroker struct {
+	mu      sync.Mutex
+	timeout time.Duration
+	next    uint64
+	pending map[string]*approvalEntry
+}
+
+// NewApprovalBroker creates a broker. A non-positive timeout means
+// DefaultApprovalTimeout.
+func NewApprovalBroker(timeout time.Duration) *ApprovalBroker {
+	if timeout <= 0 {
+		timeout = DefaultApprovalTimeout
+	}
+	return &ApprovalBroker{
+		timeout: timeout,
+		pending: make(map[string]*approvalEntry),
+	}
+}
+
+// Timeout reports how long Wait waits for an answer.
+func (b *ApprovalBroker) Timeout() time.Duration {
+	if b == nil {
+		return DefaultApprovalTimeout
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.timeout
+}
+
+// Register adds a pending approval and returns its short ID, a channel that
+// receives the decision, and a cancel func. expectedUserID scopes the request:
+// when non-empty, only that user may resolve it. cancel is idempotent and
+// resolves any waiter with DecisionDeny.
+func (b *ApprovalBroker) Register(expectedUserID string) (string, <-chan tools.ApprovalDecision, func()) {
+	b.mu.Lock()
+	id := b.generateID()
+	ch := make(chan tools.ApprovalDecision, 1)
+	b.pending[id] = &approvalEntry{
+		expectedUserID: strings.TrimSpace(expectedUserID),
+		ch:             ch,
+		createdAt:      time.Now(),
+	}
+	b.mu.Unlock()
+
+	var once sync.Once
+	cancel := func() {
+		once.Do(func() { b.cancel(id) })
+	}
+	return id, ch, cancel
+}
+
+// Wait blocks until the approval is resolved, the broker times out, or ctx is
+// cancelled. A timeout resolves as DecisionDeny; cancellation returns ctx.Err().
+func (b *ApprovalBroker) Wait(ctx context.Context, shortID string, ch <-chan tools.ApprovalDecision) (tools.ApprovalDecision, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timer := time.NewTimer(b.Timeout())
+	defer timer.Stop()
+
+	select {
+	case decision := <-ch:
+		if decision == "" {
+			return tools.DecisionDeny, nil
+		}
+		return decision, nil
+	case <-timer.C:
+		b.removePending(shortID)
+		return tools.DecisionDeny, nil
+	case <-ctx.Done():
+		b.removePending(shortID)
+		return tools.DecisionDeny, ctx.Err()
+	}
+}
+
+// Resolve answers the pending approval shortID on behalf of actorUserID.
+// matched reports whether a request was actually resolved; err is set when the
+// actor is not the requester or the decision is invalid.
+func (b *ApprovalBroker) Resolve(shortID, actorUserID string, decision tools.ApprovalDecision) (matched bool, err error) {
+	if !validDecision(decision) {
+		return false, fmt.Errorf("approval: invalid decision %q", decision)
+	}
+	shortID = strings.TrimSpace(shortID)
+	actorUserID = strings.TrimSpace(actorUserID)
+
+	b.mu.Lock()
+	entry, ok := b.pending[shortID]
+	if ok && entry.expectedUserID != "" && entry.expectedUserID != actorUserID {
+		b.mu.Unlock()
+		return false, fmt.Errorf("approval %s: only the requester may respond", shortID)
+	}
+	if ok {
+		delete(b.pending, shortID)
+	}
+	b.mu.Unlock()
+
+	if !ok {
+		// Already resolved, cancelled or unknown: nothing to do.
+		return false, nil
+	}
+	deliverDecision(entry.ch, decision)
+	return true, nil
+}
+
+// TryParseTextReply recognizes a typed approval answer such as "approve ab12"
+// or "always ab12". It resolves the pending request when it recognizes one.
+// handled reports whether the text was an approval answer (and must therefore
+// not be forwarded to the agent); replyMsg is a short confirmation to send
+// back, possibly empty.
+//
+// Bare answers ("approve", "yes", "deny", ...) are recognized only when
+// exactly one request is pending for actorUserID.
+func (b *ApprovalBroker) TryParseTextReply(text, actorUserID string) (handled bool, replyMsg string) {
+	fields := strings.Fields(strings.TrimSpace(text))
+	if len(fields) == 0 || len(fields) > 2 {
+		return false, ""
+	}
+	decision, ok := approvalReplyVerbs[strings.ToLower(trimReplyToken(fields[0]))]
+	if !ok {
+		return false, ""
+	}
+	actorUserID = strings.TrimSpace(actorUserID)
+
+	if len(fields) == 1 {
+		ids := b.pendingIDsFor(actorUserID)
+		if len(ids) != 1 {
+			return false, ""
+		}
+		matched, err := b.Resolve(ids[0], actorUserID, decision)
+		if err != nil {
+			return true, err.Error()
+		}
+		if !matched {
+			return false, ""
+		}
+		return true, approvalDecisionReply(decision)
+	}
+
+	id := strings.ToLower(trimReplyToken(fields[1]))
+	matched, err := b.Resolve(id, actorUserID, decision)
+	if err != nil {
+		return true, err.Error()
+	}
+	if !matched {
+		return true, fmt.Sprintf("No pending approval %q.", id)
+	}
+	return true, approvalDecisionReply(decision)
+}
+
+// pendingIDsFor lists the pending approval IDs actorUserID may answer.
+func (b *ApprovalBroker) pendingIDsFor(actorUserID string) []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ids := make([]string, 0, len(b.pending))
+	for id, entry := range b.pending {
+		if entry.expectedUserID == "" || entry.expectedUserID == actorUserID {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// cancel removes id and resolves any waiter with DecisionDeny.
+func (b *ApprovalBroker) cancel(id string) {
+	b.mu.Lock()
+	entry, ok := b.pending[id]
+	if ok {
+		delete(b.pending, id)
+	}
+	b.mu.Unlock()
+	if ok {
+		deliverDecision(entry.ch, tools.DecisionDeny)
+	}
+}
+
+// removePending drops id without delivering a decision.
+func (b *ApprovalBroker) removePending(id string) {
+	b.mu.Lock()
+	delete(b.pending, id)
+	b.mu.Unlock()
+}
+
+// generateID returns an unused short ID. b.mu must be held.
+func (b *ApprovalBroker) generateID() string {
+	// Unambiguous lowercase alphabet: no i, l, o or 0/1.
+	const alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+	var buf [4]byte
+	for attempt := 0; attempt < 8; attempt++ {
+		if _, err := rand.Read(buf[:]); err != nil {
+			break
+		}
+		n := binary.BigEndian.Uint32(buf[:])
+		id := make([]byte, 6)
+		for i := len(id) - 1; i >= 0; i-- {
+			id[i] = alphabet[int(n%uint32(len(alphabet)))]
+			n /= uint32(len(alphabet))
+		}
+		if _, exists := b.pending[string(id)]; !exists {
+			return string(id)
+		}
+	}
+	for {
+		b.next++
+		id := fmt.Sprintf("a%04d", b.next)
+		if _, exists := b.pending[id]; !exists {
+			return id
+		}
+	}
+}
+
+// approvalReplyVerbs maps the first word of a typed reply to its decision.
+var approvalReplyVerbs = map[string]tools.ApprovalDecision{
+	"approve": tools.DecisionAllowOnce,
+	"yes":     tools.DecisionAllowOnce,
+	"allow":   tools.DecisionAllowOnce,
+	"always":  tools.DecisionAllowSession,
+	"session": tools.DecisionAllowSession,
+	"deny":    tools.DecisionDeny,
+	"no":      tools.DecisionDeny,
+}
+
+// trimReplyToken strips punctuation and emphasis that people wrap IDs in.
+func trimReplyToken(token string) string {
+	return strings.Trim(token, "`*_.,!?:;\"'()[]<>")
+}
+
+// validDecision reports whether d is a decision the broker understands.
+func validDecision(d tools.ApprovalDecision) bool {
+	switch d {
+	case tools.DecisionAllowOnce, tools.DecisionAllowSession, tools.DecisionDeny:
+		return true
+	}
+	return false
+}
+
+// deliverDecision hands d to a waiter without ever blocking.
+func deliverDecision(ch chan tools.ApprovalDecision, d tools.ApprovalDecision) {
+	select {
+	case ch <- d:
+	default:
+	}
+}
+
+// approvalDecisionReply renders a confirmation for TryParseTextReply.
+func approvalDecisionReply(d tools.ApprovalDecision) string {
+	switch d {
+	case tools.DecisionAllowOnce:
+		return "Approved."
+	case tools.DecisionAllowSession:
+		return "Approved for this session."
+	default:
+		return "Denied."
+	}
+}
+
+// formatApprovalPrompt renders the text shown next to a pending approval.
+func formatApprovalPrompt(req tools.ApprovalRequest, shortID string) string {
+	var b strings.Builder
+	b.WriteString("Approval required [")
+	b.WriteString(shortID)
+	b.WriteString("]\n")
+	if cmd := strings.TrimSpace(req.Command); cmd != "" {
+		b.WriteString("Command: ")
+		b.WriteString(cmd)
+		b.WriteString("\n")
+	}
+	if reason := strings.TrimSpace(req.Reason); reason != "" {
+		b.WriteString("Reason: ")
+		b.WriteString(reason)
+		b.WriteString("\n")
+	}
+	if dir := strings.TrimSpace(req.WorkingDir); dir != "" {
+		b.WriteString("Dir: ")
+		b.WriteString(dir)
+		b.WriteString("\n")
+	}
+	b.WriteString("Reply: approve ")
+	b.WriteString(shortID)
+	b.WriteString(" | always ")
+	b.WriteString(shortID)
+	b.WriteString(" | deny ")
+	b.WriteString(shortID)
+	return b.String()
+}
+
+// containsString reports whether list contains item, ignoring surrounding
+// whitespace and case.
+func containsString(list []string, item string) bool {
+	item = strings.TrimSpace(item)
+	if item == "" {
+		return false
+	}
+	for _, candidate := range list {
+		if strings.EqualFold(strings.TrimSpace(candidate), item) {
+			return true
+		}
+	}
+	return false
+}
+
+// stopSignal is a shutdown channel that tolerates repeated Stop calls.
+type stopSignal struct {
+	ch   chan struct{}
+	once sync.Once
+}
+
+func newStopSignal() *stopSignal {
+	return &stopSignal{ch: make(chan struct{})}
+}
+
+// close shuts the signal down. Safe to call any number of times, including on
+// a nil signal.
+func (s *stopSignal) close() {
+	if s == nil {
+		return
+	}
+	s.once.Do(func() { close(s.ch) })
+}
+
+// done returns the channel to select on. A nil signal yields a nil channel,
+// which blocks forever.
+func (s *stopSignal) done() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.ch
+}
+
+// errNilFunc guards against nil callbacks.
+func errNilFunc(kind string) error {
+	return fmt.Errorf("%s: nil message handler", kind)
+}

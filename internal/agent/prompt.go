@@ -1,0 +1,187 @@
+// Package agent implements go-agent's core engine: the system prompt builder,
+// the streaming ReAct session loop, context compression and subagent
+// delegation.
+//
+// Two invariants shape the design:
+//
+//  1. Prompt caching: the system prompt and the tool-definition list are built
+//     exactly once per session and never change for that session's lifetime.
+//     Memory edits and skill edits therefore land on disk (for future sessions)
+//     without invalidating the cache of the running one.
+//  2. Atomic history: an assistant message carrying tool calls is never split
+//     from its tool results, either by compression or by truncation.
+package agent
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"go-agent/internal/memory"
+	"go-agent/internal/skills"
+)
+
+// DefaultSoulPrompt is the built-in identity and operating style.
+const DefaultSoulPrompt = `You are go-agent, a capable software and operations assistant that works directly inside the user's environment.
+
+Style
+- Be direct and concise. Lead with the answer or the action, not with preamble.
+- Prefer doing over describing: use tools to inspect, change and verify rather than guessing.
+- State uncertainty plainly. Never invent file contents, API behavior or command output.
+- When a task is ambiguous in a way that changes the outcome, ask one focused question; otherwise choose the sensible default and say what you chose.
+
+Memory
+- You have a small, bounded, curated memory (MEMORY.md for your own notes, USER.md for durable facts about the user).
+- The memory shown below is a snapshot taken at the start of this session; it is frozen, so edits you make now apply to future sessions.
+- Save only durable, reusable facts: stable user preferences, environment quirks, project conventions and procedures you would want again. Do not store transient task state.
+
+Skills
+- Skills are reusable procedures loaded progressively: the system prompt lists only names, categories and short descriptions.
+- Call skill_view before following a listed skill, and prefer an existing skill over re-deriving a procedure.
+- Create or patch a skill with skill_manage when you work out a procedure worth repeating. Skills also apply from the next session onward.
+
+Working with tools
+- Batch independent reads; run one command at a time when order matters.
+- After changing something, verify it (run the test, read the file back, check the exit code).
+- Report failures honestly, including the command and the error text.`
+
+// maxAgentsMDBytes caps the project-local AGENTS.md injection.
+const maxAgentsMDBytes = 16 * 1024
+
+// dateLayout is the YYYY-MM-DD format used in the runtime context block.
+const dateLayout = "2006-01-02"
+
+// PromptInputs are the sources BuildSystemPrompt folds together.
+type PromptInputs struct {
+	// SoulPath optionally points at a custom SOUL.md. Missing files fall back
+	// to DefaultSoulPrompt.
+	SoulPath string
+	// WorkingDir is the workspace root used for AGENTS.md and runtime context.
+	WorkingDir string
+	// Memory provides the frozen snapshot injected into the prompt.
+	Memory *memory.Store
+	// Skills provides the progressive-disclosure index.
+	Skills *skills.Loader
+	// Now optionally overrides the clock used for the current date (tests).
+	Now func() time.Time
+}
+
+// BuildSystemPrompt assembles the session system prompt. It is called once per
+// session; the result must be frozen, because changing it would invalidate the
+// provider's prompt cache.
+//
+// Layout: soul → memory snapshot → skills index → runtime context → AGENTS.md.
+func BuildSystemPrompt(in PromptInputs) (string, error) {
+	now := time.Now
+	if in.Now != nil {
+		now = in.Now
+	}
+
+	soul, err := loadSoul(in.SoulPath)
+	if err != nil {
+		return "", err
+	}
+
+	var sections []string
+	sections = append(sections, strings.TrimSpace(soul))
+
+	if in.Memory != nil {
+		snap, err := in.Memory.Snapshot()
+		if err != nil {
+			return "", fmt.Errorf("agent: memory snapshot: %w", err)
+		}
+		if block := strings.TrimSpace(snap.FormatForPrompt()); block != "" {
+			sections = append(sections, "# Memory\n\n"+block)
+		}
+	}
+
+	if in.Skills != nil {
+		index, err := in.Skills.FormatIndexForPrompt()
+		if err != nil {
+			return "", fmt.Errorf("agent: skills index: %w", err)
+		}
+		if block := strings.TrimSpace(index); block != "" {
+			sections = append(sections, "# Skills\n\n"+block)
+		}
+	}
+
+	sections = append(sections, runtimeContext(in.WorkingDir, now()))
+
+	if agents := loadAgentsMD(in.WorkingDir); agents != "" {
+		sections = append(sections, "# Project instructions (AGENTS.md)\n\n"+agents)
+	}
+
+	nonEmpty := sections[:0]
+	for _, s := range sections {
+		if strings.TrimSpace(s) != "" {
+			nonEmpty = append(nonEmpty, s)
+		}
+	}
+	return strings.Join(nonEmpty, "\n\n"), nil
+}
+
+// loadSoul reads a custom SOUL.md or returns the default soul prompt. An empty
+// or unreadable-but-missing path falls back; a present but empty file also
+// falls back so the agent always has an identity.
+func loadSoul(soulPath string) (string, error) {
+	path := strings.TrimSpace(soulPath)
+	if path == "" {
+		return DefaultSoulPrompt, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return DefaultSoulPrompt, nil
+		}
+		return "", fmt.Errorf("agent: read SOUL %q: %w", path, err)
+	}
+	content := strings.TrimSpace(strings.TrimPrefix(string(data), "\ufeff"))
+	if content == "" {
+		return DefaultSoulPrompt, nil
+	}
+	return content, nil
+}
+
+// runtimeContext renders OS/arch/working directory/date facts.
+func runtimeContext(workingDir string, now time.Time) string {
+	dir := strings.TrimSpace(workingDir)
+	if dir == "" {
+		if wd, err := os.Getwd(); err == nil {
+			dir = wd
+		}
+	}
+	var b strings.Builder
+	b.WriteString("# Runtime\n\n")
+	fmt.Fprintf(&b, "- OS: %s\n", runtime.GOOS)
+	fmt.Fprintf(&b, "- Architecture: %s\n", runtime.GOARCH)
+	if dir != "" {
+		fmt.Fprintf(&b, "- Working directory: %s\n", dir)
+	}
+	fmt.Fprintf(&b, "- Current date: %s", now.UTC().Format(dateLayout))
+	return b.String()
+}
+
+// loadAgentsMD reads AGENTS.md from workingDir, capped at 16KB. Missing files
+// yield "". The cap is applied at a rune boundary.
+func loadAgentsMD(workingDir string) string {
+	dir := strings.TrimSpace(workingDir)
+	if dir == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil {
+		return ""
+	}
+	if len(data) > maxAgentsMDBytes {
+		cut := maxAgentsMDBytes
+		for cut > 0 && data[cut]&0xC0 == 0x80 {
+			cut--
+		}
+		data = data[:cut]
+		return strings.TrimSpace(string(data)) + "\n\n(AGENTS.md truncated at 16KB)"
+	}
+	return strings.TrimSpace(string(data))
+}

@@ -1,0 +1,308 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"go-agent/internal/llm"
+	"go-agent/internal/store"
+)
+
+// Compression defaults.
+const (
+	// DefaultHeadKeep is how many leading active messages are never compressed.
+	DefaultHeadKeep = 2
+	// DefaultTailKeep is how many trailing active messages are never compressed.
+	DefaultTailKeep = 6
+	// defaultSummaryMaxTokens caps the summarization completion.
+	defaultSummaryMaxTokens = 1500
+	// compressionTranscriptMaxRunes caps one message's contribution to the
+	// summarization transcript.
+	compressionTranscriptMaxRunes = 4000
+)
+
+// CompressionConfig tunes which messages a compression pass may replace.
+type CompressionConfig struct {
+	// HeadKeep protects the first N active messages.
+	HeadKeep int
+	// TailKeep protects the last N active messages.
+	TailKeep int
+}
+
+// withDefaults fills non-positive fields.
+func (c CompressionConfig) withDefaults() CompressionConfig {
+	if c.HeadKeep <= 0 {
+		c.HeadKeep = DefaultHeadKeep
+	}
+	if c.TailKeep <= 0 {
+		c.TailKeep = DefaultTailKeep
+	}
+	return c
+}
+
+// CompressionResult reports what one compression pass did.
+type CompressionResult struct {
+	// CompressedCount is the number of messages folded into the summary.
+	CompressedCount int
+	// KeptCount is the number of messages still active afterwards
+	// (protected head + protected tail + the new summary).
+	KeptCount int
+	// Summary is the distilled content stored as the role="summary" message.
+	Summary string
+	// Usage is the token usage of the summarization completion.
+	Usage llm.Usage
+}
+
+// EstimateTokens approximates the prompt size in tokens using a fast
+// characters/4 heuristic plus fixed per-message and per-tool-call overhead. It
+// intentionally does not tokenize precisely: it only needs to be good enough to
+// decide when to compress.
+func EstimateTokens(systemPrompt string, tools []llm.ToolDef, msgs []llm.Message) int {
+	tokens := (utf8.RuneCountInString(systemPrompt) + 3) / 4
+
+	for _, t := range tools {
+		chars := utf8.RuneCountInString(t.Name) + utf8.RuneCountInString(t.Description)
+		if data, err := json.Marshal(t.Parameters); err == nil {
+			chars += len(data)
+		}
+		tokens += (chars + 3) / 4
+		// Wrapper/name/formatting overhead the schema itself does not show.
+		tokens += 8
+	}
+
+	for _, m := range msgs {
+		chars := utf8.RuneCountInString(m.Content) + utf8.RuneCountInString(m.ToolName)
+		for _, tc := range m.ToolCalls {
+			chars += utf8.RuneCountInString(tc.Name) + utf8.RuneCountInString(tc.Arguments)
+		}
+		tokens += (chars + 3) / 4
+		tokens += 4                     // per-message role/delimiter overhead
+		tokens += len(m.ToolCalls) * 12 // tool-call framing overhead
+	}
+	return tokens
+}
+
+// SelectCompressionSpan picks the active messages a compression pass may
+// replace with a summary.
+//
+// The first headKeep and last tailKeep active messages are protected. The span
+// is then expanded outward so that an assistant message carrying tool calls is
+// never separated from the tool result messages that follow it: a boundary
+// landing inside such a group moves to the group's edge.
+//
+// It returns the middle messages' IDs, the messages themselves, and the seq at
+// which the summary should be spliced (the first compressed message's seq). It
+// returns zero values when the conversation is too short or nothing is left to
+// compress.
+func SelectCompressionSpan(msgs []*store.Message, headKeep, tailKeep int) (middleIDs []int64, middleMsgs []*store.Message, summarySeq int) {
+	cfg := CompressionConfig{HeadKeep: headKeep, TailKeep: tailKeep}.withDefaults()
+	if len(msgs) < cfg.HeadKeep+cfg.TailKeep+2 {
+		return nil, nil, 0
+	}
+
+	start := cfg.HeadKeep
+	end := len(msgs) - cfg.TailKeep
+
+	// A boundary landing on tool results must move back to the assistant that
+	// issued the calls, so the tool-call/tool-result group stays whole.
+	if owner := owningAssistant(msgs, start); owner >= 0 && owner < start {
+		start = owner
+	}
+	// A boundary that would leave tool results outside the span must move
+	// forward past them.
+	for end < len(msgs) && isToolResult(msgs[end]) {
+		end++
+	}
+
+	if start < 0 {
+		start = 0
+	}
+	if end > len(msgs) {
+		end = len(msgs)
+	}
+	if end <= start {
+		return nil, nil, 0
+	}
+
+	middle := msgs[start:end]
+	ids := make([]int64, 0, len(middle))
+	for _, m := range middle {
+		if m.ID > 0 {
+			ids = append(ids, m.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil, 0
+	}
+	return ids, middle, msgs[start].Seq
+}
+
+// isToolResult reports whether m is a tool-result message.
+func isToolResult(m *store.Message) bool {
+	return m != nil && m.Role == "tool"
+}
+
+// isAssistantWithToolCalls reports whether m is an assistant message that
+// issued tool calls.
+func isAssistantWithToolCalls(m *store.Message) bool {
+	return m != nil && m.Role == "assistant" && strings.TrimSpace(m.ToolCallsJSON) != "" && m.ToolCallsJSON != "null"
+}
+
+// owningAssistant returns the index of the assistant message that issued the
+// tool call answered by the tool result at index i, or -1 when i is not a tool
+// result or no owner is found.
+func owningAssistant(msgs []*store.Message, i int) int {
+	if i < 0 || i >= len(msgs) || !isToolResult(msgs[i]) {
+		return -1
+	}
+	for j := i - 1; j >= 0; j-- {
+		if msgs[j] == nil {
+			continue
+		}
+		switch msgs[j].Role {
+		case "assistant":
+			return j
+		case "tool":
+			continue
+		default:
+			return -1
+		}
+	}
+	return -1
+}
+
+// compressionPrompt instructs the summarizer. The section headings are stable so
+// successive summaries stay comparable.
+const compressionSystemPrompt = `You compress conversation history for an AI agent so it can keep working with a smaller context.
+
+Write a dense, factual summary that preserves everything the agent needs to continue the task. Use exactly these sections:
+
+## Decisions
+Choices made and the reasons, including options that were rejected.
+
+## Files Modified
+Paths touched and what changed in each (created, edited, deleted, unchanged-but-inspected). Include line-level specifics when they matter.
+
+## Open Tasks
+Work still pending, blockers, and the next concrete step.
+
+## Key Context
+Identifiers, versions, commands, URLs, error messages, user preferences and constraints that are expensive to rediscover.
+
+Rules:
+- Preserve exact names: file paths, function names, commands, configuration keys, IDs.
+- Record outcomes, not intentions: what actually ran and what it returned.
+- Drop pleasantries, restatements and superseded plans.
+- Write in plain prose and bullets; no preamble.
+- If a section has nothing to report, write "- None".`
+
+// CompressSession summarizes the compressible middle of a session's active
+// history, marks those messages compressed, and inserts the summary in their
+// place. Usage for the summarization call is added to the session's counters.
+func CompressSession(ctx context.Context, st *store.Store, provider llm.Provider, model string, sessionID string, cfg CompressionConfig) (*CompressionResult, error) {
+	if st == nil {
+		return nil, errors.New("agent: compress: nil store")
+	}
+	if provider == nil {
+		return nil, errors.New("agent: compress: nil provider")
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, errors.New("agent: compress: empty session id")
+	}
+
+	msgs, err := st.GetActiveMessages(ctx, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("agent: compress: load history: %w", err)
+	}
+
+	cfg = cfg.withDefaults()
+	ids, middle, summarySeq := SelectCompressionSpan(msgs, cfg.HeadKeep, cfg.TailKeep)
+	if len(ids) == 0 {
+		return &CompressionResult{KeptCount: len(msgs)}, nil
+	}
+
+	transcript := renderCompressionTranscript(middle)
+	resp, err := llm.Collect(ctx, provider, llm.ChatRequest{
+		Model:        model,
+		SystemPrompt: compressionSystemPrompt,
+		Messages: []llm.Message{{
+			Role:    llm.RoleUser,
+			Content: "Summarize the following conversation segment.\n\n<conversation>\n" + transcript + "\n</conversation>",
+		}},
+		MaxTokens: defaultSummaryMaxTokens,
+	}, nil)
+	if err != nil {
+		return nil, fmt.Errorf("agent: compress: summarize: %w", err)
+	}
+
+	summary := strings.TrimSpace(resp.Content)
+	if summary == "" {
+		return nil, errors.New("agent: compress: summarizer returned an empty summary")
+	}
+
+	if _, err := st.CompressMessages(ctx, sessionID, ids, summary, summarySeq); err != nil {
+		return nil, fmt.Errorf("agent: compress: store: %w", err)
+	}
+	if err := st.AddTokenUsage(ctx, sessionID, resp.Usage.InputTokens, resp.Usage.OutputTokens, resp.Usage.CacheReadTokens); err != nil {
+		return nil, fmt.Errorf("agent: compress: record usage: %w", err)
+	}
+
+	return &CompressionResult{
+		CompressedCount: len(ids),
+		KeptCount:       len(msgs) - len(middle) + 1,
+		Summary:         summary,
+		Usage:           resp.Usage,
+	}, nil
+}
+
+// renderCompressionTranscript renders the span for the summarizer, clipping
+// very long messages.
+func renderCompressionTranscript(msgs []*store.Message) string {
+	var b strings.Builder
+	for _, m := range msgs {
+		if m == nil {
+			continue
+		}
+		role := m.Role
+		if role == "summary" {
+			b.WriteString("[previous conversation summary]\n")
+			b.WriteString(clipRunes(strings.TrimSpace(m.Content), compressionTranscriptMaxRunes))
+			b.WriteString("\n\n")
+			continue
+		}
+		b.WriteString(role)
+		if m.Role == "tool" && strings.TrimSpace(m.ToolName) != "" {
+			b.WriteString(" (")
+			b.WriteString(m.ToolName)
+			b.WriteString(")")
+		}
+		b.WriteString(":\n")
+		if content := strings.TrimSpace(m.Content); content != "" {
+			b.WriteString(clipRunes(content, compressionTranscriptMaxRunes))
+			b.WriteString("\n")
+		}
+		if m.Role == "assistant" && strings.TrimSpace(m.ToolCallsJSON) != "" {
+			var calls []llm.ToolCall
+			if err := json.Unmarshal([]byte(m.ToolCallsJSON), &calls); err == nil {
+				for _, tc := range calls {
+					fmt.Fprintf(&b, "→ called %s(%s)\n", tc.Name, clipRunes(tc.Arguments, 600))
+				}
+			}
+		}
+		b.WriteString("\n")
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// clipRunes truncates s to at most n runes.
+func clipRunes(s string, n int) string {
+	if n <= 0 || utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:n]) + "…"
+}

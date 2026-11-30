@@ -1,0 +1,215 @@
+package agent
+
+import (
+	"encoding/json"
+	"sort"
+	"strings"
+	"time"
+
+	"go-agent/internal/llm"
+	"go-agent/internal/memory"
+	"go-agent/internal/skills"
+	"go-agent/internal/store"
+	"go-agent/internal/tools"
+)
+
+// EventType discriminates Event payloads.
+type EventType string
+
+const (
+	// EventTextDelta carries a fragment of assistant text.
+	EventTextDelta EventType = "text_delta"
+	// EventThinkingDelta carries a fragment of assistant reasoning.
+	EventThinkingDelta EventType = "thinking_delta"
+	// EventToolStart announces that a tool call is starting.
+	EventToolStart EventType = "tool_start"
+	// EventToolEnd reports a finished tool call.
+	EventToolEnd EventType = "tool_end"
+	// EventCompressed reports a context-compression pass.
+	EventCompressed EventType = "compressed"
+	// EventUsage reports token accounting for one model call.
+	EventUsage EventType = "usage"
+	// EventNotice is an informational message for the user (nudges, retries).
+	EventNotice EventType = "notice"
+	// EventDone marks the end of a turn and carries the final text.
+	EventDone EventType = "done"
+	// EventError reports a failure.
+	EventError EventType = "error"
+)
+
+// Event is one streaming update from a session turn.
+type Event struct {
+	Type         EventType
+	Text         string
+	ToolCallID   string
+	ToolName     string
+	ToolArgs     string
+	ToolOutput   string
+	ToolErr      error
+	ToolDuration time.Duration
+	Usage        *llm.Usage
+	Err          error
+}
+
+// EventSink receives streaming events. It must be safe for the caller's use;
+// the loop invokes it synchronously from the calling goroutine.
+type EventSink func(Event)
+
+// emit delivers ev to sink when sink is non-nil.
+func emit(sink EventSink, ev Event) {
+	if sink != nil {
+		sink(ev)
+	}
+}
+
+// TurnResult reports what one RunTurn did.
+type TurnResult struct {
+	// FinalText is the last assistant message's text.
+	FinalText string
+	// Thinking is the concatenated reasoning across iterations.
+	Thinking string
+	// ToolCallsExecuted counts tool invocations.
+	ToolCallsExecuted int
+	// Iterations counts model calls.
+	Iterations int
+	// Usage is the summed token usage across iterations.
+	Usage llm.Usage
+	// Compressed reports whether compression ran during the turn.
+	Compressed bool
+}
+
+// SessionStats summarizes a session for status displays.
+type SessionStats struct {
+	SessionID       string  `json:"session_id"`
+	Source          string  `json:"source"`
+	Provider        string  `json:"provider"`
+	Model           string  `json:"model"`
+	ActiveMessages  int     `json:"active_messages"`
+	InputTokens     int     `json:"input_tokens"`
+	OutputTokens    int     `json:"output_tokens"`
+	CacheReadTokens int     `json:"cache_read_tokens"`
+	CacheHitRate    float64 `json:"cache_hit_rate"`
+}
+
+// ---------------------------------------------------------------------------
+// standard registry
+// ---------------------------------------------------------------------------
+
+// StandardRegistryOpts selects which standard tools a runner exposes.
+type StandardRegistryOpts struct {
+	// WorkDir roots the filesystem and terminal tools.
+	WorkDir string
+	// Guard gates terminal commands. A nil guard uses deny-dangerous mode.
+	Guard *tools.CommandGuard
+	// Memory, SkillsLoader and SkillsManager enable the learning tools.
+	Memory        *memory.Store
+	SkillsLoader  *skills.Loader
+	SkillsManager *skills.Manager
+	// Store and ExcludeSessionID enable session_search. When Store is nil the
+	// tool is omitted.
+	Store            *store.Store
+	ExcludeSessionID func() string
+	// EnableWeb adds web_search and web_extract (network access).
+	EnableWeb bool
+	// Extra are additional tools (MCP servers, cron management, ...).
+	Extra []tools.Tool
+	// Delegate, when non-nil, enables delegate_task.
+	Delegate      tools.DelegateFunc
+	MaxConcurrent int
+	// SubagentCallDepth, when > 0, reports that this registry belongs to a
+	// subagent at that depth; delegate_task is not registered.
+	SubagentCallDepth int
+}
+
+// BuildStandardRegistry wires the core tool set plus the learning tools and any
+// extras into a fresh registry. Tool order is deterministic (the registry sorts
+// by name), which keeps the frozen tool-definition list stable.
+func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
+	r := tools.NewRegistry()
+
+	guard := opts.Guard
+	if guard == nil {
+		guard = tools.NewCommandGuard(tools.ApprovalDenyDangerous, nil)
+	}
+	r.Register(tools.NewTerminalTool(opts.WorkDir, guard))
+	r.Register(tools.NewReadFileTool(opts.WorkDir))
+	r.Register(tools.NewWriteFileTool(opts.WorkDir))
+	r.Register(tools.NewPatchFileTool(opts.WorkDir))
+	r.Register(tools.NewSearchFilesTool(opts.WorkDir))
+
+	if opts.EnableWeb {
+		r.Register(tools.NewWebSearchTool())
+		r.Register(tools.NewWebExtractTool())
+	}
+	if opts.Memory != nil {
+		r.Register(tools.NewMemoryTool(opts.Memory))
+	}
+	if opts.SkillsLoader != nil {
+		r.Register(tools.NewSkillsListTool(opts.SkillsLoader))
+		r.Register(tools.NewSkillViewTool(opts.SkillsLoader))
+	}
+	if opts.SkillsManager != nil {
+		r.Register(tools.NewSkillManageTool(opts.SkillsManager))
+	}
+	if opts.Store != nil {
+		r.Register(tools.NewSessionSearchTool(opts.Store, opts.ExcludeSessionID))
+	}
+	for _, t := range opts.Extra {
+		r.Register(t)
+	}
+	if opts.Delegate != nil && opts.SubagentCallDepth == 0 {
+		r.Register(tools.NewDelegateTool(opts.Delegate, opts.MaxConcurrent))
+	}
+	return r
+}
+
+// sortedToolDefs snapshots a registry's tools as provider tool definitions in
+// deterministic name order. This slice is frozen for a session's lifetime.
+func sortedToolDefs(r *tools.Registry) []llm.ToolDef {
+	if r == nil {
+		return nil
+	}
+	list := r.List()
+	defs := make([]llm.ToolDef, 0, len(list))
+	for _, t := range list {
+		defs = append(defs, llm.ToolDef{
+			Name:        t.Name(),
+			Description: t.Description(),
+			Parameters:  t.ParametersSchema(),
+		})
+	}
+	sort.SliceStable(defs, func(i, j int) bool { return defs[i].Name < defs[j].Name })
+	return defs
+}
+
+// marshalToolCalls renders tool calls for the tool_calls_json column. It
+// returns "" when there are none.
+func marshalToolCalls(calls []llm.ToolCall) (string, error) {
+	if len(calls) == 0 {
+		return "", nil
+	}
+	data, err := json.Marshal(calls)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// summarizeToolArgs renders args for display, collapsing whitespace.
+func summarizeToolArgs(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "{}"
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err == nil {
+		if compact, err := json.Marshal(v); err == nil {
+			trimmed = string(compact)
+		}
+	}
+	const max = 400
+	if len(trimmed) > max {
+		return trimmed[:max] + "…"
+	}
+	return trimmed
+}

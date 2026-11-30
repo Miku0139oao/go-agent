@@ -1,0 +1,327 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// CronJob is a scheduled agent prompt. ScheduleType is one of "cron",
+// "interval" or "once"; ScheduleExpr is the corresponding expression
+// (cron spec, duration such as "15m", or RFC3339 timestamp).
+type CronJob struct {
+	ID               string     `json:"id"`
+	Name             string     `json:"name"`
+	ScheduleType     string     `json:"schedule_type"`
+	ScheduleExpr     string     `json:"schedule_expr"`
+	Prompt           string     `json:"prompt"`
+	DeliveryPlatform string     `json:"delivery_platform,omitempty"`
+	DeliveryTarget   string     `json:"delivery_target,omitempty"`
+	AllowDangerous   bool       `json:"allow_dangerous"`
+	Enabled          bool       `json:"enabled"`
+	NextRunAt        *time.Time `json:"next_run_at,omitempty"`
+	LastRunAt        *time.Time `json:"last_run_at,omitempty"`
+	LastStatus       string     `json:"last_status,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+}
+
+// CronRun is one execution of a cron job.
+type CronRun struct {
+	ID            int64      `json:"id"`
+	JobID         string     `json:"job_id"`
+	StartedAt     time.Time  `json:"started_at"`
+	FinishedAt    *time.Time `json:"finished_at,omitempty"`
+	Status        string     `json:"status"`
+	OutputSummary string     `json:"output_summary,omitempty"`
+	Error         string     `json:"error,omitempty"`
+}
+
+const cronJobColumns = `id, name, schedule_type, schedule_expr, prompt,
+	COALESCE(delivery_platform, ''), COALESCE(delivery_target, ''),
+	COALESCE(allow_dangerous, 0), COALESCE(enabled, 1),
+	next_run_at, last_run_at,
+	COALESCE(last_status, ''), created_at`
+
+const cronRunColumns = `id, job_id, started_at, finished_at,
+	COALESCE(status, ''), COALESCE(output_summary, ''), COALESCE(error, '')`
+
+func scanCronJob(sc rowScanner) (*CronJob, error) {
+	var (
+		job       CronJob
+		nextRunAt sql.NullTime
+		lastRunAt sql.NullTime
+	)
+	if err := sc.Scan(
+		&job.ID, &job.Name, &job.ScheduleType, &job.ScheduleExpr, &job.Prompt,
+		&job.DeliveryPlatform, &job.DeliveryTarget,
+		&job.AllowDangerous, &job.Enabled,
+		&nextRunAt, &lastRunAt,
+		&job.LastStatus, &job.CreatedAt,
+	); err != nil {
+		return nil, err
+	}
+	job.NextRunAt = nullTimePtr(nextRunAt)
+	job.LastRunAt = nullTimePtr(lastRunAt)
+	return &job, nil
+}
+
+func scanCronRun(sc rowScanner) (*CronRun, error) {
+	var (
+		run        CronRun
+		finishedAt sql.NullTime
+	)
+	if err := sc.Scan(
+		&run.ID, &run.JobID, &run.StartedAt, &finishedAt,
+		&run.Status, &run.OutputSummary, &run.Error,
+	); err != nil {
+		return nil, err
+	}
+	run.FinishedAt = nullTimePtr(finishedAt)
+	return &run, nil
+}
+
+func nullTimePtr(nt sql.NullTime) *time.Time {
+	if !nt.Valid {
+		return nil
+	}
+	t := nt.Time
+	return &t
+}
+
+// CreateCronJob inserts job. A zero ID gets a UUID and a zero CreatedAt gets
+// the current time. The Enabled field is stored as given: set it to true for
+// a job the scheduler should pick up.
+func (s *Store) CreateCronJob(ctx context.Context, job *CronJob) error {
+	if job == nil {
+		return errors.New("store: nil cron job")
+	}
+	if strings.TrimSpace(job.ID) == "" {
+		job.ID = uuid.NewString()
+	}
+	if job.CreatedAt.IsZero() {
+		job.CreatedAt = nowUTC()
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO cron_jobs (
+			id, name, schedule_type, schedule_expr, prompt,
+			delivery_platform, delivery_target, allow_dangerous, enabled,
+			next_run_at, last_run_at, last_status, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		job.ID, job.Name, job.ScheduleType, job.ScheduleExpr, job.Prompt,
+		job.DeliveryPlatform, job.DeliveryTarget,
+		boolToInt(job.AllowDangerous), boolToInt(job.Enabled),
+		formatDBTimePtr(job.NextRunAt), formatDBTimePtr(job.LastRunAt),
+		job.LastStatus, formatDBTime(job.CreatedAt))
+	if err != nil {
+		return fmt.Errorf("store: create cron job: %w", err)
+	}
+	return nil
+}
+
+// GetCronJob loads one cron job by ID.
+func (s *Store) GetCronJob(ctx context.Context, id string) (*CronJob, error) {
+	if strings.TrimSpace(id) == "" {
+		return nil, ErrNotFound
+	}
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+cronJobColumns+` FROM cron_jobs WHERE id = ?`, id)
+	job, err := scanCronJob(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("store: get cron job %s: %w", id, err)
+	}
+	return job, nil
+}
+
+// ListCronJobs returns cron jobs ordered by creation time. When enabledOnly
+// is true, disabled jobs are omitted.
+func (s *Store) ListCronJobs(ctx context.Context, enabledOnly bool) ([]*CronJob, error) {
+	query := `SELECT ` + cronJobColumns + ` FROM cron_jobs`
+	if enabledOnly {
+		query += ` WHERE COALESCE(enabled, 1) = 1`
+	}
+	query += ` ORDER BY created_at ASC, name ASC, id ASC`
+
+	rows, err := s.db.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("store: list cron jobs: %w", err)
+	}
+	defer rows.Close()
+
+	jobs := make([]*CronJob, 0, 8)
+	for rows.Next() {
+		job, err := scanCronJob(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan cron job: %w", err)
+		}
+		jobs = append(jobs, job)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list cron jobs: %w", err)
+	}
+	return jobs, nil
+}
+
+// SetCronJobEnabled enables or disables a job.
+func (s *Store) SetCronJobEnabled(ctx context.Context, id string, enabled bool) error {
+	if strings.TrimSpace(id) == "" {
+		return ErrNotFound
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE cron_jobs SET enabled = ? WHERE id = ?`, boolToInt(enabled), id)
+	if err != nil {
+		return fmt.Errorf("store: set cron job enabled: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: set cron job enabled: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateCronJobRunState records the outcome of a run: the next scheduled time
+// (nil for one-shot jobs that are finished), when the run happened, and its
+// status ("ok", "error", "skipped", ...).
+func (s *Store) UpdateCronJobRunState(ctx context.Context, id string, nextRunAt *time.Time, lastRunAt time.Time, lastStatus string) error {
+	if strings.TrimSpace(id) == "" {
+		return ErrNotFound
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE cron_jobs
+		 SET next_run_at = ?, last_run_at = ?, last_status = ?
+		 WHERE id = ?`,
+		formatDBTimePtr(nextRunAt), formatDBTime(lastRunAt), lastStatus, id)
+	if err != nil {
+		return fmt.Errorf("store: update cron job run state: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: update cron job run state: %w", err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteCronJob deletes a job and, via ON DELETE CASCADE, its run history.
+func (s *Store) DeleteCronJob(ctx context.Context, id string) error {
+	if strings.TrimSpace(id) == "" {
+		return ErrNotFound
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM cron_jobs WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("store: delete cron job %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: delete cron job %s: %w", id, err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListDueCronJobs returns enabled jobs whose next_run_at is set and no later
+// than now, soonest first.
+func (s *Store) ListDueCronJobs(ctx context.Context, now time.Time) ([]*CronJob, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+cronJobColumns+`
+		 FROM cron_jobs
+		 WHERE COALESCE(enabled, 1) = 1
+		   AND next_run_at IS NOT NULL
+		   AND next_run_at <= ?
+		 ORDER BY next_run_at ASC, id ASC`,
+		formatDBTime(now))
+	if err != nil {
+		return nil, fmt.Errorf("store: list due cron jobs: %w", err)
+	}
+	defer rows.Close()
+
+	jobs := make([]*CronJob, 0, 4)
+	for rows.Next() {
+		job, err := scanCronJob(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan cron job: %w", err)
+		}
+		jobs = append(jobs, job)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list due cron jobs: %w", err)
+	}
+	return jobs, nil
+}
+
+// RecordCronRun inserts a run record and fills run.ID (and run.StartedAt when
+// zero).
+func (s *Store) RecordCronRun(ctx context.Context, run *CronRun) error {
+	if run == nil {
+		return errors.New("store: nil cron run")
+	}
+	if strings.TrimSpace(run.JobID) == "" {
+		return errors.New("store: cron run has no job_id")
+	}
+	if run.StartedAt.IsZero() {
+		run.StartedAt = nowUTC()
+	}
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO cron_runs (
+			job_id, started_at, finished_at, status, output_summary, error
+		) VALUES (?, ?, ?, ?, ?, ?)`,
+		run.JobID, formatDBTime(run.StartedAt), formatDBTimePtr(run.FinishedAt),
+		run.Status, run.OutputSummary, run.Error)
+	if err != nil {
+		return fmt.Errorf("store: record cron run: %w", err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return fmt.Errorf("store: record cron run: %w", err)
+	}
+	run.ID = id
+	return nil
+}
+
+// ListCronRuns returns the most recent runs of a job, newest first. A
+// non-positive limit means 50 and is capped at 500.
+func (s *Store) ListCronRuns(ctx context.Context, jobID string, limit int) ([]*CronRun, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+cronRunColumns+`
+		 FROM cron_runs
+		 WHERE job_id = ?
+		 ORDER BY started_at DESC, id DESC
+		 LIMIT ?`, jobID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list cron runs: %w", err)
+	}
+	defer rows.Close()
+
+	runs := make([]*CronRun, 0, limit)
+	for rows.Next() {
+		run, err := scanCronRun(rows)
+		if err != nil {
+			return nil, fmt.Errorf("store: scan cron run: %w", err)
+		}
+		runs = append(runs, run)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list cron runs: %w", err)
+	}
+	return runs, nil
+}

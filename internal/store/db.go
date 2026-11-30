@@ -1,0 +1,338 @@
+// Package store implements go-agent's persistence layer on pure-Go SQLite
+// (modernc.org/sqlite, no cgo). It holds chat sessions and messages (with an
+// FTS5 full-text index kept in sync by triggers), and the cron job registry.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// ErrNotFound is returned when a requested row does not exist.
+var ErrNotFound = errors.New("store: not found")
+
+const (
+	driverName = "sqlite"
+	// dsnPragmas are applied to every new connection. busy_timeout lets a
+	// second process wait instead of failing immediately on a locked database;
+	// foreign_keys enables ON DELETE CASCADE (SQLite leaves it off by default).
+	dsnPragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	// dbTimeLayout is the fixed-width, UTC, lexicographically sortable format
+	// used for every timestamp the store writes. SQLite's CURRENT_TIMESTAMP
+	// default uses the same prefix (space-separated UTC), so values written by
+	// either path sort consistently.
+	dbTimeLayout = "2006-01-02 15:04:05.000000"
+)
+
+// Store wraps a SQLite database. All methods are safe for concurrent use; the
+// connection pool is limited to one connection so writers serialize and the
+// `:memory:` database keeps its state alive.
+type Store struct {
+	db   *sql.DB
+	path string
+}
+
+// Open opens (or creates) the SQLite database at dbPath and runs the idempotent
+// schema migrations. The special paths ":memory:" and "" create a private
+// in-memory database. WAL journaling is requested for file-backed databases and
+// silently falls back to the rollback journal when the filesystem refuses it.
+func Open(dbPath string) (*Store, error) {
+	dsn := buildDSN(dbPath)
+	db, err := sql.Open(driverName, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("store: open %q: %w", dbPath, err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: ping %q: %w", dbPath, err)
+	}
+
+	s := &Store{db: db, path: dbPath}
+	if !isMemoryPath(dbPath) {
+		s.configureJournalMode(ctx)
+	}
+	if err := s.migrate(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("store: migrate %q: %w", dbPath, err)
+	}
+	return s, nil
+}
+
+// Close releases the underlying database handle.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	err := s.db.Close()
+	s.db = nil
+	return err
+}
+
+// DB exposes the underlying handle for callers that need raw SQL. Prefer the
+// typed methods.
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
+// Path reports the database path this store was opened with.
+func (s *Store) Path() string {
+	return s.path
+}
+
+// isMemoryPath reports whether dbPath denotes an SQLite in-memory database.
+func isMemoryPath(dbPath string) bool {
+	p := strings.TrimSpace(dbPath)
+	return p == "" || p == ":memory:" ||
+		strings.HasPrefix(p, "file::memory:") ||
+		strings.Contains(p, "mode=memory")
+}
+
+// buildDSN attaches the store pragmas to the SQLite filename.
+func buildDSN(dbPath string) string {
+	p := strings.TrimSpace(dbPath)
+	if isMemoryPath(p) {
+		// A private (non-shared) in-memory database: each sql.DB gets its own.
+		return ":memory:?" + dsnPragmas
+	}
+	base := p
+	if strings.HasPrefix(base, "file:") {
+		if strings.Contains(base, "?") {
+			return base + "&" + dsnPragmas
+		}
+		return base + "?" + dsnPragmas
+	}
+	if strings.Contains(base, "?") {
+		return base + "&" + dsnPragmas
+	}
+	return base + "?" + dsnPragmas
+}
+
+// configureJournalMode requests WAL journaling, falling back to the default
+// rollback journal. Failures are ignored: a read-only or network filesystem
+// may not support WAL, and the database still works without it.
+func (s *Store) configureJournalMode(ctx context.Context) {
+	var mode string
+	if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err == nil &&
+		strings.EqualFold(mode, "wal") {
+		return
+	}
+	var fallback string
+	_ = s.db.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&fallback)
+}
+
+// migrate creates the schema. Everything is IF NOT EXISTS so it is safe to run
+// on every start.
+func (s *Store) migrate(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	for _, stmt := range schemaStatements {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("schema: %w", err)
+		}
+	}
+
+	ftsExisted, err := tableExists(ctx, tx, "messages_fts")
+	if err != nil {
+		return err
+	}
+	for _, stmt := range ftsStatements {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("fts5 schema: %w", err)
+		}
+	}
+	if !ftsExisted {
+		// If the messages table predates the FTS index (upgrading an old
+		// database), index what is already there.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`); err != nil {
+			return fmt.Errorf("fts5 rebuild: %w", err)
+		}
+	}
+	return tx.Commit()
+}
+
+// tableExists reports whether a table or virtual table with the given name
+// exists.
+func tableExists(ctx context.Context, tx *sql.Tx, name string) (bool, error) {
+	var n int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// schemaStatements are the base tables and indexes.
+var schemaStatements = []string{
+	`CREATE TABLE IF NOT EXISTS sessions (
+		id                TEXT PRIMARY KEY,
+		source            TEXT NOT NULL,
+		external_chat_id  TEXT DEFAULT '',
+		title             TEXT DEFAULT '',
+		provider          TEXT NOT NULL,
+		model             TEXT NOT NULL,
+		working_dir       TEXT DEFAULT '',
+		input_tokens      INTEGER DEFAULT 0,
+		output_tokens     INTEGER DEFAULT 0,
+		cache_read_tokens INTEGER DEFAULT 0,
+		created_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at        DATETIME DEFAULT CURRENT_TIMESTAMP
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_sessions_updated
+		ON sessions(updated_at DESC, created_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_sessions_external_chat
+		ON sessions(source, external_chat_id)`,
+	`CREATE TABLE IF NOT EXISTS messages (
+		id              INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+		seq             INTEGER NOT NULL,
+		role            TEXT NOT NULL,
+		content         TEXT NOT NULL DEFAULT '',
+		tool_calls_json TEXT DEFAULT '',
+		tool_call_id    TEXT DEFAULT '',
+		tool_name       TEXT DEFAULT '',
+		is_compressed   INTEGER DEFAULT 0,
+		created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_messages_session_seq
+		ON messages(session_id, seq, id)`,
+	`CREATE INDEX IF NOT EXISTS idx_messages_session_compressed
+		ON messages(session_id, is_compressed)`,
+	`CREATE TABLE IF NOT EXISTS cron_jobs (
+		id                TEXT PRIMARY KEY,
+		name              TEXT NOT NULL,
+		schedule_type     TEXT NOT NULL,
+		schedule_expr     TEXT NOT NULL,
+		prompt            TEXT NOT NULL,
+		delivery_platform TEXT DEFAULT '',
+		delivery_target   TEXT DEFAULT '',
+		allow_dangerous   INTEGER DEFAULT 0,
+		enabled           INTEGER DEFAULT 1,
+		next_run_at       DATETIME,
+		last_run_at       DATETIME,
+		last_status       TEXT DEFAULT '',
+		created_at        DATETIME DEFAULT CURRENT_TIMESTAMP
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_cron_jobs_due
+		ON cron_jobs(enabled, next_run_at)`,
+	`CREATE TABLE IF NOT EXISTS cron_runs (
+		id             INTEGER PRIMARY KEY AUTOINCREMENT,
+		job_id         TEXT NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE,
+		started_at     DATETIME NOT NULL,
+		finished_at    DATETIME,
+		status         TEXT NOT NULL,
+		output_summary TEXT DEFAULT '',
+		error          TEXT DEFAULT ''
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_cron_runs_job
+		ON cron_runs(job_id, started_at DESC)`,
+}
+
+// ftsStatements create the FTS5 index. It is an external-content table over
+// messages, and the triggers keep it in sync for inserts, updates (including
+// the is_compressed flag flip) and deletes (including ON DELETE CASCADE).
+var ftsStatements = []string{
+	`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+		content,
+		session_id UNINDEXED,
+		role UNINDEXED,
+		content='messages',
+		content_rowid='id'
+	)`,
+	`CREATE TRIGGER IF NOT EXISTS messages_fts_after_insert AFTER INSERT ON messages BEGIN
+		INSERT INTO messages_fts(rowid, content, session_id, role)
+		VALUES (new.id, new.content, new.session_id, new.role);
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS messages_fts_after_delete AFTER DELETE ON messages BEGIN
+		INSERT INTO messages_fts(messages_fts, rowid, content, session_id, role)
+		VALUES ('delete', old.id, old.content, old.session_id, old.role);
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS messages_fts_after_update AFTER UPDATE ON messages BEGIN
+		INSERT INTO messages_fts(messages_fts, rowid, content, session_id, role)
+		VALUES ('delete', old.id, old.content, old.session_id, old.role);
+		INSERT INTO messages_fts(rowid, content, session_id, role)
+		VALUES (new.id, new.content, new.session_id, new.role);
+	END`,
+}
+
+// nowUTC returns the current time truncated to the precision the database
+// stores.
+func nowUTC() time.Time {
+	return time.Now().UTC().Truncate(time.Microsecond)
+}
+
+// formatDBTime renders t in the store's fixed UTC layout.
+func formatDBTime(t time.Time) string {
+	return t.UTC().Format(dbTimeLayout)
+}
+
+// formatDBTimePtr renders an optional time as NULL or text.
+func formatDBTimePtr(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return formatDBTime(*t)
+}
+
+// withTx runs fn inside a transaction, committing on success and rolling back
+// on error or panic.
+func (s *Store) withTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// execRowsAffected runs a statement and reports how many rows it changed.
+func execRowsAffected(ctx context.Context, tx *sql.Tx, query string, args ...any) (int64, error) {
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// placeholders renders "?, ?, ?" for n values.
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?, ", n), ", ")
+}
+
+// int64Args converts ids to driver arguments.
+func int64Args(ids []int64) []any {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return args
+}
+
+// boolToInt maps a bool to SQLite's 0/1.
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

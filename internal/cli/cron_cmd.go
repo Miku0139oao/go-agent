@@ -1,0 +1,392 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"go-agent/internal/cron"
+	"go-agent/internal/store"
+)
+
+// cronAddOptions collects the flags of `cron add`.
+type cronAddOptions struct {
+	name            string
+	schedule        string
+	once            bool
+	prompt          string
+	deliverPlatform string
+	deliverTarget   string
+	allowDangerous  bool
+}
+
+func newCronCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "cron",
+		Short: "Manage scheduled agent jobs",
+	}
+
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List scheduled jobs",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runCronList(cmd)
+		},
+	}
+
+	var addOpts cronAddOptions
+	addCmd := &cobra.Command{
+		Use:   "add",
+		Short: "Create a scheduled job",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runCronAdd(cmd, addOpts)
+		},
+	}
+	addCmd.Flags().StringVar(&addOpts.name, "name", "", "human-readable job name (required)")
+	addCmd.Flags().StringVar(&addOpts.schedule, "schedule", "",
+		`5-field cron expression or @descriptor (e.g. "0 9 * * *", "@hourly"), or RFC3339 for --once`)
+	addCmd.Flags().BoolVar(&addOpts.once, "once", false, "run once at the given RFC3339 timestamp")
+	addCmd.Flags().StringVar(&addOpts.prompt, "prompt", "", "prompt the agent runs when the job fires (required)")
+	addCmd.Flags().StringVar(&addOpts.deliverPlatform, "deliver-platform", "", "deliver results to whatsapp or discord")
+	addCmd.Flags().StringVar(&addOpts.deliverTarget, "deliver-target", "", "chat/channel ID for delivery")
+	addCmd.Flags().BoolVar(&addOpts.allowDangerous, "allow-dangerous", false,
+		"allow dangerous commands while this job runs")
+
+	pauseCmd := &cobra.Command{
+		Use:   "pause <id>",
+		Short: "Pause a job",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runCronSetEnabled(cmd, args[0], false)
+		},
+	}
+	resumeCmd := &cobra.Command{
+		Use:   "resume <id>",
+		Short: "Resume a paused job",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runCronResume(cmd, args[0])
+		},
+	}
+	removeCmd := &cobra.Command{
+		Use:   "remove <id>",
+		Short: "Delete a job and its run history",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runCronRemove(cmd, args[0])
+		},
+	}
+	runCmd := &cobra.Command{
+		Use:   "run <id>",
+		Short: "Run a job immediately and print the result",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runCronRunNow(cmd, args[0])
+		},
+	}
+
+	var historyLimit int
+	historyCmd := &cobra.Command{
+		Use:   "history <id>",
+		Short: "Show recent runs of a job",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runCronHistory(cmd, args[0], historyLimit)
+		},
+	}
+	historyCmd.Flags().IntVar(&historyLimit, "limit", 10, "maximum number of runs to show")
+
+	cmd.AddCommand(listCmd, addCmd, pauseCmd, resumeCmd, removeCmd, runCmd, historyCmd)
+	return cmd
+}
+
+// runCronList prints every job.
+func runCronList(cmd *cobra.Command) error {
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	jobs, err := st.ListCronJobs(context.Background(), false)
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	if len(jobs) == 0 {
+		fmt.Fprintln(out, "no cron jobs")
+		return nil
+	}
+	fmt.Fprintf(out, "%-36s  %-7s  %-20s  %-22s  %-16s  %s\n",
+		"ID", "ENABLED", "NAME", "SCHEDULE", "NEXT RUN", "LAST STATUS")
+	for _, job := range jobs {
+		schedule := job.ScheduleType + " " + job.ScheduleExpr
+		fmt.Fprintf(out, "%-36s  %-7s  %-20s  %-22s  %-16s  %s\n",
+			job.ID,
+			boolLabel(job.Enabled),
+			clip(job.Name, 20),
+			clip(schedule, 22),
+			formatOptionalTime(job.NextRunAt),
+			dash(job.LastStatus),
+		)
+	}
+	return nil
+}
+
+// runCronAdd validates and creates a scheduled job.
+func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
+	name := strings.TrimSpace(opts.name)
+	prompt := strings.TrimSpace(opts.prompt)
+	schedule := strings.TrimSpace(opts.schedule)
+	platform := strings.ToLower(strings.TrimSpace(opts.deliverPlatform))
+	target := strings.TrimSpace(opts.deliverTarget)
+
+	switch {
+	case name == "":
+		return errors.New("cron add: --name is required")
+	case prompt == "":
+		return errors.New("cron add: --prompt is required")
+	case schedule == "":
+		return errors.New("cron add: --schedule is required")
+	}
+	if platform != "" && platform != "whatsapp" && platform != "discord" {
+		return fmt.Errorf("cron add: --deliver-platform must be \"whatsapp\" or \"discord\", got %q", platform)
+	}
+	if (platform == "") != (target == "") {
+		return errors.New("cron add: --deliver-platform and --deliver-target must be provided together")
+	}
+
+	scheduleType := cron.ScheduleTypeCron
+	if opts.once {
+		scheduleType = cron.ScheduleTypeOnce
+	}
+	nextRunAt, err := cron.ParseAndNextRun(scheduleType, schedule, time.Now())
+	if err != nil {
+		return err
+	}
+
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	job := &store.CronJob{
+		Name:             name,
+		ScheduleType:     scheduleType,
+		ScheduleExpr:     schedule,
+		Prompt:           prompt,
+		DeliveryPlatform: platform,
+		DeliveryTarget:   target,
+		AllowDangerous:   opts.allowDangerous,
+		Enabled:          true,
+		NextRunAt:        &nextRunAt,
+	}
+	if err := st.CreateCronJob(context.Background(), job); err != nil {
+		return err
+	}
+
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "created cron job %s\n", job.ID)
+	fmt.Fprintf(out, "  name:     %s\n", job.Name)
+	fmt.Fprintf(out, "  schedule: %s %s\n", job.ScheduleType, job.ScheduleExpr)
+	fmt.Fprintf(out, "  next run: %s\n", nextRunAt.Local().Format(time.RFC3339))
+	if platform != "" {
+		fmt.Fprintf(out, "  delivery: %s/%s\n", platform, target)
+	}
+	return nil
+}
+
+// runCronSetEnabled pauses (enabled=false) a job.
+func runCronSetEnabled(cmd *cobra.Command, id string, enabled bool) error {
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.SetCronJobEnabled(context.Background(), strings.TrimSpace(id), enabled); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("cron job %q not found", id)
+		}
+		return err
+	}
+	action := "paused"
+	if enabled {
+		action = "resumed"
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "%s cron job %s\n", action, id)
+	return nil
+}
+
+// runCronResume re-enables a job, recomputing a missing next run time and
+// refusing to resume a one-shot job whose moment already passed.
+func runCronResume(cmd *cobra.Command, id string) error {
+	ctx := context.Background()
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	id = strings.TrimSpace(id)
+	job, err := st.GetCronJob(ctx, id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("cron job %q not found", id)
+		}
+		return err
+	}
+
+	switch job.ScheduleType {
+	case cron.ScheduleTypeOnce:
+		if job.NextRunAt == nil || !job.NextRunAt.After(time.Now()) {
+			return fmt.Errorf("cannot resume one-shot job %s: its scheduled time has passed; create a new job instead", id)
+		}
+	case cron.ScheduleTypeCron:
+		if job.NextRunAt == nil {
+			next, perr := cron.ParseAndNextRun(cron.ScheduleTypeCron, job.ScheduleExpr, time.Now())
+			if perr != nil {
+				return perr
+			}
+			var lastRun time.Time
+			if job.LastRunAt != nil {
+				lastRun = *job.LastRunAt
+			}
+			if err := st.UpdateCronJobRunState(ctx, id, &next, lastRun, job.LastStatus); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("cron job %s has unknown schedule type %q", id, job.ScheduleType)
+	}
+
+	if err := st.SetCronJobEnabled(ctx, id, true); err != nil {
+		return err
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "resumed cron job %s\n", id)
+	return nil
+}
+
+// runCronRemove deletes a job.
+func runCronRemove(cmd *cobra.Command, id string) error {
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	if err := st.DeleteCronJob(context.Background(), strings.TrimSpace(id)); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("cron job %q not found", id)
+		}
+		return err
+	}
+	fmt.Fprintf(cmd.OutOrStdout(), "removed cron job %s\n", id)
+	return nil
+}
+
+// runCronRunNow executes one job immediately through the real agent loop and
+// prints the recorded run.
+func runCronRunNow(cmd *cobra.Command, id string) error {
+	ctx, stop := commandSignalContext(cmd)
+	defer stop()
+
+	rt, err := LoadRuntime(ctx, RuntimeOptions{
+		HomeDir: homeFromCmd(cmd),
+		WorkDir: workdirFromCmd(cmd),
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rt.Close() }()
+	printWarnings(cmd, rt.Warnings)
+
+	scheduler := cron.NewScheduler(rt.Store, MakeCronJobExecutor(rt), nil, 0)
+	run, err := scheduler.RunJobNow(ctx, strings.TrimSpace(id))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("cron job %q not found", id)
+		}
+		return err
+	}
+	printCronRun(cmd, run)
+	if run != nil && run.Status == "error" {
+		return errors.New("cron job failed: " + run.Error)
+	}
+	return nil
+}
+
+// printCronRun renders one recorded run.
+func printCronRun(cmd *cobra.Command, run *store.CronRun) {
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "status:  %s\n", dash(run.Status))
+	fmt.Fprintf(out, "started: %s\n", run.StartedAt.Local().Format("2006-01-02 15:04:05"))
+	if run.FinishedAt != nil {
+		fmt.Fprintf(out, "finished: %s\n", run.FinishedAt.Local().Format("2006-01-02 15:04:05"))
+	}
+	if strings.TrimSpace(run.Error) != "" {
+		fmt.Fprintf(out, "error:   %s\n", run.Error)
+	}
+	if summary := strings.TrimSpace(run.OutputSummary); summary != "" {
+		fmt.Fprintln(out, "output:")
+		fmt.Fprintln(out, summary)
+	}
+}
+
+// runCronHistory prints a job's recent runs, newest first.
+func runCronHistory(cmd *cobra.Command, id string, limit int) error {
+	ctx := context.Background()
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	id = strings.TrimSpace(id)
+	if _, err := st.GetCronJob(ctx, id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("cron job %q not found", id)
+		}
+		return err
+	}
+	runs, err := st.ListCronRuns(ctx, id, limit)
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	if len(runs) == 0 {
+		fmt.Fprintf(out, "no runs recorded for %s\n", id)
+		return nil
+	}
+	for _, run := range runs {
+		fmt.Fprintf(out, "%s  %-8s  %s\n",
+			run.StartedAt.Local().Format("2006-01-02 15:04:05"),
+			dash(run.Status),
+			clip(strings.TrimSpace(run.OutputSummary+" "+run.Error), 100),
+		)
+	}
+	return nil
+}
+
+// boolLabel renders an enabled flag for tables.
+func boolLabel(v bool) string {
+	if v {
+		return "yes"
+	}
+	return "no"
+}
+
+// formatOptionalTime renders an optional timestamp, hiding zero times.
+func formatOptionalTime(t *time.Time) string {
+	if t == nil || t.IsZero() || t.Year() < 2000 {
+		return "—"
+	}
+	return t.Local().Format("2006-01-02 15:04")
+}

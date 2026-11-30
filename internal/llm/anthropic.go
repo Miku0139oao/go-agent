@@ -1,0 +1,469 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+)
+
+// anthropicVersion is the pinned Messages API version.
+const anthropicVersion = "2023-06-01"
+
+// anthropicDefaultMaxTokens is used when a request carries no max tokens.
+// Anthropic requires max_tokens on every request.
+const anthropicDefaultMaxTokens = 4096
+
+// AnthropicProvider talks the Anthropic Messages API streaming protocol.
+type AnthropicProvider struct {
+	baseURL      string
+	apiKey       string
+	client       *http.Client
+	extraHeaders map[string]string
+}
+
+// NewAnthropicProvider constructs an Anthropic provider.
+func NewAnthropicProvider(cfg ProviderConfig) *AnthropicProvider {
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		base = defaultAnthropicBaseURL
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	return &AnthropicProvider{
+		baseURL:      base,
+		apiKey:       cfg.APIKey,
+		client:       client,
+		extraHeaders: copyHeaders(cfg.ExtraHeaders),
+	}
+}
+
+func (p *AnthropicProvider) Name() string { return KindAnthropic }
+
+// endpoint returns the Messages API URL.
+func (p *AnthropicProvider) endpoint() string {
+	switch {
+	case strings.HasSuffix(p.baseURL, "/messages"):
+		return p.baseURL
+	case strings.HasSuffix(p.baseURL, "/v1"):
+		return p.baseURL + "/messages"
+	default:
+		return p.baseURL + "/v1/messages"
+	}
+}
+
+// --- wire types ------------------------------------------------------------
+
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+}
+
+func ephemeralCache() *anthropicCacheControl {
+	return &anthropicCacheControl{Type: "ephemeral"}
+}
+
+type anthropicContentBlock struct {
+	Type         string                 `json:"type"`
+	Text         string                 `json:"text,omitempty"`
+	ID           string                 `json:"id,omitempty"`
+	Name         string                 `json:"name,omitempty"`
+	Input        *map[string]any        `json:"input,omitempty"`
+	ToolUseID    string                 `json:"tool_use_id,omitempty"`
+	Content      *string                `json:"content,omitempty"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
+type anthropicMessage struct {
+	Role    string                  `json:"role"`
+	Content []anthropicContentBlock `json:"content"`
+}
+
+type anthropicTool struct {
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description,omitempty"`
+	InputSchema  map[string]any         `json:"input_schema"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
+type anthropicRequestBody struct {
+	Model       string                  `json:"model"`
+	MaxTokens   int                     `json:"max_tokens"`
+	System      []anthropicContentBlock `json:"system,omitempty"`
+	Messages    []anthropicMessage      `json:"messages"`
+	Tools       []anthropicTool         `json:"tools,omitempty"`
+	Temperature *float64                `json:"temperature,omitempty"`
+	Stream      bool                    `json:"stream"`
+}
+
+// parseToolInput decodes a JSON argument string into an object, falling back
+// to an empty object when the string is empty or not a JSON object.
+func parseToolInput(args string) map[string]any {
+	args = strings.TrimSpace(args)
+	if args == "" {
+		return map[string]any{}
+	}
+	var input map[string]any
+	if err := json.Unmarshal([]byte(args), &input); err != nil || input == nil {
+		return map[string]any{}
+	}
+	return input
+}
+
+// buildAnthropicMessages converts neutral messages into Anthropic messages,
+// merging consecutive tool results into a single user turn and collapsing any
+// adjacent same-role turns so the alternating-role requirement is met.
+func buildAnthropicMessages(msgs []Message) []anthropicMessage {
+	out := make([]anthropicMessage, 0, len(msgs))
+	appendTurn := func(role string, blocks []anthropicContentBlock) {
+		if len(blocks) == 0 {
+			return
+		}
+		if n := len(out); n > 0 && out[n-1].Role == role {
+			out[n-1].Content = append(out[n-1].Content, blocks...)
+			return
+		}
+		out = append(out, anthropicMessage{Role: role, Content: blocks})
+	}
+
+	for _, m := range msgs {
+		switch m.Role {
+		case RoleAssistant:
+			var blocks []anthropicContentBlock
+			if m.Content != "" {
+				blocks = append(blocks, anthropicContentBlock{Type: "text", Text: m.Content})
+			}
+			for _, tc := range m.ToolCalls {
+				input := parseToolInput(tc.Arguments)
+				blocks = append(blocks, anthropicContentBlock{
+					Type:  "tool_use",
+					ID:    tc.ID,
+					Name:  tc.Name,
+					Input: &input,
+				})
+			}
+			appendTurn("assistant", blocks)
+		case RoleTool:
+			content := m.Content
+			appendTurn("user", []anthropicContentBlock{{
+				Type:      "tool_result",
+				ToolUseID: m.ToolCallID,
+				Content:   &content,
+			}})
+		case RoleSystem:
+			// Anthropic has no mid-conversation system role; carry the text
+			// as a user turn so it is not silently dropped.
+			if m.Content != "" {
+				appendTurn("user", []anthropicContentBlock{{Type: "text", Text: m.Content}})
+			}
+		default: // user
+			if m.Content != "" {
+				appendTurn("user", []anthropicContentBlock{{Type: "text", Text: m.Content}})
+			}
+		}
+	}
+	return out
+}
+
+// applyAnthropicMessageCacheBreakpoint places a cache_control breakpoint on
+// the penultimate user message's last content block (the sole user message
+// when the conversation has only one), enabling sliding prefix caching across
+// turns.
+func applyAnthropicMessageCacheBreakpoint(msgs []anthropicMessage) {
+	var userIdx []int
+	for i, m := range msgs {
+		if m.Role == "user" {
+			userIdx = append(userIdx, i)
+		}
+	}
+	if len(userIdx) == 0 {
+		return
+	}
+	target := userIdx[len(userIdx)-1]
+	if len(userIdx) >= 2 {
+		target = userIdx[len(userIdx)-2]
+	}
+	blocks := msgs[target].Content
+	if len(blocks) == 0 {
+		return
+	}
+	blocks[len(blocks)-1].CacheControl = ephemeralCache()
+}
+
+// buildAnthropicRequest assembles the full wire payload, including the three
+// prompt-caching breakpoints: system prompt, last tool definition, and a
+// sliding message breakpoint.
+func buildAnthropicRequest(req ChatRequest) anthropicRequestBody {
+	maxTokens := req.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = anthropicDefaultMaxTokens
+	}
+
+	body := anthropicRequestBody{
+		Model:       req.Model,
+		MaxTokens:   maxTokens,
+		Messages:    buildAnthropicMessages(req.Messages),
+		Temperature: req.Temperature,
+		Stream:      true,
+	}
+
+	if req.SystemPrompt != "" {
+		body.System = []anthropicContentBlock{{
+			Type:         "text",
+			Text:         req.SystemPrompt,
+			CacheControl: ephemeralCache(),
+		}}
+	}
+
+	for _, t := range req.Tools {
+		schema := t.Parameters
+		if schema == nil {
+			schema = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		body.Tools = append(body.Tools, anthropicTool{
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: schema,
+		})
+	}
+	if n := len(body.Tools); n > 0 {
+		body.Tools[n-1].CacheControl = ephemeralCache()
+	}
+
+	applyAnthropicMessageCacheBreakpoint(body.Messages)
+	return body
+}
+
+// Stream implements Provider.
+func (p *AnthropicProvider) Stream(ctx context.Context, req ChatRequest) (<-chan StreamEvent, error) {
+	payload, err := json.Marshal(buildAnthropicRequest(req))
+	if err != nil {
+		return nil, fmt.Errorf("llm: anthropic: encode request: %w", err)
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint(), bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("llm: anthropic: build request: %w", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+	httpReq.Header.Set("anthropic-version", anthropicVersion)
+	if p.apiKey != "" {
+		httpReq.Header.Set("x-api-key", p.apiKey)
+	}
+	for k, v := range p.extraHeaders {
+		httpReq.Header.Set(k, v)
+	}
+
+	return streamHTTP(ctx, p.client, httpReq, func(r io.Reader, ch chan<- StreamEvent) error {
+		return p.parseStream(ctx, r, ch)
+	}), nil
+}
+
+// --- streaming response ----------------------------------------------------
+
+type anthropicStreamUsage struct {
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+}
+
+func (u *anthropicStreamUsage) merge(other *anthropicStreamUsage) {
+	if other == nil {
+		return
+	}
+	if other.InputTokens != 0 {
+		u.InputTokens = other.InputTokens
+	}
+	if other.OutputTokens != 0 {
+		u.OutputTokens = other.OutputTokens
+	}
+	if other.CacheReadInputTokens != 0 {
+		u.CacheReadInputTokens = other.CacheReadInputTokens
+	}
+	if other.CacheCreationInputTokens != 0 {
+		u.CacheCreationInputTokens = other.CacheCreationInputTokens
+	}
+}
+
+func (u *anthropicStreamUsage) toUsage() Usage {
+	return Usage{
+		InputTokens:         u.InputTokens,
+		OutputTokens:        u.OutputTokens,
+		CacheReadTokens:     u.CacheReadInputTokens,
+		CacheCreationTokens: u.CacheCreationInputTokens,
+	}
+}
+
+type anthropicStreamEvent struct {
+	Type    string `json:"type"`
+	Index   int    `json:"index"`
+	Message *struct {
+		ID    string                `json:"id"`
+		Usage *anthropicStreamUsage `json:"usage"`
+	} `json:"message"`
+	ContentBlock *struct {
+		Type  string         `json:"type"`
+		ID    string         `json:"id"`
+		Name  string         `json:"name"`
+		Input map[string]any `json:"input"`
+	} `json:"content_block"`
+	Delta *struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
+		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"`
+	} `json:"delta"`
+	Usage *anthropicStreamUsage `json:"usage"`
+	Error *struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// anthropicToolBlock accumulates one streamed tool_use content block.
+type anthropicToolBlock struct {
+	id   string
+	name string
+	args strings.Builder
+}
+
+func (p *AnthropicProvider) parseStream(ctx context.Context, r io.Reader, ch chan<- StreamEvent) error {
+	var (
+		usage        anthropicStreamUsage
+		finishReason string
+		toolBlocks   = make(map[int]*anthropicToolBlock)
+	)
+
+	err := ReadSSE(ctx, r, func(ev SSEEvent) error {
+		data := strings.TrimSpace(ev.Data)
+		if data == "" {
+			return nil
+		}
+		if isDoneSentinel(ev.Data) {
+			return errStreamDone
+		}
+
+		var se anthropicStreamEvent
+		if err := json.Unmarshal([]byte(ev.Data), &se); err != nil {
+			return fmt.Errorf("llm: anthropic: decode stream event: %w", err)
+		}
+		typ := se.Type
+		if typ == "" {
+			typ = ev.Event
+		}
+
+		switch typ {
+		case "message_start":
+			if se.Message != nil {
+				usage.merge(se.Message.Usage)
+			}
+		case "content_block_start":
+			if se.ContentBlock != nil && se.ContentBlock.Type == "tool_use" {
+				toolBlocks[se.Index] = &anthropicToolBlock{
+					id:   se.ContentBlock.ID,
+					name: se.ContentBlock.Name,
+				}
+			}
+		case "content_block_delta":
+			if se.Delta == nil {
+				return nil
+			}
+			switch se.Delta.Type {
+			case "text_delta":
+				if se.Delta.Text != "" && !sendEvent(ctx, ch, StreamEvent{Type: EventTextDelta, Text: se.Delta.Text}) {
+					return ctx.Err()
+				}
+			case "thinking_delta":
+				if se.Delta.Thinking != "" && !sendEvent(ctx, ch, StreamEvent{Type: EventThinkingDelta, Text: se.Delta.Thinking}) {
+					return ctx.Err()
+				}
+			case "input_json_delta":
+				if tb, ok := toolBlocks[se.Index]; ok {
+					tb.args.WriteString(se.Delta.PartialJSON)
+					if !sendEvent(ctx, ch, StreamEvent{
+						Type:     EventToolCallDelta,
+						ToolCall: &ToolCall{ID: tb.id, Name: tb.name, Arguments: se.Delta.PartialJSON},
+					}) {
+						return ctx.Err()
+					}
+				}
+			}
+		case "content_block_stop":
+			if tb, ok := toolBlocks[se.Index]; ok {
+				delete(toolBlocks, se.Index)
+				args := strings.TrimSpace(tb.args.String())
+				if args == "" {
+					args = "{}"
+				}
+				if !sendEvent(ctx, ch, StreamEvent{
+					Type:     EventToolCallDone,
+					ToolCall: &ToolCall{ID: tb.id, Name: tb.name, Arguments: args},
+				}) {
+					return ctx.Err()
+				}
+			}
+		case "message_delta":
+			if se.Delta != nil && se.Delta.StopReason != "" {
+				finishReason = se.Delta.StopReason
+			}
+			usage.merge(se.Usage)
+		case "message_stop":
+			return errStreamDone
+		case "ping":
+			// Keep-alive.
+		case "error":
+			if se.Error != nil {
+				return fmt.Errorf("llm: anthropic: stream error: %s: %s", se.Error.Type, se.Error.Message)
+			}
+			return fmt.Errorf("llm: anthropic: stream error")
+		}
+		return nil
+	})
+	if errors.Is(err, errStreamDone) {
+		err = nil
+	}
+	if err != nil {
+		return err
+	}
+
+	// Emit any tool blocks whose content_block_stop never arrived (truncated
+	// stream) in index order, preserving determinism.
+	if len(toolBlocks) > 0 {
+		idxs := make([]int, 0, len(toolBlocks))
+		for idx := range toolBlocks {
+			idxs = append(idxs, idx)
+		}
+		sort.Ints(idxs)
+		for _, idx := range idxs {
+			tb := toolBlocks[idx]
+			args := strings.TrimSpace(tb.args.String())
+			if args == "" {
+				args = "{}"
+			}
+			if !sendEvent(ctx, ch, StreamEvent{
+				Type:     EventToolCallDone,
+				ToolCall: &ToolCall{ID: tb.id, Name: tb.name, Arguments: args},
+			}) {
+				return ctx.Err()
+			}
+		}
+	}
+
+	u := usage.toUsage()
+	sendEvent(ctx, ch, StreamEvent{Type: EventUsage, Usage: &u})
+
+	if finishReason == "" {
+		finishReason = "end_turn"
+	}
+	sendEvent(ctx, ch, StreamEvent{Type: EventDone, FinishReason: finishReason})
+	return nil
+}

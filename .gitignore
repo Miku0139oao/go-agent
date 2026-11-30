@@ -1,0 +1,28 @@
+# Binaries
+/go-agent
+/go-agent.exe
+/bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test & coverage output
+*.test
+*.out
+coverage.txt
+
+# Local secrets & runtime state
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

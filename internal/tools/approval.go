@@ -1,0 +1,233 @@
+package tools
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"sync"
+)
+
+// ApprovalMode controls how CommandGuard treats commands.
+type ApprovalMode string
+
+const (
+	// ApprovalAsk asks the approval handler about every command.
+	ApprovalAsk ApprovalMode = "ask"
+	// ApprovalYOLO allows every command without asking.
+	ApprovalYOLO ApprovalMode = "yolo"
+	// ApprovalDenyDangerous allows ordinary commands but refuses ones that
+	// match the dangerous-command classifier.
+	ApprovalDenyDangerous ApprovalMode = "deny-dangerous"
+)
+
+// ApprovalDecision is the answer returned by an ApprovalHandler.
+type ApprovalDecision string
+
+const (
+	// DecisionAllowOnce allows this single invocation.
+	DecisionAllowOnce ApprovalDecision = "allow-once"
+	// DecisionAllowSession allows this exact command for the rest of the
+	// process session without asking again.
+	DecisionAllowSession ApprovalDecision = "allow-session"
+	// DecisionDeny refuses the command.
+	DecisionDeny ApprovalDecision = "deny"
+)
+
+// ApprovalRequest describes a command awaiting user approval.
+type ApprovalRequest struct {
+	ID         string
+	Command    string
+	Reason     string
+	WorkingDir string
+}
+
+// ApprovalHandler asks a human (or policy) whether a command may run.
+type ApprovalHandler interface {
+	RequestApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
+}
+
+// ApprovalFunc adapts a function to ApprovalHandler.
+type ApprovalFunc func(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error)
+
+// RequestApproval implements ApprovalHandler.
+func (f ApprovalFunc) RequestApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+	return f(ctx, req)
+}
+
+type dangerRule struct {
+	re     *regexp.Regexp
+	reason string
+}
+
+// The rules are applied to the lower-cased, whitespace-normalized command.
+// Both POSIX shell and Windows cmd/PowerShell syntax are covered.
+var dangerRules = []dangerRule{
+	{regexp.MustCompile(`\brm\s+(-[a-z]+\s+)*-[a-z]*(r[a-z]*f|f[a-z]*r)\b|\brm\s+--recursive\b[^|;&]*--force\b|\brm\s+--force\b[^|;&]*--recursive\b`), "recursive forced delete (rm -rf)"},
+	{regexp.MustCompile(`\brm\b[^|;&]*\s-[a-z]*r[a-z]*\b[^|;&]*\s-[a-z]*f[a-z]*\b|\brm\b[^|;&]*\s-[a-z]*f[a-z]*\b[^|;&]*\s-[a-z]*r[a-z]*\b`), "recursive forced delete (rm -r -f)"},
+	{regexp.MustCompile(`\bremove-item\b[^|;&]*\s-(recurse|r)\b[^|;&]*\s-(force|fo)\b|\bremove-item\b[^|;&]*\s-(force|fo)\b[^|;&]*\s-(recurse|r)\b`), "recursive forced delete (Remove-Item -Recurse -Force)"},
+	{regexp.MustCompile(`\b(del|erase)\b[^|;&]*\s/(s|f|q)\b`), "recursive/forced delete (del /s)"},
+	{regexp.MustCompile(`\b(rd|rmdir)\b[^|;&]*\s/s\b`), "recursive directory delete (rd /s)"},
+	{regexp.MustCompile(`\bsudo\b`), "privilege escalation (sudo)"},
+	{regexp.MustCompile(`\bsu\s+-|\bsu\s+[a-z]`), "privilege escalation (su)"},
+	{regexp.MustCompile(`\brunas\b`), "privilege escalation (runas)"},
+	{regexp.MustCompile(`\bstart-process\b[^|;&]*\s-verb\s+runas\b`), "privilege escalation (Start-Process -Verb RunAs)"},
+	{regexp.MustCompile(`\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b[^|;&]*\|\s*(sh|bash|zsh|dash|iex|invoke-expression|powershell|pwsh|cmd)\b`), "remote content piped to a shell"},
+	{regexp.MustCompile(`\binvoke-expression\b|\biex\b`), "dynamic code execution (Invoke-Expression)"},
+	{regexp.MustCompile(`\bgit\s+push\b[^|;&]*--force\b|\bgit\s+push\b[^|;&]*\s-f\b`), "destructive git (force push)"},
+	{regexp.MustCompile(`\bgit\s+reset\s+--hard\b`), "destructive git (reset --hard)"},
+	{regexp.MustCompile(`\bgit\s+clean\b[^|;&]*\s-[a-z]*f`), "destructive git (clean -fd)"},
+	{regexp.MustCompile(`\bmkfs(\.|\b)`), "disk formatting (mkfs)"},
+	{regexp.MustCompile(`\bdd\s+if=`), "raw disk write (dd)"},
+	{regexp.MustCompile(`\bformat\s+(/[a-z]|[a-z]:)`), "disk formatting (format)"},
+	{regexp.MustCompile(`\bdiskpart\b`), "disk partitioning (diskpart)"},
+	{regexp.MustCompile(`\bshutdown\b|\breboot\b|\bpoweroff\b`), "system shutdown/reboot"},
+	{regexp.MustCompile(`\bstop-computer\b|\brestart-computer\b`), "system shutdown/reboot (PowerShell)"},
+	{regexp.MustCompile(`\breg\s+delete\b`), "registry deletion (reg delete)"},
+	{regexp.MustCompile(`\bchmod\s+-r\s+777\s+/(\s|$)`), "insecure permission change (chmod -R 777 /)"},
+}
+
+var whitespaceRun = regexp.MustCompile(`\s+`)
+
+// ClassifyCommand inspects a shell command and reports whether it is
+// high-risk, together with a human-readable reason. It understands both POSIX
+// and Windows PowerShell/cmd syntax.
+func ClassifyCommand(cmd string) (dangerous bool, reason string) {
+	normalized := strings.ToLower(whitespaceRun.ReplaceAllString(strings.TrimSpace(cmd), " "))
+	if normalized == "" {
+		return false, ""
+	}
+	for _, rule := range dangerRules {
+		if rule.re.MatchString(normalized) {
+			return true, rule.reason
+		}
+	}
+	return false, ""
+}
+
+// CommandGuard applies an ApprovalMode to commands before execution.
+// It is safe for concurrent use.
+type CommandGuard struct {
+	mu      sync.RWMutex
+	mode    ApprovalMode
+	handler ApprovalHandler
+	allowed map[string]struct{} // session allowlist for DecisionAllowSession
+	nextID  uint64
+}
+
+// NewCommandGuard creates a guard with the given mode and handler. A nil
+// handler is permitted; in ApprovalAsk mode a missing handler causes commands
+// to be refused rather than silently allowed.
+func NewCommandGuard(mode ApprovalMode, handler ApprovalHandler) *CommandGuard {
+	return &CommandGuard{
+		mode:    mode,
+		handler: handler,
+		allowed: make(map[string]struct{}),
+	}
+}
+
+// Mode returns the current approval mode.
+func (g *CommandGuard) Mode() ApprovalMode {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.mode
+}
+
+// SetMode changes the approval mode.
+func (g *CommandGuard) SetMode(mode ApprovalMode) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.mode = mode
+}
+
+// SetHandler replaces the approval handler.
+func (g *CommandGuard) SetHandler(h ApprovalHandler) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.handler = h
+}
+
+// AllowSession pre-approves an exact command for this session.
+func (g *CommandGuard) AllowSession(cmd string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.allowed[cmd] = struct{}{}
+}
+
+// ResetSessionAllowlist clears all session approvals.
+func (g *CommandGuard) ResetSessionAllowlist() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.allowed = make(map[string]struct{})
+}
+
+// Check decides whether cmd may run. It returns a descriptive error when the
+// command is refused.
+func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error {
+	if strings.TrimSpace(cmd) == "" {
+		return errors.New("refusing to run an empty command")
+	}
+
+	g.mu.Lock()
+	mode := g.mode
+	if mode == "" {
+		mode = ApprovalAsk
+	}
+	_, preApproved := g.allowed[cmd]
+	handler := g.handler
+	var id string
+	if !preApproved {
+		g.nextID++
+		id = fmt.Sprintf("approval-%d", g.nextID)
+	}
+	g.mu.Unlock()
+
+	if preApproved {
+		return nil
+	}
+
+	dangerous, reason := ClassifyCommand(cmd)
+
+	switch mode {
+	case ApprovalYOLO:
+		return nil
+	case ApprovalDenyDangerous:
+		if dangerous {
+			return fmt.Errorf("command refused: %s is classified as dangerous (%s) and approval mode is %q", cmd, reason, mode)
+		}
+		return nil
+	case ApprovalAsk:
+		if handler == nil {
+			if dangerous {
+				return fmt.Errorf("command refused: %s is classified as dangerous (%s) and no approval handler is configured", cmd, reason)
+			}
+			return fmt.Errorf("command refused: approval required for %s but no approval handler is configured", cmd)
+		}
+		decision, err := handler.RequestApproval(ctx, ApprovalRequest{
+			ID:         id,
+			Command:    cmd,
+			Reason:     reason,
+			WorkingDir: workingDir,
+		})
+		if err != nil {
+			return fmt.Errorf("approval request for %s failed: %w", cmd, err)
+		}
+		switch decision {
+		case DecisionAllowOnce:
+			return nil
+		case DecisionAllowSession:
+			g.AllowSession(cmd)
+			return nil
+		case DecisionDeny:
+			if dangerous {
+				return fmt.Errorf("command denied by user: %s (%s)", cmd, reason)
+			}
+			return fmt.Errorf("command denied by user: %s", cmd)
+		default:
+			return fmt.Errorf("command refused: approval handler returned unknown decision %q", decision)
+		}
+	default:
+		return fmt.Errorf("command refused: unknown approval mode %q", mode)
+	}
+}

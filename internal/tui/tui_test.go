@@ -1,0 +1,647 @@
+package tui
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"go-agent/internal/agent"
+	"go-agent/internal/config"
+	"go-agent/internal/llm"
+	"go-agent/internal/memory"
+	"go-agent/internal/skills"
+	"go-agent/internal/store"
+	"go-agent/internal/tools"
+)
+
+// ---------------------------------------------------------------------------
+// fixtures
+// ---------------------------------------------------------------------------
+
+// mockProvider is a scripted llm.Provider. Each Stream call consumes the next
+// reply function.
+type mockProvider struct {
+	mu      sync.Mutex
+	replies []func(llm.ChatRequest) *llm.CompletionResponse
+	calls   int
+}
+
+func (p *mockProvider) Name() string { return "mock" }
+
+func (p *mockProvider) Stream(_ context.Context, req llm.ChatRequest) (<-chan llm.StreamEvent, error) {
+	p.mu.Lock()
+	call := p.calls
+	p.calls++
+	var reply func(llm.ChatRequest) *llm.CompletionResponse
+	if call < len(p.replies) {
+		reply = p.replies[call]
+	}
+	p.mu.Unlock()
+
+	ch := make(chan llm.StreamEvent)
+	go func() {
+		defer close(ch)
+		if reply == nil {
+			ch <- llm.StreamEvent{Type: llm.EventError, Err: fmt.Errorf("mock: no reply scripted for call %d", call)}
+			return
+		}
+		resp := reply(req)
+		if resp.Thinking != "" {
+			ch <- llm.StreamEvent{Type: llm.EventThinkingDelta, Text: resp.Thinking}
+		}
+		if resp.Content != "" {
+			half := len(resp.Content) / 2
+			if half > 0 {
+				ch <- llm.StreamEvent{Type: llm.EventTextDelta, Text: resp.Content[:half]}
+				ch <- llm.StreamEvent{Type: llm.EventTextDelta, Text: resp.Content[half:]}
+			} else {
+				ch <- llm.StreamEvent{Type: llm.EventTextDelta, Text: resp.Content}
+			}
+		}
+		for i := range resp.ToolCalls {
+			tc := resp.ToolCalls[i]
+			ch <- llm.StreamEvent{Type: llm.EventToolCallDone, ToolCall: &tc}
+		}
+		usage := resp.Usage
+		ch <- llm.StreamEvent{Type: llm.EventUsage, Usage: &usage}
+		ch <- llm.StreamEvent{Type: llm.EventDone, FinishReason: "stop"}
+	}()
+	return ch, nil
+}
+
+func textReply(content string) func(llm.ChatRequest) *llm.CompletionResponse {
+	return func(llm.ChatRequest) *llm.CompletionResponse {
+		return &llm.CompletionResponse{
+			Content: content,
+			Usage:   llm.Usage{InputTokens: 10, OutputTokens: 5},
+		}
+	}
+}
+
+// slowProvider streams one delta and then blocks until the request context is
+// cancelled, which lets tests exercise interruption.
+type slowProvider struct {
+	once    sync.Once
+	started chan struct{}
+}
+
+func newSlowProvider() *slowProvider { return &slowProvider{started: make(chan struct{})} }
+
+func (p *slowProvider) Name() string { return "slow" }
+
+func (p *slowProvider) Stream(ctx context.Context, _ llm.ChatRequest) (<-chan llm.StreamEvent, error) {
+	p.once.Do(func() { close(p.started) })
+	ch := make(chan llm.StreamEvent)
+	go func() {
+		defer close(ch)
+		select {
+		case ch <- llm.StreamEvent{Type: llm.EventTextDelta, Text: "working"}:
+		case <-ctx.Done():
+			return
+		}
+		<-ctx.Done()
+	}()
+	return ch, nil
+}
+
+type testEnv struct {
+	t       *testing.T
+	opts    Options
+	store   *store.Store
+	mem     *memory.Store
+	loader  *skills.Loader
+	paths   config.Paths
+	workDir string
+}
+
+func newTestEnv(t *testing.T, provider llm.Provider) *testEnv {
+	t.Helper()
+	home := t.TempDir()
+	paths := config.NewPaths(home)
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	mem := memory.New(paths.MemoriesDir, 0, 0)
+	loader := skills.NewLoader(paths.SkillsDir, nil, nil)
+	workDir := t.TempDir()
+
+	// One sample skill so /skills has something to list.
+	skillDir := filepath.Join(paths.SkillsDir, "demo")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatalf("mkdir skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"),
+		[]byte("---\nname: demo\ndescription: demo skill\n---\nbody\n"), 0o644); err != nil {
+		t.Fatalf("write skill: %v", err)
+	}
+
+	cfg := config.DefaultConfig()
+	cfg.MaxIterations = 6
+	registry := tools.NewRegistry()
+	registry.Register(tools.NewReadFileTool(workDir))
+	guard := tools.NewCommandGuard(tools.ApprovalAsk, nil)
+
+	newRunner := func(ctx context.Context, resumeID string) (*agent.SessionRunner, error) {
+		return agent.NewSessionRunner(ctx, agent.RunnerConfig{
+			Config:       cfg,
+			Paths:        paths,
+			Store:        st,
+			Memory:       mem,
+			SkillsLoader: loader,
+			Provider:     provider,
+			Registry:     registry,
+			WorkingDir:   workDir,
+			Source:       "test",
+			Guard:        guard,
+		}, resumeID)
+	}
+	runner, err := newRunner(context.Background(), "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+
+	return &testEnv{
+		t: t,
+		opts: Options{
+			Runner:       runner,
+			Config:       cfg,
+			Store:        st,
+			Memory:       mem,
+			Skills:       loader,
+			Guard:        guard,
+			NewSessionFn: newRunner,
+		},
+		store:   st,
+		mem:     mem,
+		loader:  loader,
+		paths:   paths,
+		workDir: workDir,
+	}
+}
+
+func toolCall(id, name, args string) llm.ToolCall {
+	return llm.ToolCall{ID: id, Name: name, Arguments: args}
+}
+
+func stripANSI(s string) string { return ansi.Strip(s) }
+
+// keyPress builds the v2 key message for a keystroke string.
+func keyPress(stroke string) tea.KeyPressMsg {
+	switch stroke {
+	case "enter":
+		return tea.KeyPressMsg{Code: tea.KeyEnter}
+	case "tab":
+		return tea.KeyPressMsg{Code: tea.KeyTab}
+	case "esc":
+		return tea.KeyPressMsg{Code: tea.KeyEscape}
+	case "up":
+		return tea.KeyPressMsg{Code: tea.KeyUp}
+	case "down":
+		return tea.KeyPressMsg{Code: tea.KeyDown}
+	case "ctrl+c":
+		return tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
+	case "ctrl+o":
+		return tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl}
+	case "ctrl+j":
+		return tea.KeyPressMsg{Code: 'j', Mod: tea.ModCtrl}
+	default:
+		runes := []rune(stroke)
+		return tea.KeyPressMsg{Code: runes[0], Text: stroke}
+	}
+}
+
+// typeKeys feeds each character of s through Update as a key press.
+func typeKeys(m *Model, s string) {
+	for _, r := range s {
+		_, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+	}
+}
+
+// drainTurn reads the model's event queue until the turn finishes.
+func drainTurn(t *testing.T, m *Model) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case msg := <-m.events:
+			_, _ = m.Update(msg)
+			if _, done := msg.(turnDoneMsg); done {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for the turn to finish")
+		}
+	}
+}
+
+func viewContent(m *Model) string {
+	return stripANSI(m.View().Content)
+}
+
+// ---------------------------------------------------------------------------
+// RunSingleQuery
+// ---------------------------------------------------------------------------
+
+func TestRunSingleQueryStreamsTextAndToolActivity(t *testing.T) {
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		func(llm.ChatRequest) *llm.CompletionResponse {
+			return &llm.CompletionResponse{
+				ToolCalls: []llm.ToolCall{toolCall("c1", "read_file", `{"path":"note.txt"}`)},
+				Usage:     llm.Usage{InputTokens: 3, OutputTokens: 1},
+			}
+		},
+		textReply("done reading"),
+	}}
+	env := newTestEnv(t, provider)
+	if err := os.WriteFile(filepath.Join(env.workDir, "note.txt"), []byte("alpha"), 0o644); err != nil {
+		t.Fatalf("write note: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := RunSingleQuery(context.Background(), env.opts, "read note.txt", &stdout, &stderr); err != nil {
+		t.Fatalf("RunSingleQuery: %v", err)
+	}
+
+	if got := stdout.String(); !strings.Contains(got, "done reading") {
+		t.Errorf("stdout missing assistant text: %q", got)
+	}
+	if got := stdout.String(); !strings.HasSuffix(got, "\n") {
+		t.Errorf("stdout must end with a newline: %q", got)
+	}
+	if got := stderr.String(); !strings.Contains(got, "read_file") {
+		t.Errorf("stderr missing tool activity: %q", got)
+	}
+	if got := stderr.String(); strings.Contains(got, "done reading") {
+		t.Errorf("assistant text leaked to stderr: %q", got)
+	}
+}
+
+func TestRunSingleQueryReportsFailure(t *testing.T) {
+	provider := &mockProvider{} // no replies: the mock errors
+	env := newTestEnv(t, provider)
+
+	var stdout, stderr bytes.Buffer
+	err := RunSingleQuery(context.Background(), env.opts, "boom", &stdout, &stderr)
+	if err == nil {
+		t.Fatal("expected an error from a failing turn")
+	}
+	if !strings.Contains(stderr.String(), "mock") {
+		t.Errorf("stderr should carry the failure: %q", stderr.String())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// slash commands
+// ---------------------------------------------------------------------------
+
+func TestHandleSlashCommand(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("hi")}})
+	session := NewSession(env.opts)
+	ctx := context.Background()
+
+	if handled, _, _, err := HandleSlashCommand(ctx, session, "just a prompt"); handled || err != nil {
+		t.Fatalf("plain prompt: handled=%v err=%v", handled, err)
+	}
+
+	cases := []struct {
+		line     string
+		want     string
+		wantQuit bool
+	}{
+		{"/help", "commands:", false},
+		{"/status", "provider  mock", false},
+		{"/memory", "memory", false},
+		{"/skills", "demo", false},
+		{"/yolo", "YOLO", false},
+		{"/yolo off", "ASK", false},
+		{"/compress", "compress", false},
+		{"/new", "started session", false},
+		{"/sessions", "recent sessions:", false},
+		{"/quit", "bye", true},
+	}
+	for _, tc := range cases {
+		handled, output, quit, err := HandleSlashCommand(ctx, session, tc.line)
+		if !handled {
+			t.Errorf("%s: not handled", tc.line)
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: unexpected error: %v", tc.line, err)
+			continue
+		}
+		if !strings.Contains(output, tc.want) {
+			t.Errorf("%s: output %q does not contain %q", tc.line, output, tc.want)
+		}
+		if quit != tc.wantQuit {
+			t.Errorf("%s: quit=%v want %v", tc.line, quit, tc.wantQuit)
+		}
+	}
+
+	if handled, output, _, _ := HandleSlashCommand(ctx, session, "/nope"); !handled || !strings.Contains(output, "unknown command") {
+		t.Errorf("unknown command handling: handled=%v output=%q", handled, output)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// plain REPL
+// ---------------------------------------------------------------------------
+
+func TestRunPlainREPLScript(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply("mock reply"),
+	}})
+
+	var out, errOut bytes.Buffer
+	script := "hello there\n/status\n/quit\n"
+	if err := RunPlainREPL(context.Background(), env.opts, strings.NewReader(script), &out, &errOut); err != nil {
+		t.Fatalf("RunPlainREPL: %v", err)
+	}
+
+	text := out.String()
+	for _, want := range []string{"mock reply", "provider  mock", "bye"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("REPL output missing %q:\n%s", want, text)
+		}
+	}
+	if errOut.Len() != 0 {
+		t.Errorf("unexpected stderr output: %q", errOut.String())
+	}
+}
+
+func TestRunPlainREPLSessionSwitch(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("hi")}})
+
+	var out, errOut bytes.Buffer
+	script := "/new\n/status\n/quit\n"
+	if err := RunPlainREPL(context.Background(), env.opts, strings.NewReader(script), &out, &errOut); err != nil {
+		t.Fatalf("RunPlainREPL: %v", err)
+	}
+	if !strings.Contains(out.String(), "started session") {
+		t.Errorf("expected /new output, got:\n%s", out.String())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// TUI model
+// ---------------------------------------------------------------------------
+
+func TestModelWindowSizeAndSlashAutocomplete(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("hi")}})
+	m := NewModel(context.Background(), env.opts)
+
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	if m.width != 100 || m.height != 30 {
+		t.Fatalf("window size = %dx%d, want 100x30", m.width, m.height)
+	}
+	if m.viewport.Width() != 100 || m.viewport.Height() <= 0 {
+		t.Fatalf("viewport = %dx%d", m.viewport.Width(), m.viewport.Height())
+	}
+
+	// Typing "/ne" must offer a filtered autocomplete bar.
+	typeKeys(m, "/ne")
+	matches := m.slashMatches()
+	if len(matches) != 1 || matches[0].name != "new" {
+		t.Fatalf("slash matches = %+v, want [/new]", matches)
+	}
+	if hint := viewContent(m); !strings.Contains(hint, "/new") {
+		t.Errorf("hint bar missing /new:\n%s", hint)
+	}
+
+	// Tab completes the top match.
+	_, _ = m.Update(keyPress("tab"))
+	if got := m.input.Value(); got != "/new " {
+		t.Fatalf("after tab composer = %q, want %q", got, "/new ")
+	}
+
+	// Enter runs the completed command.
+	before := m.sess.Runner.SessionID()
+	_, _ = m.Update(keyPress("enter"))
+	if m.sess.Runner == nil || m.sess.Runner.SessionID() == before {
+		t.Fatalf("/new did not switch sessions (still %s)", before)
+	}
+	if content := stripANSI(m.viewport.GetContent()); !strings.Contains(content, "started session") {
+		t.Errorf("transcript missing /new notice:\n%s", content)
+	}
+}
+
+func TestModelStreamingEventsAndToolCards(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("hi")}})
+	m := NewModel(context.Background(), env.opts)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	m.Update(agentEventMsg{ev: agent.Event{Type: agent.EventTextDelta, Text: "hello "}})
+	m.Update(agentEventMsg{ev: agent.Event{Type: agent.EventTextDelta, Text: "world"}})
+	m.Update(agentEventMsg{ev: agent.Event{Type: agent.EventThinkingDelta, Text: "weighing options"}})
+	m.Update(agentEventMsg{ev: agent.Event{Type: agent.EventToolStart, ToolCallID: "t1", ToolName: "read_file", ToolArgs: `{"path":"a.txt"}`}})
+
+	content := stripANSI(m.viewport.GetContent())
+	if !strings.Contains(content, "hello world") {
+		t.Errorf("assistant text missing:\n%s", content)
+	}
+	if !strings.Contains(content, "read_file") {
+		t.Errorf("tool card missing:\n%s", content)
+	}
+	if !strings.Contains(content, "weighing options") {
+		t.Errorf("thinking block missing:\n%s", content)
+	}
+
+	m.Update(agentEventMsg{ev: agent.Event{
+		Type: agent.EventToolEnd, ToolCallID: "t1", ToolName: "read_file",
+		ToolOutput: "secret-output", ToolDuration: 12 * time.Millisecond,
+	}})
+
+	content = stripANSI(m.viewport.GetContent())
+	if !strings.Contains(content, "12ms") {
+		t.Errorf("tool duration missing:\n%s", content)
+	}
+	if strings.Contains(content, "secret-output") {
+		t.Errorf("collapsed tool output must be hidden:\n%s", content)
+	}
+
+	// Ctrl+O expands tool output.
+	_, _ = m.Update(keyPress("ctrl+o"))
+	content = stripANSI(m.viewport.GetContent())
+	if !strings.Contains(content, "secret-output") {
+		t.Errorf("expanded tool output missing:\n%s", content)
+	}
+
+	// ... and collapses it again.
+	_, _ = m.Update(keyPress("ctrl+o"))
+	content = stripANSI(m.viewport.GetContent())
+	if strings.Contains(content, "secret-output") {
+		t.Errorf("tool output still visible after collapsing:\n%s", content)
+	}
+}
+
+func TestModelHistoryNavigation(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("hi")}})
+	m := NewModel(context.Background(), env.opts)
+	m.history = []string{"first", "second"}
+	m.histIndex = len(m.history)
+
+	_, _ = m.Update(keyPress("up"))
+	if got := m.input.Value(); got != "second" {
+		t.Fatalf("history up = %q, want second", got)
+	}
+	_, _ = m.Update(keyPress("up"))
+	if got := m.input.Value(); got != "first" {
+		t.Fatalf("history up = %q, want first", got)
+	}
+	_, _ = m.Update(keyPress("down"))
+	if got := m.input.Value(); got != "second" {
+		t.Fatalf("history down = %q, want second", got)
+	}
+	_, _ = m.Update(keyPress("down"))
+	if got := m.input.Value(); got != "" {
+		t.Fatalf("history down at draft = %q, want empty", got)
+	}
+}
+
+func TestModelApprovalModalResolvesHandler(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("hi")}})
+	m := NewModel(context.Background(), env.opts)
+
+	request := func() (approvalRequest, <-chan tools.ApprovalDecision) {
+		t.Helper()
+		bridge := m.ApprovalHandler()
+		decisions := make(chan tools.ApprovalDecision, 1)
+		go func() {
+			decision, _ := bridge.RequestApproval(context.Background(), tools.ApprovalRequest{
+				ID: "req-1", Command: "rm -rf /tmp/x", Reason: "recursive forced delete",
+			})
+			decisions <- decision
+		}()
+		select {
+		case req := <-m.approvals:
+			return req, decisions
+		case <-time.After(2 * time.Second):
+			t.Fatal("approval request never reached the TUI")
+			return approvalRequest{}, nil
+		}
+	}
+
+	// y → allow once
+	req, decisions := request()
+	m.Update(approvalMsg{req: req})
+	if m.pendingApproval == nil {
+		t.Fatal("approval modal not shown")
+	}
+	view := viewContent(m)
+	for _, want := range []string{"approval required", "rm -rf /tmp/x", "recursive forced delete"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("modal missing %q:\n%s", want, view)
+		}
+	}
+	m.Update(keyPress("y"))
+	if got := <-decisions; got != tools.DecisionAllowOnce {
+		t.Fatalf("decision = %q, want allow-once", got)
+	}
+	if m.pendingApproval != nil {
+		t.Fatal("modal still open after y")
+	}
+
+	// a → allow session
+	req, decisions = request()
+	m.Update(approvalMsg{req: req})
+	m.Update(keyPress("a"))
+	if got := <-decisions; got != tools.DecisionAllowSession {
+		t.Fatalf("decision = %q, want allow-session", got)
+	}
+
+	// n → deny
+	req, decisions = request()
+	m.Update(approvalMsg{req: req})
+	m.Update(keyPress("n"))
+	if got := <-decisions; got != tools.DecisionDeny {
+		t.Fatalf("decision = %q, want deny", got)
+	}
+
+	// esc → deny
+	req, decisions = request()
+	m.Update(approvalMsg{req: req})
+	m.Update(keyPress("esc"))
+	if got := <-decisions; got != tools.DecisionDeny {
+		t.Fatalf("esc decision = %q, want deny", got)
+	}
+}
+
+func TestModelEscCancelsInFlightTurn(t *testing.T) {
+	provider := newSlowProvider()
+	env := newTestEnv(t, provider)
+	m := NewModel(context.Background(), env.opts)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	m.input.SetValue("do something slow")
+	_, cmd := m.Update(keyPress("enter"))
+	if cmd == nil {
+		t.Fatal("submit did not return a command")
+	}
+	select {
+	case <-provider.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("turn never started")
+	}
+	if !m.busy {
+		t.Fatal("model should be busy while the turn runs")
+	}
+
+	// Esc cancels without quitting.
+	_, _ = m.Update(keyPress("esc"))
+	drainTurn(t, m)
+
+	if m.busy {
+		t.Fatal("model still busy after interrupt")
+	}
+	content := stripANSI(m.viewport.GetContent())
+	if !strings.Contains(content, "interrupted") {
+		t.Errorf("transcript missing interrupt notice:\n%s", content)
+	}
+}
+
+func TestModelCtrlCRequiresTwoPresses(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("hi")}})
+	m := NewModel(context.Background(), env.opts)
+
+	_, first := m.Update(keyPress("ctrl+c"))
+	if first != nil {
+		t.Fatal("first ctrl+c must not quit")
+	}
+	if content := stripANSI(m.viewport.GetContent()); !strings.Contains(content, "ctrl+c again") {
+		t.Errorf("missing quit hint:\n%s", content)
+	}
+	_, second := m.Update(keyPress("ctrl+c"))
+	if second == nil {
+		t.Fatal("second ctrl+c should return the quit command")
+	}
+}
+
+func TestModelToolCardKeepsArgsOneLine(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("hi")}})
+	m := NewModel(context.Background(), env.opts)
+	m.Update(agentEventMsg{ev: agent.Event{
+		Type: agent.EventToolStart, ToolCallID: "t9", ToolName: "terminal",
+		ToolArgs: "{\n  \"command\": \"ls -la\"\n}",
+	}})
+	content := stripANSI(m.viewport.GetContent())
+	if strings.Contains(content, "\n\n  \"command\"") {
+		t.Errorf("tool args should render on one line:\n%s", content)
+	}
+	if !strings.Contains(content, "terminal") {
+		t.Errorf("tool name missing:\n%s", content)
+	}
+}

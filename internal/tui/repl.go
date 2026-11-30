@@ -1,0 +1,725 @@
+// Package tui implements go-agent's terminal front ends. All three entry
+// points share the same agent.SessionRunner and the same slash-command
+// dispatcher:
+//
+//   - RunTUI        Bubble Tea v2 interactive interface (app.go)
+//   - RunPlainREPL  line-oriented streaming REPL for --plain / non-TTY use
+//   - RunSingleQuery one-shot -q runner that streams to stdout
+package tui
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"time"
+
+	"go-agent/internal/agent"
+	"go-agent/internal/config"
+	"go-agent/internal/memory"
+	"go-agent/internal/skills"
+	"go-agent/internal/store"
+	"go-agent/internal/tools"
+)
+
+// Options bundles everything the three front ends need. Exactly one of the
+// callbacks is required for session switching (/new, /resume) and model
+// switching (/model) respectively; the matching slash commands report a
+// friendly error when they are missing.
+type Options struct {
+	// Runner is the initial session.
+	Runner *agent.SessionRunner
+	// Config is the loaded configuration (may be nil).
+	Config *config.Config
+	// Store is the persistence layer, used by /sessions.
+	Store *store.Store
+	// Memory is the curated memory store, used by /memory.
+	Memory *memory.Store
+	// Skills is the skills loader, used by /skills.
+	Skills *skills.Loader
+	// Guard gates terminal commands. The TUI attaches its approval modal to
+	// this guard and /yolo toggles its mode.
+	Guard *tools.CommandGuard
+	// NewSessionFn creates a fresh session (resumeID == "") or resumes an
+	// existing one. Used by /new and /resume.
+	NewSessionFn func(ctx context.Context, resumeID string) (*agent.SessionRunner, error)
+	// SwitchModelFn switches the active provider/model. Used by /model.
+	SwitchModelFn func(ctx context.Context, provider, model string) error
+}
+
+// Session couples the immutable options with the currently active runner so
+// /new and /resume can swap sessions without rebuilding the front end.
+type Session struct {
+	Opts   Options
+	Runner *agent.SessionRunner
+}
+
+// NewSession wraps opts in a Session.
+func NewSession(opts Options) *Session {
+	return &Session{Opts: opts, Runner: opts.Runner}
+}
+
+// Active returns the current runner, or an error when no session is attached.
+func (s *Session) Active() (*agent.SessionRunner, error) {
+	if s == nil || s.Runner == nil {
+		return nil, errors.New("tui: no active session")
+	}
+	return s.Runner, nil
+}
+
+// ---------------------------------------------------------------------------
+// slash commands
+// ---------------------------------------------------------------------------
+
+// slashSpec describes one slash command.
+type slashSpec struct {
+	name    string
+	usage   string
+	summary string
+	run     func(ctx context.Context, s *Session, args []string) (output string, quit bool, err error)
+}
+
+// slashRegistry is the single source of truth for the help text, the TUI's
+// autocomplete bar and the dispatcher. It is a function rather than a package
+// variable so slashHelp can reference the registry without an initialization
+// cycle.
+func slashRegistry() []slashSpec {
+	return []slashSpec{
+		{name: "help", usage: "/help", summary: "show this help", run: slashHelp},
+		{name: "status", usage: "/status", summary: "session, model, token and approval status", run: slashStatus},
+		{name: "new", usage: "/new", summary: "start a new session", run: slashNew},
+		{name: "model", usage: "/model [provider:]<model>", summary: "switch provider/model", run: slashModel},
+		{name: "compress", usage: "/compress", summary: "compress the conversation history", run: slashCompress},
+		{name: "skills", usage: "/skills", summary: "list installed skills", run: slashSkills},
+		{name: "memory", usage: "/memory", summary: "show curated memory usage", run: slashMemory},
+		{name: "yolo", usage: "/yolo [ask|yolo|deny]", summary: "toggle command approval mode", run: slashYolo},
+		{name: "sessions", usage: "/sessions", summary: "list recent sessions", run: slashSessions},
+		{name: "resume", usage: "/resume <id>", summary: "resume a session by id", run: slashResume},
+		{name: "quit", usage: "/quit", summary: "exit", run: slashQuit},
+	}
+}
+
+// HandleSlashCommand dispatches a slash command. It reports handled=false for
+// ordinary prompts (everything not starting with "/"). The returned output is
+// plain text suitable for a terminal; shouldQuit reports an exit request.
+func HandleSlashCommand(ctx context.Context, s *Session, line string) (handled bool, output string, shouldQuit bool, err error) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "/") {
+		return false, "", false, nil
+	}
+	fields := strings.Fields(trimmed)
+	name := strings.ToLower(strings.TrimPrefix(fields[0], "/"))
+	args := fields[1:]
+	for _, spec := range slashRegistry() {
+		if spec.name == name {
+			out, quit, runErr := spec.run(ctx, s, args)
+			return true, out, quit, runErr
+		}
+	}
+	return true, fmt.Sprintf("unknown command %q — try /help", fields[0]), false, nil
+}
+
+// SlashCommands returns the command names in help/dispatch order. The TUI uses
+// it to build its autocomplete hint bar.
+func SlashCommands() []string {
+	registry := slashRegistry()
+	names := make([]string, 0, len(registry))
+	for _, spec := range registry {
+		names = append(names, spec.name)
+	}
+	return names
+}
+
+func slashHelp(context.Context, *Session, []string) (string, bool, error) {
+	var b strings.Builder
+	b.WriteString("commands:\n")
+	for _, spec := range slashRegistry() {
+		fmt.Fprintf(&b, "  %-24s %s\n", spec.usage, spec.summary)
+	}
+	b.WriteString("\nanything else is sent to the agent")
+	return b.String(), false, nil
+}
+
+func slashStatus(ctx context.Context, s *Session, _ []string) (string, bool, error) {
+	runner, err := s.Active()
+	if err != nil {
+		return "", false, err
+	}
+	stats, err := runner.Stats(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	cache := "0%"
+	if denom := stats.InputTokens + stats.CacheReadTokens; denom > 0 {
+		cache = fmt.Sprintf("%.0f%%", 100*float64(stats.CacheReadTokens)/float64(denom))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "provider  %s\n", stats.Provider)
+	fmt.Fprintf(&b, "model     %s\n", stats.Model)
+	fmt.Fprintf(&b, "session   %s (%s)\n", shortID(stats.SessionID), stats.Source)
+	fmt.Fprintf(&b, "messages  %d active\n", stats.ActiveMessages)
+	fmt.Fprintf(&b, "tokens    %s in · %s out · cache %s\n",
+		formatCount(stats.InputTokens), formatCount(stats.OutputTokens), cache)
+	fmt.Fprintf(&b, "approval  %s", approvalModeLabel(guardMode(s.Opts.Guard)))
+	return b.String(), false, nil
+}
+
+func slashNew(ctx context.Context, s *Session, _ []string) (string, bool, error) {
+	if s == nil || s.Opts.NewSessionFn == nil {
+		return "", false, errors.New("starting a new session is not available in this front end")
+	}
+	runner, err := s.Opts.NewSessionFn(ctx, "")
+	if err != nil {
+		return "", false, err
+	}
+	s.Runner = runner
+	return fmt.Sprintf("started session %s (%s/%s)", shortID(runner.SessionID()), runner.ProviderName(), runner.ModelName()), false, nil
+}
+
+func slashModel(ctx context.Context, s *Session, args []string) (string, bool, error) {
+	if len(args) == 0 {
+		return "usage: /model [provider:]<model>", false, nil
+	}
+	runner, err := s.Active()
+	if err != nil {
+		return "", false, err
+	}
+	if s.Opts.SwitchModelFn == nil {
+		return "", false, errors.New("model switching is not configured")
+	}
+	arg := strings.Join(args, " ")
+	provider, model := "", arg
+	if head, tail, ok := strings.Cut(arg, ":"); ok && strings.TrimSpace(head) != "" {
+		provider, model = strings.TrimSpace(head), strings.TrimSpace(tail)
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return "usage: /model [provider:]<model>", false, nil
+	}
+	if err := s.Opts.SwitchModelFn(ctx, provider, model); err != nil {
+		return "", false, err
+	}
+	shownProvider := provider
+	if shownProvider == "" {
+		shownProvider = runner.ProviderName()
+	}
+	return fmt.Sprintf("model → %s/%s", shownProvider, model), false, nil
+}
+
+func slashCompress(ctx context.Context, s *Session, _ []string) (string, bool, error) {
+	runner, err := s.Active()
+	if err != nil {
+		return "", false, err
+	}
+	res, err := runner.Compress(ctx, nil)
+	if err != nil {
+		return "", false, err
+	}
+	if res == nil || res.CompressedCount == 0 {
+		kept := 0
+		if res != nil {
+			kept = res.KeptCount
+		}
+		return fmt.Sprintf("nothing to compress (%d active messages)", kept), false, nil
+	}
+	return fmt.Sprintf("compressed %d messages into a summary (%d active messages remain)",
+		res.CompressedCount, res.KeptCount), false, nil
+}
+
+func slashSkills(_ context.Context, s *Session, _ []string) (string, bool, error) {
+	if s == nil || s.Opts.Skills == nil {
+		return "no skills loader configured", false, nil
+	}
+	list, err := s.Opts.Skills.List()
+	if err != nil {
+		return "", false, err
+	}
+	if len(list) == 0 {
+		return "no skills installed", false, nil
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d skill(s):\n", len(list))
+	for _, meta := range list {
+		b.WriteString("  - ")
+		b.WriteString(meta.Name)
+		if meta.Category != "" {
+			b.WriteString(" [")
+			b.WriteString(meta.Category)
+			b.WriteString("]")
+		}
+		if desc := strings.TrimSpace(meta.Description); desc != "" {
+			b.WriteString(": ")
+			b.WriteString(clipLine(desc, 100))
+		}
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n"), false, nil
+}
+
+func slashMemory(_ context.Context, s *Session, _ []string) (string, bool, error) {
+	if s == nil || s.Opts.Memory == nil {
+		return "no memory store configured", false, nil
+	}
+	snap, err := s.Opts.Memory.Snapshot()
+	if err != nil {
+		return "", false, err
+	}
+	return fmt.Sprintf("memory  %d/%d chars (%d%%), %d entries\nuser    %d/%d chars (%d%%), %d entries",
+		snap.MemoryStats.Chars, snap.MemoryStats.Limit, snap.MemoryStats.Percent, snap.MemoryStats.EntryCount,
+		snap.UserStats.Chars, snap.UserStats.Limit, snap.UserStats.Percent, snap.UserStats.EntryCount), false, nil
+}
+
+func slashYolo(_ context.Context, s *Session, args []string) (string, bool, error) {
+	if s == nil || s.Opts.Guard == nil {
+		return "", false, errors.New("no command guard configured")
+	}
+	guard := s.Opts.Guard
+	if len(args) == 0 {
+		if guard.Mode() == tools.ApprovalYOLO {
+			guard.SetMode(tools.ApprovalAsk)
+		} else {
+			guard.SetMode(tools.ApprovalYOLO)
+		}
+	} else {
+		switch strings.ToLower(args[0]) {
+		case "on", "yolo", "yes", "true":
+			guard.SetMode(tools.ApprovalYOLO)
+		case "off", "ask", "no", "false":
+			guard.SetMode(tools.ApprovalAsk)
+		case "deny", "deny-dangerous", "safe":
+			guard.SetMode(tools.ApprovalDenyDangerous)
+		default:
+			return "usage: /yolo [ask|yolo|deny]", false, nil
+		}
+	}
+	mode := approvalModeLabel(guard.Mode())
+	if guard.Mode() == tools.ApprovalYOLO {
+		return "approval mode: " + mode + " (dangerous commands run without asking)", false, nil
+	}
+	return "approval mode: " + mode, false, nil
+}
+
+func slashSessions(ctx context.Context, s *Session, _ []string) (string, bool, error) {
+	if s == nil || s.Opts.Store == nil {
+		return "", false, errors.New("no session store configured")
+	}
+	sessions, err := s.Opts.Store.ListSessions(ctx, 10, 0)
+	if err != nil {
+		return "", false, err
+	}
+	if len(sessions) == 0 {
+		return "no sessions yet", false, nil
+	}
+	var b strings.Builder
+	b.WriteString("recent sessions:\n")
+	for _, sess := range sessions {
+		title := strings.TrimSpace(sess.Title)
+		if title == "" {
+			title = "(untitled)"
+		}
+		fmt.Fprintf(&b, "  %s  %s  %s\n", shortID(sess.ID), clipLine(title, 48),
+			sess.UpdatedAt.UTC().Format("2006-01-02 15:04"))
+	}
+	return strings.TrimRight(b.String(), "\n"), false, nil
+}
+
+func slashResume(ctx context.Context, s *Session, args []string) (string, bool, error) {
+	if len(args) == 0 {
+		return "usage: /resume <session-id>", false, nil
+	}
+	if s == nil || s.Opts.NewSessionFn == nil {
+		return "", false, errors.New("resuming a session is not available in this front end")
+	}
+	id := strings.TrimSpace(args[0])
+	runner, err := s.Opts.NewSessionFn(ctx, id)
+	if err != nil {
+		return "", false, err
+	}
+	s.Runner = runner
+	return fmt.Sprintf("resumed session %s (%s/%s)", shortID(runner.SessionID()), runner.ProviderName(), runner.ModelName()), false, nil
+}
+
+func slashQuit(context.Context, *Session, []string) (string, bool, error) {
+	return "bye", true, nil
+}
+
+// ---------------------------------------------------------------------------
+// approval helpers
+// ---------------------------------------------------------------------------
+
+// promptApprovalHandler asks a human on stderr/stdin.
+type promptApprovalHandler struct {
+	in  *bufio.Reader
+	out io.Writer
+}
+
+func (h *promptApprovalHandler) RequestApproval(_ context.Context, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
+	fmt.Fprintf(h.out, "\n  ⚠ approval required: %s\n", req.Command)
+	if reason := strings.TrimSpace(req.Reason); reason != "" {
+		fmt.Fprintf(h.out, "    risk: %s\n", reason)
+	}
+	fmt.Fprint(h.out, "    [y] allow once  [a] allow session  [N] deny: ")
+	line, err := h.in.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return tools.DecisionDeny, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return tools.DecisionAllowOnce, nil
+	case "a", "always":
+		return tools.DecisionAllowSession, nil
+	default:
+		return tools.DecisionDeny, nil
+	}
+}
+
+// safeApprovalHandler decides without a human: dangerous commands are denied,
+// ordinary ones are allowed. It keeps headless runs (pipes, CI) usable in
+// ApprovalAsk mode while never auto-approving something the classifier flags.
+type safeApprovalHandler struct{}
+
+func (safeApprovalHandler) RequestApproval(_ context.Context, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
+	if strings.TrimSpace(req.Reason) != "" {
+		return tools.DecisionDeny, nil
+	}
+	return tools.DecisionAllowOnce, nil
+}
+
+// stdinIsTerminal reports whether os.Stdin is an interactive device.
+func stdinIsTerminal() bool {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+// installHeadlessApproval attaches a non-TUI approval handler to guard. It
+// returns a restore func, which resets the handler to nil (the guard has no
+// handler getter, so the safe fail-closed default is the best restore).
+func installHeadlessApproval(guard *tools.CommandGuard, in *bufio.Reader, out io.Writer) func() {
+	if guard == nil {
+		return func() {}
+	}
+	if stdinIsTerminal() && in != nil {
+		guard.SetHandler(&promptApprovalHandler{in: in, out: out})
+	} else {
+		guard.SetHandler(safeApprovalHandler{})
+	}
+	return func() { guard.SetHandler(nil) }
+}
+
+// ---------------------------------------------------------------------------
+// streaming printer shared by -q and the plain REPL
+// ---------------------------------------------------------------------------
+
+// streamPrinter renders agent events in a plain, line-oriented way: assistant
+// text to out, tool activity and notices to logOut.
+type streamPrinter struct {
+	mu       sync.Mutex
+	out      io.Writer
+	logOut   io.Writer
+	wrote    bool
+	lastByte byte
+	sawError bool
+}
+
+func newStreamPrinter(out, logOut io.Writer) *streamPrinter {
+	if out == nil {
+		out = io.Discard
+	}
+	if logOut == nil {
+		logOut = io.Discard
+	}
+	return &streamPrinter{out: out, logOut: logOut}
+}
+
+// begin resets the per-turn bookkeeping.
+func (p *streamPrinter) begin() {
+	p.mu.Lock()
+	p.wrote = false
+	p.lastByte = 0
+	p.sawError = false
+	p.mu.Unlock()
+}
+
+func (p *streamPrinter) sink(ev agent.Event) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch ev.Type {
+	case agent.EventTextDelta:
+		if ev.Text == "" {
+			return
+		}
+		_, _ = io.WriteString(p.out, ev.Text)
+		p.wrote = true
+		p.lastByte = ev.Text[len(ev.Text)-1]
+	case agent.EventThinkingDelta:
+		// Reasoning stays out of the plain transcript.
+	case agent.EventToolStart:
+		fmt.Fprintf(p.logOut, "  → %s %s\n", ev.ToolName, clipLine(ev.ToolArgs, 100))
+	case agent.EventToolEnd:
+		status := "✓"
+		if ev.ToolErr != nil {
+			status = "✗"
+		}
+		fmt.Fprintf(p.logOut, "  %s %s (%s)\n", status, ev.ToolName, formatDuration(ev.ToolDuration))
+	case agent.EventNotice:
+		fmt.Fprintf(p.logOut, "  · %s\n", ev.Text)
+	case agent.EventCompressed:
+		fmt.Fprintf(p.logOut, "  ⇣ %s\n", ev.Text)
+	case agent.EventError:
+		if ev.Err != nil {
+			p.sawError = true
+			fmt.Fprintf(p.logOut, "  ✗ %v\n", ev.Err)
+		}
+	}
+}
+
+// finish ends the stream: it guarantees a trailing newline on stdout and
+// reports an error that never surfaced as an EventError.
+func (p *streamPrinter) finish(turnErr error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.wrote && p.lastByte != '\n' {
+		_, _ = io.WriteString(p.out, "\n")
+		p.lastByte = '\n'
+	}
+	if turnErr != nil && !p.sawError && !errors.Is(turnErr, context.Canceled) {
+		fmt.Fprintf(p.logOut, "  ✗ %v\n", turnErr)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// single query (-q)
+// ---------------------------------------------------------------------------
+
+// RunSingleQuery runs one prompt through opts.Runner. Assistant text streams
+// to stdout; tool activity and notices go to stderr. A non-interactive stdin
+// makes the approval handler deny dangerous commands; an interactive one asks
+// on stderr.
+func RunSingleQuery(ctx context.Context, opts Options, prompt string, stdout, stderr io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runner := opts.Runner
+	if runner == nil {
+		return errors.New("tui: single query requires an active session")
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return errors.New("tui: empty prompt")
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+
+	restore := installHeadlessApproval(opts.Guard, bufio.NewReader(os.Stdin), stderr)
+	defer restore()
+
+	printer := newStreamPrinter(stdout, stderr)
+	printer.begin()
+	_, err := runner.RunTurn(ctx, prompt, printer.sink)
+	printer.finish(err)
+	return err
+}
+
+// ---------------------------------------------------------------------------
+// plain REPL
+// ---------------------------------------------------------------------------
+
+// RunPlainREPL runs a line-oriented streaming REPL. It is the front end for
+// --plain and for terminals that cannot host the full TUI. Ctrl+C cancels the
+// turn currently running without exiting; at the idle prompt it terminates.
+func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if in == nil {
+		in = os.Stdin
+	}
+	if out == nil {
+		out = io.Discard
+	}
+	if errOut == nil {
+		errOut = io.Discard
+	}
+
+	session := NewSession(opts)
+	runner, err := session.Active()
+	if err != nil {
+		return err
+	}
+
+	reader := bufio.NewReader(in)
+	if opts.Guard != nil {
+		if stdinIsTerminal() {
+			opts.Guard.SetHandler(&promptApprovalHandler{in: reader, out: errOut})
+		} else {
+			opts.Guard.SetHandler(safeApprovalHandler{})
+		}
+	}
+
+	fmt.Fprintf(out, "go-agent · %s/%s · session %s · approval %s\n",
+		runner.ProviderName(), runner.ModelName(), shortID(runner.SessionID()),
+		approvalModeLabel(guardMode(opts.Guard)))
+	fmt.Fprintln(out, "type /help for commands, /quit to exit; Ctrl+C cancels a running turn")
+	fmt.Fprintln(out)
+
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	printer := newStreamPrinter(out, errOut)
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		fmt.Fprint(out, "> ")
+		if !scanner.Scan() {
+			fmt.Fprintln(out)
+			if err := scanner.Err(); err != nil {
+				return err
+			}
+			return nil
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+
+		if handled, output, quit, cmdErr := HandleSlashCommand(ctx, session, line); handled {
+			if output != "" {
+				fmt.Fprintln(out, output)
+			}
+			if cmdErr != nil {
+				fmt.Fprintf(errOut, "  ✗ %v\n", cmdErr)
+			}
+			if quit {
+				return nil
+			}
+			continue
+		}
+
+		runner, err = session.Active()
+		if err != nil {
+			return err
+		}
+
+		interrupted := runTurnWithInterrupt(ctx, runner, line, printer)
+		if interrupted {
+			fmt.Fprintln(errOut, "  ⎿ interrupted")
+		}
+	}
+}
+
+// runTurnWithInterrupt runs one turn, cancelling it when the process receives
+// SIGINT. It reports whether the turn was interrupted by that signal.
+func runTurnWithInterrupt(ctx context.Context, runner *agent.SessionRunner, prompt string, printer *streamPrinter) bool {
+	turnCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt)
+	defer signal.Stop(sigCh)
+
+	stop := make(chan struct{})
+	var mu sync.Mutex
+	wasInterrupted := false
+	go func() {
+		select {
+		case <-sigCh:
+			mu.Lock()
+			wasInterrupted = true
+			mu.Unlock()
+			cancel()
+		case <-stop:
+		}
+	}()
+
+	printer.begin()
+	_, err := runner.RunTurn(turnCtx, prompt, printer.sink)
+	printer.finish(err)
+	close(stop)
+
+	mu.Lock()
+	interruptedBySignal := wasInterrupted
+	mu.Unlock()
+	if interruptedBySignal && ctx.Err() == nil {
+		return true
+	}
+	return errors.Is(err, context.Canceled) && ctx.Err() == nil
+}
+
+// ---------------------------------------------------------------------------
+// small formatting helpers (shared with the TUI)
+// ---------------------------------------------------------------------------
+
+func shortID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return "—"
+	}
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+func approvalModeLabel(mode tools.ApprovalMode) string {
+	switch mode {
+	case tools.ApprovalYOLO:
+		return "YOLO"
+	case tools.ApprovalDenyDangerous:
+		return "DENY"
+	default:
+		return "ASK"
+	}
+}
+
+func guardMode(guard *tools.CommandGuard) tools.ApprovalMode {
+	if guard == nil {
+		return tools.ApprovalDenyDangerous
+	}
+	return guard.Mode()
+}
+
+// formatCount renders a token count compactly (1234 → 1.2k).
+func formatCount(n int) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 10_000:
+		return fmt.Sprintf("%.0fk", float64(n)/1_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+func formatDuration(d time.Duration) string {
+	if d <= 0 {
+		return "0ms"
+	}
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	return d.Round(100 * time.Millisecond).String()
+}
+
+// clipLine collapses whitespace and truncates to max display runes.
+func clipLine(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if max <= 0 || len([]rune(s)) <= max {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:max-1]) + "…"
+}

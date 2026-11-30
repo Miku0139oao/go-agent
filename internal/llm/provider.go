@@ -1,0 +1,300 @@
+package llm
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+)
+
+// errStreamDone is a sentinel returned by an SSE handler to stop reading the
+// stream after a protocol-level end-of-stream marker (OpenAI's "[DONE]").
+var errStreamDone = errors.New("llm: stream done")
+
+// copyHeaders returns a defensive copy of h.
+func copyHeaders(h map[string]string) map[string]string {
+	if len(h) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(h))
+	for k, v := range h {
+		out[k] = v
+	}
+	return out
+}
+
+// Provider is a streaming chat-completion backend.
+type Provider interface {
+	// Name returns the provider's canonical identifier (e.g. "openai").
+	Name() string
+	// Stream starts a streaming completion. The returned channel is closed
+	// when the stream is finished. A non-nil error is returned for setup
+	// failures (bad request construction etc.); transport and stream errors
+	// are reported as EventError values on the channel.
+	Stream(ctx context.Context, req ChatRequest) (<-chan StreamEvent, error)
+}
+
+// ProviderConfig configures a concrete provider.
+type ProviderConfig struct {
+	Kind         string
+	BaseURL      string
+	APIKey       string
+	HTTPClient   *http.Client
+	ExtraHeaders map[string]string
+}
+
+// Kind identifiers accepted by NewProvider.
+const (
+	KindOpenAI     = "openai"
+	KindOpenRouter = "openrouter"
+	KindOllama     = "ollama"
+	KindLMStudio   = "lmstudio"
+	KindCustom     = "custom"
+	KindAnthropic  = "anthropic"
+)
+
+// NewProvider constructs a Provider for the requested kind.
+//
+// "openai" and the OpenAI-compatible aliases "openrouter", "ollama",
+// "lmstudio" and "custom" all map to the OpenAI chat-completions wire format;
+// "anthropic" (alias "claude") maps to the Anthropic Messages API.
+func NewProvider(cfg ProviderConfig) (Provider, error) {
+	switch strings.ToLower(strings.TrimSpace(cfg.Kind)) {
+	case KindOpenAI, KindOpenRouter, KindOllama, KindLMStudio, KindCustom:
+		return NewOpenAIProvider(cfg), nil
+	case KindAnthropic, "claude":
+		return NewAnthropicProvider(cfg), nil
+	case "":
+		return nil, fmt.Errorf("llm: provider kind is required")
+	default:
+		return nil, fmt.Errorf("llm: unsupported provider kind %q", cfg.Kind)
+	}
+}
+
+// HTTPStatusError is returned (as an EventError) when a provider endpoint
+// responds with a non-2xx status.
+type HTTPStatusError struct {
+	StatusCode int
+	Status     string
+	Body       string // truncated response body
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e.Body == "" {
+		return fmt.Sprintf("llm: http %d %s", e.StatusCode, http.StatusText(e.StatusCode))
+	}
+	return fmt.Sprintf("llm: http %d %s: %s", e.StatusCode, http.StatusText(e.StatusCode), e.Body)
+}
+
+// maxErrorBodyBytes caps how much of an error response body is retained.
+const maxErrorBodyBytes = 4096
+
+// newHTTPStatusError builds an HTTPStatusError from a non-2xx response.
+func newHTTPStatusError(statusCode int, status string, body []byte) *HTTPStatusError {
+	text := strings.TrimSpace(string(body))
+	if len(text) > maxErrorBodyBytes {
+		// Truncate on a rune boundary.
+		cut := maxErrorBodyBytes
+		for cut > 0 && !utf8RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut] + "…(truncated)"
+	}
+	return &HTTPStatusError{StatusCode: statusCode, Status: status, Body: text}
+}
+
+// utf8RuneStart reports whether b begins a UTF-8 encoding sequence.
+func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
+
+// sendEvent delivers ev on ch unless ctx is already done.
+func sendEvent(ctx context.Context, ch chan<- StreamEvent, ev StreamEvent) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case ch <- ev:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// sendError delivers an EventError on ch.
+func sendError(ctx context.Context, ch chan<- StreamEvent, err error) {
+	sendEvent(ctx, ch, StreamEvent{Type: EventError, Err: err})
+}
+
+// streamHTTP performs req asynchronously and relays events produced by parse.
+//
+// The returned channel is closed when the goroutine exits. If ctx is
+// cancelled the goroutine stops promptly: parsing aborts at the next read and
+// event sends are abandoned.
+func streamHTTP(ctx context.Context, client *http.Client, req *http.Request, parse func(io.Reader, chan<- StreamEvent) error) <-chan StreamEvent {
+	ch := make(chan StreamEvent)
+	go func() {
+		defer close(ch)
+
+		resp, err := client.Do(req)
+		if err != nil {
+			if ctx.Err() == nil {
+				sendError(ctx, ch, fmt.Errorf("llm: request failed: %w", err))
+			}
+			return
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, int64(maxErrorBodyBytes)+1))
+			sendError(ctx, ch, newHTTPStatusError(resp.StatusCode, resp.Status, body))
+			return
+		}
+
+		if err := parse(resp.Body, ch); err != nil {
+			if ctx.Err() == nil {
+				sendError(ctx, ch, err)
+			}
+		}
+	}()
+	return ch
+}
+
+// Collect consumes a provider stream to completion, forwarding each event to
+// onEvent when it is non-nil, and returns the aggregated response.
+func Collect(ctx context.Context, p Provider, req ChatRequest, onEvent func(StreamEvent)) (*CompletionResponse, error) {
+	if p == nil {
+		return nil, fmt.Errorf("llm: Collect: nil provider")
+	}
+	ch, err := p.Stream(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	resp := &CompletionResponse{}
+	acc := newCallAccumulator()
+
+	for ev := range ch {
+		if onEvent != nil {
+			onEvent(ev)
+		}
+		switch ev.Type {
+		case EventTextDelta:
+			resp.Content += ev.Text
+		case EventThinkingDelta:
+			resp.Thinking += ev.Text
+		case EventToolCallDelta:
+			if ev.ToolCall != nil {
+				acc.delta(*ev.ToolCall)
+			}
+		case EventToolCallDone:
+			if ev.ToolCall != nil {
+				acc.done(*ev.ToolCall)
+			}
+		case EventUsage:
+			if ev.Usage != nil {
+				resp.Usage = *ev.Usage
+			}
+		case EventDone:
+			resp.FinishReason = ev.FinishReason
+		case EventError:
+			if ev.Err == nil {
+				ev.Err = fmt.Errorf("llm: stream error")
+			}
+			return nil, ev.Err
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	resp.ToolCalls = acc.result()
+	return resp, nil
+}
+
+// callAccumulator assembles tool calls from delta/done events. Deltas are keyed
+// by tool-call ID; the providers we ship always supply the ID on the first
+// delta for a call, but an anonymous-tail fallback keeps partial-compatible
+// servers usable. The final result is ordered by EventToolCallDone receipt
+// order (the providers emit it in a deterministic order), with any
+// never-finalized accumulations appended afterwards.
+type callAccumulator struct {
+	order        []string
+	byID         map[string]*ToolCall
+	lastID       string
+	finalized    []string
+	finalizedSet map[string]bool
+}
+
+func newCallAccumulator() *callAccumulator {
+	return &callAccumulator{
+		byID:         make(map[string]*ToolCall),
+		finalizedSet: make(map[string]bool),
+	}
+}
+
+func (a *callAccumulator) get(id string) *ToolCall {
+	if tc, ok := a.byID[id]; ok {
+		return tc
+	}
+	tc := &ToolCall{ID: id}
+	a.byID[id] = tc
+	a.order = append(a.order, id)
+	return tc
+}
+
+func (a *callAccumulator) delta(tc ToolCall) {
+	if tc.ID == "" && a.lastID != "" {
+		// Continuation fragment for the most recent call.
+		cur := a.byID[a.lastID]
+		if tc.Name != "" && cur.Name == "" {
+			cur.Name = tc.Name
+		}
+		cur.Arguments += tc.Arguments
+		return
+	}
+	cur := a.get(tc.ID)
+	if tc.Name != "" {
+		cur.Name = tc.Name
+	}
+	cur.Arguments += tc.Arguments
+	a.lastID = tc.ID
+}
+
+func (a *callAccumulator) done(tc ToolCall) {
+	var cur *ToolCall
+	if existing, ok := a.byID[tc.ID]; ok {
+		cur = existing
+	} else {
+		cur = a.get(tc.ID)
+	}
+	*cur = tc
+	a.lastID = tc.ID
+	if !a.finalizedSet[tc.ID] {
+		a.finalizedSet[tc.ID] = true
+		a.finalized = append(a.finalized, tc.ID)
+	}
+}
+
+func (a *callAccumulator) result() []ToolCall {
+	out := make([]ToolCall, 0, len(a.order))
+	seen := make(map[string]bool, len(a.order))
+	for _, id := range a.finalized {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, *a.byID[id])
+	}
+	for _, id := range a.order {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, *a.byID[id])
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
