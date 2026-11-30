@@ -208,11 +208,12 @@ func commandSignalContext(cmd *cobra.Command) (context.Context, context.CancelFu
 	return signal.NotifyContext(base, os.Interrupt, syscall.SIGTERM)
 }
 
-// resolveQuery turns the -q flag (plus piped stdin) into one prompt.
+// resolveQuery turns the -q flag (or stdin when "-" / empty) into one prompt.
 //
 //   - "-" reads the whole prompt from stdin;
-//   - a non-empty query is used as-is, with piped stdin appended when present;
-//   - an empty query flag with piped stdin uses stdin as the prompt.
+//   - a non-empty query is used directly without blocking on stdin (so
+//     non-TTY runners with an open stdin pipe never hang);
+//   - an empty query flag reads the prompt from stdin.
 func resolveQuery(cmd *cobra.Command, query string) (string, error) {
 	in := cmd.InOrStdin()
 	trimmed := strings.TrimSpace(query)
@@ -237,11 +238,6 @@ func resolveQuery(cmd *cobra.Command, query string) (string, error) {
 	}
 
 	if trimmed != "" {
-		if !isTerminal(os.Stdin) {
-			if extra, err := readStdin(); err == nil && extra != "" {
-				return trimmed + "\n\n" + extra, nil
-			}
-		}
 		return trimmed, nil
 	}
 

@@ -101,6 +101,8 @@ type StandardRegistryOpts struct {
 	WorkDir string
 	// Guard gates terminal commands. A nil guard uses deny-dangerous mode.
 	Guard *tools.CommandGuard
+	// ProcessManager, when non-nil, enables process_manage for background jobs.
+	ProcessManager *tools.ProcessManager
 	// Memory, SkillsLoader and SkillsManager enable the learning tools.
 	Memory        *memory.Store
 	SkillsLoader  *skills.Loader
@@ -132,6 +134,9 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 		guard = tools.NewCommandGuard(tools.ApprovalDenyDangerous, nil)
 	}
 	r.Register(tools.NewTerminalTool(opts.WorkDir, guard))
+	if opts.ProcessManager != nil {
+		r.Register(tools.NewProcessManageTool(opts.ProcessManager))
+	}
 	r.Register(tools.NewReadFileTool(opts.WorkDir))
 	r.Register(tools.NewWriteFileTool(opts.WorkDir))
 	r.Register(tools.NewPatchFileTool(opts.WorkDir))

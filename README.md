@@ -9,16 +9,18 @@ single static binary runs on Windows, Linux and macOS.
 
 ## Highlights
 
-- **Three front ends** — Bubble Tea full-screen TUI, line-oriented `--plain`
-  REPL (automatic when stdin/stdout is not a terminal), and `-q` headless mode.
+- **Three front ends** — Bubble Tea v2 full-screen TUI (with built-in pure-Go
+  Markdown rendering), line-oriented `--plain` REPL (automatic when
+  stdin/stdout is not a terminal), and `-q` headless mode.
 - **Real agent loop** — streaming tool-calling with automatic context
   compression, prompt caching, and delegated subagents (`delegate_task`).
 - **Learning** — bounded curated memory (`MEMORY.md` / `USER.md`) and
   progressive-disclosure skills (`SKILL.md` + support files).
 - **Persistence** — pure-Go SQLite (`modernc.org/sqlite`) holding sessions,
   messages with an FTS5 index, cron jobs and run history.
-- **Tools** — files, patch, search, terminal with an approval guard, web search
-  and extraction, cross-session recall, memory/skill management, MCP servers.
+- **Tools** — files, patch, search, terminal with an approval guard, background
+  process management (`process_manage`), web search and extraction,
+  cross-session recall, memory/skill management, MCP servers.
 - **Automation** — cron scheduler that runs agent prompts and delivers results
   to WhatsApp or Discord.
 - **Gateways** — WhatsApp (whatsmeow, QR pairing) and Discord (discordgo),
@@ -69,10 +71,11 @@ Secrets belong in `.env`, never in `config.yaml`.
 ./go-agent config set mcp_servers.docs.url https://example.com/mcp
 ```
 
-Approval modes: `ask` (prompt for every command), `deny-dangerous` (allow
-ordinary commands, refuse classified-dangerous ones), `yolo` (allow all).
-Switch models with `./go-agent model set anthropic:claude-sonnet-4-5` or the
-in-session `/model` command.
+Approval modes: `ask` (run ordinary commands immediately, prompt on
+classified-dangerous ones), `ask-all` (prompt for every command),
+`deny-dangerous` (allow ordinary commands, refuse dangerous ones), `yolo`
+(allow all). Switch models with `./go-agent model set anthropic:claude-sonnet-4-5`
+or the in-session `/model` command.
 
 ### Sessions and skills
 

@@ -103,9 +103,10 @@ type chatState struct {
 
 	// mu serializes turns (and stateful slash commands) for this chat. It is
 	// held for the whole duration of a turn.
-	mu     sync.Mutex
-	runner *agent.SessionRunner
-	guard  *tools.CommandGuard
+	mu      sync.Mutex
+	runner  *agent.SessionRunner
+	guard   *tools.CommandGuard
+	procMgr *tools.ProcessManager
 
 	// targetMu guards the target of the in-flight request so approvals reach
 	// the user who asked.
@@ -490,6 +491,7 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 		SkillsManager:  r.cfg.SkillsManager,
 		Provider:       provider,
 		Guard:          ch.guard,
+		ProcessManager: ch.procMgr,
 		WorkingDir:     r.cfg.WorkingDir,
 		Source:         ch.platform,
 		ExternalChatID: ch.chatID,
@@ -525,6 +527,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
 		WorkDir:          r.cfg.WorkingDir,
 		Guard:            ch.guard,
+		ProcessManager:   ch.procMgr,
 		Memory:           r.cfg.Memory,
 		SkillsLoader:     r.cfg.SkillsLoader,
 		SkillsManager:    r.cfg.SkillsManager,
@@ -606,6 +609,7 @@ func (r *Router) newChat(platform, chatID string) *chatState {
 			}
 			return adapter.RequestApproval(ctx, target, req)
 		}))
+	ch.procMgr = tools.NewProcessManager(r.cfg.WorkingDir, ch.guard)
 	return ch
 }
 
@@ -630,6 +634,9 @@ func (r *Router) stopChatTurns() {
 	r.mu.RUnlock()
 	for _, ch := range chats {
 		ch.stopActive()
+		if ch.procMgr != nil {
+			ch.procMgr.CloseAll()
+		}
 	}
 }
 
@@ -901,6 +908,8 @@ func approvalModeFromConfig(mode string) tools.ApprovalMode {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case config.ApprovalYOLO:
 		return tools.ApprovalYOLO
+	case config.ApprovalAskAll:
+		return tools.ApprovalAskAll
 	case config.ApprovalDenyDangerous:
 		return tools.ApprovalDenyDangerous
 	default:

@@ -13,8 +13,12 @@ import (
 type ApprovalMode string
 
 const (
-	// ApprovalAsk asks the approval handler about every command.
+	// ApprovalAsk runs safe commands immediately and asks the approval
+	// handler about commands classified as dangerous.
 	ApprovalAsk ApprovalMode = "ask"
+	// ApprovalAskAll asks the approval handler about every command, safe or
+	// dangerous.
+	ApprovalAskAll ApprovalMode = "ask-all"
 	// ApprovalYOLO allows every command without asking.
 	ApprovalYOLO ApprovalMode = "yolo"
 	// ApprovalDenyDangerous allows ordinary commands but refuses ones that
@@ -117,8 +121,8 @@ type CommandGuard struct {
 }
 
 // NewCommandGuard creates a guard with the given mode and handler. A nil
-// handler is permitted; in ApprovalAsk mode a missing handler causes commands
-// to be refused rather than silently allowed.
+// handler is permitted; in ApprovalAsk mode dangerous commands and in
+// ApprovalAskAll mode every command are refused rather than silently allowed.
 func NewCommandGuard(mode ApprovalMode, handler ApprovalHandler) *CommandGuard {
 	return &CommandGuard{
 		mode:    mode,
@@ -198,36 +202,49 @@ func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error 
 		}
 		return nil
 	case ApprovalAsk:
+		// Safe commands run without prompting; only dangerous ones need a
+		// human (or policy) decision.
+		if !dangerous {
+			return nil
+		}
 		if handler == nil {
-			if dangerous {
-				return fmt.Errorf("command refused: %s is classified as dangerous (%s) and no approval handler is configured", cmd, reason)
-			}
-			return fmt.Errorf("command refused: approval required for %s but no approval handler is configured", cmd)
+			return fmt.Errorf("command refused: %s is classified as dangerous (%s) and no approval handler is configured", cmd, reason)
 		}
-		decision, err := handler.RequestApproval(ctx, ApprovalRequest{
-			ID:         id,
-			Command:    cmd,
-			Reason:     reason,
-			WorkingDir: workingDir,
-		})
-		if err != nil {
-			return fmt.Errorf("approval request for %s failed: %w", cmd, err)
+		return g.prompt(ctx, handler, id, cmd, workingDir, dangerous, reason)
+	case ApprovalAskAll:
+		if handler == nil {
+			return fmt.Errorf("command refused: approval mode %q requires an approval handler for every command, but none is configured", mode)
 		}
-		switch decision {
-		case DecisionAllowOnce:
-			return nil
-		case DecisionAllowSession:
-			g.AllowSession(cmd)
-			return nil
-		case DecisionDeny:
-			if dangerous {
-				return fmt.Errorf("command denied by user: %s (%s)", cmd, reason)
-			}
-			return fmt.Errorf("command denied by user: %s", cmd)
-		default:
-			return fmt.Errorf("command refused: approval handler returned unknown decision %q", decision)
-		}
+		return g.prompt(ctx, handler, id, cmd, workingDir, dangerous, reason)
 	default:
 		return fmt.Errorf("command refused: unknown approval mode %q", mode)
+	}
+}
+
+// prompt asks handler about cmd and applies the returned decision. A return of
+// nil means the command may run.
+func (g *CommandGuard) prompt(ctx context.Context, handler ApprovalHandler, id, cmd, workingDir string, dangerous bool, reason string) error {
+	decision, err := handler.RequestApproval(ctx, ApprovalRequest{
+		ID:         id,
+		Command:    cmd,
+		Reason:     reason,
+		WorkingDir: workingDir,
+	})
+	if err != nil {
+		return fmt.Errorf("approval request for %s failed: %w", cmd, err)
+	}
+	switch decision {
+	case DecisionAllowOnce:
+		return nil
+	case DecisionAllowSession:
+		g.AllowSession(cmd)
+		return nil
+	case DecisionDeny:
+		if dangerous {
+			return fmt.Errorf("command denied by user: %s (%s)", cmd, reason)
+		}
+		return fmt.Errorf("command denied by user: %s", cmd)
+	default:
+		return fmt.Errorf("command refused: approval handler returned unknown decision %q", decision)
 	}
 }

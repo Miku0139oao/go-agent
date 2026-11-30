@@ -217,10 +217,16 @@ func (h *recordingHandler) calls() int { return int(atomic.LoadInt32(&h.callCoun
 func TestCommandGuardModes(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("yolo allows dangerous", func(t *testing.T) {
-		g := NewCommandGuard(ApprovalYOLO, nil)
-		if err := g.Check(ctx, "rm -rf /tmp/x", "/tmp"); err != nil {
-			t.Fatalf("yolo refused command: %v", err)
+	t.Run("yolo allows safe and dangerous without asking", func(t *testing.T) {
+		h := &recordingHandler{decision: DecisionDeny}
+		g := NewCommandGuard(ApprovalYOLO, h)
+		for _, cmd := range []string{"echo hi", "rm -rf /tmp/x"} {
+			if err := g.Check(ctx, cmd, "/tmp"); err != nil {
+				t.Fatalf("yolo refused %q: %v", cmd, err)
+			}
+		}
+		if h.calls() != 0 {
+			t.Fatalf("handler was called %d times in yolo mode", h.calls())
 		}
 	})
 
@@ -240,42 +246,167 @@ func TestCommandGuardModes(t *testing.T) {
 		}
 	})
 
-	t.Run("ask allow once asks every time", func(t *testing.T) {
-		h := &recordingHandler{decision: DecisionAllowOnce}
+	t.Run("ask allows safe commands without prompting", func(t *testing.T) {
+		h := &recordingHandler{decision: DecisionDeny}
 		g := NewCommandGuard(ApprovalAsk, h)
-		for i := 0; i < 2; i++ {
-			if err := g.Check(ctx, "echo hi", "/work"); err != nil {
-				t.Fatalf("call %d refused: %v", i, err)
+		for _, cmd := range []string{"echo hi", "git status", "go build ./...", "ls -la"} {
+			if err := g.Check(ctx, cmd, "/work"); err != nil {
+				t.Fatalf("safe command %q refused: %v", cmd, err)
 			}
 		}
-		if h.calls() != 2 {
-			t.Fatalf("handler calls = %d, want 2", h.calls())
-		}
-		h.mu.Lock()
-		req := h.requests[0]
-		h.mu.Unlock()
-		if req.Command != "echo hi" || req.WorkingDir != "/work" || req.ID == "" {
-			t.Fatalf("unexpected approval request: %+v", req)
+		if h.calls() != 0 {
+			t.Fatalf("handler was called %d times for safe commands", h.calls())
 		}
 	})
 
-	t.Run("ask includes danger reason", func(t *testing.T) {
+	t.Run("ask allows safe commands without handler", func(t *testing.T) {
+		g := NewCommandGuard(ApprovalAsk, nil)
+		if err := g.Check(ctx, "echo hi", "/work"); err != nil {
+			t.Fatalf("safe command refused without handler: %v", err)
+		}
+	})
+
+	t.Run("ask prompts for dangerous commands", func(t *testing.T) {
 		h := &recordingHandler{decision: DecisionAllowOnce}
 		g := NewCommandGuard(ApprovalAsk, h)
 		if err := g.Check(ctx, "sudo rm -rf /", "/"); err != nil {
-			t.Fatalf("refused: %v", err)
+			t.Fatalf("allow-once dangerous command refused: %v", err)
+		}
+		if h.calls() != 1 {
+			t.Fatalf("handler calls = %d, want 1", h.calls())
 		}
 		h.mu.Lock()
 		req := h.requests[0]
 		h.mu.Unlock()
+		if req.Command != "sudo rm -rf /" || req.WorkingDir != "/" || req.ID == "" {
+			t.Fatalf("unexpected approval request: %+v", req)
+		}
 		if req.Reason == "" {
 			t.Fatal("dangerous command approval request has no reason")
 		}
 	})
 
-	t.Run("ask allow session remembers exact command", func(t *testing.T) {
+	t.Run("ask allow session remembers dangerous command", func(t *testing.T) {
 		h := &recordingHandler{decision: DecisionAllowSession}
 		g := NewCommandGuard(ApprovalAsk, h)
+		if err := g.Check(ctx, "git reset --hard HEAD", "/repo"); err != nil {
+			t.Fatalf("first call refused: %v", err)
+		}
+		if err := g.Check(ctx, "git reset --hard HEAD", "/repo"); err != nil {
+			t.Fatalf("pre-approved call refused: %v", err)
+		}
+		if h.calls() != 1 {
+			t.Fatalf("handler calls = %d, want 1", h.calls())
+		}
+		// Safe commands still run without asking.
+		if err := g.Check(ctx, "git status", "/repo"); err != nil {
+			t.Fatalf("safe command refused: %v", err)
+		}
+		if h.calls() != 1 {
+			t.Fatalf("handler calls = %d after safe command, want 1", h.calls())
+		}
+	})
+
+	t.Run("ask denies dangerous commands", func(t *testing.T) {
+		h := &recordingHandler{decision: DecisionDeny}
+		g := NewCommandGuard(ApprovalAsk, h)
+		err := g.Check(ctx, "git push --force origin main", "/repo")
+		if err == nil {
+			t.Fatal("expected denial")
+		}
+		if !strings.Contains(err.Error(), "denied") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("ask handler error propagates for dangerous commands", func(t *testing.T) {
+		h := &recordingHandler{err: fmt.Errorf("boom")}
+		g := NewCommandGuard(ApprovalAsk, h)
+		if err := g.Check(ctx, "git reset --hard", "/repo"); err == nil {
+			t.Fatal("expected handler error to propagate")
+		}
+	})
+
+	t.Run("ask without handler refuses dangerous commands", func(t *testing.T) {
+		g := NewCommandGuard(ApprovalAsk, nil)
+		err := g.Check(ctx, "rm -rf /", "/work")
+		if err == nil {
+			t.Fatal("expected refusal without handler for dangerous command")
+		}
+		if !strings.Contains(err.Error(), "handler") || !strings.Contains(err.Error(), "dangerous") {
+			t.Fatalf("error does not explain the refusal: %v", err)
+		}
+	})
+
+	t.Run("default mode behaves like ask", func(t *testing.T) {
+		h := &recordingHandler{decision: DecisionDeny}
+		g := NewCommandGuard(ApprovalMode(""), h)
+		if err := g.Check(ctx, "echo hi", "/work"); err != nil {
+			t.Fatalf("safe command refused in default mode: %v", err)
+		}
+		if err := g.Check(ctx, "sudo rm -rf /", "/work"); err == nil {
+			t.Fatal("expected dangerous command to be denied in default mode")
+		}
+		if h.calls() != 1 {
+			t.Fatalf("handler calls = %d, want 1", h.calls())
+		}
+	})
+
+	t.Run("ask-all prompts for safe and dangerous commands", func(t *testing.T) {
+		h := &recordingHandler{decision: DecisionAllowOnce}
+		g := NewCommandGuard(ApprovalAskAll, h)
+		for i, cmd := range []string{"echo hi", "git status", "rm -rf /tmp/x"} {
+			if err := g.Check(ctx, cmd, "/work"); err != nil {
+				t.Fatalf("call %d (%q) refused: %v", i, cmd, err)
+			}
+		}
+		if h.calls() != 3 {
+			t.Fatalf("handler calls = %d, want 3", h.calls())
+		}
+		h.mu.Lock()
+		requests := append([]ApprovalRequest(nil), h.requests...)
+		h.mu.Unlock()
+		for i, req := range requests {
+			if req.Command == "" || req.WorkingDir != "/work" || req.ID == "" {
+				t.Fatalf("request %d incomplete: %+v", i, req)
+			}
+		}
+		if requests[0].Reason != "" {
+			t.Fatalf("safe command reason = %q, want empty", requests[0].Reason)
+		}
+		if requests[2].Reason == "" {
+			t.Fatal("dangerous command approval request has no reason")
+		}
+	})
+
+	t.Run("ask-all denies safe command on deny", func(t *testing.T) {
+		h := &recordingHandler{decision: DecisionDeny}
+		g := NewCommandGuard(ApprovalAskAll, h)
+		err := g.Check(ctx, "echo hi", "/work")
+		if err == nil {
+			t.Fatal("expected denial")
+		}
+		if !strings.Contains(err.Error(), "denied") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("ask-all refuses every command without handler", func(t *testing.T) {
+		g := NewCommandGuard(ApprovalAskAll, nil)
+		for _, cmd := range []string{"echo hi", "rm -rf /"} {
+			err := g.Check(ctx, cmd, "/work")
+			if err == nil {
+				t.Fatalf("expected refusal without handler for %q", cmd)
+			}
+			if !strings.Contains(err.Error(), "handler") {
+				t.Fatalf("error does not mention missing handler: %v", err)
+			}
+		}
+	})
+
+	t.Run("ask-all allow session remembers exact command", func(t *testing.T) {
+		h := &recordingHandler{decision: DecisionAllowSession}
+		g := NewCommandGuard(ApprovalAskAll, h)
 		if err := g.Check(ctx, "make build", "/work"); err != nil {
 			t.Fatalf("first call refused: %v", err)
 		}
@@ -295,31 +426,19 @@ func TestCommandGuardModes(t *testing.T) {
 		}
 	})
 
-	t.Run("deny", func(t *testing.T) {
-		h := &recordingHandler{decision: DecisionDeny}
-		g := NewCommandGuard(ApprovalAsk, h)
+	t.Run("ask-all unknown decision refuses", func(t *testing.T) {
+		h := &recordingHandler{decision: ApprovalDecision("maybe")}
+		g := NewCommandGuard(ApprovalAskAll, h)
 		if err := g.Check(ctx, "echo hi", "/work"); err == nil {
-			t.Fatal("expected denial")
-		} else if !strings.Contains(err.Error(), "denied") {
-			t.Fatalf("unexpected error: %v", err)
+			t.Fatal("expected unknown decision refusal")
 		}
 	})
 
-	t.Run("handler error", func(t *testing.T) {
+	t.Run("ask-all handler error propagates", func(t *testing.T) {
 		h := &recordingHandler{err: fmt.Errorf("boom")}
-		g := NewCommandGuard(ApprovalAsk, h)
+		g := NewCommandGuard(ApprovalAskAll, h)
 		if err := g.Check(ctx, "echo hi", "/work"); err == nil {
 			t.Fatal("expected handler error to propagate")
-		}
-	})
-
-	t.Run("ask without handler refuses", func(t *testing.T) {
-		g := NewCommandGuard(ApprovalAsk, nil)
-		if err := g.Check(ctx, "echo hi", "/work"); err == nil {
-			t.Fatal("expected refusal without handler")
-		}
-		if err := g.Check(ctx, "rm -rf /", "/work"); err == nil {
-			t.Fatal("expected refusal without handler for dangerous command")
 		}
 	})
 
@@ -353,7 +472,7 @@ func TestCommandGuardModes(t *testing.T) {
 		}
 		h := &recordingHandler{decision: DecisionAllowOnce}
 		g.SetHandler(h)
-		g.SetMode(ApprovalAsk)
+		g.SetMode(ApprovalAskAll)
 		if err := g.Check(ctx, "echo x", ""); err != nil {
 			t.Fatalf("SetHandler did not install handler: %v", err)
 		}
@@ -450,7 +569,7 @@ func TestTerminalTimeoutKillsProcess(t *testing.T) {
 
 func TestTerminalGuardDenies(t *testing.T) {
 	handler := &recordingHandler{decision: DecisionDeny}
-	guard := NewCommandGuard(ApprovalAsk, handler)
+	guard := NewCommandGuard(ApprovalAskAll, handler)
 	tool := NewTerminalTool(t.TempDir(), guard)
 	_, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{"command": "echo nope"}))
 	if err == nil {
@@ -458,6 +577,24 @@ func TestTerminalGuardDenies(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "denied") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// TestTerminalAskRunsSafeCommands verifies the refined "ask" mode: ordinary
+// commands must not hit the approval handler.
+func TestTerminalAskRunsSafeCommands(t *testing.T) {
+	handler := &recordingHandler{decision: DecisionDeny}
+	guard := NewCommandGuard(ApprovalAsk, handler)
+	tool := NewTerminalTool(t.TempDir(), guard)
+	out, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{"command": "echo allowed"}))
+	if err != nil {
+		t.Fatalf("safe command refused in ask mode: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "allowed") {
+		t.Fatalf("missing command output:\n%s", out)
+	}
+	if handler.calls() != 0 {
+		t.Fatalf("approval handler was called %d times for a safe command", handler.calls())
 	}
 }
 

@@ -50,6 +50,8 @@ type RunnerConfig struct {
 
 	// Guard optionally gates terminal commands.
 	Guard *tools.CommandGuard
+	// ProcessManager optionally enables background process management.
+	ProcessManager *tools.ProcessManager
 
 	// NudgeTurns overrides config.Memory.NudgeTurns when > 0.
 	NudgeTurns int
@@ -160,6 +162,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 		registry = BuildStandardRegistry(StandardRegistryOpts{
 			WorkDir:          cfg.WorkingDir,
 			Guard:            cfg.Guard,
+			ProcessManager:   cfg.ProcessManager,
 			Memory:           cfg.Memory,
 			SkillsLoader:     cfg.SkillsLoader,
 			SkillsManager:    cfg.SkillsManager,

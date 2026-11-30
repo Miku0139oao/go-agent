@@ -47,6 +47,9 @@ type Runtime struct {
 	// Warnings holds non-fatal startup problems (MCP servers that failed,
 	// ...) for the caller to print.
 	Warnings []string
+
+	procMu       sync.Mutex
+	procManagers []*tools.ProcessManager
 }
 
 // RuntimeOptions tunes Runtime construction.
@@ -203,11 +206,19 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 	}
 }
 
-// Close releases the MCP sessions and the store.
+// Close releases background processes, MCP sessions and the store.
 func (rt *Runtime) Close() error {
 	if rt == nil {
 		return nil
 	}
+	rt.procMu.Lock()
+	pms := append([]*tools.ProcessManager(nil), rt.procManagers...)
+	rt.procManagers = nil
+	rt.procMu.Unlock()
+	for _, pm := range pms {
+		pm.CloseAll()
+	}
+
 	var errs []error
 	if rt.MCP != nil {
 		errs = append(errs, rt.MCP.Close())
@@ -232,6 +243,8 @@ func toolsApprovalMode(mode string) tools.ApprovalMode {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case config.ApprovalYOLO:
 		return tools.ApprovalYOLO
+	case config.ApprovalAskAll:
+		return tools.ApprovalAskAll
 	case config.ApprovalDenyDangerous:
 		return tools.ApprovalDenyDangerous
 	default:
@@ -256,9 +269,15 @@ func (rt *Runtime) ExtraTools() []tools.Tool {
 // used another model).
 func (rt *Runtime) BuildRegistry(provider llm.Provider, model string, guard *tools.CommandGuard, excludeSessionID func() string) (*tools.Registry, error) {
 	cfg := rt.Cfg
+	pm := tools.NewProcessManager(rt.WorkDir, guard)
+	rt.procMu.Lock()
+	rt.procManagers = append(rt.procManagers, pm)
+	rt.procMu.Unlock()
+
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
 		WorkDir:          rt.WorkDir,
 		Guard:            guard,
+		ProcessManager:   pm,
 		Memory:           rt.Memory,
 		SkillsLoader:     rt.SkillsLoader,
 		SkillsManager:    rt.SkillsManager,

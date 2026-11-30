@@ -33,15 +33,22 @@ const (
 	DefaultDiscordTokenEnv       = "DISCORD_BOT_TOKEN"
 )
 
-// Approval modes understood by the command guard.
+// Approval modes understood by the command guard:
+//
+//	"ask"            safe commands run immediately; dangerous commands prompt.
+//	"ask-all"        every command prompts, safe or dangerous.
+//	"deny-dangerous" safe commands run; dangerous commands are refused.
+//	"yolo"           every command runs without prompting.
 const (
 	ApprovalAsk           = "ask"
+	ApprovalAskAll        = "ask-all"
 	ApprovalYOLO          = "yolo"
 	ApprovalDenyDangerous = "deny-dangerous"
 )
 
 var validApprovalModes = map[string]struct{}{
 	ApprovalAsk:           {},
+	ApprovalAskAll:        {},
 	ApprovalYOLO:          {},
 	ApprovalDenyDangerous: {},
 }
@@ -71,7 +78,7 @@ type Config struct {
 	CompressThreshold float64 `yaml:"compress_threshold"`
 	// SummaryModel optionally overrides Model for compression summaries.
 	SummaryModel string `yaml:"summary_model"`
-	// ApprovalMode is one of "ask", "yolo", "deny-dangerous".
+	// ApprovalMode is one of "ask", "ask-all", "deny-dangerous" or "yolo".
 	ApprovalMode string `yaml:"approval_mode"`
 	// MaxIterations caps tool-calling iterations per user turn.
 	MaxIterations int `yaml:"max_iterations"`
@@ -284,8 +291,8 @@ func (c *Config) Validate() error {
 		return errors.New("config: provider must not be empty")
 	}
 	if _, ok := validApprovalModes[c.ApprovalMode]; !ok {
-		return fmt.Errorf("config: invalid approval_mode %q (want %s, %s or %s)",
-			c.ApprovalMode, ApprovalAsk, ApprovalYOLO, ApprovalDenyDangerous)
+		return fmt.Errorf("config: invalid approval_mode %q (want %s, %s, %s or %s)",
+			c.ApprovalMode, ApprovalAsk, ApprovalAskAll, ApprovalDenyDangerous, ApprovalYOLO)
 	}
 	if c.CompressThreshold <= 0 || c.CompressThreshold > 1 {
 		return fmt.Errorf("config: compress_threshold must be in (0, 1], got %v", c.CompressThreshold)
@@ -424,7 +431,13 @@ func DefaultYAML() string {
 	}
 	var b strings.Builder
 	b.WriteString("# go-agent configuration\n")
-	b.WriteString("# Secrets belong in .env, never here.\n\n")
+	b.WriteString("# Secrets belong in .env, never here.\n")
+	b.WriteString("#\n")
+	b.WriteString("# approval_mode controls how shell commands are gated:\n")
+	b.WriteString("#   ask            safe commands run immediately; dangerous commands prompt (default)\n")
+	b.WriteString("#   ask-all        every command prompts for approval, safe or dangerous\n")
+	b.WriteString("#   deny-dangerous safe commands run; dangerous commands are refused\n")
+	b.WriteString("#   yolo           every command runs without prompting\n\n")
 	b.Write(data)
 	return b.String()
 }
@@ -447,8 +460,8 @@ func SetField(cfg *Config, dotPath, value string) error {
 	case "approval_mode", "approval-mode":
 		normalized := strings.ToLower(strings.TrimSpace(value))
 		if _, ok := validApprovalModes[normalized]; !ok {
-			return fmt.Errorf("config: invalid approval_mode %q (want %s, %s or %s)",
-				value, ApprovalAsk, ApprovalYOLO, ApprovalDenyDangerous)
+			return fmt.Errorf("config: invalid approval_mode %q (want %s, %s, %s or %s)",
+				value, ApprovalAsk, ApprovalAskAll, ApprovalDenyDangerous, ApprovalYOLO)
 		}
 		value = normalized
 	case "compress_threshold", "compress-threshold":

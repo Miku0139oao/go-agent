@@ -291,10 +291,12 @@ func slashYolo(_ context.Context, s *Session, args []string) (string, bool, erro
 			guard.SetMode(tools.ApprovalYOLO)
 		case "off", "ask", "no", "false":
 			guard.SetMode(tools.ApprovalAsk)
+		case "ask-all", "all", "strict":
+			guard.SetMode(tools.ApprovalAskAll)
 		case "deny", "deny-dangerous", "safe":
 			guard.SetMode(tools.ApprovalDenyDangerous)
 		default:
-			return "usage: /yolo [ask|yolo|deny]", false, nil
+			return "usage: /yolo [ask|ask-all|yolo|deny]", false, nil
 		}
 	}
 	mode := approvalModeLabel(guard.Mode())
@@ -676,6 +678,8 @@ func approvalModeLabel(mode tools.ApprovalMode) string {
 	switch mode {
 	case tools.ApprovalYOLO:
 		return "YOLO"
+	case tools.ApprovalAskAll:
+		return "ASK-ALL"
 	case tools.ApprovalDenyDangerous:
 		return "DENY"
 	default:

@@ -29,6 +29,7 @@ const (
 	excludedToolMemory   = "memory"
 	excludedToolCron     = "cronjob_manage"
 	excludedToolDelegate = "delegate_task"
+	excludedToolProcess  = "process_manage"
 )
 
 // SubagentConfig configures delegation.
@@ -109,7 +110,7 @@ func (r *SubagentRunner) RunTasks(ctx context.Context, tasks []tools.DelegateTas
 // remains.
 func (r *SubagentRunner) childRegistry() *tools.Registry {
 	childDepth := r.currentDepth + 1
-	exclude := []string{excludedToolMemory, excludedToolCron}
+	exclude := []string{excludedToolMemory, excludedToolCron, excludedToolProcess}
 	recursionAllowed := childDepth < r.cfg.MaxDepth
 	if !recursionAllowed {
 		exclude = append(exclude, excludedToolDelegate)

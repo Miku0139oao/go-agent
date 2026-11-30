@@ -716,6 +716,31 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+func TestValidateAcceptsEveryApprovalMode(t *testing.T) {
+	for _, mode := range []string{ApprovalAsk, ApprovalAskAll, ApprovalDenyDangerous, ApprovalYOLO} {
+		cfg := DefaultConfig()
+		cfg.ApprovalMode = mode
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("approval mode %q should be valid: %v", mode, err)
+		}
+	}
+	if ApprovalAskAll != "ask-all" {
+		t.Fatalf("ApprovalAskAll = %q, want %q", ApprovalAskAll, "ask-all")
+	}
+}
+
+func TestLoadAskAllApprovalMode(t *testing.T) {
+	home := t.TempDir()
+	writeFile(t, filepath.Join(home, "config.yaml"), "approval_mode: ask-all\n")
+	cfg, _, err := Load(home)
+	if err != nil {
+		t.Fatalf("Load with ask-all: %v", err)
+	}
+	if cfg.ApprovalMode != ApprovalAskAll {
+		t.Fatalf("approval mode = %q, want %q", cfg.ApprovalMode, ApprovalAskAll)
+	}
+}
+
 func TestLoadPreservesProviderAliases(t *testing.T) {
 	// internal/llm understands several OpenAI-compatible provider kinds; the
 	// config layer must not reject them.

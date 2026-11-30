@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -462,6 +463,23 @@ func TestSingleQueryAgainstMockProvider(t *testing.T) {
 	}
 	if got := strings.TrimSpace(mustRun(t, home, "", "config", "get", "model")); got != "gpt-4o" {
 		t.Fatalf("--model leaked into config.yaml: model = %q", got)
+	}
+
+	// A non-empty -q prompt must never block on an open stdin pipe.
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	defer pr.Close()
+	cmd := NewRootCmd()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetIn(pr)
+	cmd.SetArgs([]string{"--home", home, "-q", "no block check"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("-q with open stdin pipe failed: %v\nstderr:\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "echo[gpt-4o]:no block check") {
+		t.Fatalf("-q open pipe stdout:\n%s", stdout.String())
 	}
 
 	// A provider error surfaces as a non-zero exit.

@@ -130,7 +130,7 @@ func (m *Model) itemLines(it *convItem) []string {
 	case itemUser:
 		return m.textBlock(it.text, m.pal.user.Render("❯ "), m.pal.userText, 2, len("❯ "))
 	case itemAssistant:
-		return m.textBlock(it.text, m.pal.assistant.Render("▎ "), lipgloss.NewStyle(), 2, 2)
+		return m.markdownBlock(it.text, m.pal.assistant.Render("▎ "), 2, 2)
 	case itemThinking:
 		return m.textBlock(it.text, m.pal.thinking.Render("✻ "), m.pal.thinking, 2, 2)
 	case itemTool:
@@ -159,6 +159,31 @@ func (m *Model) textBlock(text, prefix string, style lipgloss.Style, indent, pre
 			lead += strings.Repeat(" ", prefixWidth)
 		}
 		out = append(out, lead+style.Render(ln))
+	}
+	return out
+}
+
+// markdownBlock renders assistant text through the markdown renderer and
+// prefixes the first line with prefix; continuation lines keep the matching
+// indent. width matches textBlock's usable width.
+func (m *Model) markdownBlock(text, prefix string, indent, prefixWidth int) []string {
+	if text == "" {
+		return nil
+	}
+	width := m.contentWidth() - indent - prefixWidth
+	rendered := RenderMarkdown(text, width, DefaultMarkdownStyles(m.pal))
+	lines := strings.Split(rendered, "\n")
+	out := make([]string, 0, len(lines))
+	pad := strings.Repeat(" ", indent)
+	cont := pad + strings.Repeat(" ", prefixWidth)
+	for i, ln := range lines {
+		if i == 0 {
+			out = append(out, pad+prefix+ln)
+		} else if ln == "" {
+			out = append(out, "")
+		} else {
+			out = append(out, cont+ln)
+		}
 	}
 	return out
 }
@@ -240,6 +265,8 @@ func (m *Model) modeBadge() string {
 	switch guardMode(m.sess.Opts.Guard) {
 	case tools.ApprovalYOLO:
 		return m.pal.warn.Bold(true).Render(" YOLO ")
+	case tools.ApprovalAskAll:
+		return m.pal.accent.Bold(true).Render(" ASK-ALL ")
 	case tools.ApprovalAsk:
 		return m.pal.ok.Bold(true).Render(" ASK ")
 	default:
