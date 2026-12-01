@@ -1740,3 +1740,25 @@ func TestSelectCompressionSpanSmallTailKeepsToolGroup(t *testing.T) {
 		}
 	}
 }
+
+// TestLastPromptTokensUsesEffectivePrompt pins that an OpenAI-style inclusive
+// prompt_tokens total is not inflated by its cached subset, so the compression
+// threshold reflects the real context size.
+func TestLastPromptTokensUsesEffectivePrompt(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		func(llm.ChatRequest) *llm.CompletionResponse {
+			return &llm.CompletionResponse{
+				Content: "hi",
+				Usage:   llm.Usage{InputTokens: 1000, OutputTokens: 5, CacheReadTokens: 900},
+			}
+		},
+	}}
+	runner := h.newRunner(provider, nil)
+	if _, err := runner.RunTurn(context.Background(), "hello", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if runner.lastPromptTokens != 1000 {
+		t.Fatalf("lastPromptTokens = %d, want 1000 (cache read is already in prompt_tokens)", runner.lastPromptTokens)
+	}
+}

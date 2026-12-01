@@ -117,3 +117,29 @@ func anthropicLike(provider, model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
 	return strings.Contains(p, "anthropic") || strings.HasPrefix(m, "claude")
 }
+
+// EffectivePromptTokens reports how many prompt tokens one call presented to
+// the model, normalized across providers. Anthropic reports cache reads and
+// cache creations outside input_tokens, while OpenAI- and Gemini-compatible
+// APIs report a prompt_tokens total that already includes cached tokens.
+// Adding cache reads unconditionally double counts the latter and makes
+// context-size decisions (compression) fire far too early.
+//
+// The encoding is a property of the API adapter, not the model name: an
+// OpenRouter-hosted Claude model still reports OpenAI-style inclusive totals.
+func EffectivePromptTokens(provider string, usage Usage) int {
+	if anthropicUsage(provider) {
+		return usage.InputTokens + usage.CacheReadTokens + usage.CacheCreationTokens
+	}
+	return usage.InputTokens
+}
+
+// anthropicUsage reports whether provider speaks the Anthropic Messages API
+// (the "claude" subscription-login name is the same adapter).
+func anthropicUsage(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "anthropic", "claude":
+		return true
+	}
+	return false
+}

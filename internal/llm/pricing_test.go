@@ -75,3 +75,20 @@ func TestResolveModelPriceVendorPrefix(t *testing.T) {
 		t.Fatalf("override = %+v, %v", price, ok)
 	}
 }
+
+// TestEffectivePromptTokensProviderEncoding pins the per-adapter prompt
+// accounting: Anthropic reports cache tokens separately, OpenAI- and
+// Gemini-compatible APIs include them in prompt_tokens.
+func TestEffectivePromptTokensProviderEncoding(t *testing.T) {
+	u := Usage{InputTokens: 1000, CacheReadTokens: 900, CacheCreationTokens: 50}
+	for _, provider := range []string{"anthropic", "claude", "Anthropic"} {
+		if got := EffectivePromptTokens(provider, u); got != 1950 {
+			t.Fatalf("%s effective prompt = %d, want 1950", provider, got)
+		}
+	}
+	for _, provider := range []string{"openai", "openrouter", "gemini", "openai-responses", "codex", "custom", "antigravity"} {
+		if got := EffectivePromptTokens(provider, u); got != 1000 {
+			t.Fatalf("%s effective prompt = %d, want 1000 (cache already included)", provider, got)
+		}
+	}
+}

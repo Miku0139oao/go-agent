@@ -1019,7 +1019,7 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink 
 		return nil, fmt.Errorf("agent: record usage: %w", err)
 	}
 	r.recordUsageLedger(ctx, r.cfg.Source, r.providerName, r.modelName, resp.Usage)
-	if n := resp.Usage.InputTokens + resp.Usage.CacheReadTokens; n > 0 {
+	if n := llm.EffectivePromptTokens(r.providerName, resp.Usage); n > 0 {
 		r.lastPromptTokens = n
 	}
 	return resp, nil
