@@ -411,6 +411,23 @@ var schemaStatements = []string{
 		ON subagent_jobs(created_at DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_subagent_jobs_session
 		ON subagent_jobs(session_id, created_at DESC)`,
+	`CREATE TABLE IF NOT EXISTS webhook_runs (
+		id          INTEGER PRIMARY KEY AUTOINCREMENT,
+		hook_name   TEXT NOT NULL,
+		received_at DATETIME NOT NULL,
+		started_at  DATETIME,
+		finished_at DATETIME,
+		status      TEXT NOT NULL,
+		session_id  TEXT DEFAULT '',
+		delivered   INTEGER DEFAULT 0,
+		silent      INTEGER DEFAULT 0,
+		error       TEXT DEFAULT '',
+		duration_ms INTEGER DEFAULT 0
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_webhook_runs_hook
+		ON webhook_runs(hook_name, received_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_webhook_runs_received
+		ON webhook_runs(received_at DESC)`,
 }
 
 // ftsStatements create the FTS5 index. It is an external-content table over
