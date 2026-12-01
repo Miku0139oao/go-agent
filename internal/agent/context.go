@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"go-agent/internal/llm"
@@ -50,24 +51,63 @@ func isLocalContextMessage(m *store.Message) bool {
 	return m != nil && m.Role == "system" && strings.HasPrefix(m.Content, localContextHeaderPrefix)
 }
 
-// restoreInjectedContexts rebuilds the per-session injected set from active
-// history, so a resumed session never appends a second copy of instructions
-// its context already carries.
+// localContextMessage builds the system message that carries one directory's
+// local project instructions. resume and compression parse the header back, so
+// it must stay in sync with localContextPath.
+func localContextMessage(sessionID, rel, content string) *store.Message {
+	return &store.Message{
+		SessionID: sessionID,
+		Role:      "system",
+		Content:   fmt.Sprintf("%s%s%s\n\n%s", localContextHeaderPrefix, rel, localContextHeaderSuffix, content),
+	}
+}
+
+// restoreInjectedContexts rebuilds the per-session injected set from history,
+// so a resumed session never appends a second copy of instructions its context
+// already carries. Injected messages that compression has since removed from
+// the active history are re-injected (once, from the file's current content),
+// because a resumed session would otherwise lose the project context it
+// started with. Compressed copies count as known, not as present.
 func (r *SessionRunner) restoreInjectedContexts(ctx context.Context) {
 	root, ok := workspaceRoot(r.cfg.WorkingDir)
 	if !ok {
 		return
 	}
-	msgs, err := r.cfg.Store.GetActiveMessages(ctx, r.session.ID)
+	msgs, err := r.cfg.Store.GetAllMessages(ctx, r.session.ID)
 	if err != nil {
 		return
 	}
+	active := make(map[string]bool)
+	var missing []string
 	for _, m := range msgs {
 		rel, ok := localContextPath(m)
 		if !ok {
 			continue
 		}
-		r.injectedContexts[filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))] = true
+		path := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
+		r.injectedContexts[path] = true
+		if m.IsCompressed {
+			missing = append(missing, rel)
+			continue
+		}
+		active[path] = true
+	}
+	// Root-to-leaf order keeps the most specific instructions last, matching
+	// the order a live injection would have produced.
+	sort.Strings(missing)
+	for _, rel := range missing {
+		path := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
+		if active[path] {
+			continue
+		}
+		content := readContextFile(path)
+		if content == "" {
+			continue
+		}
+		if err := r.cfg.Store.AppendMessage(ctx, localContextMessage(r.session.ID, rel, content)); err != nil {
+			continue
+		}
+		active[path] = true
 	}
 }
 
@@ -114,12 +154,7 @@ func (r *SessionRunner) injectLocalContext(ctx context.Context, calls []llm.Tool
 					rel = path
 				}
 				rel = filepath.ToSlash(rel)
-				msg := &store.Message{
-					SessionID: r.session.ID,
-					Role:      "system",
-					Content: fmt.Sprintf("%s%s%s\n\n%s",
-						localContextHeaderPrefix, rel, localContextHeaderSuffix, content),
-				}
+				msg := localContextMessage(r.session.ID, rel, content)
 				if err := r.cfg.Store.AppendMessage(ctx, msg); err != nil {
 					emit(sink, Event{Type: EventNotice, Text: "local context injection skipped: " + err.Error()})
 					return

@@ -286,3 +286,135 @@ func TestResumeKeepsInjectedLocalContext(t *testing.T) {
 		t.Fatalf("local context messages after resume = %d, want 1", count)
 	}
 }
+
+// TestResumeReinjectsCompressedLocalContext verifies that instructions a
+// compression pass removed from history come back on resume, rebuilt from the
+// file's current content and exactly once: the directory stays in the injected
+// registry, so a later read does not append a second copy.
+func TestResumeReinjectsCompressedLocalContext(t *testing.T) {
+	h := newHarness(t)
+	pkg := filepath.Join(h.workDir, "pkg")
+	writeContextFile(t, pkg, "AGENTS.md", "Use tabs in pkg.")
+	writeContextFile(t, pkg, "main.go", "package main\n")
+
+	registry := tools.NewRegistry()
+	registry.Register(tools.NewReadFileTool(h.workDir))
+
+	first := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", readFileCall("r1", "pkg/main.go")),
+		textReply("done"),
+	}}
+	runner := h.newRunner(first, registry)
+	if _, err := runner.RunTurn(context.Background(), "read pkg/main.go", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	msgs, err := h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetActiveMessages: %v", err)
+	}
+	var injected *store.Message
+	for _, m := range msgs {
+		if isLocalContextMessage(m) {
+			injected = m
+		}
+	}
+	if injected == nil {
+		t.Fatal("first turn did not inject local instructions")
+	}
+
+	// Compression drops the injected message from the active history, and the
+	// file has changed since it was first read.
+	if _, err := h.store.CompressMessages(context.Background(), runner.SessionID(), []int64{injected.ID}, "summary", 0); err != nil {
+		t.Fatalf("CompressMessages: %v", err)
+	}
+	writeContextFile(t, pkg, "AGENTS.md", "Use spaces in pkg.")
+
+	second := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", readFileCall("r2", "pkg/main.go")),
+		textReply("done again"),
+	}}
+	resumed, err := NewSessionRunner(context.Background(), h.cfg(second, registry), runner.SessionID())
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if _, err := resumed.RunTurn(context.Background(), "read it again", nil); err != nil {
+		t.Fatalf("RunTurn after resume: %v", err)
+	}
+
+	msgs, err = h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetActiveMessages after resume: %v", err)
+	}
+	var restored []*store.Message
+	for _, m := range msgs {
+		if isLocalContextMessage(m) {
+			restored = append(restored, m)
+		}
+	}
+	if len(restored) != 1 {
+		t.Fatalf("local context messages after resume = %d, want 1", len(restored))
+	}
+	if !strings.Contains(restored[0].Content, "Use spaces in pkg.") {
+		t.Fatalf("restored instructions not rebuilt from the current file: %q", restored[0].Content)
+	}
+}
+
+// TestResumeDoesNotReinjectDeletedLocalContext verifies a removed instruction
+// file is not resurrected on resume: there is nothing to read, so no message
+// is restored, and the directory is still remembered as injected.
+func TestResumeDoesNotReinjectDeletedLocalContext(t *testing.T) {
+	h := newHarness(t)
+	pkg := filepath.Join(h.workDir, "pkg")
+	writeContextFile(t, pkg, "AGENTS.md", "Use tabs in pkg.")
+	writeContextFile(t, pkg, "main.go", "package main\n")
+
+	registry := tools.NewRegistry()
+	registry.Register(tools.NewReadFileTool(h.workDir))
+
+	first := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", readFileCall("r1", "pkg/main.go")),
+		textReply("done"),
+	}}
+	runner := h.newRunner(first, registry)
+	if _, err := runner.RunTurn(context.Background(), "read pkg/main.go", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	msgs, err := h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetActiveMessages: %v", err)
+	}
+	var injected *store.Message
+	for _, m := range msgs {
+		if isLocalContextMessage(m) {
+			injected = m
+		}
+	}
+	if injected == nil {
+		t.Fatal("first turn did not inject local instructions")
+	}
+
+	if _, err := h.store.CompressMessages(context.Background(), runner.SessionID(), []int64{injected.ID}, "summary", 0); err != nil {
+		t.Fatalf("CompressMessages: %v", err)
+	}
+	if err := os.Remove(filepath.Join(pkg, "AGENTS.md")); err != nil {
+		t.Fatalf("remove AGENTS.md: %v", err)
+	}
+
+	resumed, err := NewSessionRunner(context.Background(), h.cfg(&mockProvider{}, registry), runner.SessionID())
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	msgs, err = h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetActiveMessages after resume: %v", err)
+	}
+	for _, m := range msgs {
+		if isLocalContextMessage(m) {
+			t.Fatalf("deleted instruction file was re-injected: %q", m.Content)
+		}
+	}
+	if !resumed.injectedContexts[filepath.Join(pkg, "AGENTS.md")] {
+		t.Fatal("resume forgot the injected directory, so a later read could inject a stale copy")
+	}
+}
