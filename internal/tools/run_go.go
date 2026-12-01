@@ -60,6 +60,13 @@ func NewRunGoTool(workDir string, guard *CommandGuard) *RunGoTool {
 // When b is nil the script runs directly on the host.
 func (t *RunGoTool) SetBackend(b ExecBackend) { t.backend = b }
 
+// WithWorkDir implements WorkDirAware for delegated children in a worktree.
+func (t *RunGoTool) WithWorkDir(dir string) Tool {
+	copy := *t
+	copy.workDir = dir
+	return &copy
+}
+
 // Name implements Tool.
 func (t *RunGoTool) Name() string { return "run_go" }
 

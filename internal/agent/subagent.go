@@ -12,6 +12,7 @@ import (
 
 	"go-agent/internal/llm"
 	"go-agent/internal/redact"
+	"go-agent/internal/store"
 	"go-agent/internal/tools"
 )
 
@@ -31,6 +32,7 @@ const (
 	excludedToolCron     = "cronjob_manage"
 	excludedToolDelegate = "delegate_task"
 	excludedToolProcess  = "process_manage"
+	excludedToolAgents   = "agent_manage"
 )
 
 // SubagentConfig configures delegation.
@@ -44,6 +46,13 @@ type SubagentConfig struct {
 	BaseSystemPrompt string
 	BaseRegistry     *tools.Registry
 	DefaultWorkDir   string
+	// Store and SessionID enable async delegation: job state is written to
+	// state.db and tied to the parent session.
+	Store     *store.Store
+	SessionID func() string
+	// AsyncManager is shared with child runners so nested delegation controls
+	// the same job set.
+	AsyncManager *AsyncAgentManager
 	// OnUsage, when set, receives the usage of every child completion.
 	OnUsage func(provider, model string, usage llm.Usage)
 }
@@ -69,13 +78,24 @@ func (c SubagentConfig) withDefaults() SubagentConfig {
 type SubagentRunner struct {
 	cfg          SubagentConfig
 	currentDepth int
+	async        *AsyncAgentManager
 }
 
 // NewSubagentRunner creates a runner at the given depth. Depth 0 is the parent
 // agent; child runs execute at currentDepth+1.
 func NewSubagentRunner(cfg SubagentConfig, currentDepth int) *SubagentRunner {
-	return &SubagentRunner{cfg: cfg.withDefaults(), currentDepth: currentDepth}
+	cfg = cfg.withDefaults()
+	r := &SubagentRunner{cfg: cfg, currentDepth: currentDepth}
+	r.async = cfg.AsyncManager
+	if r.async == nil && cfg.Store != nil {
+		r.async = newAsyncAgentManager(cfg.Store)
+	}
+	return r
 }
+
+// AgentJobs exposes the background job manager, or nil when async delegation is
+// unavailable (no store configured).
+func (r *SubagentRunner) AgentJobs() *AsyncAgentManager { return r.async }
 
 // RunTasks runs every task in its own isolated agent loop and returns the
 // outputs in input order. At most MaxConcurrent tasks run at once; the first
@@ -92,9 +112,18 @@ func (r *SubagentRunner) RunTasks(ctx context.Context, tasks []tools.DelegateTas
 	risk := r.childRegistry()
 	outputs := make([]tools.DelegateTaskOutput, len(tasks))
 
+	var syncIndexes []int
+	for i := range tasks {
+		if tasks[i].Async {
+			outputs[i] = r.startAsync(ctx, tasks[i], i, risk)
+			continue
+		}
+		syncIndexes = append(syncIndexes, i)
+	}
+
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(r.cfg.MaxConcurrent)
-	for i := range tasks {
+	for _, i := range syncIndexes {
 		g.Go(func() error {
 			outputs[i] = r.runOne(gctx, tasks[i], i, risk)
 			return nil // failures are reported per task, not fatal to the batch
@@ -113,7 +142,7 @@ func (r *SubagentRunner) RunTasks(ctx context.Context, tasks []tools.DelegateTas
 // remains.
 func (r *SubagentRunner) childRegistry() *tools.Registry {
 	childDepth := r.currentDepth + 1
-	exclude := []string{excludedToolMemory, excludedToolCron, excludedToolProcess}
+	exclude := []string{excludedToolMemory, excludedToolCron, excludedToolProcess, excludedToolAgents}
 	recursionAllowed := childDepth < r.cfg.MaxDepth
 	if !recursionAllowed {
 		exclude = append(exclude, excludedToolDelegate)
@@ -127,7 +156,9 @@ func (r *SubagentRunner) childRegistry() *tools.Registry {
 		reg = tools.NewRegistry()
 	}
 	if recursionAllowed {
-		next := NewSubagentRunner(r.cfg, childDepth)
+		childCfg := r.cfg
+		childCfg.AsyncManager = r.async
+		next := NewSubagentRunner(childCfg, childDepth)
 		reg.Register(tools.NewDelegateTool(next.RunTasks, r.cfg.MaxConcurrent))
 	} else {
 		reg.Unregister(excludedToolDelegate)
@@ -138,32 +169,116 @@ func (r *SubagentRunner) childRegistry() *tools.Registry {
 // runOne executes a single delegated task to completion.
 func (r *SubagentRunner) runOne(ctx context.Context, task tools.DelegateTaskInput, index int, registry *tools.Registry) tools.DelegateTaskOutput {
 	start := time.Now()
-	out := tools.DelegateTaskOutput{Index: index, Goal: task.Goal}
+	workDir, out, ok := r.prepareWorktree(ctx, task, newAgentTaskID(), index)
+	if !ok {
+		out.Duration = time.Since(start)
+		return out
+	}
+	return r.runPrepared(ctx, task, index, workDir, out, registry.CloneWithWorkDir(workDir), nil, start)
+}
 
+// startAsync records a background job and returns its id immediately. The job
+// survives the parent turn; it is bounded by asyncJobTimeout and can be
+// cancelled or steered through the shared AsyncAgentManager.
+func (r *SubagentRunner) startAsync(ctx context.Context, task tools.DelegateTaskInput, index int, registry *tools.Registry) tools.DelegateTaskOutput {
+	start := time.Now()
+	out := tools.DelegateTaskOutput{Index: index, Goal: task.Goal}
+	if r.async == nil || r.cfg.Store == nil {
+		out.Err = "async delegation is unavailable in this context"
+		out.Duration = time.Since(start)
+		return out
+	}
+
+	jobID := newAgentTaskID()
+	workDir, prepared, ok := r.prepareWorktree(ctx, task, jobID, index)
+	if !ok {
+		prepared.Duration = time.Since(start)
+		return prepared
+	}
+
+	out.JobID = jobID
+	out.Status = tools.DelegateStatusStarted
+	out.Branch = prepared.Branch
+	out.Worktree = prepared.Worktree
+
+	job := &store.SubagentJob{
+		ID:        jobID,
+		SessionID: r.sessionID(),
+		Goal:      task.Goal,
+		Status:    store.SubagentRunning,
+		Branch:    out.Branch,
+		Worktree:  out.Worktree,
+	}
+	if err := r.cfg.Store.CreateSubagentJob(ctx, job); err != nil {
+		out.Err = "async delegation: " + err.Error()
+		out.JobID, out.Status = "", ""
+		out.Duration = time.Since(start)
+		return out
+	}
+
+	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asyncJobTimeout)
+	live := r.async.track(jobID, cancel)
+	taskRegistry := registry.CloneWithWorkDir(workDir)
+	r.async.wg.Add(1)
+	go func() {
+		defer r.async.wg.Done()
+		defer r.async.release(jobID)
+		defer cancel()
+
+		result := r.runPrepared(jobCtx, task, index, workDir, prepared, taskRegistry, live.drainSteer, time.Now())
+		status := store.SubagentCompleted
+		if result.Err != "" {
+			status = store.SubagentFailed
+			if jobCtx.Err() != nil {
+				status = store.SubagentCancelled
+			}
+		}
+		updCtx, updCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer updCancel()
+		_ = r.cfg.Store.UpdateSubagentJobResult(updCtx, jobID, status,
+			result.Output, result.Err, result.Iterations, result.DiffStat)
+	}()
+
+	out.Duration = time.Since(start)
+	return out
+}
+
+// runPrepared runs the child loop for an already-resolved working directory.
+// steer, when non-nil, supplies parent guidance before each model call.
+func (r *SubagentRunner) runPrepared(ctx context.Context, task tools.DelegateTaskInput, index int, workDir string, base tools.DelegateTaskOutput, registry *tools.Registry, steer func() []string, start time.Time) tools.DelegateTaskOutput {
+	out := base
 	if err := ctx.Err(); err != nil {
 		out.Err = err.Error()
 		out.Duration = time.Since(start)
 		return out
 	}
 
-	workDir := strings.TrimSpace(task.WorkingDir)
-	if workDir == "" {
-		workDir = r.cfg.DefaultWorkDir
-	}
-
-	text, iterations, err := r.runLoop(ctx, task, workDir, registry)
+	text, iterations, err := r.runLoop(ctx, task, workDir, registry, steer)
 	out.Output = redact.Redact(text)
 	out.Iterations = iterations
 	if err != nil {
 		out.Err = redact.Redact(err.Error())
 	}
+	if out.Worktree != "" {
+		out.DiffStat = worktreeDiffStat(ctx, out.Worktree)
+	}
 	out.Duration = time.Since(start)
 	return out
 }
 
+// sessionID returns the parent session id recorded on background jobs.
+func (r *SubagentRunner) sessionID() string {
+	if r.cfg.SessionID != nil {
+		if id := strings.TrimSpace(r.cfg.SessionID()); id != "" {
+			return id
+		}
+	}
+	return "subagent"
+}
+
 // runLoop is the child ReAct loop. It keeps the whole conversation in memory —
 // no session rows — so the parent's store stays clean.
-func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInput, workDir string, registry *tools.Registry) (string, int, error) {
+func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInput, workDir string, registry *tools.Registry, steer func() []string) (string, int, error) {
 	systemPrompt, err := r.childSystemPrompt(workDir)
 	if err != nil {
 		return "", 0, err
@@ -180,6 +295,17 @@ func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInp
 			return finalText.String(), iterations, err
 		}
 		iterations++
+
+		// Parent guidance sent while the child was working lands before this
+		// model call, so it can redirect the rest of the task.
+		if steer != nil {
+			for _, text := range steer() {
+				messages = append(messages, llm.Message{
+					Role:    llm.RoleUser,
+					Content: subagentSteerPrefix + text,
+				})
+			}
+		}
 
 		resp, err := llm.Collect(ctx, r.cfg.Provider, llm.ChatRequest{
 			Model:        r.cfg.Model,

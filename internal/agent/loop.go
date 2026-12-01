@@ -76,6 +76,9 @@ type RunnerConfig struct {
 	WorkingDir          string
 	Source              string
 	ExternalChatID      string
+	// AgentJobs, when non-nil, exposes background subagent jobs (agent_manage
+	// and the /agents view) for this session's registry.
+	AgentJobs *AsyncAgentManager
 
 	// Guard optionally gates terminal commands.
 	Guard *tools.CommandGuard
@@ -149,6 +152,9 @@ type SessionRunner struct {
 	// injectedContexts records local project instruction files already appended
 	// as system messages, so a directory is injected at most once per session.
 	injectedContexts map[string]bool
+
+	// agentJobs exposes background subagent jobs for agent_manage and /agents.
+	agentJobs *AsyncAgentManager
 }
 
 // NewSessionRunner creates a runner for a new session, or resumes the session
@@ -168,7 +174,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 		cfg.Config = config.DefaultConfig()
 	}
 
-	r := &SessionRunner{cfg: cfg, injectedContexts: make(map[string]bool)}
+	r := &SessionRunner{cfg: cfg, injectedContexts: make(map[string]bool), agentJobs: cfg.AgentJobs}
 	r.provider = cfg.Provider
 	r.providerName = cfg.Provider.Name()
 	r.modelName = strings.TrimSpace(cfg.Config.Model)
@@ -252,8 +258,16 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 				BaseSystemPrompt: prompt,
 				BaseRegistry:     registry,
 				DefaultWorkDir:   cfg.WorkingDir,
+				Store:            cfg.Store,
+				SessionID:        func() string { return r.session.ID },
 			}, 0)
 			registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Config.Subagent.MaxConcurrent))
+			if r.agentJobs == nil {
+				r.agentJobs = sub.AgentJobs()
+			}
+			if r.agentJobs != nil {
+				registry.Register(tools.NewAgentManageTool(r.agentJobs))
+			}
 		}
 	}
 	r.registry = registry
@@ -405,6 +419,10 @@ func (r *SessionRunner) Stats(ctx context.Context) (SessionStats, error) {
 	}
 	return stats, nil
 }
+
+// AgentJobs exposes the session's background subagent manager, or nil when
+// subagents are disabled.
+func (r *SessionRunner) AgentJobs() *AsyncAgentManager { return r.agentJobs }
 
 // RunTurn runs one user turn to completion.
 func (r *SessionRunner) RunTurn(ctx context.Context, userMessage string, sink EventSink) (*TurnResult, error) {

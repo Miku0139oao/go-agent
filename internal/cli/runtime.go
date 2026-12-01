@@ -540,7 +540,7 @@ func (rt *Runtime) recordSkillUse(name string) {
 // for this session (defaulting to rt.WorkDir when empty). The extra tools are
 // added to the runtime-wide extras (MCP, cron); a session may pass additional
 // tools such as per-connection MCP servers from an ACP client.
-func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model string, guard *tools.CommandGuard, excludeSessionID func() string, extra []tools.Tool) (*tools.Registry, *tools.ProcessManager, error) {
+func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model string, guard *tools.CommandGuard, excludeSessionID func() string, extra []tools.Tool) (*tools.Registry, *tools.ProcessManager, *agent.AsyncAgentManager, error) {
 	cfg := rt.Cfg
 	workDir = strings.TrimSpace(workDir)
 	if workDir == "" {
@@ -576,7 +576,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		MaxConcurrent:      cfg.Subagent.MaxConcurrent,
 	})
 	if cfg.Subagent.MaxDepth <= 0 {
-		return registry, pm, nil
+		return registry, pm, nil, nil
 	}
 
 	prompt, err := agent.BuildSystemPrompt(agent.PromptInputs{
@@ -589,7 +589,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		if pm != nil {
 			rt.releaseProcessManager(pm)
 		}
-		return nil, nil, fmt.Errorf("build system prompt: %w", err)
+		return nil, nil, nil, fmt.Errorf("build system prompt: %w", err)
 	}
 	sub := agent.NewSubagentRunner(agent.SubagentConfig{
 		Provider:         provider,
@@ -601,12 +601,18 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		BaseSystemPrompt: prompt,
 		BaseRegistry:     registry,
 		DefaultWorkDir:   workDir,
+		Store:            rt.Store,
+		SessionID:        excludeSessionID,
 		OnUsage: func(providerName, usedModel string, usage llm.Usage) {
 			rt.recordUsage("subagent", providerName, usedModel, usage)
 		},
 	}, 0)
 	registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
-	return registry, pm, nil
+	jobs := sub.AgentJobs()
+	if jobs != nil {
+		registry.Register(tools.NewAgentManageTool(jobs))
+	}
+	return registry, pm, jobs, nil
 }
 
 func (rt *Runtime) releaseProcessManager(pm *tools.ProcessManager) {
@@ -701,7 +707,7 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		return holder.SessionID()
 	}
 
-	registry, pm, err := rt.BuildRegistry(workDir, provider, model, guard, excludeSessionID, opts.ExtraTools)
+	registry, pm, agentJobs, err := rt.BuildRegistry(workDir, provider, model, guard, excludeSessionID, opts.ExtraTools)
 	if err != nil {
 		return nil, err
 	}
@@ -730,6 +736,7 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		ExternalChatID:      opts.ExternalChatID,
 		Guard:               guard,
 		Backend:             rt.ExecBackend,
+		AgentJobs:           agentJobs,
 	}, opts.ResumeID)
 	if err != nil {
 		rt.releaseProcessManager(pm)

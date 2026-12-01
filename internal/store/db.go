@@ -326,6 +326,24 @@ var schemaStatements = []string{
 		stale         INTEGER DEFAULT 0,
 		archived      INTEGER DEFAULT 0
 	)`,
+	`CREATE TABLE IF NOT EXISTS subagent_jobs (
+		id          TEXT PRIMARY KEY,
+		session_id  TEXT NOT NULL,
+		goal        TEXT NOT NULL,
+		status      TEXT NOT NULL,
+		output      TEXT DEFAULT '',
+		error       TEXT DEFAULT '',
+		iterations  INTEGER DEFAULT 0,
+		branch      TEXT DEFAULT '',
+		worktree    TEXT DEFAULT '',
+		diff_stat   TEXT DEFAULT '',
+		created_at  DATETIME NOT NULL,
+		updated_at  DATETIME NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_subagent_jobs_created
+		ON subagent_jobs(created_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_subagent_jobs_session
+		ON subagent_jobs(session_id, created_at DESC)`,
 }
 
 // ftsStatements create the FTS5 index. It is an external-content table over

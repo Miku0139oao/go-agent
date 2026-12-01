@@ -1682,6 +1682,15 @@ Agent 自己也能透過 `cronjob_manage` 工具管理任務，例如「每天�
 ### 8-12 子代理與上下文壓縮
 
 - **子代理**：當工作可以拆成多個獨立子任務時，Agent 會用 `delegate_task` 分給隔離的子 Agent 並行處理。子 Agent 有獨立的上下文與工具，但**不能寫入記憶、不能管理 Cron**，也不會回頭問你問題。相關上限見 `subagent.*`。
+
+#### 隔離執行：worktree 與背景任務
+
+`delegate_task` 支援兩個選用參數：
+
+- `worktree_isolation: true`：每個子任務在目前 Git 儲存庫建立獨立 worktree（`.worktrees/agent-<task_id>`）與分支 `agent/<task_id>`，子 Agent 的檔案與終端機工具都鎖定在該 worktree 內；完成後回報分支、路徑與 `git diff --stat`（也列出未追蹤的新檔案）。要合併或清理，直接請 Agent 執行 `git merge` 或 `git worktree remove`；建議把 `.worktrees/` 加進 `.gitignore`。
+- `async: true`：子任務在背景執行，`delegate_task` 立刻回傳 job id，狀態寫入 `state.db` 的 `subagent_jobs`。用 `agent_manage`（Agent 工具）或 `/agents`（TUI）的 `list`／`status <id>`／`cancel <id>`／`steer <id> <訊息>` 檢視、取消或即時導引；引導訊息會在子 Agent 下一次呼叫模型前送達。背景任務上限 30 分鐘，關掉程式即中止。
+
+背景任務需要 `subagent.max_depth > 0`；`guest` Profile 或設為 `0` 時 `agent_manage` 不會出現。
 - **自動壓縮**：當估計上下文超過 `context_window × compress_threshold`（預設 `128000 × 0.65`），舊訊息會被摘要成一段，保留開頭 2 則與最後 `compression.protect_last_n`（預設 12）則訊息；工具呼叫與其結果永遠成對保留，不會被切開。若開啟 `memory.background_review`，壓縮前會先把即將被摘要的區段交給背景審查器提取持久事實。被壓縮的訊息仍留在 `state.db`，可用 `session_search` 搜尋，`/export` 也會包含。
 - **手動壓縮**：`/compress`（終端機與聊天軟體都支援）。
 - **輔助模型**：`auxiliary.compression`／`auxiliary.title`／`auxiliary.review` 可各自指定較便宜的 provider／model；未設定的欄位沿用主模型（壓縮另會沿用 `summary_model`）。設定 `auxiliary.title` 後，會話標題會在首次回合結束後於背景由該模型改寫，不會拖慢回覆。

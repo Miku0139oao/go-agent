@@ -14,7 +14,16 @@ type DelegateTaskInput struct {
 	Goal       string `json:"goal"`
 	Context    string `json:"context,omitempty"`
 	WorkingDir string `json:"working_dir,omitempty"`
+	// WorktreeIsolation runs the child in a fresh Git worktree on branch
+	// agent/<task_id>; the report includes the branch and diff stat.
+	WorktreeIsolation bool `json:"worktree_isolation,omitempty"`
+	// Async starts the child in the background and returns a job id immediately.
+	Async bool `json:"async,omitempty"`
 }
+
+// DelegateStatusStarted marks an output for a task that was handed to a
+// background job rather than executed inline.
+const DelegateStatusStarted = "started"
 
 // DelegateTaskOutput is the result of one delegated subtask.
 type DelegateTaskOutput struct {
@@ -24,6 +33,14 @@ type DelegateTaskOutput struct {
 	Err        string        `json:"err,omitempty"`
 	Iterations int           `json:"iterations"`
 	Duration   time.Duration `json:"duration"`
+	// JobID identifies a background job created with async.
+	JobID string `json:"job_id,omitempty"`
+	// Status is empty for inline tasks and DelegateStatusStarted for async.
+	Status string `json:"status,omitempty"`
+	// Branch, Worktree and DiffStat report Git worktree isolation.
+	Branch   string `json:"branch,omitempty"`
+	Worktree string `json:"worktree,omitempty"`
+	DiffStat string `json:"diff_stat,omitempty"`
 }
 
 // DelegateFunc runs a batch of isolated subtasks, returning outputs in input
@@ -54,7 +71,9 @@ func (t *DelegateTool) Description() string {
 	}
 	return "Delegate one or more independent, well-scoped subtasks to isolated child agents. " +
 		"Each child has its own fresh context and tool set (memory writes and cron management are unavailable) " +
-		"and returns a final report. Provide a clear goal and any context the child needs; children cannot ask follow-up questions." + limit
+		"and returns a final report. Provide a clear goal and any context the child needs; children cannot ask follow-up questions. " +
+		"Set worktree_isolation to run each child in its own Git worktree on branch agent/<task_id>; the report includes the branch and diff stat. " +
+		"Set async to start the tasks in the background: the call returns job ids immediately, and agent_manage lists, inspects, steers or cancels them." + limit
 }
 
 // ParametersSchema implements Tool.
@@ -76,6 +95,14 @@ func (t *DelegateTool) ParametersSchema() map[string]any {
 					"additionalProperties": false,
 				},
 			},
+			"worktree_isolation": map[string]any{
+				"type":        "boolean",
+				"description": "Run each task in its own Git worktree (branch agent/<task_id>) and report the branch, path and diff stat.",
+			},
+			"async": map[string]any{
+				"type":        "boolean",
+				"description": "Start tasks in the background and return job ids; inspect them with agent_manage.",
+			},
 		},
 		"required":             []string{"tasks"},
 		"additionalProperties": false,
@@ -83,7 +110,9 @@ func (t *DelegateTool) ParametersSchema() map[string]any {
 }
 
 type delegateArgs struct {
-	Tasks []DelegateTaskInput `json:"tasks"`
+	Tasks             []DelegateTaskInput `json:"tasks"`
+	WorktreeIsolation bool                `json:"worktree_isolation"`
+	Async             bool                `json:"async"`
 }
 
 // Execute implements Tool.
@@ -102,6 +131,12 @@ func (t *DelegateTool) Execute(ctx context.Context, raw json.RawMessage) (string
 		args.Tasks[i].Goal = strings.TrimSpace(args.Tasks[i].Goal)
 		if args.Tasks[i].Goal == "" {
 			return "", fmt.Errorf("delegate_task: task %d has an empty goal", i+1)
+		}
+		if args.WorktreeIsolation {
+			args.Tasks[i].WorktreeIsolation = true
+		}
+		if args.Async {
+			args.Tasks[i].Async = true
 		}
 	}
 
@@ -130,6 +165,18 @@ func formatDelegateOutputs(tasks []DelegateTaskInput, outputs []DelegateTaskOutp
 		}
 		fmt.Fprintf(&b, "\n## Task %d: %s\n", i+1, goal)
 
+		if out.Branch != "" {
+			fmt.Fprintf(&b, "branch: %s\n", out.Branch)
+		}
+		if out.Worktree != "" {
+			fmt.Fprintf(&b, "worktree: %s\n", out.Worktree)
+		}
+		if out.Status == DelegateStatusStarted && out.JobID != "" {
+			fmt.Fprintf(&b, "status: started in background (job %s)\n", out.JobID)
+			b.WriteString("inspect, steer or cancel it with agent_manage.\n")
+			continue
+		}
+
 		duration := out.Duration.Round(time.Millisecond)
 		if out.Err != "" {
 			fmt.Fprintf(&b, "status: failed after %s (%d iteration(s))\nerror: %s\n",
@@ -139,6 +186,7 @@ func formatDelegateOutputs(tasks []DelegateTaskInput, outputs []DelegateTaskOutp
 				b.WriteString(output)
 				b.WriteString("\n")
 			}
+			writeDiffStat(&b, out.DiffStat)
 			continue
 		}
 		fmt.Fprintf(&b, "status: completed in %s (%d iteration(s))\n", duration, out.Iterations)
@@ -149,6 +197,18 @@ func formatDelegateOutputs(tasks []DelegateTaskInput, outputs []DelegateTaskOutp
 		b.WriteString("\n")
 		b.WriteString(output)
 		b.WriteString("\n")
+		writeDiffStat(&b, out.DiffStat)
 	}
 	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+// writeDiffStat renders a worktree diff summary when one exists.
+func writeDiffStat(b *strings.Builder, diffStat string) {
+	diffStat = strings.TrimSpace(diffStat)
+	if diffStat == "" {
+		return
+	}
+	b.WriteString("\ndiff stat:\n")
+	b.WriteString(diffStat)
+	b.WriteString("\n")
 }

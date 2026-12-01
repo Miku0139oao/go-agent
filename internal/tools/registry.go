@@ -116,6 +116,29 @@ func (r *Registry) CloneFiltered(exclude ...string) *Registry {
 	return clone
 }
 
+// WorkDirAware is implemented by tools that can be re-rooted at another
+// workspace. Delegated children running in an isolated Git worktree use this to
+// point read/write/patch/search/terminal/run_go at the worktree.
+type WorkDirAware interface {
+	WithWorkDir(dir string) Tool
+}
+
+// CloneWithWorkDir clones the registry, re-rooting every WorkDirAware tool at
+// workDir. Tools that are not work-dir bound are shared.
+func (r *Registry) CloneWithWorkDir(workDir string) *Registry {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	clone := NewRegistry()
+	for name, t := range r.tools {
+		if aware, ok := t.(WorkDirAware); ok {
+			clone.tools[name] = aware.WithWorkDir(workDir)
+			continue
+		}
+		clone.tools[name] = t
+	}
+	return clone
+}
+
 // Len returns the number of registered tools.
 func (r *Registry) Len() int {
 	r.mu.RLock()

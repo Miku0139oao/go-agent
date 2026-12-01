@@ -134,6 +134,145 @@ func newTestSkills(t *testing.T) (*skills.Loader, *skills.Manager) {
 	return loader, skills.NewManager(dir, loader)
 }
 
+func TestDelegateToolAsyncAndWorktreeArgs(t *testing.T) {
+	ctx := context.Background()
+	var got []DelegateTaskInput
+	fn := func(_ context.Context, tasks []DelegateTaskInput) ([]DelegateTaskOutput, error) {
+		got = append(got, tasks...)
+		return []DelegateTaskOutput{
+			{
+				Index: 0, Goal: tasks[0].Goal, Status: DelegateStatusStarted, JobID: "job-1",
+				Branch: "agent/job-1", Worktree: "/repo/.worktrees/agent-job-1",
+			},
+			{
+				Index: 1, Goal: tasks[1].Goal, Output: "inline report",
+				Branch: "agent/job-2", Worktree: "/repo/.worktrees/agent-job-2",
+				DiffStat: " main.go | 2 ++",
+			},
+		}, nil
+	}
+	tool := NewDelegateTool(fn, 2)
+	out, err := tool.Execute(ctx, mustJSON(t, map[string]any{
+		"tasks": []map[string]any{
+			{"goal": "background"},
+			{"goal": "inline"},
+		},
+		"worktree_isolation": true,
+		"async":              true,
+	}))
+	if err != nil {
+		t.Fatalf("delegate: %v", err)
+	}
+	if len(got) != 2 || !got[0].WorktreeIsolation || !got[0].Async || !got[1].Async {
+		t.Fatalf("tool options not mapped onto tasks: %+v", got)
+	}
+	for _, want := range []string{
+		"branch: agent/job-1",
+		"worktree: /repo/.worktrees/agent-job-1",
+		"status: started in background (job job-1)",
+		"inspect, steer or cancel it with agent_manage.",
+		"status: completed",
+		"inline report",
+		"diff stat:",
+		"main.go | 2 ++",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("delegate output missing %q: %q", want, out)
+		}
+	}
+}
+
+// fakeAgentJobs is a scripted tools.AgentJobManager for agent_manage tests.
+type fakeAgentJobs struct {
+	jobs       []AgentJobInfo
+	cancelled  string
+	steered    string
+	steerError bool
+}
+
+func (f *fakeAgentJobs) List(limit int) ([]AgentJobInfo, error) { return f.jobs, nil }
+
+func (f *fakeAgentJobs) Get(id string) (AgentJobInfo, bool) {
+	for _, job := range f.jobs {
+		if job.ID == id {
+			return job, true
+		}
+	}
+	return AgentJobInfo{}, false
+}
+
+func (f *fakeAgentJobs) Cancel(id string) bool {
+	f.cancelled = id
+	return true
+}
+
+func (f *fakeAgentJobs) Steer(id, message string) bool {
+	if f.steerError {
+		return false
+	}
+	f.steered = id + ": " + message
+	return true
+}
+
+func TestAgentManageTool(t *testing.T) {
+	ctx := context.Background()
+	jobs := &fakeAgentJobs{jobs: []AgentJobInfo{
+		{
+			ID: "job-1", Goal: "index logs", Status: "running",
+			Branch: "agent/job-1", Worktree: "/repo/.worktrees/agent-job-1",
+			Iterations: 2, DiffStat: " main.go | 1 +", Output: "partial",
+		},
+	}}
+	tool := NewAgentManageTool(jobs)
+	if tool.Name() != "agent_manage" {
+		t.Fatalf("Name() = %q", tool.Name())
+	}
+
+	out, err := tool.Execute(ctx, mustJSON(t, map[string]any{"action": "list"}))
+	if err != nil || !strings.Contains(out, "job-1") || !strings.Contains(out, "branch: agent/job-1") {
+		t.Fatalf("list = %q (err %v)", out, err)
+	}
+
+	out, err = tool.Execute(ctx, mustJSON(t, map[string]any{"action": "status", "id": "job-1"}))
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	for _, want := range []string{"status: running", "goal: index logs", "worktree:", "diff stat:", "partial"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("status output missing %q: %q", want, out)
+		}
+	}
+
+	if _, err := tool.Execute(ctx, mustJSON(t, map[string]any{"action": "status", "id": "nope"})); err == nil {
+		t.Fatal("expected missing job error")
+	}
+	if _, err := tool.Execute(ctx, mustJSON(t, map[string]any{"action": "cancel", "id": "job-1"})); err != nil || jobs.cancelled != "job-1" {
+		t.Fatalf("cancel: %v (cancelled %q)", err, jobs.cancelled)
+	}
+	if out, err := tool.Execute(ctx, mustJSON(t, map[string]any{
+		"action": "steer", "id": "job-1", "message": "check the tests",
+	})); err != nil || !strings.Contains(out, "queued") || jobs.steered != "job-1: check the tests" {
+		t.Fatalf("steer = %q (err %v, steered %q)", out, err, jobs.steered)
+	}
+	if _, err := tool.Execute(ctx, mustJSON(t, map[string]any{"action": "steer", "id": "job-1"})); err == nil {
+		t.Fatal("expected steer-without-message error")
+	}
+	jobs.steerError = true
+	if _, err := tool.Execute(ctx, mustJSON(t, map[string]any{
+		"action": "steer", "id": "job-1", "message": "x",
+	})); err == nil {
+		t.Fatal("expected steer rejection for a non-running job")
+	}
+	if _, err := tool.Execute(ctx, mustJSON(t, map[string]any{"action": "wat"})); err == nil {
+		t.Fatal("expected unknown action error")
+	}
+
+	unavailable := NewAgentManageTool(nil)
+	if _, err := unavailable.Execute(ctx, mustJSON(t, map[string]any{"action": "list"})); err == nil {
+		t.Fatal("expected unavailable error with nil manager")
+	}
+}
+
 func TestSkillsToolsLifecycle(t *testing.T) {
 	ctx := context.Background()
 	loader, mgr := newTestSkills(t)
@@ -435,6 +574,7 @@ func TestLearningToolsDefaultSchemaShape(t *testing.T) {
 		NewSkillsListTool(loader),
 		NewSkillViewTool(loader),
 		NewSkillManageTool(mgr),
+		NewAgentManageTool(nil),
 	}
 	st, err := store.Open(":memory:")
 	if err != nil {

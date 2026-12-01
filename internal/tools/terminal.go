@@ -90,6 +90,13 @@ func (t *TerminalTool) SetBackend(b ExecBackend) { t.backend = b }
 // SetDefaultTimeout overrides the default timeout.
 func (t *TerminalTool) SetDefaultTimeout(d time.Duration) { t.defaultTimeout = d }
 
+// WithWorkDir implements WorkDirAware for delegated children in a worktree.
+func (t *TerminalTool) WithWorkDir(dir string) Tool {
+	copy := *t
+	copy.workDir = dir
+	return &copy
+}
+
 type terminalArgs struct {
 	Command        string `json:"command"`
 	WorkingDir     string `json:"working_dir"`

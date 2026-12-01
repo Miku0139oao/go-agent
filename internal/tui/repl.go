@@ -103,8 +103,9 @@ func slashRegistry() []slashSpec {
 		{name: "retry", usage: "/retry", summary: "run the last prompt again", run: slashRetry},
 		{name: "export", usage: "/export [path]", summary: "export the transcript as Markdown", run: slashExport},
 		{name: "effort", usage: "/effort [off|low|medium|high|xhigh]", summary: "show or set reasoning effort", run: slashEffort},
-		{name: "skills", usage: "/skills", summary: "list installed skills", run: slashSkills},
-		{name: "memory", usage: "/memory", summary: "show curated memory usage", run: slashMemory},
+		{name: "skills", usage: "/skills [pending|approve|discard] [id|all]", summary: "list skills or review staged skill writes", run: slashSkills},
+		{name: "memory", usage: "/memory [pending|approve|discard] [id|all]", summary: "show curated memory usage or review staged writes", run: slashMemory},
+		{name: "agents", usage: "/agents [list|status <id>|cancel <id>|steer <id> <message>]", summary: "inspect or control background subagent jobs", run: slashAgents},
 		{name: "yolo", usage: "/yolo [ask|yolo|deny]", summary: "toggle command approval mode", run: slashYolo},
 		{name: "sessions", usage: "/sessions", summary: "list recent sessions", run: slashSessions},
 		{name: "resume", usage: "/resume <id>", summary: "resume a session by id", run: slashResume},
@@ -408,6 +409,59 @@ func slashSkills(ctx context.Context, s *Session, args []string) (string, bool, 
 		b.WriteString("\n")
 	}
 	return strings.TrimRight(b.String(), "\n"), false, nil
+}
+
+// slashAgents lists, inspects, cancels or steers background subagent jobs.
+func slashAgents(_ context.Context, s *Session, args []string) (string, bool, error) {
+	runner, err := s.Active()
+	if err != nil {
+		return "", false, err
+	}
+	jobs := runner.AgentJobs()
+	if jobs == nil {
+		return "background subagents are unavailable (set subagent.max_depth > 0)", false, nil
+	}
+	action := "list"
+	if len(args) > 0 {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		args = args[1:]
+	}
+	switch action {
+	case "list":
+		list, err := jobs.List(20)
+		if err != nil {
+			return "", false, err
+		}
+		return strings.TrimRight(tools.FormatAgentJobs(list), "\n"), false, nil
+	case "status", "show":
+		if len(args) == 0 {
+			return "usage: /agents status <id>", false, nil
+		}
+		job, ok := jobs.Get(args[0])
+		if !ok {
+			return fmt.Sprintf("no subagent job %q", args[0]), false, nil
+		}
+		return strings.TrimRight(tools.FormatAgentJobDetail(job), "\n"), false, nil
+	case "cancel":
+		if len(args) == 0 {
+			return "usage: /agents cancel <id>", false, nil
+		}
+		if !jobs.Cancel(args[0]) {
+			return fmt.Sprintf("no running job %q", args[0]), false, nil
+		}
+		return fmt.Sprintf("cancellation requested for %s", args[0]), false, nil
+	case "steer":
+		if len(args) < 2 {
+			return "usage: /agents steer <id> <message>", false, nil
+		}
+		message := strings.Join(args[1:], " ")
+		if !jobs.Steer(args[0], message) {
+			return fmt.Sprintf("no running job %q", args[0]), false, nil
+		}
+		return fmt.Sprintf("steering message queued for %s", args[0]), false, nil
+	default:
+		return "usage: /agents [list|status <id>|cancel <id>|steer <id> <message>]", false, nil
+	}
 }
 
 // skillsPendingReport renders staged skill writes with their diffs.

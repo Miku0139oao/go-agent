@@ -496,6 +496,19 @@ func (t *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 // helpers
 // ---------------------------------------------------------------------------
 
+// WithWorkDir implements WorkDirAware so delegated children can be re-rooted
+// at an isolated worktree.
+func (t *ReadFileTool) WithWorkDir(dir string) Tool { return &ReadFileTool{workDir: dir} }
+
+// WithWorkDir implements WorkDirAware.
+func (t *WriteFileTool) WithWorkDir(dir string) Tool { return &WriteFileTool{workDir: dir} }
+
+// WithWorkDir implements WorkDirAware.
+func (t *PatchFileTool) WithWorkDir(dir string) Tool { return &PatchFileTool{workDir: dir} }
+
+// WithWorkDir implements WorkDirAware.
+func (t *SearchFilesTool) WithWorkDir(dir string) Tool { return &SearchFilesTool{workDir: dir} }
+
 // resolvePath resolves p against base (or the process CWD when base is empty)
 // and cleans the result.
 func resolvePath(p, base string) string {

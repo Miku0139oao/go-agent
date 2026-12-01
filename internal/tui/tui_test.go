@@ -157,6 +157,11 @@ func newTestEnv(t *testing.T, provider llm.Provider) *testEnv {
 	guard := tools.NewCommandGuard(tools.ApprovalAsk, nil)
 
 	newRunner := func(ctx context.Context, resumeID string) (*agent.SessionRunner, error) {
+		sub := agent.NewSubagentRunner(agent.SubagentConfig{
+			Provider:  provider,
+			Store:     st,
+			SessionID: func() string { return "tui-test" },
+		}, 0)
 		return agent.NewSessionRunner(ctx, agent.RunnerConfig{
 			Config:       cfg,
 			Paths:        paths,
@@ -168,6 +173,7 @@ func newTestEnv(t *testing.T, provider llm.Provider) *testEnv {
 			WorkingDir:   workDir,
 			Source:       "test",
 			Guard:        guard,
+			AgentJobs:    sub.AgentJobs(),
 		}, resumeID)
 	}
 	runner, err := newRunner(context.Background(), "")
@@ -308,6 +314,53 @@ func TestRunSingleQueryReportsFailure(t *testing.T) {
 // ---------------------------------------------------------------------------
 // slash commands
 // ---------------------------------------------------------------------------
+
+func TestAgentsSlashCommand(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{})
+	session := NewSession(env.opts)
+	ctx := context.Background()
+
+	job := &store.SubagentJob{
+		ID:        "job-1",
+		SessionID: "tui-test",
+		Goal:      "index the logs",
+		Status:    store.SubagentRunning,
+		Branch:    "agent/job-1",
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := env.store.CreateSubagentJob(ctx, job); err != nil {
+		t.Fatalf("CreateSubagentJob: %v", err)
+	}
+
+	handled, out, _, err := HandleSlashCommand(ctx, session, "/agents")
+	if !handled || err != nil {
+		t.Fatalf("/agents handled=%v err=%v", handled, err)
+	}
+	if !strings.Contains(out, "job-1") || !strings.Contains(out, "index the logs") {
+		t.Fatalf("/agents output = %q", out)
+	}
+
+	_, out, _, err = HandleSlashCommand(ctx, session, "/agents status job-1")
+	if err != nil {
+		t.Fatalf("/agents status err = %v", err)
+	}
+	if !strings.Contains(out, "branch: agent/job-1") || !strings.Contains(out, "status: running") {
+		t.Fatalf("/agents status output = %q", out)
+	}
+
+	_, out, _, _ = HandleSlashCommand(ctx, session, "/agents cancel job-1")
+	if !strings.Contains(out, "no running job") {
+		t.Fatalf("/agents cancel output = %q", out)
+	}
+	_, out, _, _ = HandleSlashCommand(ctx, session, "/agents steer job-1 keep going")
+	if !strings.Contains(out, "no running job") {
+		t.Fatalf("/agents steer output = %q", out)
+	}
+	_, out, _, _ = HandleSlashCommand(ctx, session, "/agents status nope")
+	if !strings.Contains(out, "no subagent job") {
+		t.Fatalf("/agents missing status output = %q", out)
+	}
+}
 
 func TestHandleSlashCommand(t *testing.T) {
 	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("hi")}})

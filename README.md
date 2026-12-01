@@ -178,6 +178,15 @@ installed skills are never touched. With `memory.write_approval` /
 with `./go-agent memory pending` / `./go-agent skills pending`, then
 `approve <id|all>` or `discard <id|all>`.
 
+## Subagents
+
+`delegate_task` runs isolated child agents. Pass `worktree_isolation: true` to
+give each child its own Git worktree (`.worktrees/agent-<task_id>`, branch
+`agent/<task_id>`, tools re-rooted inside it); the report includes the branch
+and diff stat. Pass `async: true` to get job ids back immediately:
+`agent_manage` (and `/agents` in the TUI) lists, inspects, cancels and steers
+background jobs, whose state lives in `state.db`.
+
 ## Scheduled jobs
 
 ```sh

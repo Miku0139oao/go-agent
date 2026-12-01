@@ -953,8 +953,9 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 		Source:              ch.platform,
 		ExternalChatID:      ch.chatID,
 	}
+	var agentJobs *agent.AsyncAgentManager
 	if len(r.cfg.ExtraTools) > 0 {
-		runnerCfg.Registry, err = r.buildRegistry(ch, provider, model, func() string {
+		runnerCfg.Registry, agentJobs, err = r.buildRegistry(ch, provider, model, func() string {
 			holderMu.Lock()
 			defer holderMu.Unlock()
 			if holder == nil {
@@ -965,6 +966,7 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 		if err != nil {
 			return nil, err
 		}
+		runnerCfg.AgentJobs = agentJobs
 	}
 
 	runner, err := agent.NewSessionRunner(ctx, runnerCfg, resumeID)
@@ -978,8 +980,9 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 }
 
 // buildRegistry mirrors the runner's default tool set while adding ExtraTools.
-// It also wires delegate_task so gateway sessions keep subagent support.
-func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model string, sessionID func() string) (*tools.Registry, error) {
+// It also wires delegate_task and agent_manage so gateway sessions keep
+// subagent support (including background jobs).
+func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model string, sessionID func() string) (*tools.Registry, *agent.AsyncAgentManager, error) {
 	cfg := r.config()
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
 		WorkDir:        r.cfg.WorkingDir,
@@ -1003,7 +1006,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		MaxConcurrent:      cfg.Subagent.MaxConcurrent,
 	})
 	if cfg.Subagent.MaxDepth <= 0 {
-		return registry, nil
+		return registry, nil, nil
 	}
 
 	prompt, err := agent.BuildSystemPrompt(agent.PromptInputs{
@@ -1013,7 +1016,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		Skills:     r.cfg.SkillsLoader,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("build system prompt: %w", err)
+		return nil, nil, fmt.Errorf("build system prompt: %w", err)
 	}
 	sub := agent.NewSubagentRunner(agent.SubagentConfig{
 		Provider:         provider,
@@ -1025,9 +1028,15 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		BaseSystemPrompt: prompt,
 		BaseRegistry:     registry,
 		DefaultWorkDir:   r.cfg.WorkingDir,
+		Store:            r.cfg.Store,
+		SessionID:        sessionID,
 	}, 0)
 	registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
-	return registry, nil
+	jobs := sub.AgentJobs()
+	if jobs != nil {
+		registry.Register(tools.NewAgentManageTool(jobs))
+	}
+	return registry, jobs, nil
 }
 
 // chatFor returns the persistent state for a chat, creating it on first use.
