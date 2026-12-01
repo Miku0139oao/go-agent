@@ -212,6 +212,7 @@ func runRoot(cmd *cobra.Command, f rootFlags) error {
 			}
 			return active.SetModel(ctx, kind, model, p)
 		},
+		WorkDir: rt.WorkDir,
 	}
 
 	if len(f.images) > 0 && !f.querySet {

@@ -53,6 +53,9 @@ type Options struct {
 	NewSessionFn func(ctx context.Context, resumeID string) (*agent.SessionRunner, error)
 	// SwitchModelFn switches the active provider/model. Used by /model.
 	SwitchModelFn func(ctx context.Context, provider, model string) error
+	// WorkDir roots @ references and their completion. Empty falls back to
+	// os.Getwd.
+	WorkDir string
 }
 
 // Session couples the immutable options with the currently active runner so
@@ -1011,6 +1014,7 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 	fmt.Fprintln(out)
 
 	printer := newStreamPrinter(out, errOut)
+	skipExpand := false
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1061,10 +1065,13 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 			}
 			continue
 		}
+		skipExpand = false
 
 		if isRetryCommand(line) {
 			// /retry undoes the newest turn and immediately re-runs its prompt;
-			// it must bypass the synchronous slash dispatcher.
+			// it must bypass the synchronous slash dispatcher. The stored
+			// prompt is already expanded, so @ references must not expand
+			// again.
 			retryPrompt, undoErr := UndoForRetry(ctx, session)
 			switch {
 			case errors.Is(undoErr, store.ErrNotFound):
@@ -1079,6 +1086,7 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 			}
 			fmt.Fprintf(errOut, "  ↻ retrying: %s\n", clipLine(retryPrompt, 100))
 			line = retryPrompt
+			skipExpand = true
 		} else if handled, output, quit, cmdErr := HandleSlashCommand(ctx, session, line); handled {
 			if output != "" {
 				fmt.Fprintln(out, output)
@@ -1097,11 +1105,31 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 			return err
 		}
 
+		if !skipExpand {
+			expanded := newRefExpander(replWorkDir(opts)).expand(ctx, line)
+			for _, notice := range expanded.Notices {
+				fmt.Fprintf(errOut, "  %s\n", notice)
+			}
+			line = expanded.Prompt
+		}
+
 		interrupted := runTurnWithInterrupt(ctx, runner, line, printer)
 		if interrupted {
 			fmt.Fprintln(errOut, "  ⎿ interrupted")
 		}
 	}
+}
+
+// replWorkDir resolves the @ reference workspace for the plain REPL.
+func replWorkDir(opts Options) string {
+	if wd := strings.TrimSpace(opts.WorkDir); wd != "" {
+		return wd
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	return wd
 }
 
 // runTurnWithInterrupt runs one turn, cancelling it when the process receives

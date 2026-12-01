@@ -191,6 +191,7 @@ func newTestEnv(t *testing.T, provider llm.Provider) *testEnv {
 			Skills:       loader,
 			Guard:        guard,
 			NewSessionFn: newRunner,
+			WorkDir:      workDir,
 		},
 		store:   st,
 		mem:     mem,

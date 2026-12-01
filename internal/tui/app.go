@@ -44,6 +44,9 @@ type slashResultMsg struct {
 	err    error
 }
 
+// refIndexMsg delivers the asynchronously built @ completion index.
+type refIndexMsg struct{ idx *refIndex }
+
 // approvalRequest is one pending decision. The tool goroutine blocks on reply.
 type approvalRequest struct {
 	req   tools.ApprovalRequest
@@ -133,6 +136,11 @@ type Model struct {
 
 	expandTools bool
 	follow      bool
+
+	refIdx      *refIndex
+	refHints    []refCandidate
+	refActive   bool
+	refIndexing bool
 
 	lastCtrlC time.Time
 
@@ -283,7 +291,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
 		m.rerender()
-		return m, cmd
+		return m, tea.Batch(cmd, m.refreshContextCompletion())
+
+	case refIndexMsg:
+		m.refIndexing = false
+		m.refIdx = msg.idx
+		if _, query, _, ok := completionToken(m.input.Value()); ok {
+			m.refHints = m.refIdx.match(query, maxRefCandidates)
+		} else {
+			m.refHints = nil
+		}
+		m.rerender()
+		return m, nil
 
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
@@ -335,6 +354,11 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "tab":
 		if m.completeSlash() {
 			m.rerender()
+			return m, m.refreshContextCompletion()
+		}
+		if m.completeContextRef() {
+			m.rerender()
+			return m, m.refreshContextCompletion()
 		}
 		return m, nil
 
@@ -347,8 +371,9 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "shift+enter", "alt+enter", "ctrl+j":
 		m.input.InsertString("\n")
+		cmd := m.refreshContextCompletion()
 		m.rerender()
-		return m, nil
+		return m, cmd
 
 	case "pgup", "pgdown":
 		m.viewport, _ = m.viewport.Update(msg)
@@ -357,21 +382,24 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "up":
 		if m.historyUp() {
+			cmd := m.refreshContextCompletion()
 			m.rerender()
-			return m, nil
+			return m, cmd
 		}
 
 	case "down":
 		if m.historyDown() {
+			cmd := m.refreshContextCompletion()
 			m.rerender()
-			return m, nil
+			return m, cmd
 		}
 	}
 
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
+	refCmd := m.refreshContextCompletion()
 	m.rerender()
-	return m, cmd
+	return m, tea.Batch(cmd, refCmd)
 }
 
 // ---------------------------------------------------------------------------
@@ -422,8 +450,9 @@ func (m *Model) submit() tea.Cmd {
 	m.items = append(m.items, &convItem{kind: itemUser, text: value})
 	m.activeAssistant = nil
 	m.activeThinking = nil
+	m.resetRefCompletion()
 	m.rerender() // clear the composer and show the message immediately
-	return m.startTurn(value)
+	return m.startTurn(value, true)
 }
 
 // submitWhileBusy turns composer input into steering for the running turn
@@ -443,12 +472,20 @@ func (m *Model) submitWhileBusy(value string) tea.Cmd {
 			return nil
 		}
 	}
-	if m.sess.Runner == nil || !m.sess.Runner.Steer(value) {
+	// Steering guidance reaches the model as a user message, so @ references
+	// expand here too. This path is synchronous, so @diff may block the UI for
+	// up to the diff timeout.
+	expanded := newRefExpander(m.workDir()).expand(m.baseCtx, value)
+	for _, notice := range expanded.Notices {
+		m.appendNotice(notice)
+	}
+	if m.sess.Runner == nil || !m.sess.Runner.Steer(expanded.Prompt) {
 		m.appendNotice("could not steer — the turn already finished or is shutting down")
 		m.rerender()
 		return nil
 	}
 	m.input.Reset()
+	m.resetRefCompletion()
 	m.history = append(m.history, value)
 	m.histIndex = len(m.history)
 	m.appendNotice("↳ steering the active turn: " + clipLine(value, 100))
@@ -458,8 +495,10 @@ func (m *Model) submitWhileBusy(value string) tea.Cmd {
 }
 
 // startTurn launches one agent turn in a goroutine, streaming events into the
-// model's message queue.
-func (m *Model) startTurn(prompt string) tea.Cmd {
+// model's message queue. expand controls whether @ references in prompt are
+// expanded first; /retry replays an already-expanded prompt and must not
+// expand again.
+func (m *Model) startTurn(prompt string, expand bool) tea.Cmd {
 	runner := m.sess.Runner
 	ctx, cancel := context.WithCancel(m.baseCtx)
 	m.busy = true
@@ -468,12 +507,16 @@ func (m *Model) startTurn(prompt string) tea.Cmd {
 	m.cancelTurn = cancel
 	events := m.events
 	done := m.baseCtx.Done()
+	workDir := ""
+	if expand {
+		workDir = m.workDir()
+	}
 
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		defer cancel()
-		_, err := runner.RunTurn(ctx, prompt, func(ev agent.Event) {
+		emit := func(ev agent.Event) {
 			select {
 			case events <- agentEventMsg{ev: ev}:
 			case <-done:
@@ -481,7 +524,15 @@ func (m *Model) startTurn(prompt string) tea.Cmd {
 				// The turn is winding down; intermediate events may be
 				// dropped, but turnDoneMsg below still lands.
 			}
-		})
+		}
+		if expand {
+			expanded := newRefExpander(workDir).expand(ctx, prompt)
+			for _, notice := range expanded.Notices {
+				emit(agent.Event{Type: agent.EventNotice, Text: notice})
+			}
+			prompt = expanded.Prompt
+		}
+		_, err := runner.RunTurn(ctx, prompt, emit)
 		select {
 		case events <- turnDoneMsg{err: err}:
 		case <-done:
@@ -501,6 +552,7 @@ func (m *Model) finishTurn(msg turnDoneMsg) {
 	m.activeAssistant = nil
 	m.activeThinking = nil
 	m.follow = true
+	m.resetRefCompletion()
 
 	switch {
 	case msg.err == nil:
@@ -762,7 +814,7 @@ func (m *Model) retryLastTurn() tea.Cmd {
 	m.appendNotice("↻ retrying: " + clipLine(prompt, 80))
 	m.follow = true
 	m.rerender()
-	return m.startTurn(prompt)
+	return m.startTurn(prompt, false)
 }
 
 // pruneLastTurnItems drops the conversation items belonging to the most recent

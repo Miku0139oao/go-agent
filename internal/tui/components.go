@@ -339,7 +339,35 @@ func (m *Model) hintView() string {
 		}
 		return "  " + strings.Join(parts, "  ") + "  " + m.pal.faint.Render("⇥ tab")
 	}
-	return m.pal.faint.Render("  enter send · shift+enter newline · ctrl+o tool output · esc interrupt · ctrl+c quit")
+	if m.refActive {
+		if len(m.refHints) > 0 {
+			shown := m.refHints
+			if len(shown) > 8 {
+				shown = shown[:8]
+			}
+			parts := make([]string, 0, len(shown))
+			for i, cand := range shown {
+				label := "@" + cand.Path
+				if i == 0 {
+					parts = append(parts, m.pal.accent.Bold(true).Render(label))
+				} else {
+					parts = append(parts, m.pal.muted.Render(label))
+				}
+			}
+			line := "  " + strings.Join(parts, "  ")
+			if extra := len(m.refHints) - len(shown); extra > 0 {
+				line += "  " + m.pal.faint.Render(fmt.Sprintf("+%d", extra))
+			}
+			if m.refIdx != nil && m.refIdx.truncated {
+				line += "  " + m.pal.faint.Render("(partial)")
+			}
+			return line + "  " + m.pal.faint.Render("⇥ tab")
+		}
+		if m.refIndexing {
+			return "  " + m.pal.faint.Render("(indexing…)")
+		}
+	}
+	return m.pal.faint.Render("  enter send · shift+enter newline · @ reference files · ctrl+o tool output · esc interrupt · ctrl+c quit")
 }
 
 // approvalView renders the blocking approval modal.
