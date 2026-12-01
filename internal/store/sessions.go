@@ -14,11 +14,13 @@ import (
 // Session is one conversation. Source identifies the entry point ("cli",
 // "discord", "whatsapp", "cron", "subagent", ...); ExternalChatID ties a
 // gateway conversation to its platform chat so follow-up messages resume the
-// same session.
+// same session. ParentSessionID records the session a /fork branch was copied
+// from ("" for ordinary sessions).
 type Session struct {
 	ID              string    `json:"id"`
 	Source          string    `json:"source"`
 	ExternalChatID  string    `json:"external_chat_id,omitempty"`
+	ParentSessionID string    `json:"parent_session_id,omitempty"`
 	Title           string    `json:"title,omitempty"`
 	Provider        string    `json:"provider"`
 	Model           string    `json:"model"`
@@ -53,6 +55,7 @@ type rowScanner interface {
 
 const sessionColumns = `id, source,
 	COALESCE(external_chat_id, ''),
+	COALESCE(parent_session_id, ''),
 	COALESCE(title, ''),
 	provider, model,
 	COALESCE(working_dir, ''),
@@ -72,7 +75,7 @@ const messageColumns = `id, session_id, seq, role,
 func scanSession(sc rowScanner) (*Session, error) {
 	var s Session
 	if err := sc.Scan(
-		&s.ID, &s.Source, &s.ExternalChatID, &s.Title, &s.Provider, &s.Model,
+		&s.ID, &s.Source, &s.ExternalChatID, &s.ParentSessionID, &s.Title, &s.Provider, &s.Model,
 		&s.WorkingDir, &s.InputTokens, &s.OutputTokens, &s.CacheReadTokens,
 		&s.CreatedAt, &s.UpdatedAt,
 	); err != nil {
@@ -114,10 +117,10 @@ func (s *Store) CreateSession(ctx context.Context, sess *Session) error {
 	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO sessions (
-			id, source, external_chat_id, title, provider, model, working_dir,
+			id, source, external_chat_id, parent_session_id, title, provider, model, working_dir,
 			input_tokens, output_tokens, cache_read_tokens, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.Source, sess.ExternalChatID, sess.Title, sess.Provider, sess.Model,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.Source, sess.ExternalChatID, sess.ParentSessionID, sess.Title, sess.Provider, sess.Model,
 		sess.WorkingDir, sess.InputTokens, sess.OutputTokens, sess.CacheReadTokens,
 		formatDBTime(sess.CreatedAt), formatDBTime(sess.UpdatedAt),
 	)

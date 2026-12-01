@@ -227,6 +227,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"cron_jobs", "no_agent", `ALTER TABLE cron_jobs ADD COLUMN no_agent INTEGER DEFAULT 0`},
 		{"cron_jobs", "retry_count", `ALTER TABLE cron_jobs ADD COLUMN retry_count INTEGER DEFAULT 0`},
 		{"cron_jobs", "last_error_notified", `ALTER TABLE cron_jobs ADD COLUMN last_error_notified TEXT DEFAULT ''`},
+		{"sessions", "parent_session_id", `ALTER TABLE sessions ADD COLUMN parent_session_id TEXT DEFAULT ''`},
 	} {
 		exists, err := columnExists(ctx, tx, col.table, col.name)
 		if err != nil {
@@ -305,6 +306,7 @@ var schemaStatements = []string{
 		provider          TEXT NOT NULL,
 		model             TEXT NOT NULL,
 		working_dir       TEXT DEFAULT '',
+		parent_session_id TEXT DEFAULT '',
 		input_tokens      INTEGER DEFAULT 0,
 		output_tokens     INTEGER DEFAULT 0,
 		cache_read_tokens INTEGER DEFAULT 0,

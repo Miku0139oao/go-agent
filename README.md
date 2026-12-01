@@ -28,8 +28,9 @@ binary runs on Windows, Linux and macOS.
   progressive-disclosure skills, `go-agent skills install` from GitHub, and
   agent-driven `skill_manage` install/search (installs are lint-gated).
 - **Conversation control** — `/undo`, `/retry`, `/rollback` (restore the
-  files a turn changed), `/export`, plus `/model`, `/effort`, `/compress`,
-  `/memory`; sessions live in pure-Go SQLite with FTS5. In the TUI and plain
+  files a turn changed), `/fork` (branch a session at a message seq),
+  `/export`, plus `/model`, `/effort`, `/compress`, `/memory`; sessions live
+  in pure-Go SQLite with FTS5. In the TUI and plain
   REPL, `@path`, `@"quoted path"`, `@dir/` and `@diff` attach workspace files,
   listings or the current git diff to a message (read-only, capped at 32 KiB
   per block and 128 KiB per message, secrets redacted).

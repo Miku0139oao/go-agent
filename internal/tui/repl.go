@@ -113,6 +113,7 @@ func slashRegistry() []slashSpec {
 		{name: "goal", usage: `/goal "<goal>" --verify "<cmd>" [--max-cycles N]`, summary: "run agent/verification cycles until a command passes", run: slashGoal},
 		{name: "yolo", usage: "/yolo [ask|yolo|deny]", summary: "toggle command approval mode", run: slashYolo},
 		{name: "sessions", usage: "/sessions", summary: "list recent sessions", run: slashSessions},
+		{name: "fork", usage: "/fork [seq]", summary: "branch this session at a message seq", run: slashFork},
 		{name: "resume", usage: "/resume <id>", summary: "resume a session by id", run: slashResume},
 		{name: "quit", usage: "/quit", summary: "exit", run: slashQuit},
 	}
