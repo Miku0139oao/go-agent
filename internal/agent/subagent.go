@@ -180,7 +180,13 @@ func (r *SubagentRunner) runOne(ctx context.Context, task tools.DelegateTaskInpu
 		out.Duration = time.Since(start)
 		return out
 	}
-	return r.runPrepared(ctx, task, index, workDir, out, registry.CloneWithWorkDir(workDir), nil, start)
+	// An isolated child gets confined tools: absolute paths and ".." escapes
+	// are rejected so its writes cannot leak into the parent repository.
+	taskRegistry := registry.CloneWithWorkDir(workDir)
+	if out.Worktree != "" {
+		taskRegistry = registry.CloneConfinedWithWorkDir(workDir)
+	}
+	return r.runPrepared(ctx, task, index, workDir, out, taskRegistry, nil, start)
 }
 
 // startAsync records a background job and returns its id immediately. The job
@@ -225,6 +231,10 @@ func (r *SubagentRunner) startAsync(ctx context.Context, task tools.DelegateTask
 	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), asyncJobTimeout)
 	live := r.async.track(jobID, cancel)
 	taskRegistry := registry.CloneWithWorkDir(workDir)
+	if prepared.Worktree != "" {
+		// Worktree-isolated children get confined path tools (see runOne).
+		taskRegistry = registry.CloneConfinedWithWorkDir(workDir)
+	}
 	r.async.wg.Add(1)
 	go func() {
 		defer r.async.wg.Done()

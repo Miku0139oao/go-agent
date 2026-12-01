@@ -123,6 +123,13 @@ type WorkDirAware interface {
 	WithWorkDir(dir string) Tool
 }
 
+// ConfinedWorkDirAware is implemented by path-taking tools that can be both
+// re-rooted and confined to their root, so an isolated child cannot read or
+// write through absolute paths or ".." escapes.
+type ConfinedWorkDirAware interface {
+	WithConfinedWorkDir(dir string) Tool
+}
+
 // CloneWithWorkDir clones the registry, re-rooting every WorkDirAware tool at
 // workDir. Tools that are not work-dir bound are shared.
 func (r *Registry) CloneWithWorkDir(workDir string) *Registry {
@@ -130,6 +137,29 @@ func (r *Registry) CloneWithWorkDir(workDir string) *Registry {
 	defer r.mu.RUnlock()
 	clone := NewRegistry()
 	for name, t := range r.tools {
+		if aware, ok := t.(WorkDirAware); ok {
+			clone.tools[name] = aware.WithWorkDir(workDir)
+			continue
+		}
+		clone.tools[name] = t
+	}
+	return clone
+}
+
+// CloneConfinedWithWorkDir clones the registry like CloneWithWorkDir, but
+// path-taking tools are additionally confined to workDir: absolute paths and
+// anything that resolves outside the root are rejected. It is used for
+// worktree-isolated subagents, whose writes must never leak into the parent
+// repository or the host filesystem.
+func (r *Registry) CloneConfinedWithWorkDir(workDir string) *Registry {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	clone := NewRegistry()
+	for name, t := range r.tools {
+		if aware, ok := t.(ConfinedWorkDirAware); ok {
+			clone.tools[name] = aware.WithConfinedWorkDir(workDir)
+			continue
+		}
 		if aware, ok := t.(WorkDirAware); ok {
 			clone.tools[name] = aware.WithWorkDir(workDir)
 			continue

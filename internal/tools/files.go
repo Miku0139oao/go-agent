@@ -31,6 +31,9 @@ const (
 // ReadFileTool reads text files with line numbers.
 type ReadFileTool struct {
 	workDir string
+	// confine rejects path arguments that resolve outside workDir. Isolated
+	// subagents (a Git worktree) set it so child reads cannot escape the tree.
+	confine bool
 }
 
 // NewReadFileTool creates a read_file tool rooted at workDir.
@@ -82,7 +85,10 @@ func (t *ReadFileTool) Execute(_ context.Context, raw json.RawMessage) (string, 
 	if strings.TrimSpace(args.Path) == "" {
 		return "", errors.New("read_file: path is required")
 	}
-	path := resolvePath(args.Path, t.workDir)
+	path, err := resolveToolPath(args.Path, t.workDir, t.confine)
+	if err != nil {
+		return "", fmt.Errorf("read_file: %w", err)
+	}
 
 	info, err := os.Stat(path)
 	if err != nil {
@@ -140,6 +146,7 @@ func (t *ReadFileTool) Execute(_ context.Context, raw json.RawMessage) (string, 
 // WriteFileTool writes files atomically, creating parent directories.
 type WriteFileTool struct {
 	workDir string
+	confine bool
 }
 
 // NewWriteFileTool creates a write_file tool rooted at workDir.
@@ -181,7 +188,10 @@ func (t *WriteFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	if strings.TrimSpace(args.Path) == "" {
 		return "", errors.New("write_file: path is required")
 	}
-	path := resolvePath(args.Path, t.workDir)
+	path, err := resolveToolPath(args.Path, t.workDir, t.confine)
+	if err != nil {
+		return "", fmt.Errorf("write_file: %w", err)
+	}
 	if info, err := os.Stat(path); err == nil && info.IsDir() {
 		return "", fmt.Errorf("write_file: %s is a directory", path)
 	}
@@ -221,6 +231,7 @@ func fileContentMatches(path, content string) bool {
 // PatchFileTool performs exact-string replacement edits.
 type PatchFileTool struct {
 	workDir string
+	confine bool
 }
 
 // NewPatchFileTool creates a patch tool rooted at workDir.
@@ -272,7 +283,10 @@ func (t *PatchFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	if args.OldString == args.NewString {
 		return "", errors.New("patch: old_string and new_string are identical; nothing to do")
 	}
-	path := resolvePath(args.Path, t.workDir)
+	path, err := resolveToolPath(args.Path, t.workDir, t.confine)
+	if err != nil {
+		return "", fmt.Errorf("patch: %w", err)
+	}
 
 	info, err := os.Stat(path)
 	if err != nil {
@@ -318,6 +332,7 @@ func (t *PatchFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 // SearchFilesTool searches file paths and contents recursively.
 type SearchFilesTool struct {
 	workDir string
+	confine bool
 }
 
 // NewSearchFilesTool creates a search_files tool rooted at workDir.
@@ -368,7 +383,11 @@ func (t *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 	}
 	root := t.workDir
 	if strings.TrimSpace(args.Path) != "" {
-		root = resolvePath(args.Path, t.workDir)
+		resolved, rerr := resolveToolPath(args.Path, t.workDir, t.confine)
+		if rerr != nil {
+			return "", fmt.Errorf("search_files: %w", rerr)
+		}
+		root = resolved
 	} else {
 		root = workDirOrCurrent(root)
 	}
@@ -522,14 +541,35 @@ func (t *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 // at an isolated worktree.
 func (t *ReadFileTool) WithWorkDir(dir string) Tool { return &ReadFileTool{workDir: dir} }
 
+// WithConfinedWorkDir implements ConfinedWorkDirAware: the tool is re-rooted
+// and rejects path arguments that resolve outside dir.
+func (t *ReadFileTool) WithConfinedWorkDir(dir string) Tool {
+	return &ReadFileTool{workDir: dir, confine: true}
+}
+
 // WithWorkDir implements WorkDirAware.
 func (t *WriteFileTool) WithWorkDir(dir string) Tool { return &WriteFileTool{workDir: dir} }
+
+// WithConfinedWorkDir implements ConfinedWorkDirAware.
+func (t *WriteFileTool) WithConfinedWorkDir(dir string) Tool {
+	return &WriteFileTool{workDir: dir, confine: true}
+}
 
 // WithWorkDir implements WorkDirAware.
 func (t *PatchFileTool) WithWorkDir(dir string) Tool { return &PatchFileTool{workDir: dir} }
 
+// WithConfinedWorkDir implements ConfinedWorkDirAware.
+func (t *PatchFileTool) WithConfinedWorkDir(dir string) Tool {
+	return &PatchFileTool{workDir: dir, confine: true}
+}
+
 // WithWorkDir implements WorkDirAware.
 func (t *SearchFilesTool) WithWorkDir(dir string) Tool { return &SearchFilesTool{workDir: dir} }
+
+// WithConfinedWorkDir implements ConfinedWorkDirAware.
+func (t *SearchFilesTool) WithConfinedWorkDir(dir string) Tool {
+	return &SearchFilesTool{workDir: dir, confine: true}
+}
 
 // resolvePath resolves p against base (or the process CWD when base is empty)
 // and cleans the result.
@@ -541,6 +581,34 @@ func resolvePath(p, base string) string {
 		base = workDirOrCurrent(base)
 	}
 	return filepath.Clean(filepath.Join(base, p))
+}
+
+// resolveToolPath resolves a tool's path argument. A confined tool (an agent
+// isolated to a Git worktree) only accepts relative paths that stay inside
+// its root: an absolute path would silently write into the parent repository
+// or the host filesystem, defeating the isolation. Symlinked ancestors and
+// symlinks at the target are resolved, so they cannot point outside either.
+func resolveToolPath(p, base string, confine bool) (string, error) {
+	if !confine || base == "" {
+		return resolvePath(p, base), nil
+	}
+	if filepath.IsAbs(p) {
+		return "", fmt.Errorf("%q is absolute; this agent is isolated to its worktree and must use paths relative to it", p)
+	}
+	resolved := filepath.Clean(filepath.Join(base, p))
+	realBase, err := evalSymlinksExisting(base)
+	if err != nil {
+		return "", fmt.Errorf("resolve worktree %q: %w", base, err)
+	}
+	realTarget, err := evalSymlinksExisting(resolved)
+	if err != nil {
+		return "", fmt.Errorf("resolve %q: %w", p, err)
+	}
+	rel, err := filepath.Rel(realBase, realTarget)
+	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%q escapes the isolated worktree", p)
+	}
+	return resolved, nil
 }
 
 // splitLines splits data into lines, trimming a trailing CR from CRLF input.
