@@ -47,24 +47,39 @@ var defaultModelPrices = map[string]ModelPrice{
 
 // ResolveModelPrice returns the price for a model, preferring the longest
 // matching prefix in overrides and falling back to the built-in table. The
-// second result reports whether any price matched.
+// second result reports whether any price matched. A vendor-prefixed name
+// ("openai/gpt-4o", common on OpenRouter) is also matched by its bare model
+// segment, so prefixed models do not silently estimate $0 and disable the USD
+// budget caps.
 func ResolveModelPrice(model string, overrides map[string]ModelPrice) (ModelPrice, bool) {
 	name := strings.ToLower(strings.TrimSpace(model))
 	if name == "" {
 		return ModelPrice{}, false
 	}
+	candidates := []string{name}
+	if i := strings.LastIndexByte(name, '/'); i >= 0 && i+1 < len(name) {
+		candidates = append(candidates, name[i+1:])
+	}
 	best := ""
 	var price ModelPrice
-	consider := func(prefix string, p ModelPrice) {
-		if strings.HasPrefix(name, prefix) && len(prefix) > len(best) {
+	consider := func(candidate, prefix string, p ModelPrice) {
+		if prefix == "" {
+			return
+		}
+		if strings.HasPrefix(candidate, prefix) && len(prefix) > len(best) {
 			best, price = prefix, p
 		}
 	}
 	for prefix, p := range overrides {
-		consider(strings.ToLower(strings.TrimSpace(prefix)), p)
+		prefix = strings.ToLower(strings.TrimSpace(prefix))
+		for _, candidate := range candidates {
+			consider(candidate, prefix, p)
+		}
 	}
 	for prefix, p := range defaultModelPrices {
-		consider(prefix, p)
+		for _, candidate := range candidates {
+			consider(candidate, prefix, p)
+		}
 	}
 	if best == "" {
 		return ModelPrice{}, false

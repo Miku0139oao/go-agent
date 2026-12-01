@@ -51,3 +51,27 @@ func TestEstimateCostUSDProviderAccounting(t *testing.T) {
 		t.Fatalf("unknown model cost = %v, want 0", got)
 	}
 }
+
+// Vendor-prefixed model names (OpenRouter style) must resolve to the bare
+// model's price, or every call estimates $0 and the USD caps never fire.
+func TestResolveModelPriceVendorPrefix(t *testing.T) {
+	price, ok := ResolveModelPrice("openai/gpt-4o-mini", nil)
+	if !ok || price.Input != 0.15 {
+		t.Fatalf("openai/gpt-4o-mini = %+v, %v", price, ok)
+	}
+	price, ok = ResolveModelPrice("openai/gpt-4o", nil)
+	if !ok || price.Input != 2.50 {
+		t.Fatalf("openai/gpt-4o = %+v, %v", price, ok)
+	}
+	price, ok = ResolveModelPrice("google/gemini-2.5-pro-001", nil)
+	if !ok || price.Input != 1.25 {
+		t.Fatalf("google/gemini-2.5-pro-001 = %+v, %v", price, ok)
+	}
+
+	// A full-name override still beats the bare-name default.
+	overrides := map[string]ModelPrice{"openai/gpt-4o-mini": {Input: 9, Output: 9}}
+	price, ok = ResolveModelPrice("openai/gpt-4o-mini", overrides)
+	if !ok || price.Input != 9 {
+		t.Fatalf("override = %+v, %v", price, ok)
+	}
+}
