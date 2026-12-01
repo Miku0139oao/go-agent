@@ -138,6 +138,14 @@ Effort is `off`/`low`/`medium`/`high`/`xhigh` via `reasoning_effort`,
 `--effort` or `/effort`: OpenAI-compatible providers receive
 `reasoning_effort`, Anthropic receives matching `thinking.budget_tokens`.
 
+`provider: openai-responses` speaks the OpenAI Responses API directly (default
+endpoint `https://api.openai.com/v1/responses`). Reasoning models keep their
+chain of thought across tool iterations: requests ask for
+`include: ["reasoning.encrypted_content"]` and the returned reasoning items are
+replayed verbatim on the next request even though `store` is always `false`.
+The `codex` subscription provider uses the same wire format against
+`chatgpt.com/backend-api/codex`.
+
 `sandbox.backend: docker` runs terminal commands and `run_go` (with a Go-equipped
 image such as `golang:alpine`) in a hardened container (read-only root, writable
 `/tmp`, no network, memory/CPU/PID limits, workdir at `/workspace`); host

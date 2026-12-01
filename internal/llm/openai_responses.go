@@ -85,7 +85,17 @@ type responsesInputItem struct {
 	Name      string                 `json:"name,omitempty"`
 	Arguments string                 `json:"arguments,omitempty"`
 	Output    string                 `json:"output,omitempty"`
+	// Reasoning items (type "reasoning") replayed from an earlier response.
+	// With store=false the encrypted content is what preserves the model's
+	// chain of thought across tool iterations.
+	ID               string            `json:"id,omitempty"`
+	EncryptedContent string            `json:"encrypted_content,omitempty"`
+	Summary          []json.RawMessage `json:"summary,omitempty"`
 }
+
+// responsesReasoningBlockType marks ThinkingBlocks that carry a Responses
+// reasoning item for replay on the next request.
+const responsesReasoningBlockType = "responses_reasoning"
 
 type responsesTool struct {
 	Type        string         `json:"type"`
@@ -106,8 +116,11 @@ type responsesRequestBody struct {
 	Input        []responsesInputItem `json:"input"`
 	Tools        []responsesTool      `json:"tools,omitempty"`
 	Reasoning    *responsesReasoning  `json:"reasoning,omitempty"`
-	Stream       bool                 `json:"stream"`
-	Store        bool                 `json:"store"`
+	// Include asks for reasoning.encrypted_content so reasoning items can be
+	// replayed despite store=false.
+	Include []string `json:"include,omitempty"`
+	Stream  bool     `json:"stream"`
+	Store   bool     `json:"store"`
 }
 
 // buildResponsesRequest converts a neutral chat request to the Responses wire
@@ -133,6 +146,28 @@ func buildResponsesRequest(req ChatRequest) responsesRequestBody {
 		case RoleSystem:
 			appendSystem(m.Content)
 		case RoleAssistant:
+			// Reasoning items replayed from the previous response must come
+			// before the assistant text and its function calls.
+			for _, tb := range m.ThinkingBlocks {
+				if tb.Type != responsesReasoningBlockType || strings.TrimSpace(tb.Data) == "" {
+					continue
+				}
+				var replay responsesInputItem
+				if err := json.Unmarshal([]byte(tb.Data), &replay); err != nil {
+					continue
+				}
+				if replay.ID == "" && replay.EncryptedContent == "" {
+					continue
+				}
+				replay.Type = "reasoning"
+				replay.Role = ""
+				replay.Content = nil
+				replay.CallID = ""
+				replay.Name = ""
+				replay.Arguments = ""
+				replay.Output = ""
+				input = append(input, replay)
+			}
 			if m.Content != "" || len(m.ToolCalls) == 0 {
 				input = append(input, responsesInputItem{
 					Type:    "message",
@@ -190,6 +225,7 @@ func buildResponsesRequest(req ChatRequest) responsesRequestBody {
 		Model:        req.Model,
 		Instructions: instructions,
 		Input:        input,
+		Include:      []string{"reasoning.encrypted_content"},
 		Stream:       true,
 		Store:        false,
 	}
@@ -309,6 +345,9 @@ type responsesStreamItem struct {
 	CallID    string `json:"call_id"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
+	// Reasoning items carry these fields when include requests them.
+	EncryptedContent string            `json:"encrypted_content"`
+	Summary          []json.RawMessage `json:"summary"`
 }
 
 type responsesStreamResponse struct {
@@ -438,6 +477,23 @@ func (p *OpenAIResponsesProvider) parseStream(ctx context.Context, r io.Reader, 
 			}
 		case "response.output_item.done":
 			item := event.Item
+			if item != nil && item.Type == "reasoning" && (item.ID != "" || item.EncryptedContent != "") {
+				// Preserve the reasoning item so the next request can replay
+				// it verbatim; with store=false the encrypted content is the
+				// only way to keep the chain of thought across tool calls.
+				replay := responsesInputItem{
+					Type:             "reasoning",
+					ID:               item.ID,
+					EncryptedContent: item.EncryptedContent,
+					Summary:          item.Summary,
+				}
+				if payload, err := json.Marshal(replay); err == nil {
+					tb := ThinkingBlock{Type: responsesReasoningBlockType, Data: string(payload)}
+					if !sendEvent(ctx, ch, StreamEvent{Type: EventThinkingBlock, ThinkingBlock: &tb}) {
+						return ctx.Err()
+					}
+				}
+			}
 			if item != nil && item.Type == "function_call" {
 				key := item.ID
 				if key == "" {

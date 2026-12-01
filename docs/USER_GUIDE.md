@@ -1866,7 +1866,7 @@ fallback:
 ```bash
 go-agent usage              # 今日
 go-agent usage --month      # 本月
-go-agent usage --by-source  # 依來源（cli/discord/whatsapp/cron/subagent/review/compression/title）
+go-agent usage --by-source  # 依來源（cli/discord/whatsapp/cron/subagent/review/compression/title/vision）
 ```
 
 - 費用依內建常見模型價目表估算；其他模型可用 `budget.prices` 以模型前綴自訂（USD／百萬 token）。未知模型費用記為 0。
@@ -2053,6 +2053,7 @@ auth:
 - 登入 Gemini／Antigravity 時會呼叫 `loadCodeAssist`／`onboardUser` 取得或建立 Cloud Code 專案並存進憑證。Gemini 沒有專案時會退回 AI Studio 端點；Antigravity 沒有專案則請求會失敗，請重新 `login antigravity`。
 - 供應商回 `invalid_grant`（refresh token 被撤銷或輪替掉）時不會重試，而是明確要求重新 `login`；原本的憑證檔不會被清掉。
 - Claude 走 Anthropic Messages 客戶端（加上 `oauth-2025-04-20` 等 beta 標頭）；Codex 走 Responses API（`chatgpt.com/backend-api/codex`，固定 `store:false`、`stream:true`）；Gemini／Antigravity 走 Cloud Code。Codex 因此不支援 Chat Completions 端點。
+- 用 API Key 也能直接選用 Responses API：`provider: openai-responses`（預設端點 `https://api.openai.com/v1/responses`）。推理模型在工具迭代之間會帶回 `encrypted_content` reasoning item（請求固定 `store:false` 並加上 `include: ["reasoning.encrypted_content"]`），思考脈絡不中斷。
 - 模型名稱直接透傳，請填 provider 目錄中的名稱；Antigravity 同一端點同時提供 Gemini 與 Claude 模型。
 - OAuth client ID 與 Google client secret 都是官方 CLI 內建的公開值；依各家條款，訂閱額度未必授權給第三方客戶端，請自行確認再使用。
 - 每個 Profile 有自己的 `<home>/auth/`，登入不會跨 Profile 共用；`--home` 指定的家目錄亦同。

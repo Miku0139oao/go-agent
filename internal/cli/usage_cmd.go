@@ -21,7 +21,7 @@ func newUsageCmd() *cobra.Command {
 
 By default today's usage is shown; --month switches to the current calendar
 month and --by-source breaks the totals down per source (tui, discord,
-whatsapp, cron, subagent, review, compression, title).`,
+whatsapp, cron, subagent, review, compression, title, vision).`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runUsage(cmd, today, month, bySource)
