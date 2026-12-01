@@ -110,6 +110,9 @@ type RouterConfig struct {
 	StreamEditInterval time.Duration
 	// Hooks runs lifecycle hooks for every session's tool calls. Optional.
 	Hooks *hooks.Runner
+	// SessionSearcher, when non-nil, upgrades session_search to hybrid
+	// (full-text plus semantic recall) for every gateway session.
+	SessionSearcher tools.SessionSearcher
 	// Logger receives non-fatal diagnostics. Optional.
 	Logger *slog.Logger
 }
@@ -1120,6 +1123,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 			}
 		},
 		ExcludeSessionID:   sessionID,
+		SessionSearcher:    r.cfg.SessionSearcher,
 		EnableWeb:          true,
 		WebMaxExtractChars: cfg.Web.MaxExtractChars,
 		EnableRunGo:        true,
