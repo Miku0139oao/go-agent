@@ -164,6 +164,9 @@ func ClassifyGoCode(code string) (dangerous bool, reason string) {
 				return true, r
 			}
 		}
+		if strings.Contains(code, "import .") {
+			return true, "dot import hides package calls from the safety scan"
+		}
 		for _, sel := range []string{"StartProcess", "RemoveAll", "Remove", "Command", "syscall."} {
 			if strings.Contains(code, sel) {
 				return true, "potentially dangerous Go operation (" + sel + ")"
@@ -182,6 +185,13 @@ func ClassifyGoCode(code string) (dangerous bool, reason string) {
 		pkgPath, uerr := strconv.Unquote(imp.Path.Value)
 		if uerr != nil {
 			continue
+		}
+		// A dot import drops the package qualifier from every call, so
+		// "import . \"os\"" turns os.RemoveAll into a bare RemoveAll that the
+		// selector scan cannot see. There is no legitimate reason for a
+		// one-off snippet to obfuscate its calls; refuse them all.
+		if imp.Name != nil && imp.Name.Name == "." {
+			return true, "dot import (" + pkgPath + ") hides package calls from the safety scan"
 		}
 		if r, bad := dangerousGoImports[pkgPath]; bad {
 			return true, r

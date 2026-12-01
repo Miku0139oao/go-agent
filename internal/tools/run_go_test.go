@@ -214,6 +214,8 @@ func TestClassifyGoCode(t *testing.T) {
 		{"remove", "os.Remove(\"x\")", true, "Remove"},
 		{"syscall", "syscall.Kill(1, 9)", true, "syscall"},
 		{"aliased os remove", "package main\nimport o \"os\"\nfunc main() { _ = o.RemoveAll(\"/tmp/x\") }", true, "RemoveAll"},
+		{"dot imported os remove", "package main\nimport . \"os\"\nfunc main() { _ = RemoveAll(\"/tmp/x\") }", true, "dot import"},
+		{"dot imported benign pkg", "package main\nimport . \"strings\"\nfunc main() { _ = ToUpper(\"x\") }", true, "dot import"},
 		{"raw string import", "package main\nimport `os/exec`\nfunc main() { _ = exec.Command(\"ls\") }", true, "exec"},
 		{"linkname directive", "package main\n//go:linkname foo runtime.foo\nfunc main() {}", true, "directive"},
 	}
