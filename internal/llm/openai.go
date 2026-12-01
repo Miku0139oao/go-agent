@@ -122,6 +122,7 @@ type openAIRequestBody struct {
 	MaxCompletionTokens int                    `json:"max_completion_tokens,omitempty"`
 	Temperature         *float64               `json:"temperature,omitempty"`
 	ReasoningEffort     string                 `json:"reasoning_effort,omitempty"`
+	PromptCacheKey      string                 `json:"prompt_cache_key,omitempty"`
 	Stream              bool                   `json:"stream"`
 	StreamOptions       *openAIStreamOptions   `json:"stream_options,omitempty"`
 }
@@ -229,6 +230,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req ChatRequest) (<-chan St
 		Model:           req.Model,
 		Messages:        buildOpenAIMessages(req.SystemPrompt, req.Messages),
 		ReasoningEffort: effort,
+		PromptCacheKey:  req.PromptCacheKey,
 		Stream:          true,
 		StreamOptions:   &openAIStreamOptions{IncludeUsage: true},
 	}

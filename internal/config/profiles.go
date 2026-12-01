@@ -440,8 +440,8 @@ func loadProfileSummary(configFile string) (*Config, error) {
 
 // profileBaseConfig builds a new profile's configuration. It starts from the
 // defaults and copies only the base home's LLM endpoint settings (provider,
-// model, base_url, api_key_env, retry, fallback) so the profile talks to the
-// same endpoint out of the box.
+// model, base_url, api_key_env, cache_key, retry, fallback) so the profile
+// talks to the same endpoint out of the box.
 func profileBaseConfig(baseHome string) (*Config, error) {
 	cfg := DefaultConfig()
 	baseFile := NewPaths(baseHome).ConfigFile
@@ -461,6 +461,7 @@ func profileBaseConfig(baseHome string) (*Config, error) {
 		}
 		cfg.BaseURL = base.BaseURL
 		cfg.APIKeyEnv = base.APIKeyEnv
+		cfg.CacheKey = base.CacheKey
 		cfg.Retry = base.Retry
 		cfg.Fallback = base.Fallback
 	case errors.Is(err, fs.ErrNotExist):

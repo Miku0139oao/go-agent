@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -29,6 +30,19 @@ type UsageTotals struct {
 	CacheReadTokens  int
 	CacheWriteTokens int
 	EstimatedUSD     float64
+}
+
+// SessionUsageTotals aggregates one session's usage rows.
+type SessionUsageTotals struct {
+	SessionID        string
+	Title            string
+	Calls            int
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	EstimatedUSD     float64
+	LastUsed         time.Time
 }
 
 // RecordUsage appends one API call to the usage ledger.
@@ -104,6 +118,59 @@ func (s *Store) UsageTotalsBySourceSince(ctx context.Context, since time.Time) (
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// UsageTotalsBySessionSince aggregates usage rows at or after since grouped by
+// session, most recently used first. Rows recorded without a session id are
+// grouped under the empty id so they stay visible (as unattributed usage).
+func (s *Store) UsageTotalsBySessionSince(ctx context.Context, since time.Time) ([]SessionUsageTotals, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT COALESCE(u.session_id,''),
+		        COALESCE(s.title,''),
+		        COALESCE(COUNT(*),0),
+		        COALESCE(SUM(u.input_tokens),0),
+		        COALESCE(SUM(u.output_tokens),0),
+		        COALESCE(SUM(u.cache_read_tokens),0),
+		        COALESCE(SUM(u.cache_write_tokens),0),
+		        COALESCE(SUM(u.estimated_usd),0),
+		        COALESCE(MAX(u.ts),'')
+		 FROM usage_ledger u
+		 LEFT JOIN sessions s ON s.id = u.session_id
+		 WHERE u.ts >= ?
+		 GROUP BY u.session_id
+		 ORDER BY MAX(u.ts) DESC`,
+		formatDBTime(since))
+	if err != nil {
+		return nil, fmt.Errorf("store: usage by session: %w", err)
+	}
+	defer rows.Close()
+	var out []SessionUsageTotals
+	for rows.Next() {
+		var t SessionUsageTotals
+		var last string
+		if err := rows.Scan(&t.SessionID, &t.Title, &t.Calls, &t.InputTokens, &t.OutputTokens,
+			&t.CacheReadTokens, &t.CacheWriteTokens, &t.EstimatedUSD, &last); err != nil {
+			return nil, fmt.Errorf("store: usage by session: %w", err)
+		}
+		t.LastUsed = parseStoredTime(last)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// parseStoredTime reads a ledger timestamp. CURRENT_TIMESTAMP defaults carry
+// second precision; explicit writes use the microsecond dbTimeLayout.
+func parseStoredTime(s string) time.Time {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{dbTimeLayout, "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
 }
 
 // UsageUSDSince sums the estimated USD cost at or after since.

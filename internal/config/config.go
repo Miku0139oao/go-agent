@@ -129,6 +129,10 @@ type Config struct {
 	// BaseURL optionally overrides the provider endpoint (OpenRouter, Ollama,
 	// a local gateway, ...).
 	BaseURL string `yaml:"base_url"`
+	// CacheKey controls the OpenAI-compatible prompt_cache_key request field:
+	// "off" (the default, also "") omits it; "auto" sends the session id so
+	// providers can route consecutive turns of one session to the same cache.
+	CacheKey string `yaml:"cache_key"`
 	// APIKeyEnv optionally names the environment variable that holds the API
 	// key. When empty, ResolveAPIKey consults the provider's conventional
 	// variables.
@@ -799,6 +803,11 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("config: invalid approval_mode %q (want %s, %s, %s or %s)",
 			c.ApprovalMode, ApprovalAsk, ApprovalAskAll, ApprovalDenyDangerous, ApprovalYOLO)
 	}
+	switch strings.ToLower(strings.TrimSpace(c.CacheKey)) {
+	case "", "off", "auto":
+	default:
+		return fmt.Errorf("config: invalid cache_key %q (want off or auto)", c.CacheKey)
+	}
 	if c.CompressThreshold <= 0 || c.CompressThreshold > 1 {
 		return fmt.Errorf("config: compress_threshold must be in (0, 1], got %v", c.CompressThreshold)
 	}
@@ -1174,6 +1183,15 @@ func SetField(cfg *Config, dotPath, value string) error {
 		if err != nil || f <= 0 || f > 1 {
 			return fmt.Errorf("config: compress_threshold must be in (0, 1], got %q", value)
 		}
+	case "cache_key", "cache-key":
+		normalized := strings.ToLower(strings.TrimSpace(value))
+		if normalized == "" {
+			normalized = "off"
+		}
+		if normalized != "off" && normalized != "auto" {
+			return fmt.Errorf("config: invalid cache_key %q (want off or auto)", value)
+		}
+		value = normalized
 	}
 	if err := setPath(reflect.ValueOf(cfg).Elem(), parts, value); err != nil {
 		return fmt.Errorf("config: set %q: %w", dotPath, err)

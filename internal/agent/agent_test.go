@@ -1762,3 +1762,37 @@ func TestLastPromptTokensUsesEffectivePrompt(t *testing.T) {
 		t.Fatalf("lastPromptTokens = %d, want 1000 (cache read is already in prompt_tokens)", runner.lastPromptTokens)
 	}
 }
+
+func TestPromptCacheKeyFollowsConfig(t *testing.T) {
+	for _, tc := range []struct {
+		cacheKey string
+		wantKey  bool
+	}{
+		{"", false},
+		{"off", false},
+		{"auto", true},
+		{"AUTO", true},
+	} {
+		t.Run("cache_key="+tc.cacheKey, func(t *testing.T) {
+			h := newHarness(t)
+			provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("ok")}}
+			cfg := h.cfg(provider, tools.NewRegistry())
+			cfg.Config.CacheKey = tc.cacheKey
+			runner, err := NewSessionRunner(context.Background(), cfg, "")
+			if err != nil {
+				t.Fatalf("NewSessionRunner: %v", err)
+			}
+			if _, err := runner.RunTurn(context.Background(), "hello", nil); err != nil {
+				t.Fatalf("RunTurn: %v", err)
+			}
+			got := provider.lastRequest(t).PromptCacheKey
+			if tc.wantKey {
+				if got != runner.SessionID() {
+					t.Fatalf("prompt_cache_key = %q, want session id %q", got, runner.SessionID())
+				}
+			} else if got != "" {
+				t.Fatalf("prompt_cache_key = %q, want empty", got)
+			}
+		})
+	}
+}

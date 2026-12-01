@@ -1287,3 +1287,50 @@ func TestVisionAnalyzeToolWiredToProvider(t *testing.T) {
 		t.Fatalf("provider request is missing the prompt: %v", body["messages"])
 	}
 }
+
+func TestUsageCommandBySession(t *testing.T) {
+	home := t.TempDir()
+	paths := config.NewPaths(home)
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(paths.StateDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := &store.Session{Source: "cli", Title: "Fix the parser", Provider: "openai", Model: "gpt-4o"}
+	second := &store.Session{Source: "discord", Title: "Deploy notes", Provider: "openai", Model: "gpt-4o"}
+	for _, sess := range []*store.Session{first, second} {
+		if err := st.CreateSession(context.Background(), sess); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, entry := range []store.UsageEntry{
+		{Profile: "default", Source: "cli", SessionID: first.ID, Provider: "openai", Model: "gpt-4o",
+			InputTokens: 100, OutputTokens: 10, CacheReadTokens: 100, EstimatedUSD: 0.5},
+		{Profile: "default", Source: "cli", SessionID: first.ID, Provider: "openai", Model: "gpt-4o",
+			InputTokens: 50, OutputTokens: 5, EstimatedUSD: 0.1},
+		{Profile: "default", Source: "discord", SessionID: second.ID, Provider: "openai", Model: "gpt-4o",
+			InputTokens: 300, OutputTokens: 30, EstimatedUSD: 0.2},
+		{Profile: "default", Source: "cron", Provider: "openai", Model: "gpt-4o-mini",
+			InputTokens: 10, OutputTokens: 1, EstimatedUSD: 0.01},
+	} {
+		if err := st.RecordUsage(context.Background(), entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	out := mustRun(t, home, "", "usage", "--by-session")
+	for _, want := range []string{
+		"Usage by session", "SESSION", "TITLE", "HIT%",
+		first.ID[:8], second.ID[:8], "Fix the parser", "Deploy notes",
+		"(unattrib)", "40.0%", "0.0%", "Cache hit rate:",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("usage --by-session missing %q:\n%s", want, out)
+		}
+	}
+}

@@ -1226,3 +1226,41 @@ func TestServerConfigValidate(t *testing.T) {
 		t.Fatal("invalid server.listen was accepted")
 	}
 }
+
+func TestCacheKeyValidationAndSetField(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		ok    bool
+	}{
+		{"", true},
+		{"off", true},
+		{"auto", true},
+		{"AUTO", true},
+		{"on", false},
+		{"always", false},
+	} {
+		cfg := DefaultConfig()
+		cfg.CacheKey = tc.value
+		err := cfg.Validate()
+		if tc.ok && err != nil {
+			t.Fatalf("cache_key %q rejected: %v", tc.value, err)
+		}
+		if !tc.ok && err == nil {
+			t.Fatalf("cache_key %q accepted", tc.value)
+		}
+	}
+
+	cfg := DefaultConfig()
+	if err := SetField(cfg, "cache_key", "AUTO"); err != nil {
+		t.Fatalf("SetField(auto): %v", err)
+	}
+	if cfg.CacheKey != "auto" {
+		t.Fatalf("SetField stored %q, want auto", cfg.CacheKey)
+	}
+	if err := SetField(cfg, "cache_key", "off"); err != nil {
+		t.Fatalf("SetField(off): %v", err)
+	}
+	if err := SetField(cfg, "cache_key", "sometimes"); err == nil {
+		t.Fatal("SetField accepted an invalid cache_key")
+	}
+}

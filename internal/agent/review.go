@@ -50,6 +50,8 @@ type BackgroundReviewerConfig struct {
 	SummaryProvider llm.Provider
 	// Model is the model identifier for reviewer calls.
 	Model string
+	// PromptCacheKey, when set, is carried on reviewer requests.
+	PromptCacheKey string
 	// MaxTokens caps each reviewer completion (default 2048).
 	MaxTokens int
 	// Learning targets. At least one must be configured. Memory may be a staged
@@ -69,10 +71,11 @@ type BackgroundReviewerConfig struct {
 // the learning tools, so a review can never run commands or mutate the
 // workspace.
 type BackgroundReviewer struct {
-	provider      llm.Provider
-	model         string
-	maxTokens     int
-	maxIterations int
+	provider       llm.Provider
+	model          string
+	promptCacheKey string
+	maxTokens      int
+	maxIterations  int
 
 	registry *tools.Registry
 	toolDefs []llm.ToolDef
@@ -125,16 +128,17 @@ func NewBackgroundReviewer(cfg BackgroundReviewerConfig) *BackgroundReviewer {
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &BackgroundReviewer{
-		provider:      provider,
-		model:         strings.TrimSpace(cfg.Model),
-		maxTokens:     maxTokens,
-		maxIterations: backgroundReviewMaxIterations,
-		registry:      registry,
-		toolDefs:      sortedToolDefs(registry),
-		baseCtx:       baseCtx,
-		baseCancel:    baseCancel,
-		beforeCall:    cfg.BeforeCall,
-		onUsage:       cfg.OnUsage,
+		provider:       provider,
+		model:          strings.TrimSpace(cfg.Model),
+		promptCacheKey: cfg.PromptCacheKey,
+		maxTokens:      maxTokens,
+		maxIterations:  backgroundReviewMaxIterations,
+		registry:       registry,
+		toolDefs:       sortedToolDefs(registry),
+		baseCtx:        baseCtx,
+		baseCancel:     baseCancel,
+		beforeCall:     cfg.BeforeCall,
+		onUsage:        cfg.OnUsage,
 	}
 }
 
@@ -282,11 +286,12 @@ func (r *BackgroundReviewer) review(ctx context.Context, snippet string) {
 			}
 		}
 		resp, err := llm.Collect(ctx, r.provider, llm.ChatRequest{
-			Model:        r.model,
-			SystemPrompt: backgroundReviewPrompt,
-			Messages:     messages,
-			Tools:        r.toolDefs,
-			MaxTokens:    r.maxTokens,
+			Model:          r.model,
+			SystemPrompt:   backgroundReviewPrompt,
+			Messages:       messages,
+			Tools:          r.toolDefs,
+			MaxTokens:      r.maxTokens,
+			PromptCacheKey: r.promptCacheKey,
 		}, nil)
 		if err != nil {
 			return

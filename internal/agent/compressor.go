@@ -31,6 +31,9 @@ type CompressionConfig struct {
 	HeadKeep int
 	// TailKeep protects the last N active messages.
 	TailKeep int
+	// PromptCacheKey, when set, is carried on the summarization request so
+	// providers can route it to the same prompt cache as the session.
+	PromptCacheKey string
 }
 
 // withDefaults fills non-positive fields.
@@ -261,7 +264,8 @@ func CompressSession(ctx context.Context, st *store.Store, provider llm.Provider
 			Role:    llm.RoleUser,
 			Content: "Summarize the following conversation segment.\n\n<conversation>\n" + transcript + "\n</conversation>",
 		}},
-		MaxTokens: defaultSummaryMaxTokens,
+		MaxTokens:      defaultSummaryMaxTokens,
+		PromptCacheKey: cfg.PromptCacheKey,
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("agent: compress: summarize: %w", err)

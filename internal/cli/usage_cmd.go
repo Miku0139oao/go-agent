@@ -13,28 +13,30 @@ import (
 
 // newUsageCmd shows the usage ledger recorded in state.db.
 func newUsageCmd() *cobra.Command {
-	var today, month, bySource bool
+	var today, month, bySource, bySession bool
 	cmd := &cobra.Command{
 		Use:   "usage",
 		Short: "Show token usage and estimated cost",
 		Long: `Show API usage recorded in the local usage ledger.
 
 By default today's usage is shown; --month switches to the current calendar
-month and --by-source breaks the totals down per source (tui, discord,
-whatsapp, cron, subagent, review, compression, title, vision).`,
+month, --by-source breaks the totals down per source (tui, discord,
+whatsapp, cron, subagent, review, compression, title, vision) and
+--by-session lists each session with its own cache hit rate.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runUsage(cmd, today, month, bySource)
+			return runUsage(cmd, today, month, bySource, bySession)
 		},
 	}
 	cmd.Flags().BoolVar(&today, "today", false, "show today's usage (default)")
 	cmd.Flags().BoolVar(&month, "month", false, "show this calendar month's usage")
 	cmd.Flags().BoolVar(&bySource, "by-source", false, "group the totals by source")
+	cmd.Flags().BoolVar(&bySession, "by-session", false, "group the totals by session")
 	return cmd
 }
 
 // runUsage prints the requested usage summary.
-func runUsage(cmd *cobra.Command, today, month, bySource bool) error {
+func runUsage(cmd *cobra.Command, today, month, bySource, bySession bool) error {
 	st, _, err := openStoreOnly(cmd)
 	if err != nil {
 		return err
@@ -52,6 +54,45 @@ func runUsage(cmd *cobra.Command, today, month, bySource bool) error {
 	}
 	out := cmd.OutOrStdout()
 	ctx := context.Background()
+
+	if bySession {
+		rows, err := st.UsageTotalsBySessionSince(ctx, since)
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			fmt.Fprintf(out, "No API usage recorded for %s.\n", label)
+			return nil
+		}
+		fmt.Fprintf(out, "Usage by session — %s\n\n", label)
+		fmt.Fprintf(out, "%-10s %-24s %7s %12s %12s %12s %12s %7s %10s %s\n",
+			"SESSION", "TITLE", "CALLS", "INPUT", "OUTPUT", "CACHE-R", "CACHE-W", "HIT%", "USD", "LAST")
+		var total store.UsageTotals
+		for _, row := range rows {
+			id := row.SessionID
+			if id == "" {
+				id = "(unattrib)"
+			} else if len(id) > 8 {
+				id = id[:8]
+			}
+			last := "-"
+			if !row.LastUsed.IsZero() {
+				last = row.LastUsed.Local().Format("2006-01-02 15:04")
+			}
+			fmt.Fprintf(out, "%-10s %-24s %7d %12d %12d %12d %12d %7s %10.4f %s\n",
+				id, clip(dash(row.Title), 24), row.Calls, row.InputTokens, row.OutputTokens,
+				row.CacheReadTokens, row.CacheWriteTokens,
+				cacheHitRateValues(row.InputTokens, row.CacheReadTokens), row.EstimatedUSD, last)
+			total.Calls += row.Calls
+			total.InputTokens += row.InputTokens
+			total.OutputTokens += row.OutputTokens
+			total.CacheReadTokens += row.CacheReadTokens
+			total.CacheWriteTokens += row.CacheWriteTokens
+			total.EstimatedUSD += row.EstimatedUSD
+		}
+		fmt.Fprintf(out, "\nCache hit rate: %s\n", cacheHitRate(total))
+		return nil
+	}
 
 	if bySource {
 		rows, err := st.UsageTotalsBySourceSince(ctx, since)
@@ -109,9 +150,13 @@ func printUsageRow(out io.Writer, source string, row store.UsageTotals) {
 
 // cacheHitRate renders cache_read / (input + cache_read).
 func cacheHitRate(t store.UsageTotals) string {
-	denom := t.InputTokens + t.CacheReadTokens
+	return cacheHitRateValues(t.InputTokens, t.CacheReadTokens)
+}
+
+func cacheHitRateValues(input, cacheRead int) string {
+	denom := input + cacheRead
 	if denom <= 0 {
 		return "n/a"
 	}
-	return fmt.Sprintf("%.1f%%", float64(t.CacheReadTokens)*100/float64(denom))
+	return fmt.Sprintf("%.1f%%", float64(cacheRead)*100/float64(denom))
 }

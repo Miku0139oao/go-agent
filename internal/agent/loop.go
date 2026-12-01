@@ -322,6 +322,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 			Provider:        reviewProvider,
 			SummaryProvider: reviewSummary,
 			Model:           reviewModel,
+			PromptCacheKey:  r.promptCacheKey(),
 			// Leave MaxTokens unset so BackgroundReviewer uses its compact default cap.
 			Memory:        reviewMemory,
 			SkillsLoader:  cfg.SkillsLoader,
@@ -1009,6 +1010,18 @@ func idleTimeoutFrom(cfg RunnerConfig) time.Duration {
 }
 
 // callModel streams one completion and records usage.
+// promptCacheKey is the value sent as prompt_cache_key when the user opted
+// into cache-aware routing (cache_key: auto). Empty keeps the field off.
+func (r *SessionRunner) promptCacheKey() string {
+	if r.cfg.Config == nil || r.session == nil {
+		return ""
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.cfg.Config.CacheKey), "auto") {
+		return ""
+	}
+	return r.session.ID
+}
+
 func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink EventSink, result *TurnResult) (*llm.CompletionResponse, error) {
 	if err := r.checkBudget(ctx, sink); err != nil {
 		return nil, err
@@ -1020,6 +1033,7 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink 
 		Tools:           r.frozenTools,
 		MaxTokens:       r.cfg.Config.MaxTokens,
 		ReasoningEffort: r.reasoningEffort,
+		PromptCacheKey:  r.promptCacheKey(),
 	}
 	streamCtx := ctx
 	var watchdog *idleWatchdog
@@ -1654,8 +1668,9 @@ func (r *SessionRunner) compress(ctx context.Context, sink EventSink) (*Compress
 	r.flushMemoryBeforeCompression(ctx)
 
 	res, err := CompressSession(ctx, r.cfg.Store, provider, model, r.session.ID, CompressionConfig{
-		HeadKeep: DefaultHeadKeep,
-		TailKeep: r.compressionTailKeep(),
+		HeadKeep:       DefaultHeadKeep,
+		TailKeep:       r.compressionTailKeep(),
+		PromptCacheKey: r.promptCacheKey(),
 	})
 	if err != nil {
 		return nil, err
@@ -1749,10 +1764,11 @@ func (r *SessionRunner) maybeGenerateTitle(ctx context.Context, userMessage, fin
 			return
 		}
 		resp, err := llm.Collect(titleCtx, provider, llm.ChatRequest{
-			Model:        model,
-			SystemPrompt: titleSystemPrompt,
-			Messages:     []llm.Message{{Role: llm.RoleUser, Content: prompt}},
-			MaxTokens:    40,
+			Model:          model,
+			SystemPrompt:   titleSystemPrompt,
+			Messages:       []llm.Message{{Role: llm.RoleUser, Content: prompt}},
+			MaxTokens:      40,
+			PromptCacheKey: r.promptCacheKey(),
 		}, nil)
 		if err != nil {
 			return

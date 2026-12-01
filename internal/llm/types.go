@@ -92,6 +92,9 @@ type ChatRequest struct {
 	MaxTokens       int
 	Temperature     *float64
 	ReasoningEffort string // "", "off", "low", "medium", "high", "xhigh"
+	// PromptCacheKey opts into provider-side cache routing/correlation
+	// (OpenAI-compatible prompt_cache_key). Empty omits the field entirely.
+	PromptCacheKey string
 }
 
 // StreamEventType discriminates StreamEvent payloads.

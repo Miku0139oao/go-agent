@@ -933,3 +933,47 @@ func TestAnthropicThinkingBlocksCapturedAndReplayed(t *testing.T) {
 		t.Fatalf("expected thinking omitted when tool_use lacks signed thinking block, got %+v", fallback.Thinking)
 	}
 }
+
+func TestOpenAIPromptCacheKeyOptional(t *testing.T) {
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodies = append(bodies, decodeJSONMap(t, r.Body))
+		sw := newSSEWriter(w)
+		sw.data(`{"id":"c1","choices":[{"index":0,"delta":{"content":"ok"}}]}`)
+		sw.data(`{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
+		sw.data(`[DONE]`)
+	}))
+	defer srv.Close()
+
+	p := NewOpenAIProvider(ProviderConfig{Kind: "openai", BaseURL: srv.URL + "/v1/", APIKey: "sk-test"})
+	cases := []struct {
+		key  string
+		want bool
+	}{
+		{"", false},
+		{"session-abc-123", true},
+	}
+	for _, tc := range cases {
+		_, err := Collect(context.Background(), p, ChatRequest{
+			Model:          "test-model",
+			Messages:       []Message{{Role: RoleUser, Content: "hi"}},
+			MaxTokens:      16,
+			PromptCacheKey: tc.key,
+		}, nil)
+		if err != nil {
+			t.Fatalf("Collect(PromptCacheKey=%q): %v", tc.key, err)
+		}
+	}
+	if len(bodies) != len(cases) {
+		t.Fatalf("server received %d requests, want %d", len(bodies), len(cases))
+	}
+	for i, tc := range cases {
+		value, present := bodies[i]["prompt_cache_key"]
+		if present != tc.want {
+			t.Fatalf("request %d prompt_cache_key present = %v, want %v", i, present, tc.want)
+		}
+		if present && value != tc.key {
+			t.Fatalf("request %d prompt_cache_key = %v, want %q", i, value, tc.key)
+		}
+	}
+}
