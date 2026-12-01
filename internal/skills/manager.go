@@ -58,6 +58,13 @@ var lintRules = []lintRule{
 type Manager struct {
 	primaryDir string
 	loader     *Loader
+	// pendingDir, when non-empty, stages every write into that directory
+	// instead of touching the skills tree (skills.write_approval).
+	pendingDir string
+	// OnCreate/OnDelete, when set, are notified after a real (non-staged)
+	// create/delete so callers can record usage metadata.
+	OnCreate func(name string)
+	OnDelete func(name string)
 }
 
 // NewManager creates a Manager. If loader is nil, a Loader rooted at
@@ -74,6 +81,17 @@ func (m *Manager) PrimaryDir() string { return m.primaryDir }
 
 // Loader returns the loader associated with the manager.
 func (m *Manager) Loader() *Loader { return m.loader }
+
+// WithStaging returns a copy of the manager that stages writes into pendingDir
+// instead of applying them. The original manager is unaffected.
+func (m *Manager) WithStaging(pendingDir string) *Manager {
+	clone := *m
+	clone.pendingDir = pendingDir
+	return &clone
+}
+
+// Staging reports whether writes are staged for approval.
+func (m *Manager) Staging() bool { return m.pendingDir != "" }
 
 // ValidateSkillName checks a skill slug: ^[a-z0-9][a-z0-9_-]{0,63}$.
 func ValidateSkillName(name string) error {
@@ -176,6 +194,29 @@ func (m *Manager) Create(name, category, description, body string, tags []string
 	}
 	warnings := LintContent(description + "\n" + body)
 
+	meta := &SkillMeta{
+		Name:        name,
+		Category:    category,
+		Description: description,
+		Tags:        cleanedTags,
+		Dir:         skillDir,
+		SkillFile:   filepath.Join(skillDir, SkillFileName),
+		Source:      "primary",
+	}
+	if m.Staging() {
+		if _, err := WritePendingOp(m.pendingDir, PendingOp{
+			Action:      PendingCreate,
+			Name:        name,
+			Category:    category,
+			Description: description,
+			Content:     body,
+			Tags:        cleanedTags,
+		}); err != nil {
+			return nil, nil, err
+		}
+		return meta, warnings, nil
+	}
+
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
 		return nil, nil, fmt.Errorf("skills: create %q: %w", skillDir, err)
 	}
@@ -183,15 +224,8 @@ func (m *Manager) Create(name, category, description, body string, tags []string
 	if err := writeFileAtomic(skillFile, []byte(content)); err != nil {
 		return nil, nil, fmt.Errorf("skills: write %q: %w", skillFile, err)
 	}
-
-	meta := &SkillMeta{
-		Name:        name,
-		Category:    category,
-		Description: description,
-		Tags:        cleanedTags,
-		Dir:         skillDir,
-		SkillFile:   skillFile,
-		Source:      "primary",
+	if m.OnCreate != nil {
+		m.OnCreate(name)
 	}
 	return meta, warnings, nil
 }
@@ -222,6 +256,17 @@ func (m *Manager) Patch(name, oldStr, newStr string) ([]string, error) {
 
 	updated := strings.Replace(content, oldStr, newStr, 1)
 	warnings := LintContent(updated)
+	if m.Staging() {
+		if _, err := WritePendingOp(m.pendingDir, PendingOp{
+			Action:  PendingPatch,
+			Name:    name,
+			OldText: oldStr,
+			NewText: newStr,
+		}); err != nil {
+			return nil, err
+		}
+		return warnings, nil
+	}
 	if err := writeFileAtomic(skillFile, []byte(updated)); err != nil {
 		return nil, fmt.Errorf("skills: write %q: %w", skillFile, err)
 	}
@@ -244,11 +289,23 @@ func (m *Manager) WriteSupportFile(name, relPath, content string) ([]string, err
 	if err != nil {
 		return nil, err
 	}
+
+	warnings := LintContent(content)
+	if m.Staging() {
+		if _, err := WritePendingOp(m.pendingDir, PendingOp{
+			Action:   PendingWriteFile,
+			Name:     name,
+			FilePath: clean,
+			Content:  content,
+		}); err != nil {
+			return nil, err
+		}
+		return warnings, nil
+	}
+
 	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 		return nil, fmt.Errorf("skills: create %q: %w", filepath.Dir(full), err)
 	}
-
-	warnings := LintContent(content)
 	if err := writeFileAtomic(full, []byte(content)); err != nil {
 		return nil, fmt.Errorf("skills: write %q: %w", full, err)
 	}
@@ -268,8 +325,17 @@ func (m *Manager) Delete(name string) error {
 	if sameDir(skillDir, primaryAbs) || !isWithin(primaryAbs, skillDir) {
 		return fmt.Errorf("%w: refusing to delete %q", ErrOutsideRoot, skillDir)
 	}
+	if m.Staging() {
+		if _, err := WritePendingOp(m.pendingDir, PendingOp{Action: PendingDelete, Name: name}); err != nil {
+			return err
+		}
+		return nil
+	}
 	if err := os.RemoveAll(skillDir); err != nil {
 		return fmt.Errorf("skills: delete %q: %w", skillDir, err)
+	}
+	if m.OnDelete != nil {
+		m.OnDelete(name)
 	}
 	return nil
 }

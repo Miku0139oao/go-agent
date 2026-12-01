@@ -458,8 +458,8 @@ echo "幫我摘要這段文字：..." | ./go-agent -q -
 | `/retry` | `/retry` | 重新送出上一個回合的提示詞 |
 | `/export` | `/export [檔名.md]` | 把目前會話匯出成 Markdown；給檔名會寫入檔案，不給則直接印出 |
 | `/compress` | `/compress` | 立刻把舊對話壓縮成摘要 |
-| `/skills` | `/skills` | 列出已安裝技能 |
-| `/memory` | `/memory` | 顯示 `MEMORY.md`／`USER.md` 的字數使用率 |
+| `/skills` | `/skills [pending\|approve\|discard]` | 列出已安裝技能；`pending` 檢視待審核的技能寫入，`approve`／`discard [id\|all]` 核准或丟棄 |
+| `/memory` | `/memory [pending\|approve\|discard]` | 顯示 `MEMORY.md`／`USER.md` 的字數使用率；子指令同上 |
 | `/yolo` | `/yolo [ask\|ask-all\|yolo\|deny]` | 切換本次會話的審批模式；不給參數則在 `ask`／`yolo` 間切換 |
 | `/sessions` | `/sessions` | 列出最近 10 個會話 |
 | `/resume` | `/resume <session-id>` | 接續指定會話 |
@@ -833,6 +833,17 @@ Agent 會透過 `memory` 工具執行 `read`／`add`／`replace`／`remove`。�
 - 不會阻塞你的對話，也不需要你批准。
 - 只有實際用到工具的回合才會觸發，避免閒聊也亂寫記憶。
 - `guest` Profile 預設關閉背景學習。
+
+#### 寫入審批（選用）
+
+想先看過再讓背景審查寫入時，開啟 `memory.write_approval`（技能對應 `skills.write_approval`）：
+
+```bash
+./go-agent config set memory.write_approval true
+./go-agent config set skills.write_approval true
+```
+
+開啟後，背景審查對記憶／技能的寫入會暫存在 `<home>/memories/pending/` 與 `<home>/skills/.pending/`，不會直接生效。用 `/memory pending`、`/skills pending`（或 `go-agent memory pending`、`go-agent skills pending`）檢視 diff，再以 `/memory approve all`、`/skills approve all`（或 `<id>`）核准，或 `discard` 丟棄。你直接請 Agent 寫入的內容不受此限制，仍會立即生效。
 - 想完全手動控制，就保持 `false`，需要時再叫它記住。
 
 #### 為什麼有字數上限？
@@ -946,6 +957,26 @@ platforms: [windows, linux, darwin]   # 可省略；省略表示全平台
 ./go-agent skills view deploy-staging
 ./go-agent skills view deploy-staging references/rollback.md
 ```
+
+#### 技能使用度與自動整理
+
+`go-agent` 會在 `state.db` 的 `skill_meta` 記錄每個技能的建立時間、來源（`user`＝你安裝或手動放入；`agent`＝Agent 自己建立）與使用次數。Agent 每次用 `skill_view` 讀取技能就算一次使用；`skills list` 會標出 Agent 建立且已久未使用的技能為 `(stale)`。
+
+想清掉 Agent 累積的過時技能：
+
+```bash
+./go-agent skills curate --dry-run   # 只報告會做什麼
+./go-agent skills curate             # 標記 stale／封存
+./go-agent skills restore <name>     # 從封存還原
+```
+
+- 只處理 **Agent 建立**的技能；你安裝或手動放入的技能永遠不會被動到。
+- 超過 **14 天**未使用 → 標記 `stale`；超過 **30 天** → 移到 `skills/.archive/`（保留分類路徑），不再出現在技能索引。
+- `skills restore` 會搬回原本位置；同名技能已存在時拒絕覆蓋。
+
+#### 技能寫入審批
+
+`skills.write_approval: true` 時，背景審查對技能的 `create`／`patch`／`write_file`／`delete` 會先暫存到 `skills/.pending/`，用 `go-agent skills pending` 檢視、`approve <id|all>` 套用、`discard <id|all>` 丟棄。你直接請 Agent 做的技能變更不受影響。
 
 ### 6-3 跨會話搜尋：`session_search`
 
@@ -1403,8 +1434,10 @@ Effort 控制模型「想多深」。等級越高，越適合難題，但也更�
 | `memory.user_char_limit` | `1375` | `USER.md` 字數上限 |
 | `memory.nudge_turns` | `10` | 使用工具幾輪後，提醒 Agent 更新記憶 |
 | `memory.background_review` | `false` | 回合結束後在背景自動整理記憶 |
+| `memory.write_approval` | `false` | 背景審查的記憶寫入先暫存，待你核准 |
 | `skills.extra_dirs` | 空 | 額外的技能資料夾 |
 | `skills.disabled` | 空 | 要隱藏的技能名稱 |
+| `skills.write_approval` | `false` | 背景審查的技能寫入先暫存，待你核准 |
 | `subagent.max_concurrent` | `3` | 子代理並行上限 |
 | `subagent.max_depth` | `1` | 子代理層數；設 `0` 可停用 `delegate_task` |
 | `subagent.max_iterations` | `40` | 子代理每回合的工具輪數上限 |
@@ -1730,6 +1763,47 @@ go-agent usage --by-source  # 依來源（cli/discord/whatsapp/cron/subagent/rev
 - 費用依內建常見模型價目表估算；其他模型可用 `budget.prices` 以模型前綴自訂（USD／百萬 token）。未知模型費用記為 0。
 - `budget.daily_usd_limit` 與 `budget.session_usd_limit` 會在每次 API 呼叫前檢查；`on_exceed: pause` 直接拒絕並回報原因（gateway 會把錯誤送到聊天、cron 會記錄失敗並可觸發通知），`warn` 只提示一次並繼續。
 - Gateway／Cron 的用量同樣寫入帳本，來源分別是平台名稱與 `cron`。
+
+### 8-16 技能使用度、Curator 與寫入審批
+
+Agent 的長期學習除了背景記憶審查（見 [6-1](#6-1-記憶memorymd-與-usermd)），還有技能使用度紀錄與可選的寫入審批。
+
+**使用度紀錄**（`state.db` 的 `skill_meta`）：
+
+- 每次 Agent 以 `skill_view` 讀取技能就記一次使用（`use_count`、`last_used_at`）。
+- `origin` 分為 `user`（你安裝或手動放入）與 `agent`（Agent 用 `skill_manage` 建立）。
+- `skills list` 會替 Agent 建立且久未使用的技能標上 `(stale)`。
+
+**整理技能**：
+
+```bash
+./go-agent skills curate --dry-run   # 只報告
+./go-agent skills curate             # 實際標記與封存
+./go-agent skills restore <name>     # 從封存還原
+```
+
+- 只處理 Agent 建立的技能；使用者安裝的技能永遠不會被自動封存。
+- 14 天未用 → `stale`；30 天未用 → 移到 `skills/.archive/`（保留分類路徑），不再出現在索引。
+- 技能若又被使用，`stale` 標記會在下次 `curate` 時清除。
+- `restore` 會搬回原本位置；同名技能已存在時拒絕覆蓋。
+
+**寫入審批**（預設關閉）：
+
+```bash
+./go-agent config set memory.write_approval true
+./go-agent config set skills.write_approval true
+
+./go-agent memory pending            # 檢視暫存的記憶寫入與 diff
+./go-agent memory approve all        # 或單一 <id>
+./go-agent memory discard all
+./go-agent skills pending
+./go-agent skills approve <id|all>
+./go-agent skills discard <id|all>
+```
+
+- 只有**背景審查**的寫入會暫存到 `memories/pending/`、`skills/.pending/`；你在對話中直接請 Agent 寫的內容照常立即生效。
+- 暫存檔是 0600 JSON，包含動作、目標與 diff；核准後才透過正常的 Memory Store／Skills Manager 套用。
+- TUI 內同樣可用 `/memory pending|approve|discard` 與 `/skills pending|approve|discard`。
 
 ## 9. 常見問題排除
 

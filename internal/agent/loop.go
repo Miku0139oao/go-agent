@@ -49,14 +49,20 @@ const memoryNudge = "\n\n[System note: if you learned durable user preferences, 
 
 // RunnerConfig configures a SessionRunner.
 type RunnerConfig struct {
-	Config          *config.Config
-	Paths           config.Paths
-	Store           *store.Store
-	Memory          *memory.Store
-	SkillsLoader    *skills.Loader
-	SkillsManager   *skills.Manager
-	Provider        llm.Provider
-	SummaryProvider llm.Provider
+	Config        *config.Config
+	Paths         config.Paths
+	Store         *store.Store
+	Memory        *memory.Store
+	SkillsLoader  *skills.Loader
+	SkillsManager *skills.Manager
+	// ReviewMemory, when non-nil, backs the background reviewer's memory tool
+	// instead of Memory (e.g. a staged writer under memory.write_approval).
+	ReviewMemory tools.MemoryStore
+	// ReviewSkillsManager, when non-nil, replaces SkillsManager for the
+	// reviewer (e.g. a staging manager under skills.write_approval).
+	ReviewSkillsManager *skills.Manager
+	Provider            llm.Provider
+	SummaryProvider     llm.Provider
 
 	// Auxiliary role overrides. Nil/empty falls back to Provider/SummaryProvider
 	// (compression) or Provider (title, review).
@@ -268,14 +274,22 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 				reviewModel = r.modelName
 			}
 		}
+		reviewMemory := cfg.ReviewMemory
+		if reviewMemory == nil && cfg.Memory != nil {
+			reviewMemory = cfg.Memory
+		}
+		reviewSkills := cfg.ReviewSkillsManager
+		if reviewSkills == nil {
+			reviewSkills = cfg.SkillsManager
+		}
 		r.reviewer = NewBackgroundReviewer(BackgroundReviewerConfig{
 			Provider:        reviewProvider,
 			SummaryProvider: reviewSummary,
 			Model:           reviewModel,
 			// Leave MaxTokens unset so BackgroundReviewer uses its compact default cap.
-			Memory:        cfg.Memory,
+			Memory:        reviewMemory,
 			SkillsLoader:  cfg.SkillsLoader,
-			SkillsManager: cfg.SkillsManager,
+			SkillsManager: reviewSkills,
 			BeforeCall: func(callCtx context.Context) error {
 				return r.checkBudget(callCtx, nil)
 			},

@@ -160,6 +160,15 @@ The installer rejects symlinks, absolute paths and `..` traversal, lints for
 prompt injection and credential access, and refuses on warnings unless
 `--allow-warnings` is passed.
 
+Skill usage is tracked in `state.db` (`skill_meta`). Agent-created skills unused
+for 14 days are marked stale, and after 30 days `./go-agent skills curate` moves
+them to `skills/.archive/` (restore with `./go-agent skills restore <name>`);
+installed skills are never touched. With `memory.write_approval` /
+`skills.write_approval` enabled, background-review writes are staged under
+`memories/pending/` and `skills/.pending/` instead of being applied; review them
+with `./go-agent memory pending` / `./go-agent skills pending`, then
+`approve <id|all>` or `discard <id|all>`.
+
 ## Scheduled jobs
 
 ```sh

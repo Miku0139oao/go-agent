@@ -43,6 +43,8 @@ type Options struct {
 	Memory *memory.Store
 	// Skills is the skills loader, used by /skills.
 	Skills *skills.Loader
+	// SkillsManager applies staged skill writes for /skills approve.
+	SkillsManager *skills.Manager
 	// Guard gates terminal commands. The TUI attaches its approval modal to
 	// this guard and /yolo toggles its mode.
 	Guard *tools.CommandGuard
@@ -368,9 +370,19 @@ func effortLabel(level string) string {
 	return level
 }
 
-func slashSkills(_ context.Context, s *Session, _ []string) (string, bool, error) {
+func slashSkills(ctx context.Context, s *Session, args []string) (string, bool, error) {
 	if s == nil || s.Opts.Skills == nil {
 		return "no skills loader configured", false, nil
+	}
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "pending":
+			return skillsPendingReport(s), false, nil
+		case "approve", "accept":
+			return skillsApprove(s, args[1:]), false, nil
+		case "discard", "reject":
+			return skillsDiscard(s, args[1:]), false, nil
+		}
 	}
 	list, err := s.Opts.Skills.List()
 	if err != nil {
@@ -398,9 +410,103 @@ func slashSkills(_ context.Context, s *Session, _ []string) (string, bool, error
 	return strings.TrimRight(b.String(), "\n"), false, nil
 }
 
-func slashMemory(_ context.Context, s *Session, _ []string) (string, bool, error) {
+// skillsPendingReport renders staged skill writes with their diffs.
+func skillsPendingReport(s *Session) string {
+	dir := skills.PendingDir(s.Opts.Skills.PrimaryDir())
+	ops, err := skills.ListPendingOps(dir)
+	if err != nil {
+		return "skills: " + err.Error()
+	}
+	if len(ops) == 0 {
+		return "no pending skill changes\n(stage reviewer writes with: go-agent config set skills.write_approval true)"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d pending skill change(s):\n", len(ops))
+	for _, op := range ops {
+		fmt.Fprintf(&b, "\n%s  %s\n", op.CreatedAt.Local().Format("2006-01-02 15:04"), op.ID)
+		for _, line := range strings.Split(op.Diff(), "\n") {
+			b.WriteString("  ")
+			b.WriteString(line)
+			b.WriteString("\n")
+		}
+	}
+	b.WriteString("\napprove: /skills approve [id|all]   discard: /skills discard [id|all]")
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// skillsApprove applies staged skill writes; args[0] defaults to "all".
+func skillsApprove(s *Session, args []string) string {
+	return applySkillsOps(s, args, true)
+}
+
+// skillsDiscard drops staged skill writes; args[0] defaults to "all".
+func skillsDiscard(s *Session, args []string) string {
+	return applySkillsOps(s, args, false)
+}
+
+func applySkillsOps(s *Session, args []string, approve bool) string {
+	dir := skills.PendingDir(s.Opts.Skills.PrimaryDir())
+	target := "all"
+	if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
+		target = strings.TrimSpace(args[0])
+	}
+	var ops []skills.PendingOp
+	var err error
+	if strings.EqualFold(target, "all") {
+		ops, err = skills.ListPendingOps(dir)
+	} else {
+		var op skills.PendingOp
+		op, err = skills.LoadPendingOp(dir, target)
+		ops = []skills.PendingOp{op}
+	}
+	if err != nil {
+		return "skills: " + err.Error()
+	}
+	if len(ops) == 0 {
+		return "no pending skill changes"
+	}
+	var ok, failed []string
+	for _, op := range ops {
+		if approve {
+			if s.Opts.SkillsManager == nil {
+				return "no skills manager configured"
+			}
+			if err := skills.ApplyPendingOp(s.Opts.SkillsManager, dir, op); err != nil {
+				failed = append(failed, fmt.Sprintf("%s %s %q: %v", op.ID, op.Action, op.Name, err))
+				continue
+			}
+			ok = append(ok, fmt.Sprintf("applied %s (%s %s)", op.ID, op.Action, op.Name))
+		} else {
+			if err := skills.RemovePendingOp(dir, op.ID); err != nil {
+				failed = append(failed, fmt.Sprintf("%s: %v", op.ID, err))
+				continue
+			}
+			ok = append(ok, fmt.Sprintf("discarded %s (%s %s)", op.ID, op.Action, op.Name))
+		}
+	}
+	out := strings.Join(ok, "\n")
+	if len(failed) > 0 {
+		if out != "" {
+			out += "\n"
+		}
+		out += "failed:\n  " + strings.Join(failed, "\n  ")
+	}
+	return out
+}
+
+func slashMemory(_ context.Context, s *Session, args []string) (string, bool, error) {
 	if s == nil || s.Opts.Memory == nil {
 		return "no memory store configured", false, nil
+	}
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "pending":
+			return memoryPendingReport(s), false, nil
+		case "approve", "accept":
+			return memoryApplyOps(s, args[1:], true), false, nil
+		case "discard", "reject":
+			return memoryApplyOps(s, args[1:], false), false, nil
+		}
 	}
 	snap, err := s.Opts.Memory.Snapshot()
 	if err != nil {
@@ -409,6 +515,78 @@ func slashMemory(_ context.Context, s *Session, _ []string) (string, bool, error
 	return fmt.Sprintf("memory  %d/%d chars (%d%%), %d entries\nuser    %d/%d chars (%d%%), %d entries",
 		snap.MemoryStats.Chars, snap.MemoryStats.Limit, snap.MemoryStats.Percent, snap.MemoryStats.EntryCount,
 		snap.UserStats.Chars, snap.UserStats.Limit, snap.UserStats.Percent, snap.UserStats.EntryCount), false, nil
+}
+
+// memoryPendingReport renders staged memory writes with their diffs.
+func memoryPendingReport(s *Session) string {
+	dir := memory.PendingDir(s.Opts.Memory.Dir())
+	ops, err := memory.ListPendingOperations(dir)
+	if err != nil {
+		return "memory: " + err.Error()
+	}
+	if len(ops) == 0 {
+		return "no pending memory changes"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d pending memory change(s):\n", len(ops))
+	for _, op := range ops {
+		fmt.Fprintf(&b, "\n%s  %s\n", op.CreatedAt.Local().Format("2006-01-02 15:04"), op.ID)
+		for _, line := range strings.Split(op.Diff(), "\n") {
+			b.WriteString("  ")
+			b.WriteString(line)
+			b.WriteString("\n")
+		}
+	}
+	b.WriteString("\napprove: /memory approve [id|all]   discard: /memory discard [id|all]")
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// memoryApplyOps applies or discards staged memory writes.
+func memoryApplyOps(s *Session, args []string, approve bool) string {
+	dir := memory.PendingDir(s.Opts.Memory.Dir())
+	target := "all"
+	if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
+		target = strings.TrimSpace(args[0])
+	}
+	var ops []memory.PendingOp
+	var err error
+	if strings.EqualFold(target, "all") {
+		ops, err = memory.ListPendingOperations(dir)
+	} else {
+		var op memory.PendingOp
+		op, err = memory.LoadPendingOperation(dir, target)
+		ops = []memory.PendingOp{op}
+	}
+	if err != nil {
+		return "memory: " + err.Error()
+	}
+	if len(ops) == 0 {
+		return "no pending memory changes"
+	}
+	var ok, failed []string
+	for _, op := range ops {
+		if approve {
+			if _, err := memory.ApplyPendingOperation(s.Opts.Memory, dir, op); err != nil {
+				failed = append(failed, fmt.Sprintf("%s %s %s: %v", op.ID, op.Target, op.Action, err))
+				continue
+			}
+			ok = append(ok, fmt.Sprintf("applied %s (%s %s)", op.ID, op.Target, op.Action))
+		} else {
+			if err := memory.RemovePendingOperation(dir, op.ID); err != nil {
+				failed = append(failed, fmt.Sprintf("%s: %v", op.ID, err))
+				continue
+			}
+			ok = append(ok, fmt.Sprintf("discarded %s (%s %s)", op.ID, op.Target, op.Action))
+		}
+	}
+	out := strings.Join(ok, "\n")
+	if len(failed) > 0 {
+		if out != "" {
+			out += "\n"
+		}
+		out += "failed:\n  " + strings.Join(failed, "\n  ")
+	}
+	return out
 }
 
 func slashYolo(_ context.Context, s *Session, args []string) (string, bool, error) {

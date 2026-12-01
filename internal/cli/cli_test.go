@@ -17,6 +17,8 @@ import (
 
 	"go-agent/internal/acp"
 	"go-agent/internal/config"
+	"go-agent/internal/memory"
+	"go-agent/internal/skills"
 	"go-agent/internal/store"
 )
 
@@ -1005,5 +1007,148 @@ func TestUsageCommand(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("usage --by-source missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// curator, restore and write-approval staging
+// ---------------------------------------------------------------------------
+
+func TestMemoryPendingApproveDiscard(t *testing.T) {
+	home := t.TempDir()
+	mustRun(t, home, "", "config", "init")
+	paths := config.NewPaths(home)
+	pending := memory.PendingDir(paths.MemoriesDir)
+
+	if out := mustRun(t, home, "", "memory", "pending"); !strings.Contains(out, "no pending memory changes") {
+		t.Fatalf("empty pending output:\n%s", out)
+	}
+
+	op, err := memory.WritePendingOperation(pending, memory.PendingOp{
+		Target: memory.TargetMemory, Action: memory.PendingAdd, Content: "deploy uses postgres 16",
+	})
+	if err != nil {
+		t.Fatalf("WritePendingOperation: %v", err)
+	}
+	out := mustRun(t, home, "", "memory", "pending")
+	if !strings.Contains(out, op.ID) || !strings.Contains(out, "deploy uses postgres 16") {
+		t.Fatalf("pending output missing the staged op:\n%s", out)
+	}
+
+	if out := mustRun(t, home, "", "memory", "approve", "all"); !strings.Contains(out, "applied") {
+		t.Fatalf("approve output:\n%s", out)
+	}
+	content, _, err := memory.New(paths.MemoriesDir, 0, 0).Read(memory.TargetMemory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(content, "deploy uses postgres 16") {
+		t.Fatalf("MEMORY.md after approve = %q", content)
+	}
+
+	op2, err := memory.WritePendingOperation(pending, memory.PendingOp{
+		Target: memory.TargetUser, Action: memory.PendingAdd, Content: "prefers windowed terminals",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := mustRun(t, home, "", "memory", "discard", op2.ID); !strings.Contains(out, "discarded") {
+		t.Fatalf("discard output:\n%s", out)
+	}
+	user, _, _ := memory.New(paths.MemoriesDir, 0, 0).Read(memory.TargetUser)
+	if strings.Contains(user, "windowed terminals") {
+		t.Fatalf("discarded op reached USER.md: %q", user)
+	}
+	if ops, _ := memory.ListPendingOperations(pending); len(ops) != 0 {
+		t.Fatalf("pending ops after discard: %d", len(ops))
+	}
+}
+
+func TestSkillsPendingApproveRecordsOrigin(t *testing.T) {
+	home := t.TempDir()
+	mustRun(t, home, "", "config", "init")
+	paths := config.NewPaths(home)
+	pending := skills.PendingDir(paths.SkillsDir)
+
+	op, err := skills.WritePendingOp(pending, skills.PendingOp{
+		Action: skills.PendingCreate, Name: "staged-tool", Description: "staged by reviewer", Content: "do the thing",
+	})
+	if err != nil {
+		t.Fatalf("WritePendingOp: %v", err)
+	}
+	out := mustRun(t, home, "", "skills", "pending")
+	if !strings.Contains(out, op.ID) || !strings.Contains(out, "staged-tool") {
+		t.Fatalf("skills pending output:\n%s", out)
+	}
+
+	if out := mustRun(t, home, "", "skills", "approve", "all"); !strings.Contains(out, "applied") {
+		t.Fatalf("skills approve output:\n%s", out)
+	}
+	if _, err := os.Stat(filepath.Join(paths.SkillsDir, "staged-tool", "SKILL.md")); err != nil {
+		t.Fatalf("approved skill file missing: %v", err)
+	}
+
+	st, err := store.Open(paths.StateDB)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	usage, err := st.GetSkillUsage(context.Background(), "staged-tool")
+	if err != nil {
+		t.Fatalf("GetSkillUsage: %v", err)
+	}
+	if usage.Origin != store.SkillOriginAgent {
+		t.Fatalf("approved skill origin = %q, want agent", usage.Origin)
+	}
+	if ops, _ := skills.ListPendingOps(pending); len(ops) != 0 {
+		t.Fatalf("pending ops after approve: %d", len(ops))
+	}
+}
+
+func TestSkillsRestoreAndCurate(t *testing.T) {
+	home := t.TempDir()
+	mustRun(t, home, "", "config", "init")
+	paths := config.NewPaths(home)
+
+	archivedDir := filepath.Join(paths.SkillsDir, skills.ArchiveDirName, "demo")
+	if err := os.MkdirAll(archivedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	skillFile := "---\nname: demo\ndescription: archived demo skill\n---\n\nbody\n"
+	if err := os.WriteFile(filepath.Join(archivedDir, "SKILL.md"), []byte(skillFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if list := mustRun(t, home, "", "skills", "list"); strings.Contains(list, "demo") {
+		t.Fatalf("archived skill appears in skills list:\n%s", list)
+	}
+	if out := mustRun(t, home, "", "skills", "restore", "demo"); !strings.Contains(out, "restored skill demo") {
+		t.Fatalf("skills restore output:\n%s", out)
+	}
+	if list := mustRun(t, home, "", "skills", "list"); !strings.Contains(list, "demo") {
+		t.Fatalf("restored skill missing from skills list:\n%s", list)
+	}
+	if _, _, err := runCLI(t, home, "", "skills", "restore", "demo"); err == nil {
+		t.Fatal("second restore succeeded, want an archive-miss error")
+	}
+
+	out := mustRun(t, home, "", "skills", "curate", "--dry-run")
+	if !strings.Contains(out, "nothing to curate") {
+		t.Fatalf("curate dry-run output:\n%s", out)
+	}
+}
+
+func TestWriteApprovalConfig(t *testing.T) {
+	home := t.TempDir()
+	mustRun(t, home, "", "config", "init")
+	mustRun(t, home, "", "config", "set", "memory.write_approval", "true")
+	mustRun(t, home, "", "config", "set", "skills.write_approval", "true")
+
+	cfg, _, err := config.Load(home)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	if !cfg.Memory.WriteApproval || !cfg.Skills.WriteApproval {
+		t.Fatalf("write approval config = memory:%v skills:%v", cfg.Memory.WriteApproval, cfg.Skills.WriteApproval)
 	}
 }

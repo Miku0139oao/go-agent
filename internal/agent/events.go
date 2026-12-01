@@ -120,6 +120,12 @@ type StandardRegistryOpts struct {
 	// Backend, when non-nil, routes terminal (and run_go backend) execution
 	// through a sandbox such as Docker.
 	Backend tools.ExecBackend
+	// MemoryWriter, when non-nil, backs the memory tool instead of Memory
+	// (e.g. a staged writer under memory.write_approval).
+	MemoryWriter tools.MemoryStore
+	// OnSkillUse, when non-nil, receives the name of every skill loaded through
+	// skill_view so callers can record curator usage metadata.
+	OnSkillUse func(name string)
 	// Extra are additional tools (MCP servers, cron management, ...).
 	Extra []tools.Tool
 	// Delegate, when non-nil, enables delegate_task.
@@ -168,12 +174,20 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 		extract.DefaultMaxChars = opts.WebMaxExtractChars
 		r.Register(extract)
 	}
-	if opts.Memory != nil {
-		r.Register(tools.NewMemoryTool(opts.Memory))
+	var memBackend tools.MemoryStore
+	if opts.MemoryWriter != nil {
+		memBackend = opts.MemoryWriter
+	} else if opts.Memory != nil {
+		memBackend = opts.Memory
+	}
+	if memBackend != nil {
+		r.Register(tools.NewMemoryTool(memBackend))
 	}
 	if opts.SkillsLoader != nil {
 		r.Register(tools.NewSkillsListTool(opts.SkillsLoader))
-		r.Register(tools.NewSkillViewTool(opts.SkillsLoader))
+		view := tools.NewSkillViewTool(opts.SkillsLoader)
+		view.OnUse = opts.OnSkillUse
+		r.Register(view)
 	}
 	if opts.SkillsManager != nil {
 		r.Register(tools.NewSkillManageTool(opts.SkillsManager))

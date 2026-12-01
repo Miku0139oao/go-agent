@@ -37,6 +37,8 @@ var supportDirNames = []string{"references", "scripts", "templates", "assets"}
 // Directories that are never scanned for skills.
 var skipDirNames = map[string]struct{}{
 	".git":         {},
+	".archive":     {},
+	".pending":     {},
 	"node_modules": {},
 	"references":   {},
 	"scripts":      {},

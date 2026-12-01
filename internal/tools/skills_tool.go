@@ -94,6 +94,9 @@ func (t *SkillsListTool) Execute(_ context.Context, _ json.RawMessage) (string, 
 // SkillViewTool loads one skill's full instructions or a support file.
 type SkillViewTool struct {
 	loader *skills.Loader
+	// OnUse, when set, is called after a skill loads successfully so callers
+	// can record usage metadata for the curator.
+	OnUse func(name string)
 }
 
 // NewSkillViewTool creates a skill_view tool.
@@ -150,6 +153,7 @@ func (t *SkillViewTool) Execute(_ context.Context, raw json.RawMessage) (string,
 		if err != nil {
 			return "", fmt.Errorf("skill_view: %w", err)
 		}
+		t.recordUse(name)
 		return fmt.Sprintf("# %s / %s\n\n%s", name, file, content), nil
 	}
 
@@ -157,6 +161,7 @@ func (t *SkillViewTool) Execute(_ context.Context, raw json.RawMessage) (string,
 	if err != nil {
 		return "", fmt.Errorf("skill_view: %w", err)
 	}
+	t.recordUse(name)
 
 	var b strings.Builder
 	b.WriteString("# ")
@@ -182,6 +187,13 @@ func (t *SkillViewTool) Execute(_ context.Context, raw json.RawMessage) (string,
 	b.WriteString("\n")
 	b.WriteString(detail.Content)
 	return b.String(), nil
+}
+
+// recordUse notifies the usage recorder, if any.
+func (t *SkillViewTool) recordUse(name string) {
+	if t.OnUse != nil {
+		t.OnUse(name)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -263,11 +275,19 @@ func (t *SkillManageTool) Execute(_ context.Context, raw json.RawMessage) (strin
 			return "", fmt.Errorf("skill_manage: create failed: %w", err)
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "Created skill %q", meta.Name)
-		if meta.Category != "" {
-			fmt.Fprintf(&b, " in category %q", meta.Category)
+		if t.mgr.Staging() {
+			fmt.Fprintf(&b, "Staged skill %q for approval; it is not created yet.", meta.Name)
+			if meta.Category != "" {
+				fmt.Fprintf(&b, " Requested category %q.", meta.Category)
+			}
+			b.WriteString("\nNote: skills.write_approval is on. The user reviews staged skills with /skills pending and approves them with /skills approve all. Do not retry staged writes.")
+		} else {
+			fmt.Fprintf(&b, "Created skill %q", meta.Name)
+			if meta.Category != "" {
+				fmt.Fprintf(&b, " in category %q", meta.Category)
+			}
+			fmt.Fprintf(&b, " at %s", meta.SkillFile)
 		}
-		fmt.Fprintf(&b, " at %s", meta.SkillFile)
 		appendLintWarnings(&b, warnings)
 		return b.String(), nil
 
@@ -280,7 +300,12 @@ func (t *SkillManageTool) Execute(_ context.Context, raw json.RawMessage) (strin
 			return "", fmt.Errorf("skill_manage: patch failed: %w", err)
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "Patched skill %q.", name)
+		if t.mgr.Staging() {
+			fmt.Fprintf(&b, "Staged a patch for skill %q for approval; the file is unchanged.", name)
+			b.WriteString("\nNote: skills.write_approval is on; review with /skills pending and approve with /skills approve all.")
+		} else {
+			fmt.Fprintf(&b, "Patched skill %q.", name)
+		}
 		appendLintWarnings(&b, warnings)
 		return b.String(), nil
 
@@ -293,13 +318,21 @@ func (t *SkillManageTool) Execute(_ context.Context, raw json.RawMessage) (strin
 			return "", fmt.Errorf("skill_manage: write_file failed: %w", err)
 		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "Wrote support file %q for skill %q.", args.FilePath, name)
+		if t.mgr.Staging() {
+			fmt.Fprintf(&b, "Staged support file %q for skill %q for approval; nothing was written.", args.FilePath, name)
+			b.WriteString("\nNote: skills.write_approval is on; review with /skills pending and approve with /skills approve all.")
+		} else {
+			fmt.Fprintf(&b, "Wrote support file %q for skill %q.", args.FilePath, name)
+		}
 		appendLintWarnings(&b, warnings)
 		return b.String(), nil
 
 	case "delete":
 		if err := t.mgr.Delete(name); err != nil {
 			return "", fmt.Errorf("skill_manage: delete failed: %w", err)
+		}
+		if t.mgr.Staging() {
+			return fmt.Sprintf("Staged deletion of skill %q for approval; it still exists. Note: skills.write_approval is on; approve with /skills approve all.", name), nil
 		}
 		return fmt.Sprintf("Deleted skill %q.", name), nil
 

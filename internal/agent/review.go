@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"go-agent/internal/llm"
-	"go-agent/internal/memory"
 	"go-agent/internal/skills"
 	"go-agent/internal/tools"
 )
@@ -53,8 +52,9 @@ type BackgroundReviewerConfig struct {
 	Model string
 	// MaxTokens caps each reviewer completion (default 2048).
 	MaxTokens int
-	// Learning targets. At least one must be configured.
-	Memory        *memory.Store
+	// Learning targets. At least one must be configured. Memory may be a staged
+	// writer (memory.write_approval); SkillsManager may be a staging manager.
+	Memory        tools.MemoryStore
 	SkillsLoader  *skills.Loader
 	SkillsManager *skills.Manager
 	// BeforeCall, when set, can veto a review completion (budget guard).

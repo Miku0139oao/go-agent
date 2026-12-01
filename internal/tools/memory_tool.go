@@ -10,14 +10,23 @@ import (
 	"go-agent/internal/memory"
 )
 
+// MemoryStore is the subset of memory.Store the memory tool needs. It is an
+// interface so write approval can substitute a staged writer.
+type MemoryStore interface {
+	Read(memory.Target) (string, memory.Stats, error)
+	Add(memory.Target, string) (memory.Stats, error)
+	Replace(memory.Target, string, string) (memory.Stats, error)
+	Remove(memory.Target, string) (memory.Stats, error)
+}
+
 // MemoryTool exposes the bounded curated memory files (MEMORY.md / USER.md) to
 // the model.
 type MemoryTool struct {
-	mem *memory.Store
+	mem MemoryStore
 }
 
 // NewMemoryTool creates a memory tool backed by mem.
-func NewMemoryTool(mem *memory.Store) *MemoryTool { return &MemoryTool{mem: mem} }
+func NewMemoryTool(mem MemoryStore) *MemoryTool { return &MemoryTool{mem: mem} }
 
 // Name implements Tool.
 func (t *MemoryTool) Name() string { return "memory" }
@@ -65,6 +74,18 @@ func (t *MemoryTool) ParametersSchema() map[string]any {
 const memoryWriteNotice = "\nNote: written to disk immediately; it loads at the start of the next session. " +
 	"This session's system prompt stays frozen."
 
+// memoryStagedNotice tells the model that its write was queued instead of
+// applied because memory.write_approval is enabled.
+const memoryStagedNotice = "\nNote: memory.write_approval is on, so this change was staged for review, not applied. " +
+	"The user can review it with /memory pending and approve with /memory approve all (or discard it). " +
+	"Write only durable facts; do not retry staged writes."
+
+// stagedBackend reports whether a backend stages its writes for approval.
+func (t *MemoryTool) staged() bool {
+	s, ok := t.mem.(interface{ Staged() bool })
+	return ok && s.Staged()
+}
+
 type memoryArgs struct {
 	Target  string `json:"target"`
 	Action  string `json:"action"`
@@ -103,6 +124,9 @@ func (t *MemoryTool) Execute(_ context.Context, raw json.RawMessage) (string, er
 		if err != nil {
 			return "", memoryError("add", target, err)
 		}
+		if t.staged() {
+			return "Staged add for " + string(target) + " memory (not applied yet).\n" + memoryStagedNotice, nil
+		}
 		content, _, readErr := t.mem.Read(target)
 		if readErr != nil {
 			content = ""
@@ -120,6 +144,9 @@ func (t *MemoryTool) Execute(_ context.Context, raw json.RawMessage) (string, er
 		if err != nil {
 			return "", memoryError("replace", target, err)
 		}
+		if t.staged() {
+			return "Staged replace for " + string(target) + " memory (not applied yet).\n" + memoryStagedNotice, nil
+		}
 		content, _, readErr := t.mem.Read(target)
 		if readErr != nil {
 			content = ""
@@ -133,6 +160,9 @@ func (t *MemoryTool) Execute(_ context.Context, raw json.RawMessage) (string, er
 		stats, err := t.mem.Remove(target, args.OldText)
 		if err != nil {
 			return "", memoryError("remove", target, err)
+		}
+		if t.staged() {
+			return "Staged removal from " + string(target) + " memory (not applied yet).\n" + memoryStagedNotice, nil
 		}
 		content, _, readErr := t.mem.Read(target)
 		if readErr != nil {

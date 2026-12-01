@@ -154,6 +154,9 @@ type MemoryConfig struct {
 	UserCharLimit    int  `yaml:"user_char_limit"`
 	NudgeTurns       int  `yaml:"nudge_turns"`
 	BackgroundReview bool `yaml:"background_review"`
+	// WriteApproval stages background-reviewer memory writes under
+	// <memories>/pending/ for review instead of applying them immediately.
+	WriteApproval bool `yaml:"write_approval"`
 }
 
 // SandboxConfig configures the terminal execution backend ("local" or "docker").
@@ -175,6 +178,9 @@ type SandboxConfig struct {
 type SkillsConfig struct {
 	ExtraDirs []string `yaml:"extra_dirs"`
 	Disabled  []string `yaml:"disabled"`
+	// WriteApproval stages background-reviewer skill writes under
+	// <skills>/.pending/ for review instead of applying them immediately.
+	WriteApproval bool `yaml:"write_approval"`
 }
 
 // SubagentConfig bounds delegation.

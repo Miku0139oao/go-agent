@@ -3,10 +3,13 @@ package agent
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go-agent/internal/llm"
+	"go-agent/internal/memory"
+	"go-agent/internal/tools"
 )
 
 // waitForProviderCalls blocks until the provider has recorded at least n
@@ -78,5 +81,60 @@ func TestBackgroundReviewFlushStartsWhenIdle(t *testing.T) {
 	req := provider.lastRequest(t)
 	if len(req.Messages) == 0 || !strings.Contains(req.Messages[0].Content, "idle flush excerpt") {
 		t.Fatalf("flush snippet missing from review request: %+v", req.Messages)
+	}
+}
+
+// TestRunnerReviewerUsesStagedMemoryWriter verifies the write-approval wiring:
+// with ReviewMemory set, reviewer memory writes land in the pending directory
+// and MEMORY.md stays untouched until the user approves.
+func TestRunnerReviewerUsesStagedMemoryWriter(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", llm.ToolCall{ID: "t1", Name: "echo", Arguments: "{}"}),
+		textReply("turn done"),
+		toolReply("", llm.ToolCall{
+			ID:        "call-1",
+			Name:      "memory",
+			Arguments: `{"target":"memory","action":"add","content":"durable staged fact"}`,
+		}),
+		textReply("saved"),
+	}}
+	registry := tools.NewRegistry()
+	registry.Register(&echoTool{name: "echo", saw: &atomic.Int32{}})
+	cfg := h.cfg(provider, registry)
+	cfg.Config.Memory.BackgroundReview = true
+	cfg.ReviewMemory = memory.NewStagedWriter(h.mem, memory.PendingDir(h.mem.Dir()))
+
+	runner, err := NewSessionRunner(ctx, cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = runner.ShutdownBackground(shutdownCtx)
+	}()
+
+	if _, err := runner.RunTurn(ctx, "hello", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	runner.WaitBackground()
+
+	content, _, err := h.mem.Read(memory.TargetMemory)
+	if err != nil {
+		t.Fatalf("read memory: %v", err)
+	}
+	if strings.Contains(content, "durable staged fact") {
+		t.Fatalf("reviewer write reached MEMORY.md under write approval: %q", content)
+	}
+	ops, err := memory.ListPendingOperations(memory.PendingDir(h.mem.Dir()))
+	if err != nil {
+		t.Fatalf("ListPendingOperations: %v", err)
+	}
+	if len(ops) != 1 || ops[0].Action != memory.PendingAdd ||
+		!strings.Contains(ops[0].Content, "durable staged fact") {
+		t.Fatalf("pending ops = %+v", ops)
 	}
 }

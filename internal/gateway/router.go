@@ -78,10 +78,16 @@ type RouterConfig struct {
 	Store *store.Store
 	// Memory provides the frozen MEMORY.md/USER.md snapshots.
 	Memory *memory.Store
+	// ReviewMemory, when non-nil, backs the background reviewer's memory tool
+	// (staged writes under memory.write_approval).
+	ReviewMemory tools.MemoryStore
 	// SkillsLoader discovers skills on disk.
 	SkillsLoader *skills.Loader
 	// SkillsManager enables skill creation and patching tools.
 	SkillsManager *skills.Manager
+	// ReviewSkills, when non-nil, replaces SkillsManager for the background
+	// reviewer (staged writes under skills.write_approval).
+	ReviewSkills *skills.Manager
 	// WorkingDir roots the filesystem and terminal tools.
 	WorkingDir string
 	// ExtraTools are added to every session's registry (MCP tools,
@@ -931,19 +937,21 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 	var holderMu sync.Mutex
 	var holder *agent.SessionRunner
 	runnerCfg := agent.RunnerConfig{
-		Config:         cfg,
-		Paths:          r.cfg.Paths,
-		Store:          r.cfg.Store,
-		Memory:         r.cfg.Memory,
-		SkillsLoader:   r.cfg.SkillsLoader,
-		SkillsManager:  r.cfg.SkillsManager,
-		Provider:       provider,
-		Guard:          ch.guard,
-		ProcessManager: ch.procMgr,
-		Backend:        r.cfg.Backend,
-		WorkingDir:     r.cfg.WorkingDir,
-		Source:         ch.platform,
-		ExternalChatID: ch.chatID,
+		Config:              cfg,
+		Paths:               r.cfg.Paths,
+		Store:               r.cfg.Store,
+		Memory:              r.cfg.Memory,
+		SkillsLoader:        r.cfg.SkillsLoader,
+		SkillsManager:       r.cfg.SkillsManager,
+		ReviewMemory:        r.cfg.ReviewMemory,
+		ReviewSkillsManager: r.cfg.ReviewSkills,
+		Provider:            provider,
+		Guard:               ch.guard,
+		ProcessManager:      ch.procMgr,
+		Backend:             r.cfg.Backend,
+		WorkingDir:          r.cfg.WorkingDir,
+		Source:              ch.platform,
+		ExternalChatID:      ch.chatID,
 	}
 	if len(r.cfg.ExtraTools) > 0 {
 		runnerCfg.Registry, err = r.buildRegistry(ch, provider, model, func() string {
@@ -974,13 +982,18 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model string, sessionID func() string) (*tools.Registry, error) {
 	cfg := r.config()
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
-		WorkDir:            r.cfg.WorkingDir,
-		Guard:              ch.guard,
-		ProcessManager:     ch.procMgr,
-		Memory:             r.cfg.Memory,
-		SkillsLoader:       r.cfg.SkillsLoader,
-		SkillsManager:      r.cfg.SkillsManager,
-		Store:              r.cfg.Store,
+		WorkDir:        r.cfg.WorkingDir,
+		Guard:          ch.guard,
+		ProcessManager: ch.procMgr,
+		Memory:         r.cfg.Memory,
+		SkillsLoader:   r.cfg.SkillsLoader,
+		SkillsManager:  r.cfg.SkillsManager,
+		Store:          r.cfg.Store,
+		OnSkillUse: func(name string) {
+			if r.cfg.Store != nil {
+				_ = r.cfg.Store.RecordSkillUse(context.Background(), name)
+			}
+		},
 		ExcludeSessionID:   sessionID,
 		EnableWeb:          true,
 		WebMaxExtractChars: cfg.Web.MaxExtractChars,

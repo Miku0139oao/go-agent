@@ -213,6 +213,14 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		MCP:          mcp.NewManager(),
 	}
 	rt.SkillsManager = skills.NewManager(paths.SkillsDir, rt.SkillsLoader)
+	// Record curator metadata for skills the agent creates or deletes through
+	// skill_manage. User installs are recorded by the skills CLI.
+	rt.SkillsManager.OnCreate = func(name string) {
+		_ = rt.Store.RecordSkillCreated(context.Background(), name, store.SkillOriginAgent)
+	}
+	rt.SkillsManager.OnDelete = func(name string) {
+		_ = rt.Store.DeleteSkillMeta(context.Background(), name)
+	}
 
 	rt.Provider, err = rt.newProvider(cfg.Provider)
 	if err != nil {
@@ -500,6 +508,33 @@ func (rt *Runtime) ExtraTools() []tools.Tool {
 	return extras
 }
 
+// ReviewMemoryWriter returns the backend for background-reviewer memory writes:
+// a staged writer when memory.write_approval is enabled, else nil (the reviewer
+// uses the live store).
+func (rt *Runtime) ReviewMemoryWriter() tools.MemoryStore {
+	if rt == nil || rt.Cfg == nil || !rt.Cfg.Memory.WriteApproval || rt.Memory == nil {
+		return nil
+	}
+	return memory.NewStagedWriter(rt.Memory, memory.PendingDir(rt.Memory.Dir()))
+}
+
+// ReviewSkillsManager returns a staging manager for background-reviewer skill
+// writes when skills.write_approval is enabled, else nil.
+func (rt *Runtime) ReviewSkillsManager() *skills.Manager {
+	if rt == nil || rt.Cfg == nil || !rt.Cfg.Skills.WriteApproval || rt.SkillsManager == nil {
+		return nil
+	}
+	return rt.SkillsManager.WithStaging(skills.PendingDir(rt.SkillsManager.PrimaryDir()))
+}
+
+// recordSkillUse records curator usage metadata for a loaded skill.
+func (rt *Runtime) recordSkillUse(name string) {
+	if rt == nil || rt.Store == nil {
+		return
+	}
+	_ = rt.Store.RecordSkillUse(context.Background(), name)
+}
+
 // BuildRegistry assembles the standard registry plus extra tools and, when
 // subagents are enabled, delegate_task. workDir roots filesystem/terminal tools
 // for this session (defaulting to rt.WorkDir when empty). The extra tools are
@@ -531,6 +566,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		SkillsLoader:       rt.SkillsLoader,
 		SkillsManager:      rt.SkillsManager,
 		Store:              rt.Store,
+		OnSkillUse:         rt.recordSkillUse,
 		ExcludeSessionID:   excludeSessionID,
 		EnableWeb:          true,
 		WebMaxExtractChars: cfg.Web.MaxExtractChars,
@@ -671,14 +707,16 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 	}
 
 	runner, err := agent.NewSessionRunner(ctx, agent.RunnerConfig{
-		Config:          cfgForRunner(rt.Cfg, opts.MaxIterations),
-		Paths:           rt.Paths,
-		Store:           rt.Store,
-		Memory:          rt.Memory,
-		SkillsLoader:    rt.SkillsLoader,
-		SkillsManager:   rt.SkillsManager,
-		Provider:        provider,
-		SummaryProvider: rt.SummaryProvider,
+		Config:              cfgForRunner(rt.Cfg, opts.MaxIterations),
+		Paths:               rt.Paths,
+		Store:               rt.Store,
+		Memory:              rt.Memory,
+		SkillsLoader:        rt.SkillsLoader,
+		SkillsManager:       rt.SkillsManager,
+		ReviewMemory:        rt.ReviewMemoryWriter(),
+		ReviewSkillsManager: rt.ReviewSkillsManager(),
+		Provider:            provider,
+		SummaryProvider:     rt.SummaryProvider,
 
 		CompressionProvider: rt.CompressionProvider,
 		CompressionModel:    rt.CompressionModel,

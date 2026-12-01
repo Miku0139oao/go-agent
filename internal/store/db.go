@@ -317,6 +317,15 @@ var schemaStatements = []string{
 		ON usage_ledger(ts)`,
 	`CREATE INDEX IF NOT EXISTS idx_usage_ledger_session
 		ON usage_ledger(session_id, ts)`,
+	`CREATE TABLE IF NOT EXISTS skill_meta (
+		name          TEXT PRIMARY KEY,
+		created_at    DATETIME NOT NULL,
+		last_used_at  DATETIME,
+		use_count     INTEGER DEFAULT 0,
+		origin        TEXT DEFAULT 'user',
+		stale         INTEGER DEFAULT 0,
+		archived      INTEGER DEFAULT 0
+	)`,
 }
 
 // ftsStatements create the FTS5 index. It is an external-content table over

@@ -93,6 +93,7 @@ skills, scheduled jobs, MCP tool servers, and WhatsApp/Discord gateways.`,
 		newModelCmd(),
 		newSessionsCmd(),
 		newSkillsCmd(),
+		newMemoryCmd(),
 		newCronCmd(),
 		newUsageCmd(),
 		newGatewayCmd(),
@@ -162,12 +163,13 @@ func runRoot(cmd *cobra.Command, f rootFlags) error {
 
 	holder := &runnerHolder{runner: runner}
 	opts := tui.Options{
-		Runner: runner,
-		Config: rt.Cfg,
-		Store:  rt.Store,
-		Memory: rt.Memory,
-		Skills: rt.SkillsLoader,
-		Guard:  guard,
+		Runner:        runner,
+		Config:        rt.Cfg,
+		Store:         rt.Store,
+		Memory:        rt.Memory,
+		Skills:        rt.SkillsLoader,
+		SkillsManager: rt.SkillsManager,
+		Guard:         guard,
 		NewSessionFn: func(ctx context.Context, resumeID string) (*agent.SessionRunner, error) {
 			next, err := rt.NewSessionRunner(ctx, RunnerOptions{
 				Guard:         guard,

@@ -2,6 +2,8 @@ package tools
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -452,5 +454,100 @@ func TestLearningToolsDefaultSchemaShape(t *testing.T) {
 		if _, ok := schema["properties"].(map[string]any); !ok {
 			t.Fatalf("%s schema properties missing", tool.Name())
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// write approval staging (memory.write_approval / skills.write_approval)
+// ---------------------------------------------------------------------------
+
+func TestMemoryToolStagesWrites(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	base := memory.New(dir, 0, 0)
+	staged := memory.NewStagedWriter(base, memory.PendingDir(dir))
+	tool := NewMemoryTool(staged)
+
+	out, err := tool.Execute(ctx, mustJSON(t, map[string]any{
+		"target": "memory", "action": "add", "content": "staged durable fact",
+	}))
+	if err != nil {
+		t.Fatalf("staged add: %v", err)
+	}
+	if !strings.Contains(out, "Staged add") || !strings.Contains(out, "write_approval") {
+		t.Fatalf("staged add output = %q", out)
+	}
+
+	content, _, err := base.Read(memory.TargetMemory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(content, "staged durable fact") {
+		t.Fatalf("staged write reached MEMORY.md: %q", content)
+	}
+	ops, err := memory.ListPendingOperations(memory.PendingDir(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 1 || ops[0].Action != memory.PendingAdd {
+		t.Fatalf("pending ops = %+v", ops)
+	}
+
+	// Reads still pass through the staged writer.
+	out, err = tool.Execute(ctx, mustJSON(t, map[string]any{"target": "memory", "action": "read"}))
+	if err != nil || !strings.Contains(out, "0 entries") {
+		t.Fatalf("staged read = %q (err %v)", out, err)
+	}
+}
+
+func TestSkillViewRecordsUse(t *testing.T) {
+	ctx := context.Background()
+	primary := t.TempDir()
+	mgr := skills.NewManager(primary, skills.NewLoader(primary, nil, nil))
+	if _, _, err := mgr.Create("demo-skill", "", "demo", "body", nil); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	var used []string
+	view := NewSkillViewTool(mgr.Loader())
+	view.OnUse = func(name string) { used = append(used, name) }
+	if _, err := view.Execute(ctx, mustJSON(t, map[string]any{"name": "demo-skill"})); err != nil {
+		t.Fatalf("view: %v", err)
+	}
+	if len(used) != 1 || used[0] != "demo-skill" {
+		t.Fatalf("OnUse calls = %v", used)
+	}
+
+	// A failed view must not record a use.
+	if _, err := view.Execute(ctx, mustJSON(t, map[string]any{"name": "missing-skill"})); err == nil {
+		t.Fatal("view of a missing skill succeeded")
+	}
+	if len(used) != 1 {
+		t.Fatalf("failed view recorded a use: %v", used)
+	}
+}
+
+func TestSkillManageToolStagesWrites(t *testing.T) {
+	ctx := context.Background()
+	primary := t.TempDir()
+	base := skills.NewManager(primary, skills.NewLoader(primary, nil, nil))
+	staging := base.WithStaging(skills.PendingDir(primary))
+	tool := NewSkillManageTool(staging)
+
+	out, err := tool.Execute(ctx, mustJSON(t, map[string]any{
+		"action": "create", "name": "staged-skill", "description": "d", "content": "body",
+	}))
+	if err != nil {
+		t.Fatalf("staged create: %v", err)
+	}
+	if !strings.Contains(out, "Staged skill") || !strings.Contains(out, "/skills pending") {
+		t.Fatalf("staged create output = %q", out)
+	}
+	if _, err := os.Stat(filepath.Join(primary, "staged-skill")); !os.IsNotExist(err) {
+		t.Fatalf("staged create wrote the skill directory: %v", err)
+	}
+	ops, err := skills.ListPendingOps(skills.PendingDir(primary))
+	if err != nil || len(ops) != 1 || ops[0].Action != skills.PendingCreate {
+		t.Fatalf("pending ops = %+v (err %v)", ops, err)
 	}
 }

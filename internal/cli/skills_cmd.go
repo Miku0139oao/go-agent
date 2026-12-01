@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"go-agent/internal/skills"
+	"go-agent/internal/store"
 )
 
 // skillsArchiveBaseURLEnv optionally overrides the tarball host used by
@@ -81,7 +83,56 @@ refused unless you pass --allow-warnings.`,
 	installCmd.Flags().BoolVar(&installAllowWarnings, "allow-warnings", false,
 		"install even when security lint warnings are found (only for sources you trust)")
 
-	cmd.AddCommand(listCmd, viewCmd, installCmd)
+	var curateDryRun bool
+	curateCmd := &cobra.Command{
+		Use:   "curate",
+		Short: "Mark stale agent-created skills and archive unused ones",
+		Long: `Review usage metadata for agent-created skills: skills unused for 14 days
+are marked stale, and skills unused for 30 days move to skills/.archive/
+(restore with "go-agent skills restore <name>"). User-installed skills and
+skills without usage metadata are never touched.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runSkillsCurate(cmd, curateDryRun)
+		},
+	}
+	curateCmd.Flags().BoolVar(&curateDryRun, "dry-run", false, "report what would happen without changing anything")
+
+	restoreCmd := &cobra.Command{
+		Use:   "restore <name>",
+		Short: "Restore an archived skill to its original location",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSkillsRestore(cmd, args[0])
+		},
+	}
+
+	pendingCmd := &cobra.Command{
+		Use:   "pending",
+		Short: "Show skill writes staged for approval (skills.write_approval)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runSkillsPending(cmd)
+		},
+	}
+	approveCmd := &cobra.Command{
+		Use:   "approve <id|all>",
+		Short: "Apply staged skill writes",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSkillsApprove(cmd, args[0])
+		},
+	}
+	discardCmd := &cobra.Command{
+		Use:   "discard <id|all>",
+		Short: "Discard staged skill writes",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSkillsDiscard(cmd, args[0])
+		},
+	}
+
+	cmd.AddCommand(listCmd, viewCmd, installCmd, curateCmd, restoreCmd, pendingCmd, approveCmd, discardCmd)
 	return cmd
 }
 
@@ -103,6 +154,13 @@ func runSkillsInstall(cmd *cobra.Command, source string, opts skills.InstallOpti
 	results, err := skills.InstallFromGitHub(ctx, paths.SkillsDir, source, opts)
 	if err != nil {
 		return reportSkillsInstallError(cmd, source, err)
+	}
+	// Record user origin so the curator never archives installed skills.
+	if st, _, serr := openStoreOnly(cmd); serr == nil {
+		for _, result := range results {
+			_ = st.RecordSkillCreated(ctx, result.Name, store.SkillOriginUser)
+		}
+		_ = st.Close()
 	}
 
 	out := cmd.OutOrStdout()
@@ -168,6 +226,18 @@ func runSkillsList(cmd *cobra.Command) error {
 		fmt.Fprintf(out, "no skills installed in %s\n", paths.SkillsDir)
 		return nil
 	}
+	// Annotate agent-created skills the curator has marked stale.
+	stale := map[string]bool{}
+	if st, _, serr := openStoreOnly(cmd); serr == nil {
+		if usages, uerr := st.ListSkillUsage(context.Background()); uerr == nil {
+			for _, u := range usages {
+				if u.Stale {
+					stale[u.Name] = true
+				}
+			}
+		}
+		_ = st.Close()
+	}
 	for _, meta := range list {
 		line := meta.Name
 		if meta.Category != "" {
@@ -175,6 +245,9 @@ func runSkillsList(cmd *cobra.Command) error {
 		}
 		if meta.Source != "" {
 			line += " (" + meta.Source + ")"
+		}
+		if stale[meta.Name] {
+			line += " (stale)"
 		}
 		fmt.Fprintln(out, line)
 		if desc := strings.TrimSpace(meta.Description); desc != "" {
@@ -222,5 +295,236 @@ func runSkillsView(cmd *cobra.Command, name, supportFile string) error {
 	}
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, detail.Content)
+	return nil
+}
+
+// runSkillsCurate applies the curator policy to agent-created skills.
+func runSkillsCurate(cmd *cobra.Command, dryRun bool) error {
+	cfg, paths, err := loadConfigForHome(cmd)
+	if err != nil {
+		return err
+	}
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+	ctx := context.Background()
+
+	loader := newSkillsLoader(cfg, paths)
+	list, err := loader.List()
+	if err != nil {
+		return err
+	}
+	usages, err := st.ListSkillUsage(ctx)
+	if err != nil {
+		return err
+	}
+	byName := make(map[string]*store.SkillUsage, len(usages))
+	for _, u := range usages {
+		byName[u.Name] = u
+	}
+
+	now := time.Now()
+	out := cmd.OutOrStdout()
+	var staleCount, archivedCount int
+	listed := make(map[string]struct{}, len(list))
+	for _, meta := range list {
+		if meta.Source != "primary" {
+			continue
+		}
+		u := byName[meta.Name]
+		if u == nil || u.Archived {
+			continue
+		}
+		listed[meta.Name] = struct{}{}
+		stale, archive := skills.EvaluateUsage(now, u.CreatedAt, u.LastUsedAt, u.Origin)
+		ref := u.CreatedAt
+		if u.LastUsedAt != nil && !u.LastUsedAt.IsZero() {
+			ref = *u.LastUsedAt
+		}
+		switch {
+		case archive:
+			archivedCount++
+			if dryRun {
+				fmt.Fprintf(out, "would archive %s (agent-created, unused since %s)\n", meta.Name, ref.Format("2006-01-02"))
+				continue
+			}
+			dest, aerr := skills.ArchiveSkill(paths.SkillsDir, meta.Dir)
+			if aerr != nil {
+				fmt.Fprintf(cmd.ErrOrStderr(), "archive %s: %v\n", meta.Name, aerr)
+				continue
+			}
+			_ = st.SetSkillFlags(ctx, meta.Name, false, true)
+			fmt.Fprintf(out, "archived %s -> %s\n", meta.Name, dest)
+		case stale:
+			staleCount++
+			if dryRun {
+				fmt.Fprintf(out, "would mark stale: %s (agent-created, unused since %s)\n", meta.Name, ref.Format("2006-01-02"))
+				continue
+			}
+			_ = st.SetSkillFlags(ctx, meta.Name, true, false)
+			fmt.Fprintf(out, "marked stale: %s (unused since %s; archived after %s)\n",
+				meta.Name, ref.Format("2006-01-02"), (skills.ArchiveAfter - (now.Sub(ref))).Round(24*time.Hour))
+		}
+	}
+	// Clear stale marks from skills that were used again (or are gone).
+	for name, u := range byName {
+		if !u.Stale || u.Archived {
+			continue
+		}
+		if _, ok := listed[name]; !ok {
+			continue
+		}
+		stale, _ := skills.EvaluateUsage(now, u.CreatedAt, u.LastUsedAt, u.Origin)
+		if stale {
+			continue
+		}
+		if !dryRun {
+			_ = st.SetSkillFlags(ctx, name, false, false)
+		}
+		fmt.Fprintf(out, "cleared stale mark: %s\n", name)
+	}
+	if staleCount == 0 && archivedCount == 0 {
+		fmt.Fprintln(out, "nothing to curate: no agent-created skills are due")
+	}
+	return nil
+}
+
+// runSkillsRestore moves an archived skill back into the active tree.
+func runSkillsRestore(cmd *cobra.Command, name string) error {
+	cfg, paths, err := loadConfigForHome(cmd)
+	if err != nil {
+		return err
+	}
+	name = strings.TrimSpace(name)
+	dest, err := skills.RestoreSkill(paths.SkillsDir, name)
+	if err != nil {
+		return err
+	}
+	if st, _, serr := openStoreOnly(cmd); serr == nil {
+		ctx := context.Background()
+		_ = st.RecordSkillUse(ctx, name) // fresh grace period after restoring
+		_ = st.SetSkillFlags(ctx, name, false, false)
+		_ = st.Close()
+	}
+	_ = cfg
+	fmt.Fprintf(cmd.OutOrStdout(), "restored skill %s to %s\n", name, dest)
+	return nil
+}
+
+// skillsPendingDir resolves the staging directory for a home.
+func skillsPendingDir(cmd *cobra.Command) (string, error) {
+	_, paths, err := loadConfigForHome(cmd)
+	if err != nil {
+		return "", err
+	}
+	return skills.PendingDir(paths.SkillsDir), nil
+}
+
+// pendingSkillOps loads the staged operations selected by target ("all" or one
+// ID).
+func pendingSkillOps(dir, target string) ([]skills.PendingOp, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return nil, errors.New("usage: specify a pending id or \"all\"")
+	}
+	if strings.EqualFold(target, "all") {
+		return skills.ListPendingOps(dir)
+	}
+	op, err := skills.LoadPendingOp(dir, target)
+	if err != nil {
+		return nil, err
+	}
+	return []skills.PendingOp{op}, nil
+}
+
+// runSkillsPending lists staged skill writes with their diffs.
+func runSkillsPending(cmd *cobra.Command) error {
+	dir, err := skillsPendingDir(cmd)
+	if err != nil {
+		return err
+	}
+	ops, err := skills.ListPendingOps(dir)
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	if len(ops) == 0 {
+		fmt.Fprintf(out, "no pending skill changes in %s\n", dir)
+		fmt.Fprintln(out, "Enable staging with: go-agent config set skills.write_approval true")
+		return nil
+	}
+	fmt.Fprintf(out, "%d pending skill change(s) in %s\n", len(ops), dir)
+	for _, op := range ops {
+		fmt.Fprintf(out, "\n%s  %s\n", op.CreatedAt.Local().Format("2006-01-02 15:04:05"), op.ID)
+		for _, line := range strings.Split(op.Diff(), "\n") {
+			fmt.Fprintf(out, "    %s\n", line)
+		}
+	}
+	fmt.Fprintln(out, "\napprove with: go-agent skills approve <id|all>")
+	fmt.Fprintln(out, "discard with: go-agent skills discard <id|all>")
+	return nil
+}
+
+// runSkillsApprove applies staged skill writes through a real manager.
+func runSkillsApprove(cmd *cobra.Command, target string) error {
+	cfg, paths, err := loadConfigForHome(cmd)
+	if err != nil {
+		return err
+	}
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	dir := skills.PendingDir(paths.SkillsDir)
+	ops, err := pendingSkillOps(dir, target)
+	if err != nil {
+		return err
+	}
+	mgr := skills.NewManager(paths.SkillsDir, newSkillsLoader(cfg, paths))
+	ctx := context.Background()
+	mgr.OnCreate = func(name string) {
+		_ = st.RecordSkillCreated(ctx, name, store.SkillOriginAgent)
+	}
+	mgr.OnDelete = func(name string) {
+		_ = st.DeleteSkillMeta(ctx, name)
+	}
+
+	out := cmd.OutOrStdout()
+	failed := false
+	for _, op := range ops {
+		if err := skills.ApplyPendingOp(mgr, dir, op); err != nil {
+			failed = true
+			fmt.Fprintf(cmd.ErrOrStderr(), "apply %s %s %q: %v\n", op.ID, op.Action, op.Name, err)
+			continue
+		}
+		fmt.Fprintf(out, "applied %s (%s %s)\n", op.ID, op.Action, op.Name)
+	}
+	if failed {
+		return errors.New("some pending skill changes could not be applied; see the errors above")
+	}
+	return nil
+}
+
+// runSkillsDiscard deletes staged skill writes.
+func runSkillsDiscard(cmd *cobra.Command, target string) error {
+	dir, err := skillsPendingDir(cmd)
+	if err != nil {
+		return err
+	}
+	ops, err := pendingSkillOps(dir, target)
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	for _, op := range ops {
+		if err := skills.RemovePendingOp(dir, op.ID); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "discarded %s (%s %s)\n", op.ID, op.Action, op.Name)
+	}
 	return nil
 }
