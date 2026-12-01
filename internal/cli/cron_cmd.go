@@ -366,6 +366,7 @@ func runCronRunNow(cmd *cobra.Command, id string) error {
 	printWarnings(cmd, rt.WarningsSnapshot())
 
 	scheduler := cron.NewScheduler(rt.Store, MakeCronJobExecutor(rt), nil, 0)
+	scheduler.OnFailure = rt.CronFailureHook()
 	run, err := scheduler.RunJobNow(ctx, strings.TrimSpace(id))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

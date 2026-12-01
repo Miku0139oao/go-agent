@@ -1497,6 +1497,7 @@ Effort 控制模型「想多深」。等級越高，越適合難題，但也更�
 | `fallback.model` | 空 | 備援模型；**留空即停用備援** |
 | `fallback.base_url` | 空 | 備援端點（選填） |
 | `fallback.api_key_env` | 空 | 備援金鑰所在的環境變數（選填） |
+| `hooks.on_tool_before`／`.on_tool_after`／`.on_cron_fail`／`.on_budget_exceed` | 空 | 生命週期指令或 Webhook；見 8-22 |
 | `stt.enabled` | `false` | 收到 WhatsApp／Discord 語音訊息時自動轉文字（見 [8-19](#8-19-語音訊息自動轉文字stt)） |
 | `stt.base_url` | `https://api.openai.com/v1` | Whisper 相容端點（Groq：`https://api.groq.com/openai/v1`） |
 | `stt.api_key_env` | `OPENAI_API_KEY` | 轉錄服務金鑰所在的環境變數 |
@@ -2014,6 +2015,55 @@ auth:
 - OAuth client ID 與 Google client secret 都是官方 CLI 內建的公開值；依各家條款，訂閱額度未必授權給第三方客戶端，請自行確認再使用。
 - 每個 Profile 有自己的 `<home>/auth/`，登入不會跨 Profile 共用；`--home` 指定的家目錄亦同。
 - `login codex`／`login antigravity` 若發現回呼埠被占用（例如另一個 CLI 正在登入），會自動改用「貼上回呼網址」的方式完成。
+
+### 8-22 生命週期 Hooks（on_tool_before／on_tool_after／on_cron_fail／on_budget_exceed）
+
+`config.yaml` 的 `hooks` 區塊可讓外部程式在四個生命週期事件發生時收到通知；`on_tool_before` 的指令還能直接否決工具執行，適合自製審批政策、稽核或告警。
+
+```yaml
+hooks:
+  on_tool_before:                 # 指令回傳非 0 即封鎖這次工具呼叫
+    command: /usr/local/bin/policy-check
+    args: ["--profile", "strict"]
+    timeout_seconds: 10
+  on_tool_after:
+    webhook: https://hooks.example.com/go-agent
+  on_cron_fail:
+    command: notify-send
+    args: ["Cron 失敗", "請檢查 go-agent cron history"]
+  on_budget_exceed:
+    webhook: https://hooks.example.com/budget
+```
+
+每個事件都會收到一份 JSON（指令從 stdin 讀取、Webhook 則是 POST body）；欄位依事件不同：
+
+```json
+{
+  "event": "on_tool_before",
+  "time": "2026-12-01T06:00:00Z",
+  "session_id": "s-123",
+  "tool": "terminal",
+  "arguments": {"command": "rm -rf build"},
+  "result": "…",
+  "error": "…",
+  "duration_ms": 812,
+  "reason": "budget exceeded: daily budget $5.00 reached ($5.12 spent)",
+  "on_exceed": "pause",
+  "job_id": "j-1",
+  "job_name": "daily-report",
+  "run_id": 42,
+  "run_status": "error"
+}
+```
+
+重點：
+
+- 指令以 `command` + `args` 直接執行（不經 shell），預設 10 秒逾時、上限 300 秒。
+- `on_tool_before` 是唯一會改變行為的事件：指令 exit code 非 0 就封鎖工具；指令無法啟動或逾時也一律封鎖（fail closed）。子代理的工具呼叫同樣受管。
+- `on_tool_before` 的 Webhook 只做通知，失敗不會封鎖；其他事件的指令或 Webhook 失敗只會被忽略，不影響回合結果。
+- 事件內容送出前會先套用密鑰遮罩（`[REDACTED]`），過長的 `result`／`error` 會截斷。
+- Webhook 必須是 `https://`；`http://` 只允許 loopback（本機服務）。不會跟隨重新導向，避免被降級成明文。
+- `on_budget_exceed` 每個 session 只觸發一次，避免超支後每次 API 呼叫都洗版。
 
 ## 9. 常見問題排除
 

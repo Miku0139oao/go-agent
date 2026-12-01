@@ -103,6 +103,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 		ReviewSkills:    rt.ReviewSkillsManager(),
 		WorkingDir:      rt.WorkDir,
 		ExtraTools:      rt.ExtraTools(),
+		Hooks:           rt.Hooks,
 		ProviderFactory: rt.ProviderFor,
 		Backend:         rt.ExecBackend,
 	})
@@ -128,6 +129,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 	}
 
 	scheduler := cron.NewScheduler(rt.Store, MakeCronJobExecutor(rt), router.Deliver, 0)
+	scheduler.OnFailure = rt.CronFailureHook()
 
 	enabledJobs, err := rt.Store.ListCronJobs(ctx, true)
 	if err != nil {

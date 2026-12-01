@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go-agent/internal/config"
+	"go-agent/internal/hooks"
 	"go-agent/internal/llm"
 	"go-agent/internal/store"
 )
@@ -86,6 +87,15 @@ func (r *SessionRunner) checkBudget(ctx context.Context, sink EventSink) error {
 		return nil
 	}
 	msg := "budget exceeded: " + strings.Join(reasons, "; ")
+	if r.cfg.Hooks != nil && r.budgetHookFired.CompareAndSwap(false, true) {
+		// Fire once per runner so a long over-budget session cannot spam the
+		// hook on every API call.
+		_ = r.cfg.Hooks.BudgetExceed(ctx, hooks.Event{
+			SessionID: r.session.ID,
+			Reason:    msg,
+			OnExceed:  b.OnExceed,
+		})
+	}
 	if strings.EqualFold(strings.TrimSpace(b.OnExceed), config.BudgetWarn) {
 		if r.budgetWarned.CompareAndSwap(false, true) {
 			emit(sink, Event{Type: EventNotice, Text: msg + " (on_exceed=warn; continuing)"})

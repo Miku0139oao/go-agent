@@ -13,6 +13,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"go-agent/internal/hooks"
 	"go-agent/internal/redact"
 )
 
@@ -171,6 +172,9 @@ type Config struct {
 	// Fallback selects an alternate provider/model when the primary fails.
 	// It is disabled (and ignored) while Model is empty.
 	Fallback FallbackConfig `yaml:"fallback"`
+	// Hooks run external commands or webhooks on lifecycle events: before and
+	// after tool calls, cron failures and budget breaches.
+	Hooks hooks.Config `yaml:"hooks"`
 }
 
 // CompressionConfig controls safe context compression.
@@ -794,6 +798,9 @@ func (c *Config) Validate() error {
 		if !strings.EqualFold(strings.TrimSpace(c.Auth.Provider), providerKind) {
 			return fmt.Errorf("config: provider %q requires auth.provider: %s, got %q", c.Provider, providerKind, c.Auth.Provider)
 		}
+	}
+	if err := c.Hooks.Validate(); err != nil {
+		return err
 	}
 	return nil
 }

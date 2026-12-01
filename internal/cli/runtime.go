@@ -15,6 +15,7 @@ import (
 	"go-agent/internal/auth"
 	"go-agent/internal/config"
 	"go-agent/internal/cron"
+	"go-agent/internal/hooks"
 	"go-agent/internal/llm"
 	"go-agent/internal/mcp"
 	"go-agent/internal/memory"
@@ -47,6 +48,8 @@ type Runtime struct {
 	MCP           *mcp.Manager
 	// AuthStore holds subscription OAuth credentials under <home>/auth.
 	AuthStore *auth.Store
+	// Hooks runs the configured lifecycle hooks. Nil when none are configured.
+	Hooks *hooks.Runner
 
 	Provider        llm.Provider
 	SummaryProvider llm.Provider
@@ -216,6 +219,7 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		SkillsLoader: newSkillsLoader(cfg, paths),
 		MCP:          mcp.NewManager(),
 		AuthStore:    auth.NewStore(paths.AuthDir),
+		Hooks:        hooks.New(cfg.Hooks),
 	}
 	for _, warning := range st.Warnings() {
 		rt.addWarning(warning)
@@ -837,6 +841,7 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		ReviewSkillsManager: rt.ReviewSkillsManager(),
 		Provider:            provider,
 		SummaryProvider:     rt.SummaryProvider,
+		Hooks:               rt.Hooks,
 
 		CompressionProvider: rt.CompressionProvider,
 		CompressionModel:    rt.CompressionModel,
@@ -885,6 +890,23 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// CronFailureHook returns the scheduler callback for on_cron_fail, or nil when
+// no hook is configured.
+func (rt *Runtime) CronFailureHook() func(context.Context, *store.CronJob, *store.CronRun) {
+	if rt == nil || rt.Hooks == nil {
+		return nil
+	}
+	return func(ctx context.Context, job *store.CronJob, run *store.CronRun) {
+		_ = rt.Hooks.CronFail(ctx, hooks.Event{
+			JobID:     job.ID,
+			JobName:   job.Name,
+			RunID:     run.ID,
+			RunStatus: run.Status,
+			Error:     hooks.Truncate(run.Error),
+		})
+	}
 }
 
 // MakeCronJobExecutor adapts the runtime to cron.JobExecutor. Each run gets an

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"go-agent/internal/config"
+	"go-agent/internal/hooks"
 	"go-agent/internal/llm"
 	"go-agent/internal/memory"
 	"go-agent/internal/redact"
@@ -94,6 +95,8 @@ type RunnerConfig struct {
 	IdleTimeout time.Duration
 	// Now overrides the clock (tests).
 	Now func() time.Time
+	// Hooks run lifecycle hooks (tool before/after, budget, cron). Optional.
+	Hooks *hooks.Runner
 }
 
 // SessionRunner drives one conversation: it owns the persisted session, the
@@ -134,6 +137,8 @@ type SessionRunner struct {
 	prices map[string]llm.ModelPrice
 	// budgetWarned ensures warn mode notices once per runner.
 	budgetWarned atomic.Bool
+	// budgetHookFired ensures on_budget_exceed runs at most once per runner.
+	budgetHookFired atomic.Bool
 
 	// nudge bookkeeping
 	turnsSinceNudge   int
@@ -268,6 +273,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 				DefaultWorkDir:   cfg.WorkingDir,
 				Store:            cfg.Store,
 				SessionID:        func() string { return r.session.ID },
+				Hooks:            cfg.Hooks,
 			}, 0)
 			registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Config.Subagent.MaxConcurrent))
 			if r.agentJobs == nil {
@@ -1105,12 +1111,22 @@ func (r *SessionRunner) invokeTool(ctx context.Context, call llm.ToolCall) (stri
 	if !json.Valid(args) {
 		return "", fmt.Errorf("tool %q arguments are not valid JSON", call.Name)
 	}
+	if r.cfg.Hooks != nil {
+		if err := r.cfg.Hooks.ToolBefore(ctx, hooks.Event{
+			SessionID: r.session.ID,
+			Tool:      call.Name,
+			Arguments: args,
+		}); err != nil {
+			return "", err
+		}
+	}
 
 	type result struct {
 		text string
 		err  error
 	}
 	callCtx := tools.WithToolCallID(ctx, call.ID)
+	start := time.Now()
 	done := make(chan result, 1)
 	go func() {
 		defer func() {
@@ -1130,6 +1146,17 @@ func (r *SessionRunner) invokeTool(ctx context.Context, call llm.ToolCall) (stri
 		// Oversized output is spilled to <home>/tmp: the transcript keeps the
 		// head, the tail and the path instead of a blind truncation.
 		text = r.spillToolOutput(t, call, text)
+		if r.cfg.Hooks != nil {
+			// Observation only: a failing after-hook never changes the result.
+			_ = r.cfg.Hooks.ToolAfter(ctx, hooks.Event{
+				SessionID:  r.session.ID,
+				Tool:       call.Name,
+				Arguments:  args,
+				Result:     hooks.Truncate(text),
+				Error:      errorText(err),
+				DurationMS: time.Since(start).Milliseconds(),
+			})
+		}
 		done <- result{text: text, err: err}
 	}()
 
@@ -1139,6 +1166,14 @@ func (r *SessionRunner) invokeTool(ctx context.Context, call llm.ToolCall) (stri
 	case res := <-done:
 		return res.text, res.err
 	}
+}
+
+// errorText renders err for a hook event payload; empty for nil.
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return hooks.Truncate(redact.Redact(err.Error()))
 }
 
 // ReasoningEffort returns the reasoning effort level forwarded to providers.

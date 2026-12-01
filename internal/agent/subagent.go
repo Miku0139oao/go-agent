@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"go-agent/internal/hooks"
 	"go-agent/internal/llm"
 	"go-agent/internal/redact"
 	"go-agent/internal/store"
@@ -55,6 +56,9 @@ type SubagentConfig struct {
 	AsyncManager *AsyncAgentManager
 	// OnUsage, when set, receives the usage of every child completion.
 	OnUsage func(provider, model string, usage llm.Usage)
+	// Hooks run the parent's lifecycle hooks for child tool calls too, so an
+	// on_tool_before policy applies uniformly.
+	Hooks *hooks.Runner
 }
 
 // withDefaults fills unset fields.
@@ -369,12 +373,22 @@ func (r *SubagentRunner) invokeChildTool(ctx context.Context, registry *tools.Re
 	if !json.Valid(args) {
 		return fmt.Sprintf("error: tool %q arguments are not valid JSON", call.Name)
 	}
+	if r.cfg.Hooks != nil {
+		if err := r.cfg.Hooks.ToolBefore(ctx, hooks.Event{
+			SessionID: r.sessionID(),
+			Tool:      call.Name,
+			Arguments: args,
+		}); err != nil {
+			return "error: " + err.Error()
+		}
+	}
 
 	type result struct {
 		text string
 		err  error
 	}
 	callCtx := tools.WithToolCallID(ctx, call.ID)
+	start := time.Now()
 	done := make(chan result, 1)
 	go func() {
 		defer func() {
@@ -383,7 +397,19 @@ func (r *SubagentRunner) invokeChildTool(ctx context.Context, registry *tools.Re
 			}
 		}()
 		text, err := t.Execute(callCtx, args)
-		done <- result{text: redact.Redact(text), err: err}
+		text = redact.Redact(text)
+		if r.cfg.Hooks != nil {
+			// Observation only: a failing after-hook never changes the result.
+			_ = r.cfg.Hooks.ToolAfter(ctx, hooks.Event{
+				SessionID:  r.sessionID(),
+				Tool:       call.Name,
+				Arguments:  args,
+				Result:     hooks.Truncate(text),
+				Error:      errorText(err),
+				DurationMS: time.Since(start).Milliseconds(),
+			})
+		}
+		done <- result{text: text, err: err}
 	}()
 
 	select {

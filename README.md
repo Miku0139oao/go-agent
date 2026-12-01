@@ -155,6 +155,36 @@ explicit error, `warn` only notices once. Prices for models outside the
 built-in table can be supplied under `budget.prices` (USD per million tokens,
 keyed by model prefix).
 
+### Lifecycle hooks
+
+`hooks` runs an external command or an HTTPS webhook when a lifecycle event
+fires. Each hook receives one JSON document (stdin for commands, POST body for
+webhooks) describing the event: `event`, `time`, `session_id`, `tool`,
+`arguments`, `result`, `error`, `duration_ms`, plus `reason`/`on_exceed` for
+budget breaches and `job_id`/`job_name`/`run_id`/`run_status` for cron
+failures. The document is redacted before it leaves the process.
+
+```yaml
+hooks:
+  on_tool_before:            # a non-zero exit vetoes the tool call
+    command: /usr/local/bin/policy-check
+    args: ["--profile", "strict"]
+    timeout_seconds: 10
+  on_tool_after:
+    webhook: https://hooks.example.com/go-agent
+  on_cron_fail:
+    command: notify-send
+    args: ["cron failed"]
+  on_budget_exceed:
+    webhook: https://hooks.example.com/budget
+```
+
+Commands run without a shell, default to a 10s timeout (300s max) and fail
+closed: a command that cannot start or times out also vetoes `on_tool_before`,
+including tool calls made by subagents. Webhooks only notify and never veto;
+plain `http` webhooks are accepted for loopback hosts only, and redirects are
+not followed. `on_budget_exceed` fires at most once per session.
+
 ### Subscription logins
 
 Claude, ChatGPT (Codex), Gemini and Antigravity subscriptions can be used in

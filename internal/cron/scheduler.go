@@ -256,6 +256,10 @@ type Scheduler struct {
 	// Deliver sends results to chat platforms. Optional; delivery only
 	// happens for jobs that set both DeliveryPlatform and DeliveryTarget.
 	Deliver DeliveryFunc
+	// OnFailure, when set, runs after a terminal failed run (status "error")
+	// has been persisted. The scheduler calls it synchronously, so it must
+	// return promptly; lifecycle hook timeouts apply.
+	OnFailure func(ctx context.Context, job *store.CronJob, run *store.CronRun)
 	// PollInterval is how often due jobs are queried. Defaults to
 	// DefaultPollInterval when <= 0.
 	PollInterval time.Duration
@@ -535,6 +539,11 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		if err := s.Store.SetCronJobEnabled(persistCtx, job.ID, false); err != nil {
 			return run, err
 		}
+	}
+
+	if s.OnFailure != nil && run.Status == "error" {
+		// Failure notification must also fire while the scheduler shuts down.
+		s.OnFailure(context.WithoutCancel(ctx), job, run)
 	}
 
 	if !skipped && !silent && run.Status != "retrying" && !suppressDelivery && s.Deliver != nil &&

@@ -12,6 +12,7 @@ import (
 
 	"go-agent/internal/agent"
 	"go-agent/internal/config"
+	"go-agent/internal/hooks"
 	"go-agent/internal/llm"
 	"go-agent/internal/memory"
 	"go-agent/internal/redact"
@@ -107,6 +108,8 @@ type RouterConfig struct {
 	// adapters that implement EditableAdapter. A non-positive value selects
 	// DefaultStreamEditInterval.
 	StreamEditInterval time.Duration
+	// Hooks runs lifecycle hooks for every session's tool calls. Optional.
+	Hooks *hooks.Runner
 	// Logger receives non-fatal diagnostics. Optional.
 	Logger *slog.Logger
 }
@@ -1011,6 +1014,7 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 		ReviewMemory:        r.cfg.ReviewMemory,
 		ReviewSkillsManager: r.cfg.ReviewSkills,
 		Provider:            provider,
+		Hooks:               r.cfg.Hooks,
 		Guard:               ch.guard,
 		ProcessManager:      ch.procMgr,
 		Backend:             r.cfg.Backend,

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"go-agent/internal/hooks"
 	"go-agent/internal/redact"
 	"gopkg.in/yaml.v3"
 )
@@ -1097,5 +1098,40 @@ func TestValidateGeminiRequiresSubscription(t *testing.T) {
 	cfg.Auth.Provider = "claude"
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "auth.provider") {
 		t.Fatalf("mismatched auth.provider error = %v", err)
+	}
+}
+
+func TestValidateHooks(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Hooks.OnToolBefore = hooks.HookConfig{Webhook: "http://example.com/hook"}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "https") {
+		t.Fatalf("plain-http webhook error = %v", err)
+	}
+
+	cfg.Hooks.OnToolBefore = hooks.HookConfig{Command: "check", TimeoutSeconds: 5}
+	cfg.Hooks.OnCronFail = hooks.HookConfig{Webhook: "https://hooks.example.com/cron"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid hooks: %v", err)
+	}
+}
+
+func TestHooksYAMLRoundTrip(t *testing.T) {
+	cfg := DefaultConfig()
+	raw := "hooks:\n" +
+		"  on_tool_after:\n" +
+		"    command: notify\n" +
+		"    args: [\"--json\"]\n" +
+		"    timeout_seconds: 30\n" +
+		"  on_budget_exceed:\n" +
+		"    webhook: https://hooks.example.com/budget\n"
+	if err := yaml.Unmarshal([]byte(raw), cfg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	after := cfg.Hooks.OnToolAfter
+	if after.Command != "notify" || len(after.Args) != 1 || after.Args[0] != "--json" || after.TimeoutSeconds != 30 {
+		t.Fatalf("on_tool_after = %+v", after)
+	}
+	if cfg.Hooks.OnBudgetExceed.Webhook != "https://hooks.example.com/budget" {
+		t.Fatalf("on_budget_exceed = %+v", cfg.Hooks.OnBudgetExceed)
 	}
 }
