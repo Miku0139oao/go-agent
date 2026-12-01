@@ -170,6 +170,9 @@ type Config struct {
 	// Server configures the optional read-only local dashboard (`go-agent
 	// serve`).
 	Server ServerConfig `yaml:"server"`
+	// Webhook configures the optional inbound webhook endpoint
+	// (POST /hooks/{name}) run by the gateway.
+	Webhook WebhookConfig `yaml:"webhook"`
 	// Auth selects how the main provider authenticates: an API key (default)
 	// or a subscription OAuth login stored under <home>/auth/.
 	Auth AuthConfig `yaml:"auth"`
@@ -526,8 +529,9 @@ func DefaultConfig() *Config {
 			APIKeyEnv: DefaultSTTAPIKeyEnv,
 			Model:     DefaultSTTModel,
 		},
-		Server: ServerConfig{Listen: DefaultServerListen},
-		Auth:   AuthConfig{Mode: AuthModeAPIKey},
+		Server:  ServerConfig{Listen: DefaultServerListen},
+		Webhook: DefaultWebhookConfig(),
+		Auth:    AuthConfig{Mode: AuthModeAPIKey},
 		Retry: RetryConfig{
 			MaxRetries:       DefaultRetryMaxRetries,
 			InitialBackoffMs: DefaultRetryInitialBackoffMs,
@@ -578,8 +582,12 @@ func (c *Config) registerActiveSecrets() {
 		os.Getenv(c.Gateway.Discord.TokenEnv),
 		os.Getenv("TAVILY_API_KEY"),
 		os.Getenv("BRAVE_API_KEY"),
+		os.Getenv(c.Webhook.BearerTokenEnv),
 	} {
 		redact.RegisterSecret(strings.TrimSpace(secret))
+	}
+	for _, hook := range c.Webhook.Hooks {
+		redact.RegisterSecret(strings.TrimSpace(os.Getenv(hook.SecretEnv)))
 	}
 }
 
@@ -664,6 +672,7 @@ func (c *Config) applyDefaults() {
 	if strings.TrimSpace(c.Server.Listen) == "" {
 		c.Server.Listen = d.Server.Listen
 	}
+	c.Webhook.applyDefaults()
 	if strings.TrimSpace(c.Auth.Mode) == "" {
 		c.Auth.Mode = d.Auth.Mode
 	}
@@ -832,6 +841,9 @@ func (c *Config) Validate() error {
 		}
 	}
 	if err := c.Server.validate(); err != nil {
+		return err
+	}
+	if err := c.Webhook.validate(); err != nil {
 		return err
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Auth.Mode)) {
@@ -1018,6 +1030,11 @@ func DefaultYAML() string {
 	b.WriteString("# server configures the optional read-only dashboard (`go-agent serve`).\n")
 	b.WriteString("# listen defaults to loopback; a non-loopback address requires\n")
 	b.WriteString("# bearer_token_env, naming the environment variable that holds the token.\n\n")
+	b.WriteString("# webhook configures the optional inbound webhook endpoint\n")
+	b.WriteString("# (POST /hooks/{name}) that `go-agent gateway start` serves. Listen defaults\n")
+	b.WriteString("# to loopback; a non-loopback address requires bearer_token_env. Each hook\n")
+	b.WriteString("# authenticates requests with HMAC-SHA256 using the secret named by its\n")
+	b.WriteString("# secret_env variable; secrets belong in .env, never here.\n\n")
 	b.Write(data)
 	return b.String()
 }
