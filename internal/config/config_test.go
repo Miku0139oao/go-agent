@@ -791,6 +791,40 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+func TestValidateSandboxExtraArgs(t *testing.T) {
+	base := DefaultConfig()
+	base.Sandbox.Backend = "docker"
+
+	blocked := []string{
+		"--privileged",
+		"--volume=/:/host",
+		"--network=host",
+		"-v/:/host",
+		"-u0",
+		"-ditv/:/host",
+		"-m16g",
+	}
+	for _, arg := range blocked {
+		cfg := *base
+		cfg.Sandbox.ExtraArgs = []string{arg}
+		err := cfg.Validate()
+		if err == nil {
+			t.Errorf("Validate() with extra_args %q = nil, want error", arg)
+		} else if !strings.Contains(err.Error(), arg) {
+			t.Errorf("Validate() error %q does not mention %q", err, arg)
+		}
+	}
+
+	allowed := []string{"-eFOO=bar", "-p8080:80", "--cap-drop=ALL", "--env=USER=root", "--privileged=false"}
+	for _, arg := range allowed {
+		cfg := *base
+		cfg.Sandbox.ExtraArgs = []string{"--env", "FOO=bar", arg}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate() with extra_args %q = %v, want nil", arg, err)
+		}
+	}
+}
+
 func TestValidateAcceptsEveryApprovalMode(t *testing.T) {
 	for _, mode := range []string{ApprovalAsk, ApprovalAskAll, ApprovalDenyDangerous, ApprovalYOLO} {
 		cfg := DefaultConfig()

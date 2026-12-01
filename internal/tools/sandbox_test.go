@@ -198,7 +198,13 @@ func TestDockerSandboxConfigValidate(t *testing.T) {
 		{"mount blocked", func(c *DockerSandboxConfig) { c.ExtraArgs = []string{"--mount", "type=bind,source=/,target=/host"} }, true},
 		{"security opt blocked", func(c *DockerSandboxConfig) { c.ExtraArgs = []string{"--security-opt=seccomp=unconfined"} }, true},
 		{"network flag blocked", func(c *DockerSandboxConfig) { c.ExtraArgs = []string{"--network=host"} }, true},
+		{"sticky volume blocked", func(c *DockerSandboxConfig) { c.ExtraArgs = []string{"-v/:/host"} }, true},
+		{"shorthand user blocked", func(c *DockerSandboxConfig) { c.ExtraArgs = []string{"-u0"} }, true},
+		{"cluster volume blocked", func(c *DockerSandboxConfig) { c.ExtraArgs = []string{"-ditv/:/host"} }, true},
+		{"volumes from blocked", func(c *DockerSandboxConfig) { c.ExtraArgs = []string{"--volumes-from", "other"} }, true},
 		{"extra env ok", func(c *DockerSandboxConfig) { c.ExtraArgs = []string{"--env", "FOO=bar"} }, false},
+		{"sticky env ok", func(c *DockerSandboxConfig) { c.ExtraArgs = []string{"-eFOO=bar"} }, false},
+		{"sticky port ok", func(c *DockerSandboxConfig) { c.ExtraArgs = []string{"-p8080:80"} }, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 
 	"go-agent/internal/hooks"
 	"go-agent/internal/redact"
+	"go-agent/internal/sandboxflags"
 )
 
 // Defaults applied by DefaultConfig and by Load when a field is unset.
@@ -983,22 +984,8 @@ func (c *Config) Validate() error {
 
 // validateSandboxExtraArg blocks Docker flags that weaken container isolation.
 func validateSandboxExtraArg(arg string) error {
-	a := strings.ToLower(strings.TrimSpace(arg))
-	if a == "" {
-		return nil
-	}
-	blocked := []string{
-		"--privileged", "--cap-add", "-v", "--volume", "--mount", "--device",
-		"--security-opt", "--net", "--network", "--ipc", "--uts", "--userns",
-		"--cgroupns", "--pid", "--read-only", "--memory", "--cpus", "--pids-limit",
-	}
-	for _, prefix := range blocked {
-		if a == prefix || strings.HasPrefix(a, prefix+"=") {
-			if prefix == "--privileged" && a == "--privileged=false" {
-				continue
-			}
-			return fmt.Errorf("config: sandbox.extra_args disallows %q", arg)
-		}
+	if flag, blocked := sandboxflags.Blocked(arg); blocked {
+		return fmt.Errorf("config: sandbox.extra_args disallows %q (--%s weakens sandbox isolation)", arg, flag)
 	}
 	return nil
 }

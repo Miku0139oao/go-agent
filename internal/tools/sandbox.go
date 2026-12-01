@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go-agent/internal/sandboxflags"
 )
 
 // ExecBackend names.
@@ -160,22 +162,10 @@ func (c DockerSandboxConfig) Validate() error {
 			return fmt.Errorf("cpu limit %q must be a positive number (for example 1.0)", c.CPULimit)
 		}
 	}
-	blockedPrefixes := []string{
-		"--privileged", "--cap-add", "-v", "--volume", "--mount", "--device",
-		"--security-opt", "--net", "--network", "--ipc", "--uts", "--userns",
-		"--cgroupns", "--pid", "--read-only", "--memory", "--cpus", "--pids-limit",
-		"--user", "-u",
-	}
-	for i := 0; i < len(c.ExtraArgs); i++ {
-		arg := strings.TrimSpace(c.ExtraArgs[i])
-		lower := strings.ToLower(arg)
-		for _, prefix := range blockedPrefixes {
-			if lower == prefix || strings.HasPrefix(lower, prefix+"=") {
-				if prefix == "--privileged" && lower == "--privileged=false" {
-					continue
-				}
-				return fmt.Errorf("extra args must not include %q: flag weakens sandbox isolation", arg)
-			}
+	for _, raw := range c.ExtraArgs {
+		arg := strings.TrimSpace(raw)
+		if flag, blocked := sandboxflags.Blocked(arg); blocked {
+			return fmt.Errorf("extra args must not include %q: --%s weakens sandbox isolation", arg, flag)
 		}
 	}
 	return nil
