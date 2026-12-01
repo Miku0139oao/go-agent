@@ -300,21 +300,22 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 	registry := cfg.Registry
 	if registry == nil {
 		registry = BuildStandardRegistry(StandardRegistryOpts{
-			WorkDir:            cfg.WorkingDir,
-			Guard:              cfg.Guard,
-			ProcessManager:     cfg.ProcessManager,
-			Memory:             cfg.Memory,
-			SkillsLoader:       cfg.SkillsLoader,
-			SkillsManager:      cfg.SkillsManager,
-			Store:              cfg.Store,
-			ExcludeSessionID:   func() string { return r.session.ID },
-			EnableWeb:          cfg.Config.Web.IsEnabled() && !cfg.Config.Security.NetworkOff(),
-			DenyNetwork:        cfg.Config.Security.NetworkOff(),
-			WebSearchBackend:   cfg.Config.Web.SearchProvider,
-			WebMaxExtractChars: cfg.Config.Web.MaxExtractChars,
-			EnableRunGo:        true,
-			Backend:            cfg.Backend,
-			MaxConcurrent:      cfg.Config.Subagent.MaxConcurrent,
+			WorkDir:             cfg.WorkingDir,
+			Guard:               cfg.Guard,
+			ProcessManager:      cfg.ProcessManager,
+			Memory:              cfg.Memory,
+			SkillsLoader:        cfg.SkillsLoader,
+			SkillsManager:       cfg.SkillsManager,
+			Store:               cfg.Store,
+			ExcludeSessionID:    func() string { return r.session.ID },
+			EnableWeb:           cfg.Config.Web.IsEnabled() && !cfg.Config.Security.NetworkOff(),
+			DenyNetwork:         cfg.Config.Security.NetworkOff(),
+			WebSearchBackend:    cfg.Config.Web.SearchProvider,
+			WebMaxExtractChars:  cfg.Config.Web.MaxExtractChars,
+			EnableRunGo:         true,
+			ScriptBridgeNetwork: cfg.Config.Tools.ScriptBridge.Network,
+			Backend:             cfg.Backend,
+			MaxConcurrent:       cfg.Config.Subagent.MaxConcurrent,
 		})
 		r.registry = registry
 		if cfg.Config.Subagent.MaxDepth > 0 {

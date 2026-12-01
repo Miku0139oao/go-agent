@@ -39,6 +39,13 @@ type RunGoTool struct {
 	workDir string
 	guard   *CommandGuard
 	backend ExecBackend
+	// bridgeTools is the script bridge allow-list snapshot. nil disables the
+	// bridge (no env vars, no stub injection). See SetScriptBridge.
+	bridgeTools map[string]Tool
+	// bridgeNetwork is true when the operator opted in to exposing the web
+	// tools through the bridge; scripts that reference agentBridge are then
+	// dangerous and need approval.
+	bridgeNetwork bool
 }
 
 // HasGoToolchain reports whether a "go" binary is available on PATH.
@@ -61,9 +68,21 @@ func NewRunGoTool(workDir string, guard *CommandGuard) *RunGoTool {
 func (t *RunGoTool) SetBackend(b ExecBackend) { t.backend = b }
 
 // WithWorkDir implements WorkDirAware for delegated children in a worktree.
+// The bridge snapshot is re-rooted with the same mechanics so a child's
+// run_go cannot reach the parent workspace through agentBridge.
 func (t *RunGoTool) WithWorkDir(dir string) Tool {
 	copy := *t
 	copy.workDir = dir
+	copy.bridgeTools = cloneBridgeTools(t.bridgeTools, dir, false)
+	return &copy
+}
+
+// WithConfinedWorkDir implements ConfinedWorkDirAware: an isolated child's
+// script bridge is rebuilt from confined tool clones.
+func (t *RunGoTool) WithConfinedWorkDir(dir string) Tool {
+	copy := *t
+	copy.workDir = dir
+	copy.bridgeTools = cloneBridgeTools(t.bridgeTools, dir, true)
 	return &copy
 }
 
@@ -72,11 +91,23 @@ func (t *RunGoTool) Name() string { return "run_go" }
 
 // Description implements Tool.
 func (t *RunGoTool) Description() string {
-	return "Run a short Go program and return its output, exit code and duration. " +
+	desc := "Run a short Go program and return its output, exit code and duration. " +
 		"Pass complete package main Go source code, including any imports; fragments without a package clause are " +
 		"wrapped in package main / func main() automatically. Use this for computation, JSON/CSV/text transformation " +
 		"and batch processing instead of ad-hoc Python scripts. The program runs in a temporary module; relative " +
 		"paths resolve against working_dir. Output is capped at 32KB and timed out at 120s."
+	if t.bridgeEnabled() {
+		desc += " Inside the program, agentBridge.ReadFile(path) and agentBridge.SearchFiles(pattern, glob) return " +
+			"the same results as the read_file and search_files tools (read-only: no writes, no shell, no other tools). " +
+			"Use this when a batch task can be fully described from what you already know: one script can replace " +
+			"several dependent read/search turns, typically k -> 2-4 model turns instead of k round trips. " +
+			"Do not script exploratory work where each next step depends on what you just read."
+		if t.bridgeNetwork {
+			desc += " agentBridge.WebSearch(query) and agentBridge.WebExtract(url) are also available; a script that " +
+				"references agentBridge then requires approval because it can reach the network."
+		}
+	}
+	return desc
 }
 
 // ParametersSchema implements Tool.
@@ -240,6 +271,18 @@ func wrapGoSource(code string) string {
 	return "package main\n\nfunc main() {\n" + code + "\n}\n"
 }
 
+// runGoApprovalKey derives the session-approval cache key. A non-empty surface
+// marker ("rpc0", "rpc1:<tools>") is mixed in for bridge scripts so an approval
+// for the same source without the bridge cannot be reused with bridge tools.
+func runGoApprovalKey(dir, surface, code string) string {
+	material := dir + "\x00" + code
+	if surface != "" {
+		material = dir + "\x00" + surface + "\x00" + code
+	}
+	sum := sha256.Sum256([]byte(material))
+	return "run_go:" + hex.EncodeToString(sum[:])
+}
+
 // codeSummary renders a compact one-line description of code for approval
 // prompts.
 func codeSummary(code string) string {
@@ -292,17 +335,32 @@ func (t *RunGoTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 		}
 	}
 
+	wrapped := wrapGoSource(args.Code)
+	bridgeScript, surface, bridgeToolNames := t.bridgePlan(wrapped)
+
 	dangerous, reason := ClassifyGoCode(args.Code)
+	// The classifier only ever sees the model's source. The generated stub
+	// imports net/http, so scanning it would mark every bridge script
+	// dangerous. A network-enabled bridge is dangerous on its own: the script
+	// gains a network channel the classifier cannot inspect.
+	if bridgeScript && t.bridgeNetwork && !dangerous {
+		dangerous = true
+		reason = "script bridge exposes web_search/web_extract (network access)"
+	}
 	if t.guard != nil {
 		// Key session allowlist by SHA-256 of full source + dir so two scripts
-		// sharing the first line ("package main") can never collide.
-		sum := sha256.Sum256([]byte(dir + "\x00" + args.Code))
-		cacheKey := "run_go:" + hex.EncodeToString(sum[:])
+		// sharing the first line ("package main") can never collide. A bridge
+		// script adds its surface marker so an approval granted for the same
+		// code without the bridge is never reused with bridge tools attached.
+		cacheKey := runGoApprovalKey(dir, surface, args.Code)
 		// The prompt shows the script itself; codeSummary alone is always
 		// "package main" and tells the reviewer nothing.
 		detail := args.Code
 		if len(args.Args) > 0 {
 			detail = "args: " + strings.Join(args.Args, " ") + "\n\n" + detail
+		}
+		if bridgeScript {
+			detail = bridgeApprovalLine(bridgeToolNames, t.bridgeNetwork) + "\n\n" + detail
 		}
 		if err := t.guard.CheckClassifiedKeyedDetail(ctx, cacheKey, "run_go: "+codeSummary(args.Code), detail, dir, dangerous, reason); err != nil {
 			return "", err
@@ -340,14 +398,38 @@ func (t *RunGoTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(runGoGoMod), 0o600); err != nil {
 		return "", fmt.Errorf("run_go: write go.mod: %w", err)
 	}
-	if err := os.WriteFile(mainPath, []byte(wrapGoSource(args.Code)), 0o600); err != nil {
+	if err := os.WriteFile(mainPath, []byte(wrapped), 0o600); err != nil {
 		return "", fmt.Errorf("run_go: write main.go: %w", err)
+	}
+
+	// The bridge is started only after the approval gate and closes when this
+	// Execute call returns (normal exit, timeout, cancel or kill), which
+	// cancels any in-flight tool call before the listener shuts down.
+	var bridge *scriptBridge
+	files := []string{mainPath}
+	var extraEnv []string
+	if bridgeScript {
+		if started, startErr := t.startScriptBridge(ctx); startErr == nil {
+			bridge = started
+			defer bridge.close()
+		}
+		stubURL, stubToken := "", ""
+		if bridge != nil {
+			stubURL, stubToken = bridge.url, bridge.token
+			extraEnv = bridge.env()
+		}
+		stubPath := filepath.Join(tmpDir, bridgeStubFile)
+		stub := buildScriptBridgeStub(stubURL, stubToken, bridgeToolNames)
+		if err := os.WriteFile(stubPath, []byte(stub), 0o600); err != nil {
+			return "", fmt.Errorf("run_go: write bridge stub: %w", err)
+		}
+		files = append(files, stubPath)
 	}
 
 	if t.backend != nil {
 		return t.executeBackend(ctx, tmpDir, mainPath, args.Args, dir, timeout)
 	}
-	return t.executeLocal(ctx, mainPath, args.Args, dir, timeout)
+	return t.executeLocal(ctx, files, args.Args, dir, timeout, extraEnv)
 }
 
 func removeAllRetry(path string) {
@@ -395,13 +477,16 @@ func scrubbedHostEnv() []string {
 }
 
 // executeLocal runs `go run` directly on the host with credential env vars
-// scrubbed while keeping GOCACHE warm.
-func (t *RunGoTool) executeLocal(ctx context.Context, mainPath string, scriptArgs []string, dir string, timeout time.Duration) (string, error) {
-	cmdArgs := append([]string{"run", mainPath}, scriptArgs...)
+// scrubbed while keeping GOCACHE warm. scriptFiles are compiled as one package
+// (main.go plus the generated bridge stub when present); extraEnv is appended
+// after scrubbing so bridge variables survive while host secrets never do.
+func (t *RunGoTool) executeLocal(ctx context.Context, scriptFiles []string, scriptArgs []string, dir string, timeout time.Duration, extraEnv []string) (string, error) {
+	cmdArgs := append([]string{"run"}, scriptFiles...)
+	cmdArgs = append(cmdArgs, scriptArgs...)
 	cmd := exec.Command("go", cmdArgs...)
 	cmd.Dir = dir
 	cmd.Stdin = nil
-	cmd.Env = scrubbedHostEnv()
+	cmd.Env = append(scrubbedHostEnv(), extraEnv...)
 	out := newBoundedBuffer(runGoMaxOutput)
 	cmd.Stdout = out
 	cmd.Stderr = out

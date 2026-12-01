@@ -143,6 +143,13 @@ func (t *ReadFileTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	lineNo := 0
 	eofReached := false
 	for {
+		// A script bridge caller may be canceled when its script dies; stop a
+		// long scan (start_line deep in a multi-GB file) instead of reading on.
+		if lineNo&1023 == 0 {
+			if err := ctx.Err(); err != nil {
+				return "", fmt.Errorf("read_file: %w", err)
+			}
+		}
 		line, lineErr := readFileLine(br)
 		if lineErr != nil && !errors.Is(lineErr, io.EOF) {
 			return "", fmt.Errorf("read_file: %w", lineErr)
@@ -494,7 +501,7 @@ var skippedDirs = map[string]struct{}{
 }
 
 // Execute implements Tool.
-func (t *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+func (t *SearchFilesTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
 	var args searchArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", fmt.Errorf("search_files: invalid arguments: %w", err)
@@ -569,6 +576,11 @@ func (t *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 		lineNo := 0
 		for scanner.Scan() {
 			lineNo++
+			if lineNo&255 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			line := scanner.Text()
 			if !re.MatchString(line) {
 				continue
@@ -604,10 +616,15 @@ func (t *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 	if !info.IsDir() {
 		display := filepath.ToSlash(filepath.Base(root))
 		if matchGlob(display) {
-			_ = searchOne(root, display)
+			if err := searchOne(root, display); err != nil && ctx.Err() != nil {
+				return "", fmt.Errorf("search_files: %w", err)
+			}
 		}
 	} else {
 		walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
+			}
 			if err != nil {
 				if d != nil && d.IsDir() {
 					return fs.SkipDir
@@ -630,6 +647,9 @@ func (t *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 				return nil
 			}
 			if err := searchOne(path, filepath.ToSlash(rel)); err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
 				return nil
 			}
 			if limitReached {

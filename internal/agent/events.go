@@ -135,6 +135,11 @@ type StandardRegistryOpts struct {
 	WebMaxExtractChars int
 	// EnableRunGo adds the run_go script tool when a Go toolchain is present.
 	EnableRunGo bool
+	// ScriptBridgeNetwork exposes web_search/web_extract to run_go scripts
+	// through the generated agentBridge stub (tools.script_bridge.network).
+	// read_file/search_files are always bridgeable in local mode; a nil or
+	// sandbox backend disables the bridge entirely.
+	ScriptBridgeNetwork bool
 	// Backend, when non-nil, routes terminal (and run_go backend) execution
 	// through a sandbox such as Docker.
 	Backend tools.ExecBackend
@@ -206,8 +211,9 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 			}
 		}
 	}
+	var runGo *tools.RunGoTool
 	if opts.EnableRunGo && tools.HasGoToolchain() {
-		runGo := tools.NewRunGoTool(opts.WorkDir, guard)
+		runGo = tools.NewRunGoTool(opts.WorkDir, guard)
 		if opts.Backend != nil {
 			runGo.SetBackend(opts.Backend)
 		}
@@ -265,6 +271,20 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 				r.Unregister(name)
 			}
 		}
+	}
+	if runGo != nil {
+		// The bridge allow-list is the intersection of the session's surviving
+		// registry (including any tools.enabled/disabled or webhook/cron tool
+		// filter above) and the fixed read-only surface. SetScriptBridge
+		// re-verifies IsReadOnly and drops everything outside
+		// read_file/search_files plus the web pair when the operator opted in.
+		candidates := make([]tools.Tool, 0, 4)
+		for _, name := range []string{"read_file", "search_files", "web_search", "web_extract"} {
+			if candidate, ok := r.Get(name); ok {
+				candidates = append(candidates, candidate)
+			}
+		}
+		runGo.SetScriptBridge(candidates, opts.ScriptBridgeNetwork && !opts.DenyNetwork)
 	}
 	return r
 }

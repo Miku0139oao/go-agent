@@ -1253,16 +1253,17 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 				_ = r.cfg.Store.RecordSkillUse(context.Background(), name)
 			}
 		},
-		ExcludeSessionID:   sessionID,
-		SessionSearcher:    r.cfg.SessionSearcher,
-		EnableWeb:          cfg.Web.IsEnabled() && !cfg.Security.NetworkOff(),
-		DenyNetwork:        cfg.Security.NetworkOff(),
-		WebSearchBackend:   cfg.Web.SearchProvider,
-		WebMaxExtractChars: cfg.Web.MaxExtractChars,
-		EnableRunGo:        true,
-		Backend:            r.cfg.Backend,
-		Extra:              r.cfg.ExtraTools,
-		MaxConcurrent:      cfg.Subagent.MaxConcurrent,
+		ExcludeSessionID:    sessionID,
+		SessionSearcher:     r.cfg.SessionSearcher,
+		EnableWeb:           cfg.Web.IsEnabled() && !cfg.Security.NetworkOff(),
+		DenyNetwork:         cfg.Security.NetworkOff(),
+		WebSearchBackend:    cfg.Web.SearchProvider,
+		WebMaxExtractChars:  cfg.Web.MaxExtractChars,
+		EnableRunGo:         true,
+		ScriptBridgeNetwork: cfg.Tools.ScriptBridge.Network,
+		Backend:             r.cfg.Backend,
+		Extra:               r.cfg.ExtraTools,
+		MaxConcurrent:       cfg.Subagent.MaxConcurrent,
 	})
 	// The chat-bound media tool must be present even when subagents are
 	// disabled (MaxDepth <= 0 returns early below), so register it first.

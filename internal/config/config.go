@@ -295,6 +295,21 @@ type ToolsConfig struct {
 	// preset: like standard minus cronjob_manage (see cron.allow_agent_scheduling
 	// for re-enabling it).
 	Cron []string `yaml:"cron,omitempty"`
+	// ScriptBridge controls the read-only tool bridge available inside run_go
+	// programs (agentBridge).
+	ScriptBridge ScriptBridgeConfig `yaml:"script_bridge"`
+}
+
+// ScriptBridgeConfig controls the run_go script bridge. The bridge always
+// exposes read_file and search_files to a program that references agentBridge;
+// Network additionally exposes the web tools.
+type ScriptBridgeConfig struct {
+	// Network, when true, lets run_go scripts call web_search and web_extract
+	// through agentBridge. Any script that references agentBridge then requires
+	// human approval in ask mode and is refused in deny-dangerous mode: the
+	// script gains a network channel the Go classifier cannot inspect. Default
+	// false.
+	Network bool `yaml:"network"`
 }
 
 // CronConfig configures agent-created scheduled jobs.
