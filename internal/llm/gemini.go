@@ -639,8 +639,8 @@ func (p *GeminiProvider) parseStream(ctx context.Context, r io.Reader, ch chan<-
 	}
 	if usage != nil {
 		u := Usage{
-			InputTokens:  usage.PromptTokenCount,
-			OutputTokens: usage.CandidatesTokenCount + usage.ThoughtsTokenCount,
+			InputTokens:     usage.PromptTokenCount,
+			OutputTokens:    usage.CandidatesTokenCount + usage.ThoughtsTokenCount,
 			CacheReadTokens: usage.CachedContentTokenCount,
 		}
 		if !sendEvent(ctx, ch, StreamEvent{Type: EventUsage, Usage: &u}) {
