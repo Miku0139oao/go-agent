@@ -186,3 +186,35 @@ func TestChatFIFOSkipWakesParkedWaiter(t *testing.T) {
 		t.Fatal("skip did not wake the parked waiter")
 	}
 }
+
+// TestRetryWaitsForEarlierTurn pins that /retry's re-run is ordered like a
+// turn. The slash path skips the message's own arrival ticket, so without a
+// fresh ticket inside commandRetry the retried turn could undo and re-run
+// before an earlier message that was sent first but whose turn is still
+// queued — retrying the wrong prompt.
+func TestRetryWaitsForEarlierTurn(t *testing.T) {
+	f := newRouterFixture(t)
+	f.provider.setFn(textReply("done"))
+	f.send("chat-retry-order", "hello")
+
+	ch := f.chatState("chat-retry-order")
+	earlier := ch.arrival.take() // earlier message stamped but not served yet
+
+	done := make(chan struct{})
+	go func() {
+		f.send("chat-retry-order", "/retry")
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("/retry ran before the earlier message finished")
+	case <-time.After(150 * time.Millisecond):
+	}
+	ch.arrival.done(earlier)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("/retry never proceeded after the earlier message finished")
+	}
+}

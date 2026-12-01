@@ -1592,7 +1592,14 @@ func (r *Router) commandUndo(ctx context.Context, ch *chatState, target Target) 
 
 // commandRetry undoes the newest turn and runs its prompt again as a live turn,
 // holding ch.mu across undo and re-run so no concurrent message can interleave.
+// It also takes a fresh arrival ticket: the slash path skips the message's own
+// ticket, and without this wait the retried turn could run before an earlier
+// message that was sent first but whose turn is still queued.
 func (r *Router) commandRetry(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState) {
+	ticket := ch.arrival.take()
+	ch.arrival.wait(ticket)
+	defer ch.arrival.done(ticket)
+
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 
