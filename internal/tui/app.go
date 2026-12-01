@@ -47,6 +47,9 @@ type slashResultMsg struct {
 // refIndexMsg delivers the asynchronously built @ completion index.
 type refIndexMsg struct{ idx *refIndex }
 
+// toastExpireMsg clears a transient footer message.
+type toastExpireMsg struct{ seq int }
+
 // approvalRequest is one pending decision. The tool goroutine blocks on reply.
 type approvalRequest struct {
 	req   tools.ApprovalRequest
@@ -84,13 +87,48 @@ func (b *approvalBridge) RequestApproval(ctx context.Context, req tools.Approval
 }
 
 // ---------------------------------------------------------------------------
+// focus and activity
+// ---------------------------------------------------------------------------
+
+// focusArea says whether the keyboard drives the composer or the scrollback.
+type focusArea int
+
+const (
+	focusPrompt focusArea = iota
+	focusScrollback
+)
+
+// activityPhase drives the streaming status label.
+type activityPhase int
+
+const (
+	phaseIdle activityPhase = iota
+	phaseThinking
+	phaseTool
+	phaseResponding
+)
+
+// ---------------------------------------------------------------------------
 // layout
 // ---------------------------------------------------------------------------
 
 type layout struct {
+	viewportY      int
 	viewportHeight int
+
+	statusY      int
+	statusHeight int
+
+	jumpY      int
+	jumpHeight int
+
+	completionY      int
+	completionHeight int
+
 	composerY      int
 	composerHeight int
+
+	footerY int
 }
 
 // ---------------------------------------------------------------------------
@@ -111,9 +149,9 @@ type Model struct {
 	input    textarea.Model
 	spin     spinner.Model
 
-	items           []*convItem
-	activeAssistant *convItem
-	activeThinking  *convItem
+	items           []*block
+	activeAssistant *block
+	activeThinking  *block
 	// turnStarts is a stack of items indices where each turn began; consecutive
 	// /undo and /retry commands pop back cleanly.
 	turnStarts []int
@@ -134,8 +172,29 @@ type Model struct {
 	history   []string
 	histIndex int
 
+	// scrollback focus, selection and block actions
+	focus       focusArea
+	selected    int
+	fullscreen  bool
+	raw         bool
+	showKeys    bool
 	expandTools bool
 	follow      bool
+
+	// per-block line spans recorded by renderContent, for mouse hits
+	blockTops    []int
+	blockHeights []int
+
+	// streaming status
+	phase      activityPhase
+	phaseStart time.Time
+	phaseTool  string
+	turnStart  time.Time
+	turnTokens int
+
+	// transient toast shown in the status row
+	toast    string
+	toastSeq int
 
 	refIdx      *refIndex
 	refHints    []refCandidate
@@ -163,18 +222,20 @@ func NewModel(ctx context.Context, opts Options) *Model {
 		width:     80,
 		height:    24,
 		follow:    true,
+		selected:  -1,
 	}
 	m.pal = newPalette(true)
 	m.spin = spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(m.pal.accent))
 
 	m.viewport = viewport.New(viewport.WithWidth(80), viewport.WithHeight(20))
-	m.viewport.SoftWrap = true
+	m.viewport.SoftWrap = false // lines are pre-wrapped, so block spans stay exact
 	m.viewport.FillHeight = true
 	m.viewport.MouseWheelEnabled = true
 
 	m.input = textarea.New()
 	m.input.Prompt = "❯ "
 	m.input.Placeholder = "Ask anything — Enter sends, Shift+Enter adds a line"
+	m.input.ShowLineNumbers = false
 	m.input.DynamicHeight = true
 	m.input.MinHeight = 1
 	m.input.MaxHeight = 6
@@ -200,23 +261,36 @@ func (m *Model) Init() tea.Cmd {
 // View implements tea.Model.
 func (m *Model) View() tea.View {
 	body := m.viewport.View()
-	modal := m.pendingApproval != nil
-	if modal {
+	if m.pendingApproval != nil {
 		height := m.layout.viewportHeight
 		if height < 1 {
 			height = 1
 		}
 		body = lipgloss.Place(max(20, m.width), height, lipgloss.Center, lipgloss.Center, m.approvalView())
+	} else if m.showKeys {
+		height := m.layout.viewportHeight
+		if height < 1 {
+			height = 1
+		}
+		body = lipgloss.Place(max(20, m.width), height, lipgloss.Center, lipgloss.Center, m.shortcutsView())
 	}
-	content := strings.Join([]string{m.headerView(), body, m.hintView(), m.input.View()}, "\n")
+
+	sections := []string{m.headerView(), body, m.statusView(), m.jumpView()}
+	if completion := m.completionView(); completion != "" {
+		sections = append(sections, completion)
+	}
+	sections = append(sections, m.composerView()...)
+	sections = append(sections, m.footerView())
+	content := strings.Join(sections, "\n")
 
 	view := tea.NewView(content)
 	view.AltScreen = true
 	view.WindowTitle = "go-agent"
 	view.MouseMode = tea.MouseModeCellMotion
-	if !modal {
+	if m.pendingApproval == nil && !m.showKeys && m.focus == focusPrompt {
 		if cursor := m.input.Cursor(); cursor != nil {
-			cursor.Position.Y += m.layout.composerY
+			cursor.Position.Y += m.layout.composerY + 1
+			cursor.Position.X += 2
 			view.Cursor = cursor
 		}
 	}
@@ -282,10 +356,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case toastExpireMsg:
+		if msg.seq == m.toastSeq {
+			m.toast = ""
+			m.rerender()
+		}
+		return m, nil
+
 	case tea.MouseWheelMsg:
 		m.viewport, _ = m.viewport.Update(msg)
 		m.follow = m.viewport.AtBottom()
 		return m, nil
+
+	case tea.MouseClickMsg:
+		return m.handleClick(msg)
 
 	case tea.PasteMsg:
 		var cmd tea.Cmd
@@ -310,9 +394,77 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// handleClick selects a block under the pointer, focuses the composer when
+// its box is clicked, and jumps to the latest output from the arrow row.
+func (m *Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	if m.pendingApproval != nil {
+		return m, nil
+	}
+	if m.showKeys {
+		m.showKeys = false
+		m.rerender()
+		return m, nil
+	}
+	x, y := msg.X, msg.Y
+	_ = x
+	if m.layout.composerHeight > 0 && y >= m.layout.composerY && y < m.layout.composerY+m.layout.composerHeight {
+		m.focus = focusPrompt
+		m.rerender()
+		return m, nil
+	}
+	if y == m.layout.jumpY {
+		m.follow = true
+		m.viewport.GotoBottom()
+		m.rerender()
+		return m, nil
+	}
+	if m.fullscreen {
+		return m, nil
+	}
+	if y >= m.layout.viewportY && y < m.layout.viewportY+m.layout.viewportHeight {
+		line := m.viewport.YOffset() + (y - m.layout.viewportY)
+		if idx := m.blockAtLine(line); idx >= 0 {
+			m.focus = focusScrollback
+			m.selected = idx
+			m.follow = false
+			m.rerender()
+			m.ensureSelectionVisible()
+		}
+	}
+	return m, nil
+}
+
+// blockAtLine maps a rendered content line to the block covering it.
+func (m *Model) blockAtLine(line int) int {
+	for i := len(m.blockTops) - 1; i >= 0; i-- {
+		if i >= len(m.blockHeights) {
+			continue
+		}
+		if line >= m.blockTops[i] && line < m.blockTops[i]+m.blockHeights[i] {
+			return i
+		}
+	}
+	return -1
+}
+
 // handleKey processes one key press.
 func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	stroke := msg.String()
+
+	if isCtrlDot(msg) {
+		if m.pendingApproval == nil {
+			m.showKeys = !m.showKeys
+			m.rerender()
+		}
+		return m, nil
+	}
+	if m.showKeys {
+		if stroke == "esc" || stroke == "q" || stroke == "enter" {
+			m.showKeys = false
+			m.rerender()
+		}
+		return m, nil
+	}
 
 	if m.pendingApproval != nil {
 		switch stroke {
@@ -324,6 +476,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.resolveApproval(tools.DecisionDeny)
 		}
 		return m, nil
+	}
+
+	if isShiftTab(msg) {
+		return m, m.cycleApprovalMode()
 	}
 
 	switch stroke {
@@ -339,16 +495,25 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.appendNotice("press ctrl+c again to quit")
 		m.rerender()
 		return m, nil
+	}
 
+	if m.focus == focusScrollback || m.fullscreen {
+		return m.handleScrollbackKey(msg, stroke)
+	}
+
+	switch stroke {
 	case "esc":
 		if m.busy {
 			m.interrupt()
+		} else if !m.follow {
+			m.follow = true
+			m.viewport.GotoBottom()
+			m.rerender()
 		}
 		return m, nil
 
 	case "ctrl+o":
-		m.expandTools = !m.expandTools
-		m.rerender()
+		m.toggleToolExpansion()
 		return m, nil
 
 	case "tab":
@@ -360,6 +525,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.rerender()
 			return m, m.refreshContextCompletion()
 		}
+		m.enterScrollback()
 		return m, nil
 
 	case "enter":
@@ -400,6 +566,254 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	refCmd := m.refreshContextCompletion()
 	m.rerender()
 	return m, tea.Batch(cmd, refCmd)
+}
+
+// handleScrollbackKey drives the block selection, block actions and, while a
+// block is fullscreen, plain scrolling.
+func (m *Model) handleScrollbackKey(msg tea.KeyPressMsg, stroke string) (tea.Model, tea.Cmd) {
+	if m.fullscreen {
+		switch stroke {
+		case "esc", "tab":
+			m.exitFullscreen()
+		case "r":
+			m.raw = !m.raw
+			m.rerender()
+		case "y":
+			return m, m.copySelected()
+		case "j", "down":
+			m.viewport.ScrollDown(1)
+		case "k", "up":
+			m.viewport.ScrollUp(1)
+		case "pgup":
+			m.viewport.PageUp()
+		case "pgdown":
+			m.viewport.PageDown()
+		case "g", "home":
+			m.viewport.SetYOffset(0)
+		case "G", "shift+g", "end":
+			m.viewport.GotoBottom()
+		case "ctrl+o":
+			m.toggleToolExpansion()
+		}
+		return m, nil
+	}
+
+	switch stroke {
+	case "esc", "tab", "q":
+		m.focus = focusPrompt
+		m.fullscreen = false
+		m.raw = false
+		m.rerender()
+	case "j", "down":
+		m.moveSelection(1)
+	case "k", "up":
+		m.moveSelection(-1)
+	case "g", "home":
+		m.selectBlockIndex(0)
+	case "G", "shift+g", "end":
+		m.selectBlockIndex(len(m.items) - 1)
+	case "enter", "space":
+		m.toggleSelectedFold()
+	case "y":
+		return m, m.copySelected()
+	case "f":
+		m.openFullscreen(false)
+	case "r":
+		m.openFullscreen(true)
+	case "pgup":
+		m.viewport.PageUp()
+		m.follow = m.viewport.AtBottom()
+	case "pgdown":
+		m.viewport.PageDown()
+		m.follow = m.viewport.AtBottom()
+	case "ctrl+o":
+		m.toggleToolExpansion()
+	}
+	return m, nil
+}
+
+// isShiftTab reports whether the key press is Shift+Tab (the approval-mode
+// cycle), tolerating terminals that report it as a bare tab with the modifier.
+func isShiftTab(msg tea.KeyPressMsg) bool {
+	return msg.Code == tea.KeyTab && msg.Mod.Contains(tea.ModShift)
+}
+
+// isCtrlDot reports whether the key press is Ctrl+. (the shortcuts cheatsheet).
+func isCtrlDot(msg tea.KeyPressMsg) bool {
+	return msg.Code == '.' && msg.Mod.Contains(tea.ModCtrl)
+}
+
+// cycleApprovalMode steps the command guard through its approval modes and
+// reflects the new mode in the composer border.
+func (m *Model) cycleApprovalMode() tea.Cmd {
+	guard := m.sess.Opts.Guard
+	if guard == nil {
+		return m.setToast("no approval guard attached")
+	}
+	next := map[tools.ApprovalMode]tools.ApprovalMode{
+		tools.ApprovalAsk:           tools.ApprovalAskAll,
+		tools.ApprovalAskAll:        tools.ApprovalYOLO,
+		tools.ApprovalYOLO:          tools.ApprovalDenyDangerous,
+		tools.ApprovalDenyDangerous: tools.ApprovalAsk,
+	}[guard.Mode()]
+	if _, ok := map[tools.ApprovalMode]tools.ApprovalMode{
+		tools.ApprovalAsk:           tools.ApprovalAskAll,
+		tools.ApprovalAskAll:        tools.ApprovalYOLO,
+		tools.ApprovalYOLO:          tools.ApprovalDenyDangerous,
+		tools.ApprovalDenyDangerous: tools.ApprovalAsk,
+	}[guard.Mode()]; !ok {
+		next = tools.ApprovalAsk
+	}
+	guard.SetMode(next)
+	m.rerender()
+	return m.setToast("approval mode: " + composerModeLabel(next))
+}
+
+// setToast shows a transient status message and returns its expiry command.
+func (m *Model) setToast(text string) tea.Cmd {
+	m.toast = text
+	m.toastSeq++
+	seq := m.toastSeq
+	m.rerender()
+	return tea.Tick(2500*time.Millisecond, func(time.Time) tea.Msg {
+		return toastExpireMsg{seq: seq}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// scrollback actions
+// ---------------------------------------------------------------------------
+
+func (m *Model) enterScrollback() {
+	if len(m.items) == 0 {
+		return
+	}
+	m.focus = focusScrollback
+	m.fullscreen = false
+	if m.selected < 0 || m.selected >= len(m.items) {
+		m.selected = len(m.items) - 1
+	}
+	m.follow = false
+	m.rerender()
+	m.ensureSelectionVisible()
+}
+
+func (m *Model) moveSelection(delta int) {
+	if len(m.items) == 0 {
+		return
+	}
+	if m.selected < 0 || m.selected >= len(m.items) {
+		m.selected = len(m.items) - 1
+		if delta > 0 {
+			m.selected = 0
+		}
+	} else {
+		m.selected += delta
+	}
+	if m.selected < 0 {
+		m.selected = 0
+	}
+	if m.selected >= len(m.items) {
+		m.selected = len(m.items) - 1
+	}
+	m.follow = false
+	m.rerender()
+	m.ensureSelectionVisible()
+}
+
+func (m *Model) selectBlockIndex(i int) {
+	if len(m.items) == 0 {
+		return
+	}
+	if i < 0 {
+		i = 0
+	}
+	if i >= len(m.items) {
+		i = len(m.items) - 1
+	}
+	m.selected = i
+	m.follow = false
+	m.rerender()
+	m.ensureSelectionVisible()
+}
+
+// ensureSelectionVisible scrolls the viewport so the selected block span is
+// on screen.
+func (m *Model) ensureSelectionVisible() {
+	if m.fullscreen || m.selected < 0 || m.selected >= len(m.blockTops) || m.selected >= len(m.blockHeights) {
+		return
+	}
+	top := m.blockTops[m.selected]
+	bottom := top + m.blockHeights[m.selected]
+	if bottom <= top {
+		bottom = top + 1
+	}
+	height := m.layout.viewportHeight
+	offset := m.viewport.YOffset()
+	if top < offset {
+		m.viewport.SetYOffset(top)
+	} else if bottom > offset+height {
+		m.viewport.SetYOffset(bottom - height)
+	}
+}
+
+func (m *Model) toggleSelectedFold() {
+	if m.selected < 0 || m.selected >= len(m.items) {
+		return
+	}
+	b := m.items[m.selected]
+	switch b.kind {
+	case blockThinking, blockTool, blockAssistant:
+	default:
+		return
+	}
+	b.folded = !b.folded
+	m.rerender()
+	m.ensureSelectionVisible()
+}
+
+func (m *Model) openFullscreen(raw bool) {
+	if len(m.items) == 0 {
+		return
+	}
+	if m.selected < 0 || m.selected >= len(m.items) {
+		m.selected = len(m.items) - 1
+	}
+	m.fullscreen = true
+	m.raw = raw
+	m.follow = false
+	m.rerender()
+}
+
+func (m *Model) exitFullscreen() {
+	m.fullscreen = false
+	m.raw = false
+	m.rerender()
+	m.ensureSelectionVisible()
+}
+
+func (m *Model) copySelected() tea.Cmd {
+	text := m.selectedText()
+	if text == "" {
+		return nil
+	}
+	count := len([]rune(text))
+	cmd := m.setToast(fmt.Sprintf("copied %d characters", count))
+	return tea.Batch(tea.SetClipboard(text), cmd)
+}
+
+// toggleToolExpansion flips every tool block between summary and output.
+func (m *Model) toggleToolExpansion() {
+	m.expandTools = !m.expandTools
+	for _, b := range m.items {
+		if b.kind == blockTool {
+			b.folded = !m.expandTools
+		}
+	}
+	m.rerender()
+	if m.focus == focusScrollback {
+		m.ensureSelectionVisible()
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -446,8 +860,11 @@ func (m *Model) submit() tea.Cmd {
 	m.history = append(m.history, value)
 	m.histIndex = len(m.history)
 	m.follow = true
+	m.focus = focusPrompt
+	m.fullscreen = false
 	m.turnStarts = append(m.turnStarts, len(m.items))
-	m.items = append(m.items, &convItem{kind: itemUser, text: value})
+	m.items = append(m.items, &block{kind: blockUser, text: value, at: time.Now()})
+	m.selected = -1
 	m.activeAssistant = nil
 	m.activeThinking = nil
 	m.resetRefCompletion()
@@ -505,6 +922,11 @@ func (m *Model) startTurn(prompt string, expand bool) tea.Cmd {
 	m.interrupted = false
 	m.sawError = false
 	m.cancelTurn = cancel
+	m.turnStart = time.Now()
+	m.phase = phaseResponding
+	m.phaseStart = m.turnStart
+	m.phaseTool = ""
+	m.turnTokens = 0
 	events := m.events
 	done := m.baseCtx.Done()
 	workDir := ""
@@ -545,12 +967,13 @@ func (m *Model) startTurn(prompt string, expand bool) tea.Cmd {
 // finishTurn settles the UI state after a turn.
 func (m *Model) finishTurn(msg turnDoneMsg) {
 	m.busy = false
+	m.phase = phaseIdle
 	if m.cancelTurn != nil {
 		m.cancelTurn()
 		m.cancelTurn = nil
 	}
-	m.activeAssistant = nil
-	m.activeThinking = nil
+	m.finalizeThinking()
+	m.deactivateAssistant()
 	m.follow = true
 	m.resetRefCompletion()
 
@@ -581,6 +1004,29 @@ func (m *Model) interrupt() {
 	m.rerender()
 }
 
+// finalizeThinking closes the open thinking block and folds it.
+func (m *Model) finalizeThinking() {
+	b := m.activeThinking
+	if b == nil {
+		return
+	}
+	b.active = false
+	b.duration = time.Since(b.started)
+	if b.duration <= 0 {
+		b.duration = 0
+	}
+	b.folded = true
+	m.activeThinking = nil
+}
+
+// deactivateAssistant closes the open assistant block.
+func (m *Model) deactivateAssistant() {
+	if b := m.activeAssistant; b != nil {
+		b.active = false
+		m.activeAssistant = nil
+	}
+}
+
 // handleAgentEvent folds one streaming event into the transcript.
 func (m *Model) handleAgentEvent(ev agent.Event) {
 	switch ev.Type {
@@ -588,27 +1034,39 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 		if ev.Text == "" {
 			return
 		}
+		m.finalizeThinking()
 		if m.activeAssistant == nil {
-			item := &convItem{kind: itemAssistant}
-			m.items = append(m.items, item)
-			m.activeAssistant = item
+			b := &block{kind: blockAssistant, at: time.Now(), active: true}
+			m.items = append(m.items, b)
+			m.activeAssistant = b
 		}
 		m.activeAssistant.text += ev.Text
+		if m.phase != phaseResponding {
+			m.phase = phaseResponding
+			m.phaseStart = time.Now()
+			m.phaseTool = ""
+		}
 
 	case agent.EventThinkingDelta:
 		if ev.Text == "" {
 			return
 		}
 		if m.activeThinking == nil {
-			item := &convItem{kind: itemThinking}
-			m.items = append(m.items, item)
-			m.activeThinking = item
+			m.deactivateAssistant()
+			b := &block{kind: blockThinking, at: time.Now(), started: time.Now(), active: true}
+			m.items = append(m.items, b)
+			m.activeThinking = b
 		}
 		m.activeThinking.text += ev.Text
+		if m.phase != phaseThinking {
+			m.phase = phaseThinking
+			m.phaseStart = time.Now()
+			m.phaseTool = ""
+		}
 
 	case agent.EventToolStart:
-		m.activeAssistant = nil
-		m.activeThinking = nil
+		m.finalizeThinking()
+		m.deactivateAssistant()
 		card := &toolCard{
 			id:      ev.ToolCallID,
 			name:    ev.ToolName,
@@ -616,7 +1074,10 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 			running: true,
 			started: time.Now(),
 		}
-		m.items = append(m.items, &convItem{kind: itemTool, tool: card})
+		m.items = append(m.items, &block{kind: blockTool, tool: card, at: time.Now(), folded: !m.expandTools})
+		m.phase = phaseTool
+		m.phaseStart = time.Now()
+		m.phaseTool = ev.ToolName
 
 	case agent.EventToolEnd:
 		if item := m.findToolItem(ev.ToolCallID, ev.ToolName); item != nil {
@@ -629,7 +1090,10 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 				card.duration = time.Since(card.started)
 			}
 		}
-		m.activeAssistant = nil
+		m.deactivateAssistant()
+		m.phase = phaseResponding
+		m.phaseStart = time.Now()
+		m.phaseTool = ""
 
 	case agent.EventNotice:
 		m.appendNotice(ev.Text)
@@ -643,26 +1107,30 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 			m.usage.OutputTokens += ev.Usage.OutputTokens
 			m.usage.CacheReadTokens += ev.Usage.CacheReadTokens
 			m.usage.CacheCreationTokens += ev.Usage.CacheCreationTokens
+			if m.busy {
+				m.turnTokens += ev.Usage.OutputTokens
+			}
 		}
 
 	case agent.EventError:
 		if ev.Err != nil {
 			m.sawError = true
 			if !errors.Is(ev.Err, context.Canceled) {
-				m.items = append(m.items, &convItem{kind: itemError, text: ev.Err.Error()})
+				m.items = append(m.items, &block{kind: blockError, text: ev.Err.Error(), at: time.Now()})
 			}
 		}
 
 	case agent.EventDone:
-		m.activeAssistant = nil
-		m.activeThinking = nil
+		m.finalizeThinking()
+		m.deactivateAssistant()
+		m.phase = phaseIdle
 	}
 }
 
-func (m *Model) findToolItem(id, name string) *convItem {
+func (m *Model) findToolItem(id, name string) *block {
 	for i := len(m.items) - 1; i >= 0; i-- {
 		item := m.items[i]
-		if item.kind != itemTool || item.tool == nil {
+		if item.kind != blockTool || item.tool == nil {
 			continue
 		}
 		if id != "" && item.tool.id == id {
@@ -680,7 +1148,7 @@ func (m *Model) appendNotice(text string) {
 	if text == "" {
 		return
 	}
-	m.items = append(m.items, &convItem{kind: itemNotice, text: text})
+	m.items = append(m.items, &block{kind: blockNotice, text: text, at: time.Now()})
 }
 
 // refreshStats samples the session counters. It must not run while a turn
@@ -696,6 +1164,22 @@ func (m *Model) refreshStats() {
 		m.stats = stats
 		m.hasStats = true
 	}
+}
+
+// tokenCounts merges the persisted session counters with live usage captured
+// during the current turn. Both grow monotonically; the larger figure wins so
+// a resumed session and an in-flight turn each display correctly.
+func (m *Model) tokenCounts() (input, output, cacheRead int) {
+	input, output, cacheRead = m.stats.InputTokens, m.stats.OutputTokens, m.stats.CacheReadTokens
+	if live := m.usage.InputTokens + m.usage.OutputTokens; live > input+output {
+		input, output, cacheRead = m.usage.InputTokens, m.usage.OutputTokens, m.usage.CacheReadTokens
+	}
+	return input, output, cacheRead
+}
+
+func (m *Model) totalTokens() int {
+	input, output, _ := m.tokenCounts()
+	return input + output
 }
 
 // ---------------------------------------------------------------------------
@@ -734,13 +1218,7 @@ func (m *Model) executeSlash(line string) tea.Cmd {
 	_, output, quit, err := HandleSlashCommand(m.baseCtx, m.sess, line)
 	if m.sess.Runner != oldRunner {
 		// A session switch starts a clean transcript and counters.
-		m.items = nil
-		m.turnStarts = nil
-		m.activeAssistant = nil
-		m.activeThinking = nil
-		m.usage = llm.Usage{}
-		m.stats = agent.SessionStats{}
-		m.hasStats = false
+		m.resetTranscript()
 	}
 	if output != "" {
 		m.appendNotice(output)
@@ -755,6 +1233,23 @@ func (m *Model) executeSlash(line string) tea.Cmd {
 		return tea.Quit
 	}
 	return nil
+}
+
+// resetTranscript clears the rendered conversation and block state.
+func (m *Model) resetTranscript() {
+	m.items = nil
+	m.turnStarts = nil
+	m.activeAssistant = nil
+	m.activeThinking = nil
+	m.selected = -1
+	m.focus = focusPrompt
+	m.fullscreen = false
+	m.raw = false
+	m.blockTops = nil
+	m.blockHeights = nil
+	m.usage = llm.Usage{}
+	m.stats = agent.SessionStats{}
+	m.hasStats = false
 }
 
 // undoLastTurn removes the newest turn from the session and prunes its
@@ -833,6 +1328,12 @@ func (m *Model) pruneLastTurnItems() {
 	m.activeAssistant = nil
 	m.activeThinking = nil
 	m.follow = true
+	if m.selected >= len(m.items) {
+		m.selected = -1
+	}
+	if m.selected < 0 {
+		m.fullscreen = false
+	}
 }
 
 // completeSlash replaces the composer with the top matching command.
@@ -976,14 +1477,31 @@ func (m *Model) computeLayout() layout {
 	if composerHeight > 8 {
 		composerHeight = 8
 	}
-	available := m.height - 1 - 1 - composerHeight // header + hint + composer
-	if available < 3 {
-		available = 3
+	completionHeight := 0
+	if m.composerActive() {
+		completionHeight = 1
 	}
+	// header(1) + status(1) + jump(1) + composer(+borders) + footer(1)
+	available := m.height - 4 - completionHeight - (composerHeight + 2)
+	if available < 1 {
+		available = 1
+	}
+	statusY := 1 + available
+	jumpY := statusY + 1
+	completionY := jumpY + 1
+	composerY := completionY + completionHeight
 	return layout{
-		viewportHeight: available,
-		composerY:      1 + available + 1,
-		composerHeight: composerHeight,
+		viewportY:        1,
+		viewportHeight:   available,
+		statusY:          statusY,
+		statusHeight:     1,
+		jumpY:            jumpY,
+		jumpHeight:       1,
+		completionY:      completionY,
+		completionHeight: completionHeight,
+		composerY:        composerY,
+		composerHeight:   composerHeight + 2,
+		footerY:          composerY + composerHeight + 2,
 	}
 }
 
@@ -992,10 +1510,13 @@ func (m *Model) rerender() {
 	m.layout = m.computeLayout()
 	m.viewport.SetWidth(width)
 	m.viewport.SetHeight(m.layout.viewportHeight)
-	m.input.SetWidth(width)
+	m.input.SetWidth(max(10, width-4))
 	m.viewport.SetContent(m.renderContent())
 	if m.follow {
 		m.viewport.GotoBottom()
+	}
+	if m.focus == focusScrollback && !m.fullscreen {
+		m.ensureSelectionVisible()
 	}
 }
 

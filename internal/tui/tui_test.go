@@ -501,17 +501,50 @@ func TestModelStreamingEventsAndToolCards(t *testing.T) {
 	m.Update(agentEventMsg{ev: agent.Event{Type: agent.EventTextDelta, Text: "hello "}})
 	m.Update(agentEventMsg{ev: agent.Event{Type: agent.EventTextDelta, Text: "world"}})
 	m.Update(agentEventMsg{ev: agent.Event{Type: agent.EventThinkingDelta, Text: "weighing options"}})
-	m.Update(agentEventMsg{ev: agent.Event{Type: agent.EventToolStart, ToolCallID: "t1", ToolName: "read_file", ToolArgs: `{"path":"a.txt"}`}})
 
 	content := stripANSI(m.viewport.GetContent())
 	if !strings.Contains(content, "hello world") {
 		t.Errorf("assistant text missing:\n%s", content)
 	}
+	if !strings.Contains(content, "weighing options") {
+		t.Errorf("active thinking text missing:\n%s", content)
+	}
+
+	m.Update(agentEventMsg{ev: agent.Event{Type: agent.EventToolStart, ToolCallID: "t1", ToolName: "read_file", ToolArgs: `{"path":"a.txt"}`}})
+
+	content = stripANSI(m.viewport.GetContent())
 	if !strings.Contains(content, "read_file") {
 		t.Errorf("tool card missing:\n%s", content)
 	}
+	// The completed thinking block folds to its summary line.
+	if strings.Contains(content, "weighing options") {
+		t.Errorf("completed thinking should start folded:\n%s", content)
+	}
+	if !strings.Contains(content, "Thought") {
+		t.Errorf("thinking summary missing:\n%s", content)
+	}
+
+	// Tab focuses the scrollback (last block selected), k moves up to the
+	// thinking block, and Enter unfolds it.
+	_, _ = m.Update(keyPress("tab"))
+	if m.focus != focusScrollback {
+		t.Fatalf("tab did not focus the scrollback")
+	}
+	_, _ = m.Update(keyPress("up"))
+	_, _ = m.Update(keyPress("enter"))
+	content = stripANSI(m.viewport.GetContent())
 	if !strings.Contains(content, "weighing options") {
-		t.Errorf("thinking block missing:\n%s", content)
+		t.Errorf("unfolded thinking text missing:\n%s", content)
+	}
+	// Fold it again and return to the prompt.
+	_, _ = m.Update(keyPress("enter"))
+	_, _ = m.Update(keyPress("tab"))
+	if m.focus != focusPrompt {
+		t.Fatalf("tab did not return focus to the prompt")
+	}
+	content = stripANSI(m.viewport.GetContent())
+	if strings.Contains(content, "weighing options") {
+		t.Errorf("thinking text still visible after folding:\n%s", content)
 	}
 
 	m.Update(agentEventMsg{ev: agent.Event{
@@ -921,22 +954,24 @@ func TestModelHeaderShowsEffort(t *testing.T) {
 	m := NewModel(context.Background(), env.opts)
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 
-	if content := viewContent(m); strings.Contains(content, "effort") {
-		t.Fatalf("header shows effort while it is unset:\n%s", content)
+	if content := viewContent(m); strings.Contains(content, "(off)") {
+		t.Fatalf("composer shows effort off:\n%s", content)
 	}
 	if err := env.opts.Runner.SetReasoningEffort("xhigh"); err != nil {
 		t.Fatalf("SetReasoningEffort: %v", err)
 	}
 	m.rerender()
-	if content := viewContent(m); !strings.Contains(content, "effort xhigh") {
-		t.Fatalf("header missing effort badge:\n%s", content)
+	content := viewContent(m)
+	if !strings.Contains(content, "gpt-4o (xhigh)") {
+		t.Fatalf("composer border missing model and effort:\n%s", content)
 	}
 	if err := env.opts.Runner.SetReasoningEffort("off"); err != nil {
 		t.Fatalf("SetReasoningEffort(off): %v", err)
 	}
 	m.rerender()
-	if content := viewContent(m); strings.Contains(content, "effort off") {
-		t.Fatalf("header shows effort off:\n%s", content)
+	content = viewContent(m)
+	if strings.Contains(content, "(off)") {
+		t.Fatalf("composer shows effort off:\n%s", content)
 	}
 }
 

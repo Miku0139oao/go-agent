@@ -2,11 +2,16 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
+	"github.com/Miku0139oao/go-agent/internal/config"
 	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
@@ -32,6 +37,16 @@ type palette struct {
 	muted     lipgloss.Style
 	faint     lipgloss.Style
 	box       lipgloss.Style
+
+	// Chrome for the block layout: the user band, its rounded edge, the
+	// composer border, timestamps and the footer key hints.
+	bandBg   color.Color
+	band     lipgloss.Style
+	bandEdge lipgloss.Style
+	border   lipgloss.Style
+	ts       lipgloss.Style
+	key      lipgloss.Style
+	label    lipgloss.Style
 }
 
 func newPalette(hasDark bool) *palette {
@@ -40,14 +55,15 @@ func newPalette(hasDark bool) *palette {
 		return lipgloss.NewStyle().Foreground(lightDark(lipgloss.Color(light), lipgloss.Color(dark)))
 	}
 	accentColor := lightDark(lipgloss.Color("#0e7490"), lipgloss.Color("#22d3ee"))
-	borderColor := lightDark(lipgloss.Color("#cbd5e1"), lipgloss.Color("#334155"))
+	borderColor := lightDark(lipgloss.Color("#c3ccd8"), lipgloss.Color("#3d4350"))
+	bandColor := lightDark(lipgloss.Color("#e9eef5"), lipgloss.Color("#1b1e25"))
 
 	p := &palette{
 		dark:      hasDark,
 		brand:     lipgloss.NewStyle().Bold(true).Foreground(lightDark(lipgloss.Color("#0f172a"), lipgloss.Color("#f8fafc"))),
 		accent:    lipgloss.NewStyle().Foreground(accentColor),
 		user:      c("#0369a1", "#7dd3fc"),
-		userText:  lipgloss.NewStyle(),
+		userText:  lipgloss.NewStyle().Bold(true),
 		assistant: c("#047857", "#34d399"),
 		thinking:  lipgloss.NewStyle().Faint(true).Italic(true),
 		tool:      c("#b45309", "#fbbf24"),
@@ -60,6 +76,14 @@ func newPalette(hasDark bool) *palette {
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(borderColor).
 			Padding(1, 2),
+
+		bandBg:   bandColor,
+		band:     lipgloss.NewStyle().Background(bandColor),
+		bandEdge: lipgloss.NewStyle().Foreground(bandColor),
+		border:   lipgloss.NewStyle().Foreground(borderColor),
+		ts:       lipgloss.NewStyle().Faint(true),
+		key:      lipgloss.NewStyle().Bold(true),
+		label:    c("#475569", "#94a3b8"),
 	}
 	return p
 }
@@ -68,15 +92,15 @@ func newPalette(hasDark bool) *palette {
 // conversation model
 // ---------------------------------------------------------------------------
 
-type itemKind int
+type blockKind int
 
 const (
-	itemUser itemKind = iota
-	itemAssistant
-	itemThinking
-	itemTool
-	itemNotice
-	itemError
+	blockUser blockKind = iota
+	blockAssistant
+	blockThinking
+	blockTool
+	blockNotice
+	blockError
 )
 
 // toolCard is the rendered state of one tool invocation.
@@ -91,14 +115,22 @@ type toolCard struct {
 	started  time.Time
 }
 
-// convItem is one block in the conversation transcript.
-type convItem struct {
-	kind itemKind
-	text string
-	tool *toolCard
+// block is one addressable entry in the transcript. Blocks are the unit of
+// selection, folding, copying and fullscreen viewing.
+type block struct {
+	id       int
+	kind     blockKind
+	text     string
+	tool     *toolCard
+	at       time.Time
+	duration time.Duration
+	started  time.Time
+	active   bool
+	folded   bool
 }
 
-// contentWidth is the usable transcript width.
+// contentWidth is the usable transcript width, leaving a two-column gutter
+// for the selection marker.
 func (m *Model) contentWidth() int {
 	w := m.width - 2
 	if w < 16 {
@@ -107,88 +139,200 @@ func (m *Model) contentWidth() int {
 	return w
 }
 
-// renderContent flattens the transcript into viewport lines.
+// gutter is the two-column left margin shared by every transcript line. When
+// the scrollback is focused, the selected block gets a bright bar.
+func (m *Model) gutter(selected bool) string {
+	if selected {
+		return m.pal.accent.Bold(true).Render("▌") + " "
+	}
+	return "  "
+}
+
+// renderContent flattens the transcript into viewport lines and records each
+// block's line span for mouse hit testing. While a block is fullscreen the
+// viewport shows only that block.
 func (m *Model) renderContent() string {
+	if m.fullscreen && m.selected >= 0 && m.selected < len(m.items) {
+		return strings.Join(fitLines(m.fullscreenLines(), m.contentWidth()), "\n")
+	}
+	m.blockTops = m.blockTops[:0]
+	m.blockHeights = m.blockHeights[:0]
+	width := m.contentWidth()
 	var lines []string
-	for i, it := range m.items {
-		if i > 0 && it.kind == itemUser {
+	for i, b := range m.items {
+		if len(lines) > 0 {
 			lines = append(lines, "")
 		}
-		lines = append(lines, m.itemLines(it)...)
+		m.blockTops = append(m.blockTops, len(lines))
+		bl := fitLines(m.blockLines(b), width)
+		selected := m.focus == focusScrollback && i == m.selected
+		for _, ln := range bl {
+			if ln == "" {
+				lines = append(lines, "")
+				continue
+			}
+			lines = append(lines, m.gutter(selected)+ln)
+		}
+		m.blockHeights = append(m.blockHeights, len(bl))
 	}
-	if len(lines) == 0 {
-		lines = append(lines,
+	if len(m.items) == 0 {
+		lines = []string{
 			"",
-			m.pal.muted.Render("  Ask anything — / help lists commands, Ctrl+O expands tool output."),
-		)
+			"  " + m.pal.muted.Render("Ask anything — /help lists commands, Shift+Tab cycles approval mode."),
+		}
 	}
 	return strings.Join(lines, "\n")
 }
 
-func (m *Model) itemLines(it *convItem) []string {
-	switch it.kind {
-	case itemUser:
-		return m.textBlock(it.text, m.pal.user.Render("❯ "), m.pal.userText, 2, len("❯ "))
-	case itemAssistant:
-		return m.markdownBlock(it.text, m.pal.assistant.Render("▎ "), 2, 2)
-	case itemThinking:
-		return m.textBlock(it.text, m.pal.thinking.Render("✻ "), m.pal.thinking, 2, 2)
-	case itemTool:
-		return m.toolLines(it.tool)
-	case itemError:
-		return m.textBlock(it.text, m.pal.errStyle.Render("✗ "), m.pal.errStyle, 2, 2)
+func (m *Model) blockLines(b *block) []string {
+	switch b.kind {
+	case blockUser:
+		return m.userBlockLines(b)
+	case blockAssistant:
+		return m.assistantBlockLines(b)
+	case blockThinking:
+		return m.thinkingBlockLines(b)
+	case blockTool:
+		return m.toolBlockLines(b)
+	case blockError:
+		return m.noticeBlockLines(b)
 	default:
-		return m.textBlock(it.text, m.pal.muted.Render("· "), m.pal.muted, 2, 2)
+		return m.noticeBlockLines(b)
 	}
 }
 
-// textBlock wraps text and prefixes the first line with prefix; continuation
-// lines are indented to match. width is the total usable width.
-func (m *Model) textBlock(text, prefix string, style lipgloss.Style, indent, prefixWidth int) []string {
-	if text == "" {
-		return nil
+// userBlockLines renders the prompt as a filled, rounded band with the time
+// on the right of its first line. Each line is exactly contentWidth wide.
+func (m *Model) userBlockLines(b *block) []string {
+	width := m.contentWidth()
+	if width < 16 {
+		width = 16
 	}
-	width := m.contentWidth() - indent - prefixWidth
-	lines := wrapText(text, width)
-	out := make([]string, 0, len(lines))
-	for i, ln := range lines {
-		lead := strings.Repeat(" ", indent)
+	textArea := width - 2 // one padding column on each side
+	stamp := b.at.Format("3:04 PM")
+	stampW := ansi.StringWidth(stamp)
+	prompt := "❯ "
+	promptW := ansi.StringWidth(prompt)
+	body := strings.TrimRight(b.text, "\n")
+
+	firstWidth := textArea - promptW - stampW - 2
+	if firstWidth < 12 {
+		firstWidth = 12
+	}
+	restWidth := textArea - promptW
+	if restWidth < 12 {
+		restWidth = 12
+	}
+	wrapped := wrapRagged(body, firstWidth, restWidth)
+
+	glyph := m.pal.user.Bold(true).Background(m.pal.bandBg)
+	textStyle := m.pal.userText.Background(m.pal.bandBg)
+	tsStyle := m.pal.ts.Background(m.pal.bandBg)
+
+	lines := []string{m.pal.bandEdge.Render("╭" + strings.Repeat("─", width-2) + "╮")}
+	for i, ln := range wrapped {
+		textLen := ansi.StringWidth(ln)
+		used := 1 + promptW + textLen
+		var content string
 		if i == 0 {
-			lead += prefix
+			gap := textArea - promptW - textLen - stampW
+			if gap < 1 {
+				gap = 1
+			}
+			content = glyph.Render(prompt) + textStyle.Render(ln) +
+				m.pal.band.Render(strings.Repeat(" ", gap)) + tsStyle.Render(stamp)
+			used += gap + stampW
 		} else {
-			lead += strings.Repeat(" ", prefixWidth)
+			content = glyph.Render(strings.Repeat(" ", promptW)) + textStyle.Render(ln)
 		}
-		out = append(out, lead+style.Render(ln))
+		pad := width - used
+		if pad < 0 {
+			pad = 0
+		}
+		lines = append(lines, m.pal.band.Render(" ")+content+m.pal.band.Render(strings.Repeat(" ", pad)))
 	}
-	return out
+	lines = append(lines, m.pal.bandEdge.Render("╰"+strings.Repeat("─", width-2)+"╯"))
+	return lines
 }
 
-// markdownBlock renders assistant text through the markdown renderer and
-// prefixes the first line with prefix; continuation lines keep the matching
-// indent. width matches textBlock's usable width.
-func (m *Model) markdownBlock(text, prefix string, indent, prefixWidth int) []string {
-	if text == "" {
-		return nil
-	}
-	width := m.contentWidth() - indent - prefixWidth
-	rendered := RenderMarkdown(text, width, DefaultMarkdownStyles(m.pal))
+// assistantBlockLines renders markdown with the response time at the right of
+// the first line. A streaming block ends with a caret.
+func (m *Model) assistantBlockLines(b *block) []string {
+	width := m.contentWidth()
+	rendered := RenderMarkdown(b.text, width, DefaultMarkdownStyles(m.pal))
 	lines := strings.Split(rendered, "\n")
-	out := make([]string, 0, len(lines))
-	pad := strings.Repeat(" ", indent)
-	cont := pad + strings.Repeat(" ", prefixWidth)
-	for i, ln := range lines {
-		if i == 0 {
-			out = append(out, pad+prefix+ln)
-		} else if ln == "" {
-			out = append(out, "")
+	if len(lines) == 0 || (len(lines) == 1 && lines[0] == "") {
+		return nil
+	}
+	if b.folded {
+		head := lines[0]
+		return []string{m.pal.faint.Render("▸ ") + head + m.pal.faint.Render(fmt.Sprintf("  … %d line(s)", len(lines)))}
+	}
+	stamp := b.at.Format("3:04 PM")
+	if !b.at.IsZero() {
+		w := ansi.StringWidth(lines[0])
+		if w+2+len(stamp) <= width {
+			lines[0] += strings.Repeat(" ", width-w-len(stamp)) + m.pal.ts.Render(stamp)
 		} else {
-			out = append(out, cont+ln)
+			lines = append([]string{strings.Repeat(" ", width-len(stamp)) + m.pal.ts.Render(stamp)}, lines...)
 		}
 	}
-	return out
+	if b.active && len(lines) > 0 {
+		lines[len(lines)-1] += m.pal.accent.Render("▍")
+	}
+	return lines
 }
 
-func (m *Model) toolLines(tc *toolCard) []string {
+// thinkingBlockLines renders thinking as a one-line summary once complete;
+// while streaming the text stays visible. Folding hides the body.
+func (m *Model) thinkingBlockLines(b *block) []string {
+	width := m.contentWidth()
+	var head string
+	switch {
+	case b.active:
+		elapsed := time.Since(b.started)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		head = m.spin.View() + m.pal.faint.Render(fmt.Sprintf(" Thinking… %s", formatElapsed(elapsed)))
+	case b.duration > 0:
+		head = m.pal.faint.Render("✦ Thought for " + thoughtDuration(b.duration))
+	default:
+		head = m.pal.faint.Render("✦ Thought")
+	}
+	if !b.active {
+		marker := ""
+		if !b.folded {
+			marker = "▾ "
+		}
+		head = m.pal.faint.Render(marker) + head
+	}
+	if b.folded || strings.TrimSpace(b.text) == "" {
+		return []string{head}
+	}
+	body := wrapText(strings.TrimRight(b.text, "\n"), width-2)
+	lines := []string{head}
+	for _, ln := range body {
+		if ln == "" {
+			lines = append(lines, "")
+			continue
+		}
+		lines = append(lines, "  "+m.pal.thinking.Render(ln))
+	}
+	return lines
+}
+
+func thoughtDuration(d time.Duration) string {
+	if d < time.Minute {
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	}
+	return formatDuration(d)
+}
+
+// toolBlockLines renders the one-line tool summary and, when expanded, the
+// captured output.
+func (m *Model) toolBlockLines(b *block) []string {
+	tc := b.tool
 	if tc == nil {
 		return nil
 	}
@@ -200,133 +344,252 @@ func (m *Model) toolLines(tc *toolCard) []string {
 		status = m.pal.errStyle.Render("✗")
 	}
 	name := m.pal.tool.Bold(true).Render(tc.name)
-	args := m.pal.faint.Render(clipLine(tc.args, max(24, m.contentWidth()-len(tc.name)-14)))
+	argsWidth := max(16, m.contentWidth()-len(tc.name)-18)
+	args := m.pal.faint.Render(clipLine(tc.args, argsWidth))
 	meta := ""
 	if tc.running {
 		meta = m.pal.faint.Render(" …")
 	} else if tc.duration > 0 {
-		meta = m.pal.faint.Render(" " + formatDuration(tc.duration))
+		meta = m.pal.faint.Render(" · " + formatDuration(tc.duration))
 	}
-	lines := []string{"  " + status + " " + name + " " + args + meta}
+	lines := []string{status + " " + name + " " + args + meta}
 
-	if m.expandTools && !tc.running {
-		body := strings.TrimRight(tc.output, "\n")
-		if tc.err != nil {
-			body = "error: " + tc.err.Error()
+	if b.folded || tc.running {
+		return lines
+	}
+	body := strings.TrimRight(tc.output, "\n")
+	if tc.err != nil {
+		body = "error: " + tc.err.Error()
+	}
+	if strings.TrimSpace(body) == "" {
+		body = "(no output)"
+	}
+	bodyLines := strings.Split(body, "\n")
+	const maxLines = 14
+	for i, ln := range bodyLines {
+		if i >= maxLines {
+			lines = append(lines, "    "+m.pal.faint.Render(fmt.Sprintf("… %d more line(s)", len(bodyLines)-maxLines)))
+			break
 		}
-		if strings.TrimSpace(body) == "" {
-			body = "(no output)"
-		}
-		bodyLines := strings.Split(body, "\n")
-		const maxLines = 12
-		for i, ln := range bodyLines {
-			if i >= maxLines {
-				lines = append(lines, "      "+m.pal.faint.Render(fmt.Sprintf("… %d more line(s)", len(bodyLines)-maxLines)))
-				break
-			}
-			lines = append(lines, "      "+m.pal.muted.Render(clipLine(ln, m.contentWidth()-6)))
+		lines = append(lines, "    "+m.pal.muted.Render(clipLine(ln, m.contentWidth()-4)))
+	}
+	return lines
+}
+
+// noticeBlockLines renders system notices and errors.
+func (m *Model) noticeBlockLines(b *block) []string {
+	style := m.pal.muted
+	glyph := "· "
+	if b.kind == blockError {
+		style = m.pal.errStyle
+		glyph = "✗ "
+	}
+	width := max(8, m.contentWidth()-2)
+	wrapped := wrapText(strings.TrimRight(b.text, "\n"), width)
+	lines := make([]string, 0, len(wrapped))
+	for i, ln := range wrapped {
+		if i == 0 {
+			lines = append(lines, style.Render(glyph)+style.Render(ln))
+		} else if ln == "" {
+			lines = append(lines, "")
+		} else {
+			lines = append(lines, "  "+style.Render(ln))
 		}
 	}
 	return lines
+}
+
+// fullscreenLines renders the selected block alone, at full width.
+func (m *Model) fullscreenLines() []string {
+	b := m.items[m.selected]
+	width := m.contentWidth()
+	var body []string
+	header := m.blockLabel(b)
+	switch b.kind {
+	case blockAssistant:
+		if m.raw {
+			body = wrapText(strings.TrimRight(b.text, "\n"), width)
+		} else {
+			body = strings.Split(RenderMarkdown(b.text, width, DefaultMarkdownStyles(m.pal)), "\n")
+		}
+	case blockThinking:
+		body = wrapText(strings.TrimRight(b.text, "\n"), width)
+	case blockTool:
+		if b.tool != nil {
+			body = m.toolFullLines(b)
+		}
+	case blockUser, blockNotice, blockError:
+		body = wrapText(strings.TrimRight(b.text, "\n"), width)
+	}
+	lines := []string{m.pal.faint.Render(header)}
+	lines = append(lines, "")
+	lines = append(lines, body...)
+	if m.raw {
+		lines = append(lines, "", m.pal.faint.Render("(raw)"))
+	}
+	return lines
+}
+
+func (m *Model) toolFullLines(b *block) []string {
+	tc := b.tool
+	if tc == nil {
+		return nil
+	}
+	status := m.pal.ok.Render("✓")
+	if tc.running {
+		status = m.spin.View()
+	} else if tc.err != nil {
+		status = m.pal.errStyle.Render("✗")
+	}
+	lines := []string{status + " " + m.pal.tool.Bold(true).Render(tc.name) + " " + m.pal.faint.Render(tc.args)}
+	body := strings.TrimRight(tc.output, "\n")
+	if tc.err != nil {
+		body = "error: " + tc.err.Error()
+	}
+	if strings.TrimSpace(body) == "" {
+		body = "(no output)"
+	}
+	lines = append(lines, "")
+	for _, ln := range strings.Split(body, "\n") {
+		if ln == "" {
+			lines = append(lines, "")
+			continue
+		}
+		lines = append(lines, m.pal.muted.Render(ln))
+	}
+	return lines
+}
+
+func (m *Model) blockLabel(b *block) string {
+	switch b.kind {
+	case blockUser:
+		return "user · " + b.at.Format("3:04 PM")
+	case blockAssistant:
+		return "assistant · " + b.at.Format("3:04 PM")
+	case blockThinking:
+		if b.duration > 0 {
+			return "thinking · " + thoughtDuration(b.duration)
+		}
+		return "thinking"
+	case blockTool:
+		if b.tool != nil {
+			return "tool · " + b.tool.name
+		}
+		return "tool"
+	case blockError:
+		return "error"
+	default:
+		return "system"
+	}
+}
+
+// selectedText is the copy payload for the selected block.
+func (m *Model) selectedText() string {
+	if m.selected < 0 || m.selected >= len(m.items) {
+		return ""
+	}
+	b := m.items[m.selected]
+	if b.kind == blockTool && b.tool != nil {
+		var sb strings.Builder
+		sb.WriteString(b.tool.name)
+		if strings.TrimSpace(b.tool.args) != "" {
+			sb.WriteString(" ")
+			sb.WriteString(strings.TrimSpace(b.tool.args))
+		}
+		if b.tool.err != nil {
+			sb.WriteString("\nerror: ")
+			sb.WriteString(b.tool.err.Error())
+		}
+		if out := strings.TrimRight(b.tool.output, "\n"); out != "" {
+			sb.WriteString("\n")
+			sb.WriteString(out)
+		}
+		return sb.String()
+	}
+	return b.text
 }
 
 // ---------------------------------------------------------------------------
 // chrome
 // ---------------------------------------------------------------------------
 
+// headerView is the top bar: the workspace path on the left, context usage on
+// the right.
 func (m *Model) headerView() string {
-	provider, modelName, sid := "—", "—", "—"
-	effort := ""
-	if runner := m.sess.Runner; runner != nil {
-		provider = runner.ProviderName()
-		modelName = runner.ModelName()
-		if id := runner.SessionID(); id != "" {
-			sid = shortID(id)
-		}
-		if level := strings.ToLower(strings.TrimSpace(runner.ReasoningEffort())); level != "" && level != "off" {
-			effort = level
-		}
+	left := " " + m.pal.muted.Render(abbreviatePath(m.workDir()))
+	used := shortTokens(m.totalTokens())
+	window := shortTokens(m.contextWindow())
+	right := m.pal.brand.Render(used) + m.pal.faint.Render(" / "+window) + " "
+	gap := m.width - ansi.StringWidth(left) - ansi.StringWidth(right)
+	if gap < 1 {
+		gap = 1
 	}
-	tokens := m.totalTokens()
-	cache := m.cacheHitPercent()
-	separator := m.pal.faint.Render(" · ")
-
-	parts := []string{
-		m.pal.brand.Render("go-agent"),
-		m.pal.accent.Render(provider + "/" + modelName),
-		m.pal.faint.Render("sess " + sid),
-		m.pal.faint.Render(formatCount(tokens) + " tok"),
-		m.pal.faint.Render("cache " + cache),
-	}
-	if effort != "" {
-		parts = append(parts, m.pal.faint.Render("effort "+effort))
-	}
-	parts = append(parts, m.modeBadge())
-	if m.busy {
-		parts = append(parts, m.spin.View())
-	}
-	return " " + strings.Join(parts, separator)
+	return clipAnsi(left+strings.Repeat(" ", gap)+right, m.width)
 }
 
-func (m *Model) modeBadge() string {
-	switch guardMode(m.sess.Opts.Guard) {
-	case tools.ApprovalYOLO:
-		return m.pal.warn.Bold(true).Render(" YOLO ")
-	case tools.ApprovalAskAll:
-		return m.pal.accent.Bold(true).Render(" ASK-ALL ")
-	case tools.ApprovalAsk:
-		return m.pal.ok.Bold(true).Render(" ASK ")
-	default:
-		return m.pal.muted.Bold(true).Render(" DENY ")
+func (m *Model) contextWindow() int {
+	if m.sess != nil && m.sess.Opts.Config != nil && m.sess.Opts.Config.ContextWindow > 0 {
+		return m.sess.Opts.Config.ContextWindow
 	}
+	return config.DefaultContextWindow
 }
 
-// tokenCounts merges the persisted session counters with live usage captured
-// during the current turn. Both grow monotonically; the larger figure wins so
-// a resumed session and an in-flight turn each display correctly.
-func (m *Model) tokenCounts() (input, output, cacheRead int) {
-	input, output, cacheRead = m.stats.InputTokens, m.stats.OutputTokens, m.stats.CacheReadTokens
-	if live := m.usage.InputTokens + m.usage.OutputTokens; live > input+output {
-		input, output, cacheRead = m.usage.InputTokens, m.usage.OutputTokens, m.usage.CacheReadTokens
+// statusView is the one-line turn status (or a transient toast) above the
+// composer.
+func (m *Model) statusView() string {
+	if m.toast != "" && !m.busy {
+		return clipAnsi(" "+m.pal.ok.Render(m.toast), m.width)
 	}
-	return input, output, cacheRead
-}
-
-func (m *Model) totalTokens() int {
-	input, output, _ := m.tokenCounts()
-	return input + output
-}
-
-func (m *Model) cacheHitPercent() string {
-	input, _, cacheRead := m.tokenCounts()
-	if denom := input + cacheRead; denom > 0 {
-		return fmt.Sprintf("%.0f%%", 100*float64(cacheRead)/float64(denom))
+	if !m.busy {
+		return ""
 	}
-	if m.hasStats {
-		return fmt.Sprintf("%.0f%%", 100*m.stats.CacheHitRate)
-	}
-	return "—"
-}
-
-// slashMatches returns the commands matching the current composer input, or
-// nil when the input is not a bare slash token.
-func (m *Model) slashMatches() []slashSpec {
-	value := strings.TrimSpace(m.input.Value())
-	if !strings.HasPrefix(value, "/") || strings.ContainsAny(value, " \t\n") {
-		return nil
-	}
-	prefix := strings.ToLower(value)
-	registry := slashRegistry()
-	var out []slashSpec
-	for _, spec := range registry {
-		if strings.HasPrefix("/"+spec.name, prefix) {
-			out = append(out, spec)
+	label := "Responding"
+	switch m.phase {
+	case phaseThinking:
+		label = "Thinking"
+	case phaseTool:
+		if m.phaseTool != "" {
+			label = "Running " + m.phaseTool
 		}
 	}
-	return out
+	elapsed := time.Since(m.phaseStart)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	left := " " + m.spin.View() + m.pal.muted.Render(" "+label+"… ") + m.pal.faint.Render(formatElapsed(elapsed))
+	right := m.pal.faint.Render(formatElapsed(time.Since(m.turnStart)) + " · ")
+	if m.turnTokens > 0 {
+		right += m.pal.faint.Render(shortTokens(m.turnTokens) + " ")
+	}
+	right += m.pal.accent.Render("[stop]") + " "
+	gap := m.width - ansi.StringWidth(left) - ansi.StringWidth(right)
+	if gap < 1 {
+		gap = 1
+	}
+	return clipAnsi(left+strings.Repeat(" ", gap)+right, m.width)
 }
 
-func (m *Model) hintView() string {
+// jumpView is the centered jump-to-latest arrow shown while scrolled up or
+// while a turn streams.
+func (m *Model) jumpView() string {
+	if m.follow && !m.busy {
+		return ""
+	}
+	if m.fullscreen && m.viewport.AtBottom() {
+		return ""
+	}
+	pad := (m.width - 1) / 2
+	if pad < 0 {
+		pad = 0
+	}
+	return strings.Repeat(" ", pad) + m.pal.faint.Render("▼")
+}
+
+// completionView is the slash/@ completion row above the composer.
+func (m *Model) completionView() string {
+	if m.showKeys || m.pendingApproval != nil || m.fullscreen {
+		return ""
+	}
 	if matches := m.slashMatches(); len(matches) > 0 {
 		parts := make([]string, 0, len(matches))
 		for i, spec := range matches {
@@ -337,7 +600,7 @@ func (m *Model) hintView() string {
 				parts = append(parts, m.pal.muted.Render(label))
 			}
 		}
-		return "  " + strings.Join(parts, "  ") + "  " + m.pal.faint.Render("⇥ tab")
+		return clipAnsi("  "+strings.Join(parts, "  ")+"  "+m.pal.faint.Render("⇥ tab"), m.width)
 	}
 	if m.refActive {
 		if len(m.refHints) > 0 {
@@ -361,16 +624,134 @@ func (m *Model) hintView() string {
 			if m.refIdx != nil && m.refIdx.truncated {
 				line += "  " + m.pal.faint.Render("(partial)")
 			}
-			return line + "  " + m.pal.faint.Render("⇥ tab")
+			return clipAnsi(line+"  "+m.pal.faint.Render("⇥ tab"), m.width)
 		}
 		if m.refIndexing {
 			return "  " + m.pal.faint.Render("(indexing…)")
 		}
 	}
-	return m.pal.faint.Render("  enter send · shift+enter newline · @ reference files · ctrl+o tool output · esc interrupt · ctrl+c quit")
+	return ""
 }
 
-// approvalView renders the blocking approval modal.
+// slashMatches returns the commands matching the current composer input, or
+// nil when the input is not a bare slash token.
+func (m *Model) slashMatches() []slashSpec {
+	value := strings.TrimSpace(m.input.Value())
+	if !strings.HasPrefix(value, "/") || strings.ContainsAny(value, " \t\n") {
+		return nil
+	}
+	prefix := strings.ToLower(value)
+	registry := slashRegistry()
+	var out []slashSpec
+	for _, spec := range registry {
+		if strings.HasPrefix("/"+spec.name, prefix) {
+			out = append(out, spec)
+		}
+	}
+	return out
+}
+
+// composerActive reports whether the completion row must be reserved.
+func (m *Model) composerActive() bool {
+	if m.showKeys || m.pendingApproval != nil || m.fullscreen {
+		return false
+	}
+	if len(m.slashMatches()) > 0 {
+		return true
+	}
+	return m.refActive && (len(m.refHints) > 0 || m.refIndexing)
+}
+
+// composerStatus is the model/effort/approval text embedded in the bottom
+// border of the composer.
+func (m *Model) composerStatus() string {
+	model := "no session"
+	if runner := m.sess.Runner; runner != nil {
+		model = runner.ModelName()
+		if level := strings.ToLower(strings.TrimSpace(runner.ReasoningEffort())); level != "" && level != "off" {
+			model += " (" + level + ")"
+		}
+	}
+	mode := composerModeLabel(guardMode(m.sess.Opts.Guard))
+	return " " + m.pal.muted.Render(model) + m.pal.faint.Render(" · ") + m.pal.muted.Render(mode) + " "
+}
+
+// composerView draws the boxed input with the status embedded in its bottom
+// border.
+func (m *Model) composerView() []string {
+	width := max(24, m.width)
+	inner := width - 2
+	b := m.pal.border
+	lines := []string{b.Render("╭" + strings.Repeat("─", inner) + "╮")}
+	body := m.input.View()
+	for _, ln := range strings.Split(body, "\n") {
+		lines = append(lines, b.Render("│")+" "+padRight(ln, width-4)+" "+b.Render("│"))
+	}
+	status := m.composerStatus()
+	if sw := ansi.StringWidth(status); sw > inner-8 {
+		status = ansi.Truncate(status, inner-8, "…")
+	}
+	balance := inner - ansi.StringWidth(status)
+	if balance < 1 {
+		balance = 1
+	}
+	lines = append(lines, b.Render("╰"+strings.Repeat("─", balance))+status+b.Render("╯"))
+	return lines
+}
+
+type keyHint struct{ key, label string }
+
+// footerView renders the context-sensitive key hints, dropping the
+// lowest-priority hints when the terminal is too narrow.
+func (m *Model) footerView() string {
+	hints := m.footerHints()
+	render := func(h []keyHint) string {
+		parts := make([]string, 0, len(h))
+		for _, kh := range h {
+			parts = append(parts, m.pal.key.Render(kh.key)+m.pal.faint.Render(":")+m.pal.label.Render(kh.label))
+		}
+		return clipAnsi(" "+strings.Join(parts, m.pal.faint.Render("  │  ")), m.width)
+	}
+	line := render(hints)
+	for len(hints) > 1 && ansi.StringWidth(line) >= m.width {
+		hints = hints[:len(hints)-1]
+		line = render(hints)
+	}
+	return line
+}
+
+func (m *Model) footerHints() []keyHint {
+	switch {
+	case m.showKeys:
+		return []keyHint{{"Esc", "close"}}
+	case m.pendingApproval != nil:
+		return []keyHint{{"y", "allow once"}, {"a", "allow session"}, {"n", "deny"}}
+	case m.fullscreen:
+		return []keyHint{{"j/k", "scroll"}, {"y", "copy"}, {"r", "raw"}, {"Tab", "prompt"}, {"Esc", "close"}}
+	case m.focus == focusScrollback:
+		return []keyHint{
+			{"j/k", "select"}, {"Enter", "fold"}, {"y", "copy"},
+			{"f", "fullscreen"}, {"r", "raw"}, {"Tab", "prompt"},
+		}
+	case m.busy:
+		return []keyHint{
+			{"Esc", "stop"}, {"Ctrl+C", "cancel"}, {"Tab", "scrollback"},
+			{"Shift+Tab", "mode"}, {"Ctrl+.", "shortcuts"}, {"Ctrl+O", "tools"},
+		}
+	case m.composerActive():
+		return []keyHint{
+			{"Tab", "complete"}, {"Enter", "send"}, {"Esc", "close"},
+			{"Ctrl+.", "shortcuts"},
+		}
+	default:
+		return []keyHint{
+			{"Enter", "send"}, {"Shift+Enter", "newline"}, {"Tab", "scrollback"},
+			{"Shift+Tab", "mode"}, {"Ctrl+.", "shortcuts"}, {"Ctrl+O", "tools"},
+		}
+	}
+}
+
+// approvalView renders the blocking approval card.
 func (m *Model) approvalView() string {
 	if m.pendingApproval == nil {
 		return ""
@@ -401,8 +782,47 @@ func (m *Model) approvalView() string {
 		m.pal.ok.Render("y")+m.pal.muted.Render(" allow once   ")+
 			m.pal.accent.Render("a")+m.pal.muted.Render(" allow session   ")+
 			m.pal.errStyle.Render("n / esc")+m.pal.muted.Render(" deny"))
-
 	return m.pal.box.Width(width).Render(strings.Join(lines, "\n"))
+}
+
+// shortcutsView is the Ctrl+. cheatsheet.
+func (m *Model) shortcutsView() string {
+	heading := m.pal.brand.Bold(true).Render("keyboard shortcuts")
+	rows := [][2]string{
+		{"", ""},
+		{"prompt", ""},
+		{"Enter", "send the prompt"},
+		{"Shift+Enter", "insert a newline"},
+		{"Tab", "complete, or focus the scrollback"},
+		{"Shift+Tab", "cycle approval mode"},
+		{"Ctrl+O", "expand or collapse tool output"},
+		{"Esc", "stop the running turn"},
+		{"Ctrl+C", "quit (twice)"},
+		{"", ""},
+		{"scrollback", ""},
+		{"j / k", "move the selection"},
+		{"Enter", "fold or unfold the block"},
+		{"y", "copy the block"},
+		{"f", "open the block fullscreen"},
+		{"r", "view the raw text"},
+		{"g / G", "first / last block"},
+		{"Tab / Esc", "back to the prompt"},
+		{"", ""},
+		{"Ctrl+.", "close this cheatsheet"},
+	}
+	var lines []string
+	lines = append(lines, heading, "")
+	for _, row := range rows {
+		switch {
+		case row[0] == "" && row[1] == "":
+			lines = append(lines, "")
+		case row[1] == "":
+			lines = append(lines, m.pal.accent.Bold(true).Render(row[0]))
+		default:
+			lines = append(lines, "  "+m.pal.key.Render(fmt.Sprintf("%-14s", row[0]))+m.pal.label.Render(row[1]))
+		}
+	}
+	return m.pal.box.Render(strings.Join(lines, "\n"))
 }
 
 // ---------------------------------------------------------------------------
@@ -417,7 +837,7 @@ func wrapText(s string, width int) []string {
 	}
 	var out []string
 	for _, raw := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
-		if lipgloss.Width(raw) <= width {
+		if ansi.StringWidth(raw) <= width {
 			out = append(out, raw)
 			continue
 		}
@@ -432,7 +852,7 @@ func wrapText(s string, width int) []string {
 			if line != "" {
 				candidate = line + " " + word
 			}
-			if lipgloss.Width(candidate) <= width {
+			if ansi.StringWidth(candidate) <= width {
 				line = candidate
 				continue
 			}
@@ -449,4 +869,145 @@ func wrapText(s string, width int) []string {
 		out = append(out, "")
 	}
 	return out
+}
+
+// wrapRagged wraps text with a different width for the first line and the
+// remaining (continuation) lines. Explicit newlines reset to the
+// continuation width.
+func wrapRagged(s string, first, rest int) []string {
+	if rest < 8 {
+		rest = 8
+	}
+	if first < 8 {
+		first = 8
+	}
+	var out []string
+	for _, para := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		limit := first
+		if len(out) > 0 {
+			limit = rest
+		}
+		words := strings.Fields(para)
+		if len(words) == 0 {
+			out = append(out, "")
+			continue
+		}
+		line := ""
+		for _, word := range words {
+			candidate := word
+			if line != "" {
+				candidate = line + " " + word
+			}
+			if ansi.StringWidth(candidate) <= limit || line == "" {
+				if line == "" && ansi.StringWidth(candidate) > limit {
+					// Keep an overlong unbroken word intact; it is clipped later.
+					line = candidate
+					continue
+				}
+				line = candidate
+				continue
+			}
+			out = append(out, line)
+			line = word
+			limit = rest
+		}
+		out = append(out, line)
+	}
+	if len(out) == 0 {
+		out = append(out, "")
+	}
+	return out
+}
+
+// fitLines hard-wraps every line to width so the viewport stays line-addressable
+// and the block line spans used for hit testing remain exact.
+func fitLines(lines []string, width int) []string {
+	if width < 8 {
+		width = 8
+	}
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		w := ansi.StringWidth(ln)
+		if w <= width {
+			out = append(out, ln)
+			continue
+		}
+		for start := 0; start < w; start += width {
+			out = append(out, ansi.Cut(ln, start, start+width))
+		}
+	}
+	return out
+}
+
+// padRight pads s with spaces to width display columns, truncating when too
+// long.
+func padRight(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	w := ansi.StringWidth(s)
+	if w > width {
+		return ansi.Truncate(s, width, "…")
+	}
+	return s + strings.Repeat(" ", width-w)
+}
+
+func clipAnsi(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	return ansi.Truncate(s, width, "")
+}
+
+// abbreviatePath shortens the home directory to ~ and uses forward slashes.
+func abbreviatePath(path string) string {
+	if strings.TrimSpace(path) == "" {
+		return "."
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		clean := filepath.Clean(path)
+		if clean == home {
+			return "~"
+		}
+		if strings.HasPrefix(clean, home+string(os.PathSeparator)) {
+			path = "~" + clean[len(home):]
+		}
+	}
+	return filepath.ToSlash(path)
+}
+
+// shortTokens renders a token count in the header's 9.5K / 500K style.
+func shortTokens(n int) string {
+	switch {
+	case n >= 1_000_000:
+		return strings.TrimSuffix(strings.TrimSuffix(fmt.Sprintf("%.1f", float64(n)/1e6), "0"), ".") + "M"
+	case n >= 100_000:
+		return fmt.Sprintf("%.0fK", float64(n)/1e3)
+	case n >= 1_000:
+		return strings.TrimSuffix(strings.TrimSuffix(fmt.Sprintf("%.1f", float64(n)/1e3), "0"), ".") + "K"
+	default:
+		return fmt.Sprintf("%d", n)
+	}
+}
+
+func formatElapsed(d time.Duration) string {
+	if d < time.Minute {
+		return fmt.Sprintf("%.0fs", d.Seconds())
+	}
+	return formatDuration(d)
+}
+
+// composerModeLabel is the lower-case approval-mode name shown in the composer
+// border (the uppercase form is reserved for /status and /yolo output).
+func composerModeLabel(mode tools.ApprovalMode) string {
+	switch mode {
+	case tools.ApprovalYOLO:
+		return "always-approve"
+	case tools.ApprovalAskAll:
+		return "ask-all"
+	case tools.ApprovalAsk:
+		return "ask"
+	default:
+		return "deny-dangerous"
+	}
 }

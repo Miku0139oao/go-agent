@@ -351,7 +351,7 @@ func TestModelAssistantRendersMarkdown(t *testing.T) {
 	}})
 
 	content := stripANSI(m.viewport.GetContent())
-	for _, want := range []string{"▎ Title", "• item one", "x := 1", "go"} {
+	for _, want := range []string{"Title", "• item one", "x := 1", "go"} {
 		if !strings.Contains(content, want) {
 			t.Errorf("assistant markdown missing %q:\n%s", want, content)
 		}
