@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -1079,19 +1080,28 @@ func writeFileAtomic(path string, data []byte) error {
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("config: close temp file: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		// Windows can refuse to replace a file that another process holds
-		// open. Drop the destination and retry once; if that also fails the
-		// original error is the useful one.
-		if removeErr := os.Remove(path); removeErr == nil || errors.Is(removeErr, fs.ErrNotExist) {
-			if retryErr := os.Rename(tmpName, path); retryErr == nil {
-				return nil
-			}
-		}
+	if err := renameWithRetry(tmpName, path); err != nil {
+		// The previous file is untouched: a failed replace must never leave
+		// the user without their configuration.
 		_ = os.Remove(tmpName)
 		return fmt.Errorf("config: replace %s: %w", path, err)
 	}
 	return nil
+}
+
+// renameWithRetry renames from over to, retrying briefly with a growing pause.
+// On Windows a transient hold (antivirus scanner, another reader) can make the
+// replace fail for a moment. The destination is never removed here: if the
+// final attempt fails, the caller keeps the previous file intact.
+func renameWithRetry(from, to string) error {
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		if err = os.Rename(from, to); err == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
+	}
+	return err
 }
 
 // DefaultYAML renders the built-in defaults as a commented YAML document,
