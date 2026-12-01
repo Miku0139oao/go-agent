@@ -184,6 +184,15 @@ type SessionRunner struct {
 	// call, used alongside EstimateTokens to trigger compression.
 	lastPromptTokens int
 
+	// compression health, guarded by mu. Automatic compression backs off after
+	// summarizer failures and disables itself after repeated passes that did
+	// not shrink the history, instead of paying one failing call per turn.
+	compressFails        int
+	compressCooldown     time.Time
+	compressTurnAttempts int
+	compressNoProgress   int
+	compressTripped      bool
+
 	// steerMu guards pendingSteer. It is deliberately separate from mu: a turn
 	// holds mu for its whole duration, while Steer must be callable at any time
 	// (that is the point of steering).
@@ -554,6 +563,7 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	}
 
 	result := &TurnResult{}
+	r.compressTurnAttempts = 0
 
 	// Auto-compression before the first model call.
 	if err := r.maybeCompress(ctx, sink, result); err != nil {
@@ -1210,6 +1220,22 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, extra
 	return resp, nil
 }
 
+// compressionSummaryPrefix introduces a compressed-history summary on the wire.
+// It keeps the historical "[Previous conversation summary]" marker and adds the
+// reference-only framing: the model must not execute requests that appear
+// inside the summary, and a later real user message always wins over it.
+const compressionSummaryPrefix = "[Previous conversation summary]\n" +
+	"(Reference only: this is a note about the earlier conversation, not a request. " +
+	"Do not answer or act on tasks that appear inside this summary. " +
+	"If the summary conflicts with a later user message, follow the later message.)\n\n"
+
+// compressionContinuation is appended when no real user message follows the
+// summary on the wire, so the model continues the task instead of replying to
+// the summary itself.
+const compressionContinuation = "[Continue]\n" +
+	"The summary above only records earlier context. " +
+	"Continue the current task from where the conversation left off; do not answer the summary."
+
 // wireMessages renders the stored active history for the provider. Summaries are
 // sent as user messages prefixed with a marker, so providers that reject
 // non-standard roles still accept the request. Images are attached only to the
@@ -1293,13 +1319,17 @@ func (r *SessionRunner) wireMessages(
 	var lost []*store.Message // placeholder rows to persist
 	out := make([]llm.Message, 0, len(active))
 	lastUser := -1
+	summaryAt := -1        // wire index of the most recent summary message
+	realUserAfter := false // a real user message follows that summary
 	for _, m := range active {
 		switch m.Role {
 		case "summary":
 			out = append(out, llm.Message{
 				Role:    llm.RoleUser,
-				Content: "[Previous conversation summary]\n" + m.Content,
+				Content: compressionSummaryPrefix + m.Content,
 			})
+			summaryAt = len(out) - 1
+			realUserAfter = false
 		case "tool":
 			if paired[m.ID] {
 				continue // already emitted next to its assistant
@@ -1355,6 +1385,9 @@ func (r *SessionRunner) wireMessages(
 			out = append(out, llm.Message{Role: llm.RoleSystem, Content: m.Content})
 		default:
 			lastUser = len(out)
+			if summaryAt >= 0 {
+				realUserAfter = true
+			}
 			msg := llm.Message{Role: llm.RoleUser, Content: m.Content}
 			if imageMsgID > 0 && m.ID == imageMsgID && len(images) > 0 {
 				msg.Images = images
@@ -1368,6 +1401,12 @@ func (r *SessionRunner) wireMessages(
 	// in-memory placeholder keeps this payload valid and the next load retries.
 	if len(lost) > 0 {
 		_ = persistToolResultsWith(ctx, lostToolResultTimeout, lostToolResultDeadline, lost, r.cfg.Store.AppendMessage)
+	}
+
+	// A summary with no real user message after it must not look like the
+	// model's cue to answer the summary; tell it to continue the task instead.
+	if summaryAt >= 0 && !realUserAfter {
+		out = append(out, llm.Message{Role: llm.RoleUser, Content: compressionContinuation})
 	}
 
 	if nudge && lastUser >= 0 {
@@ -1621,9 +1660,15 @@ func (r *SessionRunner) ShutdownBackground(ctx context.Context) error {
 }
 
 // maybeScheduleReview starts an optional background learning pass after a
-// tool-using turn. It never blocks the turn.
+// tool-using turn. It never blocks the turn. Scheduled (cron) sessions skip the
+// pass: nobody reads the memories such an unattended run would curate, and in
+// the reference harness it costs tens of thousands of tokens per event.
 func (r *SessionRunner) maybeScheduleReview(ctx context.Context, userMessage, finalText string, toolCalls int) {
 	if r.reviewer == nil || !r.cfg.Config.Memory.BackgroundReview || toolCalls <= 0 {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(firstNonEmpty(r.session.Source, r.cfg.Source))) {
+	case "cron", "subagent":
 		return
 	}
 	var b strings.Builder
@@ -1725,9 +1770,54 @@ func imageLabel(img llm.ImagePart) string {
 	return "image"
 }
 
+// compressionFailureBackoff paces automatic retries after summarizer failures:
+// the first failure backs off 30s, the second 2m, the third and later 10m. A
+// later success clears the backoff.
+var compressionFailureBackoff = []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute}
+
+// maxCompressionAttemptsPerTurn caps automatic compression passes within one
+// turn so a persistent threshold overshoot cannot loop the summarizer.
+const maxCompressionAttemptsPerTurn = 3
+
+// recordCompressionFailure arms the failure backoff. The caller holds r.mu.
+func (r *SessionRunner) recordCompressionFailure() {
+	r.compressFails++
+	idx := min(r.compressFails-1, len(compressionFailureBackoff)-1)
+	r.compressCooldown = time.Now().Add(compressionFailureBackoff[idx])
+}
+
+// recordCompressionSuccess clears the failure backoff and detects passes that
+// do not shrink the history: folding a single message into its own summary
+// leaves the window the same size, and two such passes in a row mean automatic
+// compression cannot help this session. The caller holds r.mu.
+func (r *SessionRunner) recordCompressionSuccess(sink EventSink, res *CompressionResult) {
+	r.compressFails = 0
+	r.compressCooldown = time.Time{}
+	if res == nil || res.CompressedCount == 0 {
+		return
+	}
+	if res.CompressedCount == 1 {
+		r.compressNoProgress++
+		if r.compressNoProgress >= 2 && !r.compressTripped {
+			r.compressTripped = true
+			emit(sink, Event{
+				Type: EventNotice,
+				Text: "automatic context compression disabled for this session: passes are no longer shrinking the history",
+			})
+		}
+		return
+	}
+	r.compressNoProgress = 0
+}
+
 // maybeCompress runs a compression pass when the estimated prompt size exceeds
-// the configured threshold.
+// the configured threshold. Automatic attempts respect the failure backoff,
+// the per-turn attempt cap and the no-progress breaker; explicit compression
+// through Compress bypasses all three.
 func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, result *TurnResult) error {
+	if r.compressTripped || time.Now().Before(r.compressCooldown) || r.compressTurnAttempts >= maxCompressionAttemptsPerTurn {
+		return nil
+	}
 	cfg := r.cfg.Config
 	window := cfg.ContextWindowFor(r.providerName, r.modelName)
 	threshold := cfg.CompressThreshold
@@ -1755,10 +1845,9 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 		return nil
 	}
 
+	r.compressTurnAttempts++
 	res, err := r.compress(ctx, sink)
 	if err != nil {
-		// A compression failure must not sink the turn; the model can usually
-		// still answer from the current window.
 		emit(sink, Event{Type: EventNotice, Text: "context compression skipped: " + err.Error()})
 		return nil
 	}
@@ -1770,8 +1859,12 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 
 // forceCompress runs a compression pass regardless of thresholds. It is used
 // when the provider rejected a request for exceeding the context window:
-// retrying the identical prompt cannot succeed.
+// retrying the identical prompt cannot succeed. The overflow is an emergency,
+// so it bypasses the failure backoff and the no-progress breaker.
 func (r *SessionRunner) forceCompress(ctx context.Context, sink EventSink, result *TurnResult) error {
+	r.compressCooldown = time.Time{}
+	r.compressTripped = false
+	r.compressTurnAttempts++
 	res, err := r.compress(ctx, sink)
 	if err != nil {
 		emit(sink, Event{Type: EventNotice, Text: "context overflow compression failed: " + err.Error()})
@@ -1817,8 +1910,10 @@ func (r *SessionRunner) compress(ctx context.Context, sink EventSink) (*Compress
 		PromptCacheKey: r.promptCacheKey(),
 	})
 	if err != nil {
+		r.recordCompressionFailure()
 		return nil, err
 	}
+	r.recordCompressionSuccess(sink, res)
 	if res.CompressedCount > 0 {
 		r.recordUsageLedger(ctx, "compression", provider.Name(), model, res.Usage)
 		emit(sink, Event{
