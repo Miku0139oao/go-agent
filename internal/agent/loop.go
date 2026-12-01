@@ -613,8 +613,10 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 		result.ToolCallsExecuted += len(outs)
 
 		// Persist every tool result with a detached bounded context so a mid-tool
-		// cancellation never leaves orphaned tool_calls in SQLite that brick the session.
-		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		// cancellation never leaves orphaned tool_calls in SQLite that brick the
+		// session. Each row is written on its own so a failure for one cannot
+		// skip the rest and reopen the same dangling-batch hole.
+		toolMsgs := make([]*store.Message, 0, len(outs))
 		for i, out := range outs {
 			tc := resp.ToolCalls[i]
 			content := out.text
@@ -627,19 +629,18 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 					content = "error: " + redact.Redact(out.err.Error())
 				}
 			}
-			msg := &store.Message{
+			toolMsgs = append(toolMsgs, &store.Message{
 				SessionID:  r.session.ID,
 				Role:       "tool",
 				Content:    content,
 				ToolCallID: tc.ID,
 				ToolName:   tc.Name,
-			}
-			if err := r.cfg.Store.AppendMessage(persistCtx, msg); err != nil {
-				cancelPersist()
-				return nil, fmt.Errorf("agent: persist tool result: %w", err)
-			}
+			})
 		}
-		cancelPersist()
+		if perr := r.persistToolResults(ctx, toolMsgs); perr != nil {
+			emit(sink, Event{Type: EventError, Err: perr})
+			return nil, fmt.Errorf("agent: persist tool result: %w", perr)
+		}
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
@@ -684,21 +685,51 @@ func (r *SessionRunner) persistAbortedToolResults(ctx context.Context, calls []l
 	if len(calls) == 0 {
 		return nil
 	}
-	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancelPersist()
+	msgs := make([]*store.Message, 0, len(calls))
 	for _, tc := range calls {
-		msg := &store.Message{
+		msgs = append(msgs, &store.Message{
 			SessionID:  r.session.ID,
 			Role:       "tool",
 			Content:    content,
 			ToolCallID: tc.ID,
 			ToolName:   tc.Name,
-		}
-		if err := r.cfg.Store.AppendMessage(persistCtx, msg); err != nil {
-			return fmt.Errorf("agent: persist aborted tool result: %w", err)
-		}
+		})
+	}
+	if err := r.persistToolResults(ctx, msgs); err != nil {
+		return fmt.Errorf("agent: persist aborted tool result: %w", err)
 	}
 	return nil
+}
+
+// persistToolResults writes one tool-result message per call, each under its
+// own detached bounded context with a retry. Persistence failures are joined
+// and returned only after every row has been attempted: one bad or slow row
+// must never skip its siblings, or the assistant's recorded tool_calls would
+// dangle and every later request in the session would fail validation.
+func (r *SessionRunner) persistToolResults(ctx context.Context, msgs []*store.Message) error {
+	var errs []error
+	for _, msg := range msgs {
+		if err := r.appendMessageDetached(ctx, msg); err != nil {
+			errs = append(errs, fmt.Errorf("persist %s result: %w", msg.ToolName, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// appendMessageDetached persists one message under a fresh bounded context
+// that keeps ctx's values but not its cancellation, retrying once. The caller
+// has already been canceled or aborted; the row must still land.
+func (r *SessionRunner) appendMessageDetached(ctx context.Context, msg *store.Message) error {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err = r.cfg.Store.AppendMessage(persistCtx, msg)
+		cancel()
+		if err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // Steer queues mid-turn guidance for the running turn. It is delivered to the
