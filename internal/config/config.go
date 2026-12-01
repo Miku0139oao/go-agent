@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -164,6 +165,8 @@ type Config struct {
 	Skills   SkillsConfig   `yaml:"skills"`
 	Subagent SubagentConfig `yaml:"subagent"`
 	Web      WebConfig      `yaml:"web"`
+	// Security configures the network policy (policy, not a sandbox).
+	Security SecurityConfig `yaml:"security"`
 	// Sandbox configures optional container isolation for terminal commands.
 	Sandbox SandboxConfig `yaml:"sandbox"`
 	// MCPServers declares external MCP servers keyed by name.
@@ -252,8 +255,42 @@ type SubagentConfig struct {
 
 // WebConfig controls web search and extraction.
 type WebConfig struct {
+	// Enabled exposes web_search and web_extract. Nil means enabled; explicit
+	// false keeps the agent offline-capable only through the terminal.
+	Enabled *bool `yaml:"enabled,omitempty"`
+	// SearchProvider selects the web_search backend: "auto" (default; Tavily
+	// when TAVILY_API_KEY is set, else Brave when BRAVE_API_KEY is set, else
+	// DuckDuckGo), "tavily", "brave" or "duckduckgo".
 	SearchProvider  string `yaml:"search_provider"`
 	MaxExtractChars int    `yaml:"max_extract_chars"`
+}
+
+// IsEnabled reports whether the web tools are exposed. The zero value (nil)
+// keeps them on for backward compatibility.
+func (w WebConfig) IsEnabled() bool {
+	return w.Enabled == nil || *w.Enabled
+}
+
+// Network policy values understood by SecurityConfig.
+const (
+	// NetworkAllowed lets the agent use the network; the default.
+	NetworkAllowed = "allowed"
+	// NetworkOff denies the agent the network: web tools are not registered,
+	// the system prompt says so, and terminal commands that reach the network
+	// are treated as dangerous. It is a guardrail, not a sandbox; only the
+	// Docker sandbox with sandbox.network=none provides hard isolation.
+	NetworkOff = "off"
+)
+
+// SecurityConfig configures the agent's network policy.
+type SecurityConfig struct {
+	// Network is "allowed" (default) or "off". Empty means allowed.
+	Network string `yaml:"network,omitempty"`
+}
+
+// NetworkOff reports whether the session must treat the network as denied.
+func (s SecurityConfig) NetworkOff() bool {
+	return strings.EqualFold(strings.TrimSpace(s.Network), NetworkOff)
 }
 
 // RetryConfig controls retry/backoff for LLM requests.
@@ -542,6 +579,7 @@ func DefaultConfig() *Config {
 			SearchProvider:  DefaultSearchProvider,
 			MaxExtractChars: DefaultMaxExtractChars,
 		},
+		Security: SecurityConfig{Network: NetworkAllowed},
 		Sandbox: SandboxConfig{
 			Backend:      "local",
 			Image:        "alpine:3.20",
@@ -598,7 +636,7 @@ func Load(homeDir string) (*Config, Paths, error) {
 	data, err := os.ReadFile(paths.ConfigFile)
 	switch {
 	case err == nil:
-		if err := yaml.Unmarshal(data, cfg); err != nil {
+		if err := decodeConfigYAML(data, cfg); err != nil {
 			return nil, paths, fmt.Errorf("config: parse %s: %w", paths.ConfigFile, err)
 		}
 	case errors.Is(err, fs.ErrNotExist):
@@ -612,6 +650,26 @@ func Load(homeDir string) (*Config, Paths, error) {
 	}
 	cfg.registerActiveSecrets()
 	return cfg, paths, nil
+}
+
+// decodeConfigYAML decodes config.yaml strictly: unknown keys (a misspelled
+// "web.enabled" or a removed option) are an error instead of being silently
+// ignored. Strictness is a deliberate change: a config that "worked" only
+// because a key was dropped must now be corrected. Set
+// GO_AGENT_CONFIG_LENIENT=1 to restore the old lenient behavior.
+func decodeConfigYAML(data []byte, cfg *Config) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(!lenientConfigEnv())
+	return dec.Decode(cfg)
+}
+
+func lenientConfigEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("GO_AGENT_CONFIG_LENIENT"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 // registerActiveSecrets ensures configured credentials coming from the process
@@ -697,6 +755,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.Web.MaxExtractChars == 0 {
 		c.Web.MaxExtractChars = d.Web.MaxExtractChars
+	}
+	if strings.TrimSpace(c.Security.Network) == "" {
+		c.Security.Network = d.Security.Network
 	}
 	if c.MCPServers == nil {
 		c.MCPServers = map[string]MCPServerConfig{}
@@ -854,6 +915,16 @@ func (c *Config) Validate() error {
 	}
 	if c.Web.MaxExtractChars <= 0 {
 		return fmt.Errorf("config: web.max_extract_chars must be positive, got %d", c.Web.MaxExtractChars)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Web.SearchProvider)) {
+	case "", "auto", "tavily", "brave", "duckduckgo":
+	default:
+		return fmt.Errorf("config: invalid web.search_provider %q (want auto, tavily, brave or duckduckgo)", c.Web.SearchProvider)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Security.Network)) {
+	case "", NetworkAllowed, NetworkOff:
+	default:
+		return fmt.Errorf("config: invalid security.network %q (want allowed or off)", c.Security.Network)
 	}
 	if c.Retry.MaxRetries < 0 {
 		return fmt.Errorf("config: retry.max_retries must not be negative, got %d", c.Retry.MaxRetries)
@@ -1148,6 +1219,19 @@ func DefaultYAML() string {
 	b.WriteString("# to loopback; a non-loopback address requires bearer_token_env. Each hook\n")
 	b.WriteString("# authenticates requests with HMAC-SHA256 using the secret named by its\n")
 	b.WriteString("# secret_env variable; secrets belong in .env, never here.\n\n")
+	b.WriteString("# web controls the web_search / web_extract tools.\n")
+	b.WriteString("#   enabled          false removes both tools from the agent (default true)\n")
+	b.WriteString("#   search_provider  auto | tavily | brave | duckduckgo (auto prefers a\n")
+	b.WriteString("#                    keyed backend when TAVILY_API_KEY/BRAVE_API_KEY is set)\n")
+	b.WriteString("#   max_extract_chars caps extracted page text\n\n")
+	b.WriteString("# security.network is a network policy for the agent:\n")
+	b.WriteString("#   allowed  (default) no extra restriction\n")
+	b.WriteString("#   off      web tools are removed, the system prompt says there is no\n")
+	b.WriteString("#            network, and terminal commands that reach the network\n")
+	b.WriteString("#            (curl/wget/ssh/...) count as dangerous: ask prompts, and\n")
+	b.WriteString("#            deny-dangerous refuses. This is a guardrail, not a sandbox;\n")
+	b.WriteString("#            only sandbox.backend=docker + sandbox.network=none is hard\n")
+	b.WriteString("#            isolation.\n\n")
 	b.WriteString("# embeddings enables semantic recall over session history (Hybrid search\n")
 	b.WriteString("# in session_search) through an OpenAI-compatible /embeddings endpoint.\n")
 	b.WriteString("# It is disabled by default: enabling it sends message text to that\n")
@@ -1190,6 +1274,26 @@ func SetField(cfg *Config, dotPath, value string) error {
 		}
 		if normalized != "off" && normalized != "auto" {
 			return fmt.Errorf("config: invalid cache_key %q (want off or auto)", value)
+		}
+		value = normalized
+	case "search_provider", "search-provider":
+		normalized := strings.ToLower(strings.TrimSpace(value))
+		if normalized == "" {
+			normalized = DefaultSearchProvider
+		}
+		switch normalized {
+		case "auto", "tavily", "brave", "duckduckgo":
+		default:
+			return fmt.Errorf("config: invalid web.search_provider %q (want auto, tavily, brave or duckduckgo)", value)
+		}
+		value = normalized
+	case "network":
+		normalized := strings.ToLower(strings.TrimSpace(value))
+		if normalized == "" {
+			normalized = NetworkAllowed
+		}
+		if normalized != NetworkAllowed && normalized != NetworkOff {
+			return fmt.Errorf("config: invalid security.network %q (want allowed or off)", value)
 		}
 		value = normalized
 	}

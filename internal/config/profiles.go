@@ -9,8 +9,6 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-
-	"gopkg.in/yaml.v3"
 )
 
 // Profiles turn one go-agent installation into independent islands. The
@@ -426,7 +424,7 @@ func loadProfileSummary(configFile string) (*Config, error) {
 	data, err := os.ReadFile(configFile)
 	switch {
 	case err == nil:
-		if err := yaml.Unmarshal(data, cfg); err != nil {
+		if err := decodeConfigYAML(data, cfg); err != nil {
 			return nil, fmt.Errorf("config: parse %s: %w", configFile, err)
 		}
 		cfg.applyDefaults()
@@ -449,7 +447,7 @@ func profileBaseConfig(baseHome string) (*Config, error) {
 	switch {
 	case err == nil:
 		base := DefaultConfig()
-		if err := yaml.Unmarshal(data, base); err != nil {
+		if err := decodeConfigYAML(data, base); err != nil {
 			return nil, fmt.Errorf("config: parse %s: %w", baseFile, err)
 		}
 		base.applyDefaults()
