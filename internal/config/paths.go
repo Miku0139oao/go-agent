@@ -46,6 +46,8 @@ type Paths struct {
 	SoulFile    string
 	MemoriesDir string
 	SkillsDir   string
+	// TmpDir holds runtime artifacts such as spilled tool output.
+	TmpDir string
 }
 
 // NewPaths derives the standard layout rooted at homeDir.
@@ -63,6 +65,7 @@ func NewPaths(homeDir string) Paths {
 		SoulFile:    filepath.Join(home, "SOUL.md"),
 		MemoriesDir: filepath.Join(home, "memories"),
 		SkillsDir:   filepath.Join(home, "skills"),
+		TmpDir:      filepath.Join(home, "tmp"),
 	}
 }
 
@@ -78,6 +81,7 @@ func (p Paths) EnsureDirs() error {
 		filepath.Dir(p.SoulFile),
 		p.MemoriesDir,
 		p.SkillsDir,
+		p.TmpDir,
 	}
 	seen := make(map[string]struct{}, len(dirs))
 	for _, dir := range dirs {

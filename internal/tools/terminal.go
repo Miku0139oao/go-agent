@@ -19,7 +19,7 @@ import (
 const (
 	defaultTerminalTimeout = 60 * time.Second
 	maxTerminalTimeout     = 300 * time.Second
-	maxTerminalOutput      = 32 * 1024
+	maxTerminalOutput      = maxSpillableToolOutput
 	terminalKillGrace      = 5 * time.Second
 )
 

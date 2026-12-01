@@ -39,6 +39,11 @@ func NewReadFileTool(workDir string) *ReadFileTool { return &ReadFileTool{workDi
 // Name implements Tool.
 func (t *ReadFileTool) Name() string { return "read_file" }
 
+// SkipOutputSpill implements the agent loop's spill exemption: read_file
+// already bounds its output and paginates with start_line/end_line, so folding
+// it into a head/tail digest would only hide the content the model asked for.
+func (t *ReadFileTool) SkipOutputSpill() bool { return true }
+
 // Description implements Tool.
 func (t *ReadFileTool) Description() string {
 	return "Read a text file and return its contents with line numbers. Relative paths resolve against the workspace directory. " +

@@ -69,6 +69,7 @@
 │   ├── MEMORY.md     Agent 的長期筆記
 │   └── USER.md       關於你的長期偏好
 ├── skills/           你自己、Agent 或 `skills install` 安裝的技能
+├── tmp/              工具輸出的暫存檔（超過 16 KB 或 200 行會分流至此）
 ├── active_profile    目前預設的 Profile（切換過才有）
 └── profiles/
     └── work/         另一個完全隔離的 go-agent 家目錄
@@ -1554,6 +1555,8 @@ Agent 可以啟動長時間執行的背景指令（例如開發伺服器、監�
 | `wait` | 等待行程結束或逾時 |
 
 直接說「幫我在背景跑 `npm run dev`，然後看看有沒有編譯錯誤」即可。所有指令都會先經過審批守門員；若啟用 `sandbox.backend: docker`，`process_manage` 會自動停用，以確保所有指令都嚴格留在容器沙盒內。
+
+**超大輸出不會被直接丟棄**：任何工具輸出超過 16 KB 或 200 行時，完整內容會寫入 `~/.go-agent/tmp/tool_<會話>_<呼叫>.log`，模型看到的是前 40 行＋後 60 行＋檔案路徑，可用 `read_file`（支援 `start_line`/`end_line`）或終端機查看被省略的中段。`read_file` 本身已有分頁機制，不受此分流影響。
 
 ### 8-11 Cron 定時任務
 

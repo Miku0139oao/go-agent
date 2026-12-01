@@ -27,8 +27,6 @@ const (
 	defaultCompressAt    = 0.65
 	// maxTitleRunes bounds the auto-generated session title.
 	maxTitleRunes = 60
-	// summarizeToolOutputCap bounds tool output stored in the transcript.
-	summarizeToolOutputCap = 60 * 1024
 	// defaultStallRepeats is how many consecutive identical tool-call batches
 	// count as a stall. A model that repeats the exact same calls with the same
 	// arguments is looping, not making progress; aborting is cheaper than
@@ -1048,9 +1046,9 @@ func (r *SessionRunner) invokeTool(ctx context.Context, call llm.ToolCall) (stri
 				err = errors.New(redacted)
 			}
 		}
-		if len(text) > summarizeToolOutputCap {
-			text = text[:summarizeToolOutputCap] + "\n…[tool output truncated]"
-		}
+		// Oversized output is spilled to <home>/tmp: the transcript keeps the
+		// head, the tail and the path instead of a blind truncation.
+		text = r.spillToolOutput(t, call, text)
 		done <- result{text: text, err: err}
 	}()
 

@@ -66,6 +66,7 @@ config.yaml   provider/model/agent settings      memories/   MEMORY.md, USER.md
 .env          secrets (API keys, bot tokens)     skills/     user-installed skills
 state.db      sessions, messages, cron jobs      profiles/   isolated profile homes
 whatsapp.db   paired WhatsApp device keys        SOUL.md     agent personality
+tmp/          spilled tool output (over 16 KB or 200 lines)
 ```
 
 Secrets belong in `.env`, never in `config.yaml`.

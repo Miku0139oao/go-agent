@@ -31,7 +31,7 @@ const (
 	maxSandboxTimeout      = 300 * time.Second
 	sandboxKillGrace       = 5 * time.Second
 	sandboxCleanupTimeout  = 5 * time.Second
-	maxSandboxOutput       = 32 * 1024
+	maxSandboxOutput       = maxSpillableToolOutput
 	defaultSandboxImage    = "alpine:3.20"
 	defaultSandboxNetwork  = "none"
 	defaultSandboxMemory   = "512m"
@@ -425,15 +425,16 @@ func newSandboxContainerName() string {
 }
 
 // boundedBuffer is a concurrency-safe writer that retains at most max bytes,
-// keeping the first max/2 and the most recent remainder. It is used to cap
-// combined stdout/stderr without letting a container exhaust memory.
+// keeping the first max/2 and the most recent remainder. It is used as a
+// last-resort guard so a container cannot exhaust memory; the agent loop
+// spills full output to disk long before this cap is reached. The tail grows
+// lazily so a small command does not preallocate the whole budget.
 type boundedBuffer struct {
 	mu      sync.Mutex
 	headCap int
 	head    bytes.Buffer
+	tailCap int
 	tail    []byte
-	tailPos int
-	tailLen int
 	total   int
 }
 
@@ -442,8 +443,7 @@ func newBoundedBuffer(max int) *boundedBuffer {
 		max = 1
 	}
 	headCap := max / 2
-	tailCap := max - headCap
-	return &boundedBuffer{headCap: headCap, tail: make([]byte, tailCap)}
+	return &boundedBuffer{headCap: headCap, tailCap: max - headCap}
 }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
@@ -461,48 +461,30 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 		b.head.Write(p[:take])
 		p = p[take:]
 	}
-	for len(p) > 0 {
-		space := len(b.tail) - b.tailPos
-		if space > len(p) {
-			space = len(p)
-		}
-		copy(b.tail[b.tailPos:], p[:space])
-		b.tailPos = (b.tailPos + space) % len(b.tail)
-		if b.tailLen+space > len(b.tail) {
-			b.tailLen = len(b.tail)
-		} else {
-			b.tailLen += space
-		}
-		p = p[space:]
+	b.tail = append(b.tail, p...)
+	if len(b.tail) > 2*b.tailCap {
+		copy(b.tail, b.tail[len(b.tail)-b.tailCap:])
+		b.tail = b.tail[:b.tailCap]
 	}
 	return n, nil
 }
 
-// String returns the retained output in write order. When bytes were dropped
-// a marker is inserted between the head and the tail.
+// String returns the retained output: the head followed by the newest tailCap
+// bytes. When bytes were dropped a marker separates the two.
 func (b *boundedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	var sb strings.Builder
 	sb.Write(b.head.Bytes())
-	if dropped := b.total - b.head.Len() - b.tailLen; dropped > 0 {
+	tail := b.tail
+	if len(tail) > b.tailCap {
+		tail = tail[len(tail)-b.tailCap:]
+	}
+	if dropped := b.total - b.head.Len() - len(tail); dropped > 0 {
 		fmt.Fprintf(&sb, "\n... [truncated %d bytes] ...\n", dropped)
 	}
-	if b.tailLen > 0 {
-		start := b.tailPos - b.tailLen
-		if start < 0 {
-			start += len(b.tail)
-		}
-		firstLen := len(b.tail) - start
-		if firstLen > b.tailLen {
-			firstLen = b.tailLen
-		}
-		sb.Write(b.tail[start : start+firstLen])
-		if rest := b.tailLen - firstLen; rest > 0 {
-			sb.Write(b.tail[:rest])
-		}
-	}
+	sb.Write(tail)
 	return sb.String()
 }
 

@@ -26,7 +26,7 @@ import (
 const (
 	runGoDefaultTimeout = 30 * time.Second
 	runGoMaxTimeout     = 120 * time.Second
-	runGoMaxOutput      = 32 * 1024
+	runGoMaxOutput      = maxSpillableToolOutput
 	runGoKillGrace      = 5 * time.Second
 	runGoGoMod          = "module script\n\ngo 1.21\n"
 	runGoTempPrefix     = "go-agent-rungo-"
