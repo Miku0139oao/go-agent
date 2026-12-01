@@ -1255,7 +1255,9 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		},
 		ExcludeSessionID:   sessionID,
 		SessionSearcher:    r.cfg.SessionSearcher,
-		EnableWeb:          true,
+		EnableWeb:          cfg.Web.IsEnabled() && !cfg.Security.NetworkOff(),
+		DenyNetwork:        cfg.Security.NetworkOff(),
+		WebSearchBackend:   cfg.Web.SearchProvider,
 		WebMaxExtractChars: cfg.Web.MaxExtractChars,
 		EnableRunGo:        true,
 		Backend:            r.cfg.Backend,
@@ -1276,6 +1278,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		WorkingDir: r.cfg.WorkingDir,
 		Memory:     r.cfg.Memory,
 		Skills:     r.cfg.SkillsLoader,
+		NetworkOff: cfg.Security.NetworkOff(),
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("build system prompt: %w", err)
@@ -1375,6 +1378,9 @@ func (r *Router) newChat(platform, chatID string) *chatState {
 			}
 			return adapter.RequestApproval(ctx, target, req)
 		}))
+	if r.config().Security.NetworkOff() {
+		ch.guard.SetDenyNetwork(true)
+	}
 	ch.procMgr = tools.NewProcessManager(r.cfg.WorkingDir, ch.guard)
 	return ch
 }

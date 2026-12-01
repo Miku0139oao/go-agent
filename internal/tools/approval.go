@@ -71,8 +71,29 @@ type dangerRule struct {
 	reason string
 }
 
+// NetworkCommandPattern matches commands that reach the network. It backs the
+// security.network=off policy: such commands are classified as dangerous so
+// "ask" prompts and "deny-dangerous" refuses. Package managers that fetch over
+// the network are deliberately absent: refusing go build, npm install or pip
+// install would break normal builds, and each of those ultimately runs through
+// a binary that still needs to fetch — a guardrail, not a sandbox.
+const NetworkCommandPattern = `\b(curl|wget|iwr|irm|invoke-webrequest|invoke-restmethod|nc|ncat|netcat|telnet|ssh|scp|sftp|ftp|ping|tracert|traceroute|nslookup|dig|host|whois|openssl\s+s_client|Test-NetConnection)\b`
+
+var networkCommandRE = regexp.MustCompile(NetworkCommandPattern)
+
+// IsNetworkCommand reports whether cmd reaches the network.
+func IsNetworkCommand(cmd string) bool {
+	normalized := strings.ToLower(whitespaceRun.ReplaceAllString(strings.TrimSpace(cmd), " "))
+	if normalized == "" {
+		return false
+	}
+	return networkCommandRE.MatchString(normalized)
+}
+
 // The rules are applied to the lower-cased, whitespace-normalized command.
-// Both POSIX shell and Windows cmd/PowerShell syntax are covered.
+// Both POSIX shell and Windows cmd/PowerShell syntax are covered. Network
+// commands are not listed here: they are classified as dangerous only when the
+// guard is told the session's network policy is off (see SetDenyNetwork).
 var dangerRules = []dangerRule{
 	{regexp.MustCompile(`\brm\s+(-[a-z]+\s+)*-[a-z]*(r[a-z]*f|f[a-z]*r)\b|\brm\s+--recursive\b[^|;&]*--force\b|\brm\s+--force\b[^|;&]*--recursive\b`), "recursive forced delete (rm -rf)"},
 	{regexp.MustCompile(`\brm\b[^|;&]*\s-[a-z]*r[a-z]*\b|\brm\b[^|;&]*\s--recursive\b`), "recursive delete (rm -r)"},
@@ -105,9 +126,18 @@ var whitespaceRun = regexp.MustCompile(`\s+`)
 // high-risk, together with a human-readable reason. It understands both POSIX
 // and Windows PowerShell/cmd syntax.
 func ClassifyCommand(cmd string) (dangerous bool, reason string) {
+	return classifyWithNetworkPolicy(cmd, false)
+}
+
+// classifyWithNetworkPolicy is ClassifyCommand plus the session's network
+// policy: when denyNetwork is set, network-reaching commands are dangerous.
+func classifyWithNetworkPolicy(cmd string, denyNetwork bool) (dangerous bool, reason string) {
 	normalized := strings.ToLower(whitespaceRun.ReplaceAllString(strings.TrimSpace(cmd), " "))
 	if normalized == "" {
 		return false, ""
+	}
+	if denyNetwork && networkCommandRE.MatchString(normalized) {
+		return true, "network access (security.network is off)"
 	}
 	for _, rule := range dangerRules {
 		if rule.re.MatchString(normalized) {
@@ -120,11 +150,12 @@ func ClassifyCommand(cmd string) (dangerous bool, reason string) {
 // CommandGuard applies an ApprovalMode to commands before execution.
 // It is safe for concurrent use.
 type CommandGuard struct {
-	mu      sync.RWMutex
-	mode    ApprovalMode
-	handler ApprovalHandler
-	allowed map[string]struct{} // session allowlist for DecisionAllowSession
-	nextID  uint64
+	mu          sync.RWMutex
+	mode        ApprovalMode
+	handler     ApprovalHandler
+	allowed     map[string]struct{} // session allowlist for DecisionAllowSession
+	denyNetwork bool                // security.network=off: network commands are dangerous
+	nextID      uint64
 }
 
 // NewCommandGuard creates a guard with the given mode and handler. A nil
@@ -157,6 +188,15 @@ func (g *CommandGuard) SetHandler(h ApprovalHandler) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.handler = h
+}
+
+// SetDenyNetwork turns the security.network=off policy on or off for this
+// guard: while on, commands that reach the network are classified as
+// dangerous (asked in "ask" mode, refused in "deny-dangerous").
+func (g *CommandGuard) SetDenyNetwork(deny bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.denyNetwork = deny
 }
 
 // AllowSession pre-approves an exact command for this session.
@@ -217,6 +257,7 @@ func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error 
 		_, preApproved = g.allowed[cmd]
 	}
 	handler := g.handler
+	denyNetwork := g.denyNetwork
 	var id string
 	if !preApproved {
 		g.nextID++
@@ -228,7 +269,7 @@ func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error 
 		return nil
 	}
 
-	dangerous, reason := ClassifyCommand(cmd)
+	dangerous, reason := classifyWithNetworkPolicy(cmd, denyNetwork)
 
 	switch mode {
 	case ApprovalYOLO:
@@ -296,6 +337,7 @@ func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd
 		_, preApproved = g.allowed[displayCmd]
 	}
 	handler := g.handler
+	denyNetwork := g.denyNetwork
 	var id string
 	if !preApproved {
 		g.nextID++
@@ -305,6 +347,13 @@ func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd
 
 	if preApproved {
 		return nil
+	}
+
+	// The caller's own classification wins, but the session network policy can
+	// still escalate a command it would otherwise allow.
+	if denyNetwork && !dangerous && IsNetworkCommand(displayCmd) {
+		dangerous = true
+		reason = "network access (security.network is off)"
 	}
 
 	switch mode {

@@ -124,6 +124,12 @@ type StandardRegistryOpts struct {
 	Warn            func(string)
 	// EnableWeb adds web_search and web_extract (network access).
 	EnableWeb bool
+	// DenyNetwork applies the security.network=off policy to the guard:
+	// network-reaching commands are classified as dangerous.
+	DenyNetwork bool
+	// WebSearchBackend selects the web_search backend ("auto", "tavily",
+	// "brave", "duckduckgo"). Empty means "auto".
+	WebSearchBackend string
 	// WebMaxExtractChars overrides the default/max character limit for web_extract when > 0.
 	WebMaxExtractChars int
 	// EnableRunGo adds the run_go script tool when a Go toolchain is present.
@@ -157,6 +163,9 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 	if guard == nil {
 		guard = tools.NewCommandGuard(tools.ApprovalDenyDangerous, nil)
 	}
+	if opts.DenyNetwork {
+		guard.SetDenyNetwork(true)
+	}
 	terminal := tools.NewTerminalTool(opts.WorkDir, guard)
 	if opts.Backend != nil {
 		terminal.SetBackend(opts.Backend)
@@ -180,7 +189,11 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 	}
 
 	if opts.EnableWeb {
-		r.Register(tools.NewWebSearchTool())
+		search := tools.NewWebSearchTool()
+		if backend := strings.TrimSpace(opts.WebSearchBackend); backend != "" {
+			search.Backend = backend
+		}
+		r.Register(search)
 		extract := tools.NewWebExtractTool()
 		extract.DefaultMaxChars = opts.WebMaxExtractChars
 		r.Register(extract)

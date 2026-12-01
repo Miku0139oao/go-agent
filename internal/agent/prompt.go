@@ -73,6 +73,8 @@ type PromptInputs struct {
 	Skills *skills.Loader
 	// Now optionally overrides the clock used for the current date (tests).
 	Now func() time.Time
+	// NetworkOff injects the "no network" operating rule into the prompt.
+	NetworkOff bool
 }
 
 // BuildSystemPrompt assembles the session system prompt. It is called once per
@@ -115,6 +117,13 @@ func BuildSystemPrompt(in PromptInputs) (string, error) {
 	}
 
 	sections = append(sections, runtimeContext(in.WorkingDir, now()))
+
+	if in.NetworkOff {
+		sections = append(sections, "# Network\n\n"+
+			"This session has no network access: do not use web tools or run commands that reach the network "+
+			"(curl, wget, ssh, package downloads from the internet). Work with local files and installed tools instead. "+
+			"The terminal enforces this as a guardrail, not a sandbox — treat the restriction as binding.")
+	}
 
 	if name, agents := discoverContextFile(in.WorkingDir); agents != "" {
 		sections = append(sections, fmt.Sprintf("# Project instructions (%s)\n\n%s", name, agents))

@@ -238,6 +238,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 		Memory:     cfg.Memory,
 		Skills:     cfg.SkillsLoader,
 		Now:        cfg.Now,
+		NetworkOff: cfg.Config.Security.NetworkOff(),
 	})
 	if err != nil {
 		return nil, err
@@ -256,7 +257,9 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 			SkillsManager:      cfg.SkillsManager,
 			Store:              cfg.Store,
 			ExcludeSessionID:   func() string { return r.session.ID },
-			EnableWeb:          true,
+			EnableWeb:          cfg.Config.Web.IsEnabled() && !cfg.Config.Security.NetworkOff(),
+			DenyNetwork:        cfg.Config.Security.NetworkOff(),
+			WebSearchBackend:   cfg.Config.Web.SearchProvider,
 			WebMaxExtractChars: cfg.Config.Web.MaxExtractChars,
 			EnableRunGo:        true,
 			Backend:            cfg.Backend,

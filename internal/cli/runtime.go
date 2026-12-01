@@ -230,6 +230,9 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	for _, warning := range st.Warnings() {
 		rt.addWarning(warning)
 	}
+	if cfg.Security.NetworkOff() {
+		rt.addWarning("security.network=off: terminal commands that reach the network count as dangerous, and web tools are disabled. This is a prompt + guardrail policy, not a sandbox — only sandbox.backend=docker with sandbox.network=none provides hard isolation.")
+	}
 	rt.SkillsManager = skills.NewManager(paths.SkillsDir, rt.SkillsLoader)
 	// Record curator metadata for skills the agent creates or deletes through
 	// skill_manage. User installs are recorded by the skills CLI.
@@ -594,12 +597,15 @@ func (rt *Runtime) Close() error {
 }
 
 // ApprovalGuard creates a command guard for this process. mode overrides
-// cfg.ApprovalMode when non-empty.
+// cfg.ApprovalMode when non-empty. The guard carries the session network
+// policy (security.network=off marks network commands dangerous).
 func (rt *Runtime) ApprovalGuard(mode string) *tools.CommandGuard {
 	if strings.TrimSpace(mode) == "" {
 		mode = rt.Cfg.ApprovalMode
 	}
-	return tools.NewCommandGuard(toolsApprovalMode(mode), nil)
+	guard := tools.NewCommandGuard(toolsApprovalMode(mode), nil)
+	guard.SetDenyNetwork(rt.Cfg != nil && rt.Cfg.Security.NetworkOff())
+	return guard
 }
 
 // CronCommandGate returns the execution-time vetting hook for the scheduler's
@@ -720,7 +726,9 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		ExcludeSessionID:   excludeSessionID,
 		SessionSearcher:    rt.SessionSearcher(),
 		Warn:               rt.addWarning,
-		EnableWeb:          true,
+		EnableWeb:          cfg.Web.IsEnabled() && !cfg.Security.NetworkOff(),
+		DenyNetwork:        cfg.Security.NetworkOff(),
+		WebSearchBackend:   cfg.Web.SearchProvider,
 		WebMaxExtractChars: cfg.Web.MaxExtractChars,
 		EnableRunGo:        true,
 		Backend:            rt.ExecBackend,
@@ -772,6 +780,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		WorkingDir: workDir,
 		Memory:     rt.Memory,
 		Skills:     rt.SkillsLoader,
+		NetworkOff: cfg.Security.NetworkOff(),
 	})
 	if err != nil {
 		if pm != nil {
