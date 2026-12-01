@@ -112,10 +112,19 @@ func SelectCompressionSpan(msgs []*store.Message, headKeep, tailKeep int) (middl
 	if owner := owningAssistant(msgs, start); owner >= 0 && owner < start {
 		start = owner
 	}
-	// A boundary that would leave tool results outside the span must move
-	// forward past them.
-	for end < len(msgs) && isToolResult(msgs[end]) {
-		end++
+	// The tail boundary moves back the same way. Extending it forward instead
+	// swallowed the protected tail: with a small protect_last_n the span
+	// reached past the newest tool results and summarized work that had just
+	// happened. Keeping the whole group inside the tail protects both.
+	for end > start && end < len(msgs) && isToolResult(msgs[end]) {
+		owner := owningAssistant(msgs, end)
+		if owner < 0 {
+			break // orphaned result: leaving it in the tail is harmless
+		}
+		if owner <= start {
+			break // the group's head is already inside the span; keep the rest protected
+		}
+		end = owner
 	}
 
 	if start < 0 {

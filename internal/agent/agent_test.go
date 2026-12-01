@@ -1715,3 +1715,28 @@ func (c *cancelTool) Execute(ctx context.Context, _ json.RawMessage) (string, er
 	<-ctx.Done()
 	return "", ctx.Err()
 }
+
+// A small protect_last_n must not let the tool-group boundary expansion
+// swallow the protected tail and summarize the freshest tool results: the
+// boundary snaps back to the assistant that issued the final calls instead.
+func TestSelectCompressionSpanSmallTailKeepsToolGroup(t *testing.T) {
+	msgs := []*store.Message{
+		{ID: 1, Seq: 1, Role: "user"},
+		{ID: 2, Seq: 2, Role: "assistant"},
+		{ID: 3, Seq: 3, Role: "user"},
+		{ID: 4, Seq: 4, Role: "assistant", ToolCallsJSON: `[{"id":"c1","name":"x","arguments":"{}"}]`},
+		{ID: 5, Seq: 5, Role: "tool", ToolCallID: "c1"},
+		{ID: 6, Seq: 6, Role: "tool", ToolCallID: "c1"},
+	}
+	for _, tail := range []int{1, 2} {
+		ids, _, _ := SelectCompressionSpan(msgs, 1, tail)
+		if len(ids) == 0 {
+			t.Fatalf("tail=%d: expected a compressible prefix, got none", tail)
+		}
+		for _, id := range ids {
+			if id >= 4 {
+				t.Fatalf("tail=%d: span %v swallowed the protected tool group at messages 4-6", tail, ids)
+			}
+		}
+	}
+}
