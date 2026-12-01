@@ -35,6 +35,8 @@ type ReadFileTool struct {
 	// confine rejects path arguments that resolve outside workDir. Isolated
 	// subagents (a Git worktree) set it so child reads cannot escape the tree.
 	confine bool
+	// sandboxed confines paths to the sandbox mount root (workDir).
+	sandboxed bool
 	// guard, when set, is the session guard. Reads of credential stores are
 	// refused; reads never prompt.
 	guard *CommandGuard
@@ -42,6 +44,9 @@ type ReadFileTool struct {
 
 // SetGuard attaches the session guard for the credential denylist.
 func (t *ReadFileTool) SetGuard(g *CommandGuard) { t.guard = g }
+
+// SetSandboxed confines this tool to the sandbox mount root.
+func (t *ReadFileTool) SetSandboxed(v bool) { t.sandboxed = v }
 
 // NewReadFileTool creates a read_file tool rooted at workDir.
 func NewReadFileTool(workDir string) *ReadFileTool { return &ReadFileTool{workDir: workDir} }
@@ -92,7 +97,7 @@ func (t *ReadFileTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	if strings.TrimSpace(args.Path) == "" {
 		return "", errors.New("read_file: path is required")
 	}
-	path, err := resolveToolPath(args.Path, t.workDir, t.confine)
+	path, err := resolveFileToolPath(args.Path, t.workDir, t.confine, t.sandboxed)
 	if err != nil {
 		return "", fmt.Errorf("read_file: %w", err)
 	}
@@ -222,15 +227,19 @@ func trimLineTerminator(line []byte) []byte {
 
 // WriteFileTool writes files atomically, creating parent directories.
 type WriteFileTool struct {
-	workDir string
-	confine bool
-	guard   *CommandGuard
-	gate    instructionGate
+	workDir   string
+	confine   bool
+	sandboxed bool
+	guard     *CommandGuard
+	gate      instructionGate
 }
 
 // SetGuard attaches the session guard: instruction-file writes then require
 // human approval in every mode. A nil guard refuses them (fail closed).
 func (t *WriteFileTool) SetGuard(g *CommandGuard) { t.guard = g }
+
+// SetSandboxed confines this tool to the sandbox mount root.
+func (t *WriteFileTool) SetSandboxed(v bool) { t.sandboxed = v }
 
 // SetFileSafety applies the operator's protected-instruction options.
 func (t *WriteFileTool) SetFileSafety(opts FileSafetyOptions) { t.gate = opts.gate() }
@@ -274,7 +283,7 @@ func (t *WriteFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	if strings.TrimSpace(args.Path) == "" {
 		return "", errors.New("write_file: path is required")
 	}
-	path, err := resolveToolPath(args.Path, t.workDir, t.confine)
+	path, err := resolveFileToolPath(args.Path, t.workDir, t.confine, t.sandboxed)
 	if err != nil {
 		return "", fmt.Errorf("write_file: %w", err)
 	}
@@ -319,15 +328,19 @@ func fileContentMatches(path, content string) bool {
 
 // PatchFileTool performs exact-string replacement edits.
 type PatchFileTool struct {
-	workDir string
-	confine bool
-	guard   *CommandGuard
-	gate    instructionGate
+	workDir   string
+	confine   bool
+	sandboxed bool
+	guard     *CommandGuard
+	gate      instructionGate
 }
 
 // SetGuard attaches the session guard: instruction-file patches then require
 // human approval in every mode. A nil guard refuses them (fail closed).
 func (t *PatchFileTool) SetGuard(g *CommandGuard) { t.guard = g }
+
+// SetSandboxed confines this tool to the sandbox mount root.
+func (t *PatchFileTool) SetSandboxed(v bool) { t.sandboxed = v }
 
 // SetFileSafety applies the operator's protected-instruction options.
 func (t *PatchFileTool) SetFileSafety(opts FileSafetyOptions) { t.gate = opts.gate() }
@@ -381,7 +394,7 @@ func (t *PatchFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	if args.OldString == args.NewString {
 		return "", errors.New("patch: old_string and new_string are identical; nothing to do")
 	}
-	path, err := resolveToolPath(args.Path, t.workDir, t.confine)
+	path, err := resolveFileToolPath(args.Path, t.workDir, t.confine, t.sandboxed)
 	if err != nil {
 		return "", fmt.Errorf("patch: %w", err)
 	}
@@ -432,8 +445,9 @@ func (t *PatchFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 
 // SearchFilesTool searches file paths and contents recursively.
 type SearchFilesTool struct {
-	workDir string
-	confine bool
+	workDir   string
+	confine   bool
+	sandboxed bool
 }
 
 // NewSearchFilesTool creates a search_files tool rooted at workDir.
@@ -441,6 +455,9 @@ func NewSearchFilesTool(workDir string) *SearchFilesTool { return &SearchFilesTo
 
 // Name implements Tool.
 func (t *SearchFilesTool) Name() string { return "search_files" }
+
+// SetSandboxed confines this tool to the sandbox mount root.
+func (t *SearchFilesTool) SetSandboxed(v bool) { t.sandboxed = v }
 
 // Description implements Tool.
 func (t *SearchFilesTool) Description() string {
@@ -484,7 +501,7 @@ func (t *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 	}
 	root := t.workDir
 	if strings.TrimSpace(args.Path) != "" {
-		resolved, rerr := resolveToolPath(args.Path, t.workDir, t.confine)
+		resolved, rerr := resolveFileToolPath(args.Path, t.workDir, t.confine, t.sandboxed)
 		if rerr != nil {
 			return "", fmt.Errorf("search_files: %w", rerr)
 		}
@@ -715,6 +732,41 @@ func resolveToolPath(p, base string, confine bool) (string, error) {
 		return "", fmt.Errorf("%q escapes the isolated worktree", p)
 	}
 	return resolved, nil
+}
+
+// resolveSandboxPath resolves p against base and rejects any target that
+// escapes base. With sandbox.backend set (Docker), the backend only mounts
+// WorkingDir at /workspace; a file tool touching anything outside that mount
+// would act on the host while the terminal acts in the container, so the
+// mount root becomes the file tools' boundary. Absolute paths that stay
+// inside base are allowed (unlike the worktree confinement).
+func resolveSandboxPath(p, base string) (string, error) {
+	if base == "" {
+		base = workDirOrCurrent(base)
+	}
+	resolved := resolvePath(p, base)
+	realBase, err := evalSymlinksExisting(base)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace %q: %w", base, err)
+	}
+	realTarget, err := evalSymlinksExisting(resolved)
+	if err != nil {
+		return "", fmt.Errorf("resolve %q: %w", p, err)
+	}
+	rel, err := filepath.Rel(realBase, realTarget)
+	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%q is outside the sandbox workspace; only files under %s are reachable when a sandbox backend is configured", p, base)
+	}
+	return resolved, nil
+}
+
+// resolveFileToolPath applies the tool's path policy: sandbox confinement
+// (mount root) wins over the subagent worktree confinement.
+func resolveFileToolPath(p, base string, confine, sandboxed bool) (string, error) {
+	if sandboxed {
+		return resolveSandboxPath(p, base)
+	}
+	return resolveToolPath(p, base, confine)
 }
 
 // isBinary sniffs for NUL bytes in the head of the data.

@@ -1,6 +1,10 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/Miku0139oao/go-agent/internal/tools"
@@ -57,5 +61,45 @@ func TestBuildStandardRegistryAllowedTools(t *testing.T) {
 	})
 	if names := reg.Names(); len(names) != 1 || names[0] != "read_file" {
 		t.Fatalf("unavailable allowed tool = %v, want [read_file]", names)
+	}
+}
+
+// fakeBackend satisfies tools.ExecBackend without running anything.
+type fakeBackend struct{}
+
+func (fakeBackend) Name() string { return "fake" }
+func (fakeBackend) Execute(ctx context.Context, req tools.ExecRequest) (tools.ExecResult, error) {
+	return tools.ExecResult{}, nil
+}
+
+// TestRegistrySandboxesFileTools pins that configuring an ExecBackend turns
+// on the file tools' mount-root confinement.
+func TestRegistrySandboxesFileTools(t *testing.T) {
+	work := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "host.txt"), []byte("host"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := BuildStandardRegistry(StandardRegistryOpts{
+		WorkDir: work,
+		Backend: fakeBackend{},
+	})
+	write, ok := reg.Get("write_file")
+	if !ok {
+		t.Fatal("write_file missing")
+	}
+	args, _ := json.Marshal(map[string]string{"path": filepath.Join(outside, "x.txt"), "content": "x"})
+	if _, err := write.Execute(context.Background(), args); err == nil {
+		t.Fatal("registry-configured write_file escaped the sandbox mount")
+	}
+
+	// Without a backend the same write is fine.
+	reg = BuildStandardRegistry(StandardRegistryOpts{WorkDir: work, FileSafety: tools.FileSafetyOptions{DisableInstructionGate: true}})
+	write, _ = reg.Get("write_file")
+	// No guard handler: instruction gate off so AGENTS-like names do not
+	// matter; this target is ordinary anyway.
+	if _, err := write.Execute(context.Background(), args); err != nil {
+		t.Fatalf("non-sandboxed write refused: %v", err)
 	}
 }

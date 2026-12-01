@@ -188,14 +188,20 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 	r.Register(tools.NewPatchFileTool(opts.WorkDir))
 	r.Register(tools.NewSearchFilesTool(opts.WorkDir))
 	// The file tools share the session guard: credential paths are refused,
-	// and instruction-file writes require human approval in every mode.
-	for _, name := range []string{"read_file", "write_file", "patch"} {
+	// and instruction-file writes require human approval in every mode. With
+	// a sandbox backend configured they are also confined to the mount root:
+	// the backend only mounts workDir, so anything else would be host-side
+	// files the container cannot see.
+	for _, name := range []string{"read_file", "write_file", "patch", "search_files"} {
 		if t, ok := r.Get(name); ok {
 			if gated, ok := t.(interface{ SetGuard(*tools.CommandGuard) }); ok {
 				gated.SetGuard(guard)
 			}
 			if configured, ok := t.(interface{ SetFileSafety(tools.FileSafetyOptions) }); ok {
 				configured.SetFileSafety(opts.FileSafety)
+			}
+			if sandboxed, ok := t.(interface{ SetSandboxed(bool) }); ok {
+				sandboxed.SetSandboxed(opts.Backend != nil)
 			}
 		}
 	}
