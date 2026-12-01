@@ -630,6 +630,11 @@ func (c MCPServerConfig) IsEnabled() bool {
 type GatewayConfig struct {
 	WhatsApp WhatsAppConfig `yaml:"whatsapp"`
 	Discord  DiscordConfig  `yaml:"discord"`
+	// MidTurn controls what an ordinary message does while a turn is already
+	// running in the same chat: "steer" (default) injects it into the active
+	// turn, matching the TUI; "queue" waits for the next turn and replies with
+	// the queue position. Only the user who started the turn may steer it.
+	MidTurn string `yaml:"mid_turn"`
 }
 
 // WhatsAppConfig controls the WhatsApp gateway.
@@ -781,6 +786,7 @@ func DefaultConfig() *Config {
 		MCPServers: map[string]MCPServerConfig{},
 		Gateway: GatewayConfig{
 			Discord: DiscordConfig{TokenEnv: DefaultDiscordTokenEnv},
+			MidTurn: "steer",
 		},
 		STT: STTConfig{
 			BaseURL:   DefaultSTTBaseURL,
@@ -1518,6 +1524,15 @@ func SetField(cfg *Config, dotPath, value string) error {
 		}
 		if normalized != NetworkAllowed && normalized != NetworkOff {
 			return fmt.Errorf("config: invalid security.network %q (want allowed or off)", value)
+		}
+		value = normalized
+	case "mid_turn", "mid-turn":
+		normalized := strings.ToLower(strings.TrimSpace(value))
+		if normalized == "" {
+			normalized = "steer"
+		}
+		if normalized != "steer" && normalized != "queue" {
+			return fmt.Errorf("config: invalid gateway.mid_turn %q (want steer or queue)", value)
 		}
 		value = normalized
 	}

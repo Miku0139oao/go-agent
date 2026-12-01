@@ -18,6 +18,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/redact"
 	"github.com/Miku0139oao/go-agent/internal/skills"
 	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/toolfmt"
 	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
@@ -37,7 +38,13 @@ const (
 	liveEditMaxRunes = 1950
 
 	// liveToolLines caps how many tool status lines the live view keeps.
-	liveToolLines = 8
+	liveToolLines = 6
+
+	// liveMaxSteerLines caps how many "↪ steer" lines the live view keeps.
+	liveMaxSteerLines = 3
+
+	// liveSummaryCells bounds one tool summary in the live view.
+	liveSummaryCells = 80
 
 	// stopTimeout bounds the graceful adapter shutdown performed by Start.
 	stopTimeout = 15 * time.Second
@@ -167,6 +174,10 @@ type chatState struct {
 	cancelMu     sync.Mutex
 	activeCancel context.CancelFunc
 	activeRunner *agent.SessionRunner
+	// activeLive is the live progress view of the in-flight turn, if the
+	// adapter supports editable messages. Guarded by cancelMu so a steering
+	// message can append to it without touching the chat's turn mutex.
+	activeLive *liveTurn
 
 	// arrival orders the chat's turns by message arrival. Tickets are stamped
 	// where the adapter delivers a message, before its goroutine starts, so
@@ -252,6 +263,26 @@ func (f *chatFIFO) advanceLocked() {
 		delete(f.skipped, f.serving)
 		f.serving++
 	}
+}
+
+// position reports the 1-based place of ticket t in the queue. 0 means the
+// ticket is already being served.
+func (f *chatFIFO) position(t uint64) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if t <= f.serving {
+		return 0
+	}
+	pos := int(t - f.serving)
+	for skipped := range f.skipped {
+		if skipped >= f.serving && skipped < t {
+			pos--
+		}
+	}
+	if pos < 1 {
+		pos = 1
+	}
+	return pos
 }
 
 // NewRouter creates a router. A nil Config falls back to the defaults, and a
@@ -679,11 +710,55 @@ func (r *Router) runTurn(ctx context.Context, adapter Adapter, msg IncomingMessa
 // until every earlier message in the chat has finished its turn, then holds
 // both the ticket and the chat's turn lock for the whole turn.
 func (r *Router) runTurnAt(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, text string, ticket uint64) {
+	// A message that arrives while the chat is busy steers the active turn
+	// instead of waiting behind it, matching the TUI. Steering is text-only
+	// and restricted to the user who started the turn (a multi-user channel
+	// must not let someone else hijack it); everyone else queues in arrival
+	// order. In queue mode the sender gets their position instead.
+	if len(msg.Images) == 0 && r.midTurnSteers() && r.trySteerActiveTurn(ctx, adapter, msg, ch, text) {
+		ch.arrival.skip(ticket)
+		return
+	}
+	if !r.midTurnSteers() && ch.turnActive() {
+		if pos := ch.arrival.position(ticket); pos > 0 {
+			r.reply(ctx, adapter, msg.Target, fmt.Sprintf("Queued (#%d) — the current turn is still running.", pos))
+		}
+	}
 	ch.arrival.wait(ticket)
 	defer ch.arrival.done(ticket)
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	r.runTurnLocked(ctx, adapter, msg, ch, text)
+}
+
+// midTurnSteers reports whether a message sent during a turn steers it (the
+// default) rather than waiting for the next turn.
+func (r *Router) midTurnSteers() bool {
+	return strings.ToLower(strings.TrimSpace(r.config().Gateway.MidTurn)) != "queue"
+}
+
+// trySteerActiveTurn injects text into the chat's active turn when the sender
+// is the user who started it. It reports whether the message was consumed.
+func (r *Router) trySteerActiveTurn(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" || !ch.turnActive() {
+		return false
+	}
+	active := ch.currentTarget()
+	if active.UserID == "" || msg.Target.UserID == "" || active.UserID != msg.Target.UserID {
+		return false
+	}
+	if !ch.steerActive(text) {
+		return false
+	}
+	if live := ch.currentLive(); live != nil {
+		live.noteSteer(text)
+	} else {
+		// Non-editable platforms have no live view; acknowledge so the user
+		// can see the message was injected.
+		r.reply(ctx, adapter, msg.Target, "↪ steer · "+steerHead(text))
+	}
+	return true
 }
 
 // runTurnLocked executes a turn with ch.mu already held.
@@ -717,7 +792,8 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		sink         agent.EventSink
 	)
 	if editable, ok := adapter.(EditableAdapter); ok {
-		live = newLiveTurn(adapter, editable, msg.Target, r.streamEditInterval())
+		live = newLiveTurn(adapter, editable, msg.Target, runner.ModelName(), r.streamEditInterval())
+		ch.setLive(live)
 		live.begin(turnCtx)
 		defer func() {
 			if !liveFinished {
@@ -738,7 +814,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 	replyText := turnReply(result, runErr)
 	if live != nil {
 		liveFinished = true
-		live.finish(ctx, replyText)
+		live.finish(ctx, replyText, msg.ID, runErr != nil, failureHead(runErr))
 		return
 	}
 	r.reply(ctx, adapter, msg.Target, replyText)
@@ -802,6 +878,17 @@ func turnReply(result *agent.TurnResult, err error) string {
 	}
 }
 
+// failureHead is the short reason shown in a failed process record.
+func failureHead(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) {
+		return "stopped"
+	}
+	return toolfmt.Fit(toolfmt.Sanitize(err.Error()), liveSummaryCells, toolfmt.Text)
+}
+
 // ---------------------------------------------------------------------------
 // live turn progress
 // ---------------------------------------------------------------------------
@@ -810,9 +897,13 @@ func turnReply(result *agent.TurnResult, err error) string {
 type liveToolStatus struct {
 	id      string
 	name    string
+	summary string
+	kind    toolfmt.Kind
 	done    bool
-	failed  bool
+	status  toolfmt.Status
 	elapsed time.Duration
+	// note is the short failure reason shown after "—" (exit 1, timed out, …).
+	note string
 }
 
 // liveTurn keeps one editable "working" message up to date while a turn runs.
@@ -822,6 +913,8 @@ type liveTurn struct {
 	adapter  Adapter
 	editable EditableAdapter
 	target   Target
+	model    string
+	started  time.Time
 	interval time.Duration
 	ctx      context.Context
 
@@ -829,6 +922,10 @@ type liveTurn struct {
 	messageID string
 	createErr error
 	tools     []liveToolStatus
+	// toolTotal counts every tool call in the turn, including the ones the
+	// capped window no longer shows.
+	toolTotal int
+	steers    []string
 	streamed  strings.Builder
 	lastBody  string
 	lastEdit  time.Time
@@ -846,18 +943,21 @@ type liveTurn struct {
 }
 
 // newLiveTurn prepares a live view. begin must be called before the turn runs.
-func newLiveTurn(adapter Adapter, editable EditableAdapter, target Target, interval time.Duration) *liveTurn {
+func newLiveTurn(adapter Adapter, editable EditableAdapter, target Target, model string, interval time.Duration) *liveTurn {
 	if interval <= 0 {
 		interval = DefaultStreamEditInterval
 	}
+	now := time.Now
 	return &liveTurn{
 		adapter:  adapter,
 		editable: editable,
 		target:   target,
+		model:    model,
+		started:  now(),
 		interval: interval,
 		kick:     make(chan struct{}, 1),
 		done:     make(chan struct{}),
-		now:      time.Now,
+		now:      now,
 	}
 }
 
@@ -869,7 +969,7 @@ func (l *liveTurn) begin(ctx context.Context) {
 		ctx = context.Background()
 	}
 	l.ctx = ctx
-	const placeholder = "⏳ Thinking..."
+	placeholder := l.thinkingLine(l.now())
 	id, err := l.editable.SendTextReturningID(ctx, l.target, placeholder)
 	l.mu.Lock()
 	if err != nil {
@@ -893,24 +993,39 @@ func (l *liveTurn) handle(ev agent.Event) {
 	}
 	switch ev.Type {
 	case agent.EventToolStart:
-		l.appendToolLocked(liveToolStatus{id: ev.ToolCallID, name: ev.ToolName})
+		analysis := toolfmt.Analyze(ev.ToolName, ev.ToolArgs)
+		l.appendToolLocked(liveToolStatus{
+			id:      ev.ToolCallID,
+			name:    ev.ToolName,
+			summary: analysis.Summary,
+			kind:    analysis.Kind,
+			status:  toolfmt.Running,
+		})
 	case agent.EventToolEnd:
 		status := liveToolStatus{
 			id:      ev.ToolCallID,
 			name:    ev.ToolName,
 			done:    true,
-			failed:  ev.ToolErr != nil,
+			status:  toolfmt.EndStatus(ev.ToolName, ev.ToolOutput, ev.ToolErr),
 			elapsed: ev.ToolDuration,
+		}
+		if status.status == toolfmt.Failed || status.status == toolfmt.Cancelled {
+			status.note = toolFailureNote(ev)
 		}
 		replaced := false
 		for i := len(l.tools) - 1; i >= 0; i-- {
 			if l.tools[i].id == status.id && !l.tools[i].done {
+				status.summary = l.tools[i].summary
+				status.kind = l.tools[i].kind
 				l.tools[i] = status
 				replaced = true
 				break
 			}
 		}
 		if !replaced {
+			analysis := toolfmt.Analyze(ev.ToolName, ev.ToolArgs)
+			status.summary = analysis.Summary
+			status.kind = analysis.Kind
 			l.appendToolLocked(status)
 		}
 	case agent.EventTextDelta:
@@ -929,22 +1044,53 @@ func (l *liveTurn) handle(ev agent.Event) {
 	}
 }
 
-// appendToolLocked adds a status line and caps the list. l.mu must be held.
+// appendToolLocked adds a status line and caps the visible window. l.mu must
+// be held.
 func (l *liveTurn) appendToolLocked(status liveToolStatus) {
+	l.toolTotal++
 	l.tools = append(l.tools, status)
 	if len(l.tools) > liveToolLines {
 		l.tools = append([]liveToolStatus(nil), l.tools[len(l.tools)-liveToolLines:]...)
 	}
 }
 
+// noteSteer records one steering message for the live view. The caller has
+// already injected the text into the runner.
+func (l *liveTurn) noteSteer(text string) {
+	head := steerHead(text)
+	if head == "" {
+		return
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return
+	}
+	l.steers = append(l.steers, head)
+	if len(l.steers) > liveMaxSteerLines {
+		l.steers = append([]string(nil), l.steers[len(l.steers)-liveMaxSteerLines:]...)
+	}
+	l.mu.Unlock()
+	select {
+	case l.kick <- struct{}{}:
+	default:
+	}
+}
+
 // run publishes throttled edits until the turn finishes.
 func (l *liveTurn) run() {
 	defer l.wg.Done()
+	// The thinking header's elapsed label advances without any agent event,
+	// so the worker also wakes on a coarse one-second tick. publish() edits
+	// only when the rendered body actually changed.
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-l.done:
 			return
 		case <-l.kick:
+		case <-ticker.C:
 		}
 
 		l.mu.Lock()
@@ -1011,30 +1157,160 @@ func (l *liveTurn) publish() {
 	l.mu.Unlock()
 }
 
-// renderLocked builds the current live view, redacted and clipped to one
-// editable message. l.mu must be held.
-func (l *liveTurn) renderLocked() string {
-	var b strings.Builder
-	if len(l.tools) == 0 && l.streamed.Len() == 0 {
-		return "⏳ Thinking..."
+// thinkingLine is the "no events yet" header shown while the model thinks.
+func (l *liveTurn) thinkingLine(now time.Time) string {
+	model := toolfmt.Sanitize(l.model)
+	if model == "" {
+		model = "model"
 	}
-	b.WriteString("⏳ Working")
+	line := fmt.Sprintf("🧠 %s · thinking · %s", model, toolfmt.LiveDuration(now.Sub(l.started)))
+	return limitLiveRunes(line, liveEditMaxRunes)
+}
+
+// renderLocked builds the current live view, redacted and clipped to one
+// editable message while keeping the header and tool lines visible. l.mu must
+// be held.
+func (l *liveTurn) renderLocked() string {
+	now := l.now()
+	if len(l.tools) == 0 && len(l.steers) == 0 && l.streamed.Len() == 0 {
+		return l.thinkingLine(now)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "⚙️ working · %s · %d %s",
+		toolfmt.LiveDuration(now.Sub(l.started)), l.toolTotal, pluralCount(l.toolTotal, "tool", "tools"))
+	for _, steer := range l.steers {
+		b.WriteString("\n↪ steer · ")
+		b.WriteString(steer)
+	}
+	if earlier := l.toolTotal - len(l.tools); earlier > 0 {
+		fmt.Fprintf(&b, "\n… +%d earlier", earlier)
+	}
 	for _, status := range l.tools {
 		b.WriteString("\n")
-		switch {
-		case !status.done:
-			fmt.Fprintf(&b, "🔧 %s...", status.name)
-		case status.failed:
-			fmt.Fprintf(&b, "✗ %s (%s)", status.name, shortDuration(status.elapsed))
-		default:
-			fmt.Fprintf(&b, "✓ %s (%s)", status.name, shortDuration(status.elapsed))
+		b.WriteString(renderLiveTool(status))
+	}
+	body := b.String()
+	if text := strings.TrimSpace(l.streamed.String()); text != "" {
+		const sep = "\n\n──────────────\n"
+		budget := liveEditMaxRunes - len([]rune(body)) - len([]rune(sep))
+		if budget > 16 {
+			body += sep + tailRunes(text, budget)
 		}
 	}
-	if text := strings.TrimSpace(l.streamed.String()); text != "" {
-		b.WriteString("\n\n")
-		b.WriteString(text)
+	return limitLiveRunes(redact.Redact(body), liveEditMaxRunes)
+}
+
+// renderLiveTool renders one tool line:
+//
+//	✓ terminal · `go test ./...` (1.2s)
+//	🔧 search_files · `"ClassifyGoCode" in internal/tools` …
+//	✗ terminal · `go test ./...` — exit 1
+func renderLiveTool(st liveToolStatus) string {
+	name := toolfmt.Sanitize(st.name)
+	if name == "" {
+		name = "tool"
 	}
-	return clipLiveText(redact.Redact(b.String()))
+	glyph := "✓"
+	switch st.status {
+	case toolfmt.Running:
+		glyph = "🔧"
+	case toolfmt.Failed, toolfmt.Cancelled:
+		glyph = "✗"
+	}
+	line := glyph + " " + name
+	summary := strings.ReplaceAll(toolfmt.Sanitize(st.summary), "`", "")
+	summary = toolfmt.Fit(summary, liveSummaryCells, st.kind)
+	if summary != "" {
+		line += " · `" + summary + "`"
+	}
+	if !st.done {
+		return line + " …"
+	}
+	if st.status == toolfmt.Failed || st.status == toolfmt.Cancelled {
+		if st.note != "" {
+			line += " — " + st.note
+		}
+		return line
+	}
+	if st.elapsed > 0 {
+		line += " (" + toolfmt.Duration(st.elapsed) + ")"
+	}
+	return line
+}
+
+// toolFailureNote extracts a short failure reason from the event: the tool
+// error, or the authoritative status line of a whitelisted execution tool.
+func toolFailureNote(ev agent.Event) string {
+	if ev.ToolErr != nil {
+		return toolfmt.Fit(toolfmt.Sanitize(ev.ToolErr.Error()), liveSummaryCells, toolfmt.Text)
+	}
+	for _, raw := range strings.Split(ev.ToolOutput, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "status:"); ok {
+			rest = strings.TrimSpace(rest)
+			switch {
+			case strings.HasPrefix(rest, "exited with code"):
+				return "exit " + strings.TrimSpace(strings.TrimPrefix(rest, "exited with code"))
+			case strings.HasPrefix(rest, "timed out"):
+				return "timed out"
+			case strings.HasPrefix(rest, "canceled"), strings.HasPrefix(rest, "cancelled"):
+				return "cancelled"
+			case strings.HasPrefix(rest, "failed"):
+				return "failed"
+			}
+		}
+		return toolfmt.Fit(toolfmt.Sanitize(line), liveSummaryCells, toolfmt.Text)
+	}
+	return "failed"
+}
+
+// steerHead clips a steering message for one line of the live view.
+func steerHead(text string) string {
+	text = strings.TrimSpace(toolfmt.Sanitize(text))
+	if text == "" {
+		return ""
+	}
+	return toolfmt.Fit(text, liveSummaryCells, toolfmt.Text)
+}
+
+func pluralCount(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+// tailRunes returns the last max runes of s, prefixed with an ellipsis line
+// when text was dropped.
+func tailRunes(s string, max int) string {
+	runes := []rune(s)
+	if max <= 0 {
+		return ""
+	}
+	if len(runes) <= max {
+		return s
+	}
+	const prefix = "…\n"
+	keep := max - len([]rune(prefix))
+	if keep <= 0 {
+		return string(runes[len(runes)-max:])
+	}
+	return prefix + string(runes[len(runes)-keep:])
+}
+
+// limitLiveRunes keeps the head of s within max runes.
+func limitLiveRunes(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	if max <= 1 {
+		return ""
+	}
+	return string(runes[:max-1]) + "…"
 }
 
 // stopWorker stops the background edit worker idempotently.
@@ -1046,66 +1322,100 @@ func (l *liveTurn) stopWorker() {
 	l.wg.Wait()
 }
 
-// finish stops the worker and replaces the live message with the final answer,
-// sending any overflow chunks as follow-ups. On failure it falls back to a
-// plain SendText so the user always gets the answer.
-func (l *liveTurn) finish(ctx context.Context, finalText string) {
+// finish stops the worker, turns the live message into a process record (no
+// answer preview left behind), and sends the answer as a new message — as a
+// reply to the triggering message when the adapter supports message
+// references. On a failed final edit the progress message is deleted or
+// replaced with a warning so no "working…" residue survives.
+func (l *liveTurn) finish(ctx context.Context, finalText, replyTo string, failed bool, reason string) {
 	l.stopWorker()
 	l.mu.Lock()
 	messageID := l.messageID
 	createErr := l.createErr
-	lastBody := l.lastBody
+	record := l.processRecordLocked(failed, reason)
 	l.mu.Unlock()
 
 	finalText = redact.Redact(finalText)
 	if strings.TrimSpace(finalText) == "" {
 		finalText = "Done."
 	}
-	chunks := ChunkText(finalText, liveEditMaxRunes)
+
+	if createErr == nil && messageID != "" {
+		if err := l.editable.EditText(ctx, l.target, messageID, record); err != nil {
+			l.cleanupProgress(ctx, messageID)
+		}
+	}
+	l.sendFinal(ctx, finalText, replyTo)
+}
+
+// processRecordLocked builds the finished process record. l.mu must be held.
+func (l *liveTurn) processRecordLocked(failed bool, reason string) string {
+	var b strings.Builder
+	if failed {
+		reason = strings.TrimSpace(toolfmt.Sanitize(reason))
+		if reason == "" {
+			reason = "the turn ended with an error"
+		}
+		fmt.Fprintf(&b, "✗ failed · %s", reason)
+	} else {
+		elapsed := toolfmt.Duration(l.now().Sub(l.started))
+		if l.toolTotal > 0 {
+			fmt.Fprintf(&b, "✅ done · %d %s · %s", l.toolTotal, pluralCount(l.toolTotal, "tool", "tools"), elapsed)
+		} else {
+			fmt.Fprintf(&b, "✅ done · %s", elapsed)
+		}
+	}
+	for _, steer := range l.steers {
+		b.WriteString("\n↪ steer · ")
+		b.WriteString(steer)
+	}
+	if earlier := l.toolTotal - len(l.tools); earlier > 0 {
+		fmt.Fprintf(&b, "\n… +%d earlier", earlier)
+	}
+	for _, status := range l.tools {
+		b.WriteString("\n")
+		b.WriteString(renderLiveTool(status))
+	}
+	return limitLiveRunes(redact.Redact(b.String()), liveEditMaxRunes)
+}
+
+// cleanupProgress removes or neutralizes a progress message whose final edit
+// failed.
+func (l *liveTurn) cleanupProgress(ctx context.Context, messageID string) {
+	if deleter, ok := l.adapter.(DeleteAdapter); ok {
+		if err := deleter.DeleteText(ctx, l.target, messageID); err == nil {
+			return
+		}
+	}
+	const warning = "⚠️ 本輪已結束，答案見下"
+	_ = l.editable.EditText(ctx, l.target, messageID, warning)
+}
+
+// sendFinal delivers the answer as a new message. The first chunk carries the
+// reply reference; the rest are plain follow-ups. Adapters without reply
+// support (or messages without an ID, such as cron pushes) fall back to a
+// normal SendText.
+func (l *liveTurn) sendFinal(ctx context.Context, text, replyTo string) {
+	chunks := ChunkText(text, liveEditMaxRunes)
 	if len(chunks) == 0 {
-		chunks = []string{finalText}
+		chunks = []string{text}
 	}
-
-	if createErr != nil || messageID == "" {
-		_ = l.adapter.SendText(ctx, l.target, finalText)
-		return
-	}
-	if chunks[0] != lastBody {
-		if err := l.editable.EditText(ctx, l.target, messageID, chunks[0]); err != nil {
-			_ = l.adapter.SendText(ctx, l.target, finalText)
-			return
+	if replyTo != "" {
+		if reply, ok := l.adapter.(ReplyAdapter); ok {
+			if err := reply.SendTextReply(ctx, l.target, replyTo, chunks[0]); err == nil {
+				for _, chunk := range chunks[1:] {
+					if strings.TrimSpace(chunk) == "" {
+						continue
+					}
+					if err := l.adapter.SendText(ctx, l.target, chunk); err != nil {
+						return
+					}
+				}
+				return
+			}
 		}
 	}
-	for _, chunk := range chunks[1:] {
-		if strings.TrimSpace(chunk) == "" {
-			continue
-		}
-		if err := l.adapter.SendText(ctx, l.target, chunk); err != nil {
-			return
-		}
-	}
-}
-
-// clipLiveText keeps the most recent part of text within one editable message.
-func clipLiveText(text string) string {
-	runes := []rune(text)
-	if len(runes) <= liveEditMaxRunes {
-		return text
-	}
-	const prefix = "…\n"
-	keep := liveEditMaxRunes - len([]rune(prefix))
-	if keep <= 0 {
-		return string(runes[len(runes)-liveEditMaxRunes:])
-	}
-	return prefix + string(runes[len(runes)-keep:])
-}
-
-// shortDuration renders a tool duration compactly for the live view.
-func shortDuration(d time.Duration) string {
-	if d < time.Millisecond {
-		return "0ms"
-	}
-	return d.Round(time.Millisecond).String()
+	_ = l.adapter.SendText(ctx, l.target, text)
 }
 
 // ensureRunner returns the chat's runner, resuming the most recent persisted
@@ -1868,6 +2178,28 @@ func (c *chatState) endTurn() {
 	defer c.cancelMu.Unlock()
 	c.activeRunner = nil
 	c.activeCancel = nil
+	c.activeLive = nil
+}
+
+// setLive records the live progress view of the in-flight turn.
+func (c *chatState) setLive(live *liveTurn) {
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	c.activeLive = live
+}
+
+// currentLive returns the live progress view of the in-flight turn, if any.
+func (c *chatState) currentLive() *liveTurn {
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	return c.activeLive
+}
+
+// turnActive reports whether a turn currently holds the chat.
+func (c *chatState) turnActive() bool {
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	return c.activeRunner != nil
 }
 
 // steerActive queues guidance for the in-flight turn. It reports false when no

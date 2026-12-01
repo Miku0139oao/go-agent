@@ -725,6 +725,60 @@ func (a *DiscordAdapter) EditText(ctx context.Context, target Target, messageID,
 	return nil
 }
 
+// ReplyAdapter and DeleteAdapter are implemented by DiscordAdapter.
+var (
+	_ ReplyAdapter  = (*DiscordAdapter)(nil)
+	_ DeleteAdapter = (*DiscordAdapter)(nil)
+)
+
+// SendTextReply implements ReplyAdapter: it sends one message as a reply to
+// replyTo using Discord's message_reference. The router chunks long answers
+// itself, so this sends exactly one message.
+func (a *DiscordAdapter) SendTextReply(ctx context.Context, target Target, replyTo, text string) error {
+	client := a.client()
+	if client == nil {
+		return errors.New("discord: not started")
+	}
+	channelID, err := parseChannelID(target.ChatID)
+	if err != nil {
+		return err
+	}
+	msgID, err := snowflake.Parse(strings.TrimSpace(replyTo))
+	if err != nil {
+		return fmt.Errorf("discord: invalid reply target %q: %w", replyTo, err)
+	}
+	content := truncateDiscordText(text)
+	if strings.TrimSpace(content) == "" {
+		return errors.New("discord: empty message")
+	}
+	create := discord.NewMessageCreate().WithContent(content).WithMessageReferenceByID(msgID)
+	if _, err := client.Rest.CreateMessage(channelID, create, rest.WithCtx(nonNilCtx(ctx))); err != nil {
+		return fmt.Errorf("discord: reply to %s in %s: %w", replyTo, target.ChatID, err)
+	}
+	return nil
+}
+
+// DeleteText implements DeleteAdapter: it removes a message the bot sent, used
+// to clean up a progress message whose final edit failed.
+func (a *DiscordAdapter) DeleteText(ctx context.Context, target Target, messageID string) error {
+	client := a.client()
+	if client == nil {
+		return errors.New("discord: not started")
+	}
+	channelID, err := parseChannelID(target.ChatID)
+	if err != nil {
+		return err
+	}
+	msgID, err := snowflake.Parse(strings.TrimSpace(messageID))
+	if err != nil {
+		return fmt.Errorf("discord: invalid message id %q: %w", messageID, err)
+	}
+	if err := client.Rest.DeleteMessage(channelID, msgID, rest.WithCtx(nonNilCtx(ctx))); err != nil {
+		return fmt.Errorf("discord: delete %s in %s: %w", messageID, target.ChatID, err)
+	}
+	return nil
+}
+
 // parseChannelID converts a Target.ChatID into a Discord snowflake.
 func parseChannelID(raw string) (snowflake.ID, error) {
 	raw = strings.TrimSpace(raw)

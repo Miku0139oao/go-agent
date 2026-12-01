@@ -91,6 +91,21 @@ type EditableAdapter interface {
 	EditText(ctx context.Context, target Target, messageID, text string) error
 }
 
+// ReplyAdapter is an optional adapter capability: sending a single message as
+// a reply to a specific incoming message (Discord's message_reference). The
+// router chunks long answers itself, so implementations send exactly one
+// message and do not split the text.
+type ReplyAdapter interface {
+	SendTextReply(ctx context.Context, target Target, replyTo, text string) error
+}
+
+// DeleteAdapter is an optional adapter capability: removing a message the bot
+// previously sent. The router uses it to clean up a stuck progress message
+// when the final edit fails.
+type DeleteAdapter interface {
+	DeleteText(ctx context.Context, target Target, messageID string) error
+}
+
 // NormalizeImageMIME lowercases a MIME type, strips parameters such as
 // "; charset=binary", and maps the legacy image/jpg spelling to image/jpeg.
 func NormalizeImageMIME(mime string) string {

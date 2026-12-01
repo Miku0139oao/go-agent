@@ -193,15 +193,24 @@ type editCall struct {
 	Text      string
 }
 
+// replyCall records one SendTextReply call on the editable mock.
+type replyCall struct {
+	ReplyTo string
+	Text    string
+}
+
 // editableMockAdapter adds live-edit support to mockAdapter.
 type editableMockAdapter struct {
 	*mockAdapter
 
-	editMu     sync.Mutex
-	created    []sentMessage
-	edits      []editCall
-	nextID     int
-	failCreate bool
+	editMu      sync.Mutex
+	created     []sentMessage
+	edits       []editCall
+	replies     []replyCall
+	deletes     []editCall
+	nextID      int
+	failCreate  bool
+	failDeletes bool
 	// failEdits makes the next N EditText calls fail, simulating a platform
 	// rate limit.
 	failEdits int
@@ -234,10 +243,47 @@ func (a *editableMockAdapter) EditText(_ context.Context, target Target, message
 	return nil
 }
 
+// SendTextReply implements ReplyAdapter for the router's final-answer path.
+func (a *editableMockAdapter) SendTextReply(_ context.Context, _ Target, replyTo, text string) error {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	a.replies = append(a.replies, replyCall{ReplyTo: replyTo, Text: text})
+	return nil
+}
+
+// DeleteText implements DeleteAdapter for progress-message cleanup.
+func (a *editableMockAdapter) DeleteText(_ context.Context, _ Target, messageID string) error {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	a.deletes = append(a.deletes, editCall{MessageID: messageID})
+	if a.failDeletes {
+		return errors.New("editable mock: delete failed")
+	}
+	return nil
+}
+
 func (a *editableMockAdapter) setFailEdits(n int) {
 	a.editMu.Lock()
 	defer a.editMu.Unlock()
 	a.failEdits = n
+}
+
+func (a *editableMockAdapter) setFailDeletes(fail bool) {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	a.failDeletes = fail
+}
+
+func (a *editableMockAdapter) replyCalls() []replyCall {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	return append([]replyCall(nil), a.replies...)
+}
+
+func (a *editableMockAdapter) deleteCalls() []editCall {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	return append([]editCall(nil), a.deletes...)
 }
 
 func (a *editableMockAdapter) setFailCreate(fail bool) {
@@ -726,6 +772,10 @@ func TestRouterRunsDifferentChatsConcurrently(t *testing.T) {
 
 func TestRouterSerializesTurnsWithinOneChat(t *testing.T) {
 	f := newRouterFixture(t)
+	// Serialization is the queue-mode contract; the default steer mode is
+	// covered by TestRouterMidTurnSteerByMessage.
+	f.cfg.Gateway.MidTurn = "queue"
+	f.router = f.makeRouter(f.adapter)
 	firstStarted := make(chan struct{})
 	secondStarted := make(chan struct{}, 1)
 	release := make(chan struct{})
@@ -1274,11 +1324,11 @@ func TestRouterDeliverMatchesCronSignature(t *testing.T) {
 
 func TestLiveTurnThrottlesEdits(t *testing.T) {
 	adapter := newEditableMockAdapter("discord")
-	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat-1"}, 40*time.Millisecond)
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat-1"}, "deepseek-v4", 40*time.Millisecond)
 	live.begin(context.Background())
 
 	created := adapter.createdMessages()
-	if len(created) != 1 || !strings.Contains(created[0].Text, "Thinking") {
+	if len(created) != 1 || !strings.Contains(created[0].Text, "🧠") || !strings.Contains(created[0].Text, "thinking") {
 		t.Fatalf("initial live message = %+v", created)
 	}
 
@@ -1286,17 +1336,25 @@ func TestLiveTurnThrottlesEdits(t *testing.T) {
 	for i := 0; i < 40; i++ {
 		live.handle(agent.Event{Type: agent.EventTextDelta, Text: fmt.Sprintf("tok%d ", i)})
 	}
-	live.finish(context.Background(), "final answer")
+	live.finish(context.Background(), "final answer", "msg-1", false, "")
 
 	edits := adapter.editCalls()
 	if len(edits) == 0 {
 		t.Fatal("finish did not edit the live message")
 	}
-	if got := edits[len(edits)-1].Text; got != "final answer" {
-		t.Fatalf("final edit = %q, want the answer", got)
+	final := edits[len(edits)-1].Text
+	if !strings.HasPrefix(final, "✅ done") {
+		t.Fatalf("final edit = %q, want a done process record", final)
 	}
-	if len(edits) > 3 {
+	if strings.Contains(final, "final answer") {
+		t.Fatalf("answer leaked into the process record: %q", final)
+	}
+	if len(edits) > 4 {
 		t.Fatalf("edit throttle failed: %d edits for one burst", len(edits))
+	}
+	replies := adapter.replyCalls()
+	if len(replies) != 1 || replies[0].Text != "final answer" || replies[0].ReplyTo != "msg-1" {
+		t.Fatalf("final answer replies = %+v", replies)
 	}
 }
 
@@ -1359,10 +1417,15 @@ func TestRouterLiveProgressStreamsToolStatus(t *testing.T) {
 		t.Fatal("turn did not finish")
 	}
 
-	if got := adapter.lastEditText(); got != "final answer" {
-		t.Fatalf("final live edit = %q", got)
+	final := adapter.lastEditText()
+	if !strings.HasPrefix(final, "✅ done") || strings.Contains(final, "final answer") {
+		t.Fatalf("final live edit = %q, want a done process record", final)
 	}
-	// The final answer belonged in the edited message, not a second send.
+	replies := adapter.replyCalls()
+	if len(replies) != 1 || replies[0].Text != "final answer" || replies[0].ReplyTo != "msg-live" {
+		t.Fatalf("final replies = %+v", replies)
+	}
+	// The answer is a new reply, not a second plain send.
 	for _, text := range adapter.sentTexts() {
 		if strings.Contains(text, "final answer") {
 			t.Fatalf("final answer was also sent as a plain message: %q", text)
@@ -1438,7 +1501,7 @@ func TestRouterSteerCommandRedirectsActiveTurn(t *testing.T) {
 
 func TestLiveTurnEditFailureBacksOff(t *testing.T) {
 	adapter := newEditableMockAdapter("discord")
-	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, time.Millisecond)
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "deepseek-v4", time.Millisecond)
 	live.begin(context.Background())
 	adapter.setFailEdits(100)
 
@@ -1474,6 +1537,361 @@ func TestLiveTurnEditFailureBacksOff(t *testing.T) {
 	}
 }
 
+// TestLiveTurnUsesSharedToolfmt pins that the gateway renders tool lines
+// through internal/toolfmt — the same summaries as the TUI cards.
+func TestLiveTurnUsesSharedToolfmt(t *testing.T) {
+	adapter := newEditableMockAdapter("discord")
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "deepseek-v4", time.Hour)
+	live.begin(context.Background())
+
+	live.handle(agent.Event{
+		Type: agent.EventToolStart, ToolCallID: "1", ToolName: "terminal",
+		ToolArgs: `{"command":"go test ./..."}`,
+	})
+	live.handle(agent.Event{
+		Type: agent.EventToolEnd, ToolCallID: "1", ToolName: "terminal",
+		ToolArgs: `{"command":"go test ./..."}`, ToolOutput: "status: exited with code 1\noutput:\nFAIL",
+		ToolDuration: 1200 * time.Millisecond,
+	})
+	live.handle(agent.Event{
+		Type: agent.EventToolStart, ToolCallID: "2", ToolName: "read_file",
+		ToolArgs: `{"path":"internal/config/config.go","start_line":117,"end_line":129}`,
+	})
+
+	live.mu.Lock()
+	body := live.renderLocked()
+	live.mu.Unlock()
+	for _, want := range []string{
+		"⚙️ working · 0s · 2 tools",
+		"✗ terminal · `$ go test ./...` — exit 1",
+		"🔧 read_file · `internal/config/config.go:117-129` …",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("live view missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "⏳") || strings.Contains(body, "Working") {
+		t.Fatalf("legacy live header leaked:\n%s", body)
+	}
+}
+
+// TestLiveTurnWindowAndClip pins the last-6 window, the earlier counter, the
+// per-message cap, and that clipping never drops the header.
+func TestLiveTurnWindowAndClip(t *testing.T) {
+	adapter := newEditableMockAdapter("discord")
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "model", time.Hour)
+	live.begin(context.Background())
+	for i := 0; i < 10; i++ {
+		live.handle(agent.Event{
+			Type: agent.EventToolStart, ToolCallID: fmt.Sprintf("call-%d", i),
+			ToolName: fmt.Sprintf("tool%d", i), ToolArgs: "{}",
+		})
+	}
+	live.handle(agent.Event{Type: agent.EventTextDelta, Text: strings.Repeat("串", 4000)})
+
+	live.mu.Lock()
+	body := live.renderLocked()
+	live.mu.Unlock()
+	if got := runeLen(body); got > liveEditMaxRunes {
+		t.Fatalf("live body has %d runes, cap %d", got, liveEditMaxRunes)
+	}
+	if !strings.HasPrefix(body, "⚙️ working · 0s · 10 tools") {
+		t.Fatalf("header was clipped:\n%s", body)
+	}
+	if !strings.Contains(body, "… +4 earlier") {
+		t.Fatalf("earlier counter missing:\n%s", body)
+	}
+	if !strings.Contains(body, "🔧 tool9") || strings.Contains(body, "🔧 tool3") {
+		t.Fatalf("window does not keep exactly the last six tools:\n%s", body)
+	}
+	if !strings.Contains(body, "──────────────") || !strings.Contains(body, "串") {
+		t.Fatalf("stream preview missing:\n%s", body)
+	}
+}
+
+// TestLiveTurnFinishCleansFailedEdit pins the finish hardening: a failed final
+// edit deletes the progress message (or warns in place), and the answer is
+// still delivered as a new reply.
+func TestLiveTurnFinishCleansFailedEdit(t *testing.T) {
+	t.Run("delete", func(t *testing.T) {
+		adapter := newEditableMockAdapter("discord")
+		live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "model", time.Hour)
+		live.begin(context.Background())
+		adapter.setFailEdits(1)
+		live.finish(context.Background(), "answer", "msg-1", false, "")
+
+		deletes := adapter.deleteCalls()
+		if len(deletes) != 1 || deletes[0].MessageID != "live-1" {
+			t.Fatalf("cleanup deletes = %+v", deletes)
+		}
+		replies := adapter.replyCalls()
+		if len(replies) != 1 || replies[0].Text != "answer" {
+			t.Fatalf("answer after cleanup = %+v", replies)
+		}
+	})
+
+	t.Run("warning edit", func(t *testing.T) {
+		adapter := newEditableMockAdapter("discord")
+		live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "model", time.Hour)
+		live.begin(context.Background())
+		adapter.setFailEdits(1)
+		adapter.setFailDeletes(true)
+		live.finish(context.Background(), "answer", "msg-1", true, "boom")
+
+		edits := adapter.editCalls()
+		if len(edits) < 2 {
+			t.Fatalf("edits = %+v, want a failed record and a warning", edits)
+		}
+		if got := edits[len(edits)-1].Text; got != "⚠️ 本輪已結束，答案見下" {
+			t.Fatalf("warning edit = %q", got)
+		}
+		replies := adapter.replyCalls()
+		if len(replies) != 1 || replies[0].Text != "answer" {
+			t.Fatalf("answer after warning = %+v", replies)
+		}
+	})
+}
+
+func TestLiveTurnFinishWithoutMessageIDFallsBackToSendText(t *testing.T) {
+	adapter := newEditableMockAdapter("discord")
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "model", time.Hour)
+	live.begin(context.Background())
+	live.finish(context.Background(), "cron answer", "", false, "")
+	if got := adapter.lastText(); got != "cron answer" {
+		t.Fatalf("fallback answer = %q", got)
+	}
+	if replies := adapter.replyCalls(); len(replies) != 0 {
+		t.Fatalf("pushed answer used a reply: %+v", replies)
+	}
+}
+
+// TestLiveTurnFinalAnswerHasNoProgressWords pins the record/answer split: the
+// process record keeps the glyphs, the answer is plain model text.
+func TestLiveTurnFinalAnswerHasNoProgressWords(t *testing.T) {
+	adapter := newEditableMockAdapter("discord")
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "model", time.Hour)
+	live.begin(context.Background())
+	live.handle(agent.Event{Type: agent.EventToolStart, ToolCallID: "1", ToolName: "terminal", ToolArgs: `{"command":"ls"}`})
+	live.handle(agent.Event{Type: agent.EventToolEnd, ToolCallID: "1", ToolName: "terminal", ToolArgs: `{"command":"ls"}`, ToolDuration: time.Millisecond})
+	live.finish(context.Background(), "Here is the answer.", "msg-1", false, "")
+
+	replies := adapter.replyCalls()
+	if len(replies) != 1 || replies[0].Text != "Here is the answer." {
+		t.Fatalf("answer = %+v", replies)
+	}
+	for _, marker := range []string{"🧠", "⚙️", "🔧", "✅", "↪", "thinking", "working"} {
+		if strings.Contains(replies[0].Text, marker) {
+			t.Fatalf("answer contains progress marker %q: %q", marker, replies[0].Text)
+		}
+	}
+	if !strings.Contains(adapter.lastEditText(), "✅ done · 1 tool") {
+		t.Fatalf("process record = %q", adapter.lastEditText())
+	}
+}
+
+// TestRouterMidTurnSteerByMessage pins steer-on-message: an ordinary message
+// from the turn's owner is injected into the running turn and acknowledged.
+func TestRouterMidTurnSteerByMessage(t *testing.T) {
+	f := newRouterFixture(t)
+	adapter := newMockAdapter("discord")
+	router := f.makeRouter(adapter)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	var calls atomic.Int32
+	f.provider.setFn(func(ctx context.Context, _ llm.ChatRequest) (*llm.CompletionResponse, error) {
+		if calls.Add(1) == 1 {
+			startOnce.Do(func() { close(started) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &llm.CompletionResponse{Content: "first answer"}, nil
+		}
+		return &llm.CompletionResponse{Content: "steered answer"}, nil
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendMessage(t, router, adapter, "chat-mid", "user-1", "start working")
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first model call never started")
+	}
+
+	router.HandleMessage(context.Background(), adapter, IncomingMessage{
+		ID:     "msg-focus",
+		Target: Target{Platform: "discord", ChatID: "chat-mid", UserID: "user-1"},
+		Text:   "focus on tests",
+		IsDM:   true,
+	})
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn did not finish after mid-turn steer")
+	}
+
+	requests := f.provider.snapshotRequests()
+	if len(requests) != 2 {
+		t.Fatalf("model calls = %d, want 2 (steer must not start a new turn)", len(requests))
+	}
+	last := requests[1].Messages[len(requests[1].Messages)-1]
+	if last.Role != llm.RoleUser || !strings.Contains(last.Content, "focus on tests") {
+		t.Fatalf("steer was not injected: %+v", last)
+	}
+	joined := strings.Join(adapter.sentTexts(), "\n")
+	if !strings.Contains(joined, "↪ steer · focus on tests") {
+		t.Fatalf("steer acknowledgement missing: %q", joined)
+	}
+}
+
+// TestRouterMidTurnSteerRejectsOtherUser pins the hijack guard: a message from
+// someone who did not start the turn queues instead of steering it.
+func TestRouterMidTurnSteerRejectsOtherUser(t *testing.T) {
+	f := newRouterFixture(t)
+	adapter := newMockAdapter("discord")
+	router := f.makeRouter(adapter)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	var calls atomic.Int32
+	f.provider.setFn(func(ctx context.Context, _ llm.ChatRequest) (*llm.CompletionResponse, error) {
+		if calls.Add(1) == 1 {
+			startOnce.Do(func() { close(started) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &llm.CompletionResponse{Content: "first answer"}, nil
+		}
+		return &llm.CompletionResponse{Content: "second answer"}, nil
+	})
+
+	doneFirst := make(chan struct{})
+	go func() {
+		defer close(doneFirst)
+		sendMessage(t, router, adapter, "chat-guard", "user-1", "start working")
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first model call never started")
+	}
+
+	doneSecond := make(chan struct{})
+	go func() {
+		defer close(doneSecond)
+		sendMessage(t, router, adapter, "chat-guard", "user-2", "hijack attempt")
+	}()
+	close(release)
+	for name, done := range map[string]chan struct{}{"first": doneFirst, "second": doneSecond} {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s turn did not finish", name)
+		}
+	}
+
+	requests := f.provider.snapshotRequests()
+	if len(requests) != 2 {
+		t.Fatalf("model calls = %d, want 2 turns", len(requests))
+	}
+	if strings.Contains(messagesText(requests[0]), "hijack attempt") {
+		t.Fatal("another user's message steered the first turn")
+	}
+	if !strings.Contains(messagesText(requests[1]), "hijack attempt") {
+		t.Fatal("the queued message did not run as its own turn")
+	}
+	if strings.Contains(strings.Join(adapter.sentTexts(), "\n"), "↪ steer") {
+		t.Fatal("a foreign steer was acknowledged")
+	}
+}
+
+// TestRouterMidTurnQueueMode pins gateway.mid_turn=queue: the message waits
+// and the sender learns their position.
+func TestRouterMidTurnQueueMode(t *testing.T) {
+	f := newRouterFixture(t)
+	f.cfg.Gateway.MidTurn = "queue"
+	adapter := newMockAdapter("discord")
+	router := f.makeRouter(adapter)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	var calls atomic.Int32
+	f.provider.setFn(func(ctx context.Context, _ llm.ChatRequest) (*llm.CompletionResponse, error) {
+		if calls.Add(1) == 1 {
+			startOnce.Do(func() { close(started) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &llm.CompletionResponse{Content: "first answer"}, nil
+		}
+		return &llm.CompletionResponse{Content: "second answer"}, nil
+	})
+
+	doneFirst := make(chan struct{})
+	go func() {
+		defer close(doneFirst)
+		sendMessage(t, router, adapter, "chat-queue", "user-1", "start working")
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first model call never started")
+	}
+
+	doneSecond := make(chan struct{})
+	go func() {
+		defer close(doneSecond)
+		sendMessage(t, router, adapter, "chat-queue", "user-1", "later thing")
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if strings.Contains(strings.Join(adapter.sentTexts(), "\n"), "Queued (#1)") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queue acknowledgement missing: %q", adapter.sentTexts())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(release)
+	for name, done := range map[string]chan struct{}{"first": doneFirst, "second": doneSecond} {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s turn did not finish", name)
+		}
+	}
+	requests := f.provider.snapshotRequests()
+	if len(requests) != 2 || strings.Contains(messagesText(requests[0]), "later thing") {
+		t.Fatalf("queue mode injected the message: calls=%d", len(requests))
+	}
+	if !strings.Contains(messagesText(requests[1]), "later thing") {
+		t.Fatal("queued message never ran")
+	}
+}
+
+func messagesText(req llm.ChatRequest) string {
+	var b strings.Builder
+	for _, m := range req.Messages {
+		b.WriteString(m.Content)
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
 func TestRouterLiveFinalOverflowChunks(t *testing.T) {
 	f := newRouterFixture(t)
 	adapter := newEditableMockAdapter("discord")
@@ -1483,8 +1901,15 @@ func TestRouterLiveFinalOverflowChunks(t *testing.T) {
 	f.provider.setFn(textReply(long))
 	sendMessage(t, router, adapter, "chat-long", "user-1", "write a lot")
 
-	if got := adapter.lastEditText(); runeLen(got) > liveEditMaxRunes {
-		t.Fatalf("final edit has %d runes, cap %d", runeLen(got), liveEditMaxRunes)
+	if got := adapter.lastEditText(); !strings.HasPrefix(got, "✅ done") || runeLen(got) > liveEditMaxRunes {
+		t.Fatalf("final edit = %q (%d runes, cap %d)", got, runeLen(got), liveEditMaxRunes)
+	}
+	replies := adapter.replyCalls()
+	if len(replies) != 1 || replies[0].ReplyTo != "msg-write a lot" {
+		t.Fatalf("first answer chunk = %+v", replies)
+	}
+	if runeLen(replies[0].Text) > liveEditMaxRunes {
+		t.Fatalf("reply chunk has %d runes, cap %d", runeLen(replies[0].Text), liveEditMaxRunes)
 	}
 	sent := adapter.sentTexts()
 	if len(sent) != 1 || !strings.Contains(sent[0], "yyyy") {
@@ -1501,8 +1926,12 @@ func TestRouterLiveCreateFailureFallsBackToSendText(t *testing.T) {
 	f.provider.setFn(textReply("fallback reply"))
 	sendMessage(t, router, adapter, "chat-fallback", "user-1", "hi")
 
-	if got := adapter.lastText(); got != "fallback reply" {
-		t.Fatalf("fallback reply = %q", got)
+	replies := adapter.replyCalls()
+	if len(replies) != 1 || replies[0].Text != "fallback reply" || replies[0].ReplyTo != "msg-hi" {
+		t.Fatalf("fallback reply = %+v", replies)
+	}
+	if got := adapter.lastText(); got != "" {
+		t.Fatalf("answer was also sent as a plain message: %q", got)
 	}
 	if edits := adapter.editCalls(); len(edits) != 0 {
 		t.Fatalf("unexpected edits after a failed create: %+v", edits)
@@ -1575,12 +2004,19 @@ func TestRouterRedactsOutboundSecrets(t *testing.T) {
 		router := f.makeRouterWith(adapter, time.Millisecond)
 		f.provider.setFn(textReply("the key is " + secret))
 		sendMessage(t, router, adapter, "chat-redact-live", "user-1", "show the key")
-		got := adapter.lastEditText()
+		replies := adapter.replyCalls()
+		if len(replies) != 1 {
+			t.Fatalf("final replies = %+v, want one answer", replies)
+		}
+		got := replies[0].Text
 		if strings.Contains(got, secret) {
-			t.Fatalf("secret leaked to EditText: %q", got)
+			t.Fatalf("secret leaked to the reply: %q", got)
 		}
 		if !strings.Contains(got, redact.Placeholder) {
-			t.Fatalf("secret was not replaced in the live edit: %q", got)
+			t.Fatalf("secret was not replaced in the reply: %q", got)
+		}
+		if edit := adapter.lastEditText(); strings.Contains(edit, secret) {
+			t.Fatalf("secret leaked to EditText: %q", edit)
 		}
 	})
 }
