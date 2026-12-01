@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -260,5 +261,44 @@ func TestSubagentOnUsageCarriesSession(t *testing.T) {
 	}
 	if gotUsage.InputTokens == 0 {
 		t.Fatalf("OnUsage usage = %+v, want token counts", gotUsage)
+	}
+}
+
+// midReadCancelContext reports live on its first Err() observation (the
+// pre-call check) and canceled on every later one, like a /stop arriving while
+// the ledger query waits on the store's single connection.
+type midReadCancelContext struct {
+	context.Context
+	checks atomic.Int32
+}
+
+func (c *midReadCancelContext) Err() error {
+	if c.checks.Add(1) == 1 {
+		return nil
+	}
+	return context.Canceled
+}
+
+func (c *midReadCancelContext) Done() <-chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}
+
+// TestCheckSpendBudgetMidReadCancellationIsNotABreach pins the exemption for a
+// cancellation that lands after the pre-check: the failing ledger read must
+// not be reported as a budget breach (which would fire the one-shot budget
+// hook and hide context.Canceled from the caller).
+func TestCheckSpendBudgetMidReadCancellationIsNotABreach(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	b := config.BudgetConfig{DailyUSDLimit: 1, SessionUSDLimit: 1}
+	ctx := &midReadCancelContext{Context: context.Background()}
+	if exceeded, msg := CheckSpendBudget(ctx, st, b, "sess-z", time.Now()); exceeded {
+		t.Fatalf("mid-read cancellation reported as a budget breach (%q)", msg)
 	}
 }

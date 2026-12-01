@@ -81,7 +81,15 @@ func CheckSpendBudget(ctx context.Context, st *store.Store, b config.BudgetConfi
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	var reasons []string
 	if b.DailyUSDLimit > 0 {
-		switch spent, err := st.UsageUSDSince(ctx, dayStart); {
+		spent, err := st.UsageUSDSince(ctx, dayStart)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			// The read failed because the turn is being canceled (for example
+			// /stop while the query waited on the store's connection). The
+			// pending model call will surface the cancellation, not a budget
+			// breach; misreporting it would fire the one-shot budget hook and
+			// hide context.Canceled from callers.
+			return false, ""
 		case err != nil:
 			// Fail closed: a hard cap that silently stops enforcing itself
 			// whenever the ledger cannot be read is not a hard cap.
@@ -91,7 +99,10 @@ func CheckSpendBudget(ctx context.Context, st *store.Store, b config.BudgetConfi
 		}
 	}
 	if b.SessionUSDLimit > 0 && strings.TrimSpace(sessionID) != "" {
-		switch spent, err := st.SessionUsageUSD(ctx, sessionID); {
+		spent, err := st.SessionUsageUSD(ctx, sessionID)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return false, ""
 		case err != nil:
 			reasons = append(reasons, fmt.Sprintf("session budget check failed (%v)", err))
 		case spent >= b.SessionUSDLimit:
