@@ -715,6 +715,15 @@ const (
 	// clamped to the remaining batch time, and rows that never get a window
 	// are reported as failed, never silently dropped.
 	persistToolResultsDeadline = 15 * time.Second
+	// lostToolResultContent marks a tool result that was never persisted (the
+	// store was wedged when the tool batch finished). The transcript is
+	// repaired with this explicit placeholder so the model sees the loss
+	// instead of the provider rejecting an orphaned tool_call.
+	lostToolResultContent = "tool result lost: persistence failed"
+	// Writes for repaired results are best effort and must not stall the model
+	// call they precede: they get a much shorter budget than a live batch.
+	lostToolResultTimeout  = 2 * time.Second
+	lostToolResultDeadline = 5 * time.Second
 )
 
 // persistToolResults writes one tool-result message per call.
@@ -1059,6 +1068,14 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink 
 // non-standard roles still accept the request. Images are attached only to the
 // message matching imageMsgID (never a summary), and turnThinking replays
 // provider reasoning blocks (such as Anthropic signed thinking) within a turn.
+//
+// Every assistant tool_calls entry is rendered with a matching tool result
+// immediately after it. Results are matched by call ID across the whole active
+// history (a repaired result may sit out of position), extra rows for an
+// already-answered call are dropped, and a call with no stored result gets an
+// explicit lost-result placeholder that is persisted best effort. Without this,
+// a tool result the store failed to persist would leave an orphaned tool_call
+// and every later request in the session would fail validation.
 func (r *SessionRunner) wireMessages(
 	ctx context.Context,
 	nudge bool,
@@ -1071,6 +1088,20 @@ func (r *SessionRunner) wireMessages(
 		return nil, fmt.Errorf("agent: load history: %w", err)
 	}
 
+	// Index tool results by call ID so each answer can be emitted directly
+	// after the assistant that issued the call, never where the row sorts.
+	answers := make(map[string]*store.Message)
+	for _, m := range active {
+		if m.Role == "tool" && m.ToolCallID != "" {
+			if _, ok := answers[m.ToolCallID]; !ok {
+				answers[m.ToolCallID] = m
+			}
+		}
+	}
+	claimed := make(map[string]bool) // call IDs answered in the wire
+	rendered := make(map[int64]bool) // result rows emitted next to their call
+	var lost []*store.Message        // placeholder rows to persist
+
 	out := make([]llm.Message, 0, len(active))
 	lastUser := -1
 	for _, m := range active {
@@ -1081,6 +1112,14 @@ func (r *SessionRunner) wireMessages(
 				Content: "[Previous conversation summary]\n" + m.Content,
 			})
 		case "tool":
+			if m.ToolCallID != "" {
+				if chosen, ok := answers[m.ToolCallID]; ok && chosen != m {
+					continue // extra row for an already-answered call
+				}
+				if rendered[m.ID] {
+					continue // already emitted next to its assistant
+				}
+			}
 			out = append(out, llm.Message{
 				Role:       llm.RoleTool,
 				Content:    m.Content,
@@ -1100,6 +1139,38 @@ func (r *SessionRunner) wireMessages(
 				ThinkingBlocks: turnThinking[m.ID],
 				ToolCalls:      calls,
 			})
+			for _, call := range calls {
+				if call.ID == "" || claimed[call.ID] {
+					continue
+				}
+				claimed[call.ID] = true
+				if answer, ok := answers[call.ID]; ok {
+					if !rendered[answer.ID] {
+						out = append(out, llm.Message{
+							Role:       llm.RoleTool,
+							Content:    answer.Content,
+							ToolCallID: answer.ToolCallID,
+							ToolName:   answer.ToolName,
+						})
+						rendered[answer.ID] = true
+					}
+					continue
+				}
+				out = append(out, llm.Message{
+					Role:       llm.RoleTool,
+					Content:    lostToolResultContent,
+					ToolCallID: call.ID,
+					ToolName:   call.Name,
+				})
+				lost = append(lost, &store.Message{
+					SessionID:  r.session.ID,
+					Seq:        m.Seq, // keep the placeholder next to its assistant
+					Role:       "tool",
+					Content:    lostToolResultContent,
+					ToolCallID: call.ID,
+					ToolName:   call.Name,
+				})
+			}
 		case "system":
 			// Mid-conversation project context appended by the runner.
 			out = append(out, llm.Message{Role: llm.RoleSystem, Content: m.Content})
@@ -1111,6 +1182,13 @@ func (r *SessionRunner) wireMessages(
 			}
 			out = append(out, msg)
 		}
+	}
+
+	// Persist the repaired results so later loads find them and future repairs
+	// never synthesize again. Best effort: if the store is still wedged the
+	// in-memory placeholder keeps this payload valid and the next load retries.
+	if len(lost) > 0 {
+		_ = persistToolResultsWith(ctx, lostToolResultTimeout, lostToolResultDeadline, lost, r.cfg.Store.AppendMessage)
 	}
 
 	if nudge && lastUser >= 0 {
