@@ -272,10 +272,20 @@ func streamHTTP(ctx context.Context, client *http.Client, req *http.Request, par
 }
 
 // Collect consumes a provider stream to completion, forwarding each event to
-// onEvent when it is non-nil, and returns the aggregated response.
+// onEvent when it is non-nil, and returns the aggregated response. When
+// req.IdleTimeout is positive, a stream that produces no event for that long is
+// cancelled and reported as an idle-timeout error, so an auxiliary call (a
+// summary, a title, a delegated child) can never hang forever.
 func Collect(ctx context.Context, p Provider, req ChatRequest, onEvent func(StreamEvent)) (*CompletionResponse, error) {
 	if p == nil {
 		return nil, fmt.Errorf("llm: Collect: nil provider")
+	}
+	var watchdog *IdleWatchdog
+	if req.IdleTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		watchdog = NewIdleWatchdog(req.IdleTimeout, cancel)
+		defer watchdog.Stop()
 	}
 	ch, err := p.Stream(ctx, req)
 	if err != nil {
@@ -286,6 +296,7 @@ func Collect(ctx context.Context, p Provider, req ChatRequest, onEvent func(Stre
 	acc := newCallAccumulator()
 
 	for ev := range ch {
+		watchdog.Kick()
 		if onEvent != nil {
 			onEvent(ev)
 		}
@@ -316,10 +327,16 @@ func Collect(ctx context.Context, p Provider, req ChatRequest, onEvent func(Stre
 			if ev.Err == nil {
 				ev.Err = fmt.Errorf("llm: stream error")
 			}
+			if watchdog.TimedOut() {
+				return nil, fmt.Errorf("llm: stream idle for %s (no output); aborted", req.IdleTimeout)
+			}
 			return nil, ev.Err
 		}
 	}
 
+	if watchdog.TimedOut() {
+		return nil, fmt.Errorf("llm: stream idle for %s (no output); aborted", req.IdleTimeout)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

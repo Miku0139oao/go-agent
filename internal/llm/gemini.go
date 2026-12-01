@@ -48,7 +48,7 @@ func NewGeminiProvider(cfg ProviderConfig) *GeminiProvider {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultHTTPClient
 	}
 	return &GeminiProvider{
 		kind:         kind,

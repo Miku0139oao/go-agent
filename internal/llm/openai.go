@@ -44,7 +44,7 @@ func NewOpenAIProvider(cfg ProviderConfig) *OpenAIProvider {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultHTTPClient
 	}
 	return &OpenAIProvider{
 		kind:         kind,

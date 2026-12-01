@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Miku0139oao/go-agent/internal/llm"
@@ -34,6 +35,9 @@ type CompressionConfig struct {
 	// PromptCacheKey, when set, is carried on the summarization request so
 	// providers can route it to the same prompt cache as the session.
 	PromptCacheKey string
+	// IdleTimeout, when positive, aborts the summarization call when the
+	// provider produces no event for that long.
+	IdleTimeout time.Duration
 }
 
 // withDefaults fills non-positive fields.
@@ -333,6 +337,7 @@ func CompressSession(ctx context.Context, st *store.Store, provider llm.Provider
 		}},
 		MaxTokens:      defaultSummaryMaxTokens,
 		PromptCacheKey: cfg.PromptCacheKey,
+		IdleTimeout:    cfg.IdleTimeout,
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("agent: compress: summarize: %w", err)

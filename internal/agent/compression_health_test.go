@@ -328,3 +328,52 @@ func TestWireMessagesSummaryReferenceFraming(t *testing.T) {
 		t.Fatalf("last wire message = %q, want the real user message", last.Content)
 	}
 }
+
+// stallProvider never emits a stream event; it only closes when its context is
+// cancelled.
+type stallProvider struct{}
+
+func (p *stallProvider) Name() string { return "stall" }
+
+func (p *stallProvider) Stream(ctx context.Context, req llm.ChatRequest) (<-chan llm.StreamEvent, error) {
+	ch := make(chan llm.StreamEvent)
+	go func() {
+		defer close(ch)
+		<-ctx.Done()
+	}()
+	return ch, nil
+}
+
+// TestCompressionIdleTimeoutPreventsHang pins the P2-18 plumbing that matters
+// most: compression runs under the session mutex, so a summarizer that never
+// emits must be aborted by the idle watchdog instead of wedging the session.
+func TestCompressionIdleTimeoutPreventsHang(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	cfg := h.cfg(&mockProvider{}, nil)
+	cfg.Config.CompressThreshold = 0.01
+	cfg.Config.ContextWindow = 2000
+	cfg.IdleTimeout = 50 * time.Millisecond
+	runner, err := NewSessionRunner(ctx, cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+	seedCompressibleHistory(t, h, runner)
+	runner.lastPromptTokens = 1 << 30
+	runner.cfg.SummaryProvider = &stallProvider{}
+
+	done := make(chan error, 1)
+	go func() { done <- runner.maybeCompress(ctx, nil, &TurnResult{}) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("maybeCompress: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("compression hung on a stalled summarizer despite the idle timeout")
+	}
+	if runner.compressFails != 1 || runner.compressCooldown.IsZero() {
+		t.Fatalf("idle failure did not arm the backoff: fails=%d cooldown=%v", runner.compressFails, runner.compressCooldown)
+	}
+}

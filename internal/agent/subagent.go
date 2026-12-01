@@ -69,6 +69,9 @@ type SubagentConfig struct {
 	// Store must be set for the check; SessionID identifies the session whose
 	// session-limit spend counts.
 	Budget config.BudgetConfig
+	// IdleTimeout, when positive, aborts a child completion that produces no
+	// stream event for that long.
+	IdleTimeout time.Duration
 }
 
 // withDefaults fills unset fields.
@@ -369,6 +372,7 @@ func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInp
 			Messages:     messages,
 			Tools:        toolDefs,
 			MaxTokens:    r.cfg.MaxTokens,
+			IdleTimeout:  r.cfg.IdleTimeout,
 		}, nil)
 		if err != nil {
 			return finalText.String(), iterations, err

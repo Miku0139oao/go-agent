@@ -1,6 +1,9 @@
 package llm
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // Role identifies the author of a chat message.
 type Role = string
@@ -102,6 +105,9 @@ type ChatRequest struct {
 	// PromptCacheKey opts into provider-side cache routing/correlation
 	// (OpenAI-compatible prompt_cache_key). Empty omits the field entirely.
 	PromptCacheKey string
+	// IdleTimeout, when > 0, aborts the stream in Collect if no event arrives
+	// for this long. It is consumed by Collect and never sent to providers.
+	IdleTimeout time.Duration
 }
 
 // StreamEventType discriminates StreamEvent payloads.

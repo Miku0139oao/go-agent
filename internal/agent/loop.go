@@ -370,6 +370,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 			SummaryProvider: reviewSummary,
 			Model:           reviewModel,
 			PromptCacheKey:  r.promptCacheKey(),
+			IdleTimeout:     r.idleTimeout,
 			// Leave MaxTokens unset so BackgroundReviewer uses its compact default cap.
 			Memory:        reviewMemory,
 			SkillsLoader:  cfg.SkillsLoader,
@@ -1039,74 +1040,6 @@ func toolBatchSignature(calls []llm.ToolCall) string {
 	return b.String()
 }
 
-// idleWatchdog cancels a stream when no events arrive for d. Call Kick for
-// every stream event; Stop when the stream ends.
-type idleWatchdog struct {
-	kickCh   chan struct{}
-	done     chan struct{}
-	cancel   context.CancelFunc
-	timedOut atomic.Bool
-}
-
-func newIdleWatchdog(ctx context.Context, d time.Duration, cancel context.CancelFunc) *idleWatchdog {
-	w := &idleWatchdog{
-		kickCh: make(chan struct{}, 1),
-		done:   make(chan struct{}),
-		cancel: cancel,
-	}
-	go func() {
-		timer := time.NewTimer(d)
-		defer timer.Stop()
-		for {
-			select {
-			case <-w.done:
-				return
-			case <-w.kickCh:
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(d)
-			case <-timer.C:
-				w.timedOut.Store(true)
-				w.cancel()
-				return
-			}
-		}
-	}()
-	return w
-}
-
-// Kick resets the idle deadline. Safe on a nil watchdog.
-func (w *idleWatchdog) Kick() {
-	if w == nil {
-		return
-	}
-	select {
-	case w.kickCh <- struct{}{}:
-	default:
-	}
-}
-
-// Stop releases the watchdog. Safe on a nil watchdog.
-func (w *idleWatchdog) Stop() {
-	if w == nil {
-		return
-	}
-	select {
-	case <-w.done:
-		return
-	default:
-	}
-	close(w.done)
-	w.cancel()
-}
-
-// TimedOut reports whether the watchdog fired. Safe on a nil watchdog.
-func (w *idleWatchdog) TimedOut() bool { return w != nil && w.timedOut.Load() }
-
 // finishTurn advances the nudge bookkeeping after a turn.
 //
 // turnsSinceNudge counts tool-using turns since the last nudge (a pure chat turn
@@ -1175,11 +1108,11 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, extra
 		PromptCacheKey:  r.promptCacheKey(),
 	}
 	streamCtx := ctx
-	var watchdog *idleWatchdog
+	var watchdog *llm.IdleWatchdog
 	if r.idleTimeout > 0 {
 		var cancel context.CancelFunc
 		streamCtx, cancel = context.WithCancel(ctx)
-		watchdog = newIdleWatchdog(streamCtx, r.idleTimeout, cancel)
+		watchdog = llm.NewIdleWatchdog(r.idleTimeout, cancel)
 		defer watchdog.Stop()
 	}
 	resp, err := llm.Collect(streamCtx, r.provider, req, func(ev llm.StreamEvent) {
@@ -1908,6 +1841,7 @@ func (r *SessionRunner) compress(ctx context.Context, sink EventSink) (*Compress
 		HeadKeep:       DefaultHeadKeep,
 		TailKeep:       r.compressionTailKeep(),
 		PromptCacheKey: r.promptCacheKey(),
+		IdleTimeout:    r.idleTimeout,
 	})
 	if err != nil {
 		r.recordCompressionFailure()
@@ -2008,6 +1942,7 @@ func (r *SessionRunner) maybeGenerateTitle(ctx context.Context, userMessage, fin
 			Messages:       []llm.Message{{Role: llm.RoleUser, Content: prompt}},
 			MaxTokens:      40,
 			PromptCacheKey: r.promptCacheKey(),
+			IdleTimeout:    r.idleTimeout,
 		}, nil)
 		if err != nil {
 			return

@@ -55,6 +55,9 @@ type BackgroundReviewerConfig struct {
 	Model string
 	// PromptCacheKey, when set, is carried on reviewer requests.
 	PromptCacheKey string
+	// IdleTimeout, when positive, aborts a reviewer completion that produces
+	// no stream event for that long.
+	IdleTimeout time.Duration
 	// MaxTokens caps each reviewer completion (default 2048).
 	MaxTokens int
 	// Learning targets. At least one must be configured. Memory may be a staged
@@ -79,6 +82,7 @@ type BackgroundReviewer struct {
 	promptCacheKey string
 	maxTokens      int
 	maxIterations  int
+	idleTimeout    time.Duration
 
 	registry *tools.Registry
 	toolDefs []llm.ToolDef
@@ -157,6 +161,7 @@ func NewBackgroundReviewer(cfg BackgroundReviewerConfig) *BackgroundReviewer {
 		promptCacheKey: cfg.PromptCacheKey,
 		maxTokens:      maxTokens,
 		maxIterations:  backgroundReviewMaxIterations,
+		idleTimeout:    cfg.IdleTimeout,
 		registry:       registry,
 		toolDefs:       sortedToolDefs(registry),
 		reads:          reads,
@@ -320,6 +325,7 @@ func (r *BackgroundReviewer) review(ctx context.Context, snippet string) {
 			Tools:          r.toolDefs,
 			MaxTokens:      r.maxTokens,
 			PromptCacheKey: r.promptCacheKey,
+			IdleTimeout:    r.idleTimeout,
 		}, nil)
 		if err != nil {
 			return

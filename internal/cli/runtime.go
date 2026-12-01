@@ -904,6 +904,10 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		}
 		return nil, nil, nil, fmt.Errorf("build system prompt: %w", err)
 	}
+	idleSeconds := cfg.IdleTimeoutSeconds
+	if idleSeconds == 0 {
+		idleSeconds = config.DefaultIdleTimeoutSeconds
+	}
 	sub := agent.NewSubagentRunner(agent.SubagentConfig{
 		Provider:         provider,
 		Model:            model,
@@ -918,6 +922,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		SessionID:        excludeSessionID,
 		Budget:           cfg.Budget,
 		Hooks:            rt.Hooks,
+		IdleTimeout:      time.Duration(idleSeconds) * time.Second,
 		OnUsage: func(sessionID, providerName, usedModel string, usage llm.Usage) {
 			rt.recordUsage("subagent", sessionID, providerName, usedModel, usage)
 		},

@@ -37,7 +37,7 @@ func NewAnthropicProvider(cfg ProviderConfig) *AnthropicProvider {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		client = defaultHTTPClient
 	}
 	return &AnthropicProvider{
 		baseURL:      base,
