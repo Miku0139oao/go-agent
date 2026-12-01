@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"go-agent/internal/config"
 	"go-agent/internal/embeddings"
 	"go-agent/internal/store"
 )
@@ -164,7 +165,7 @@ func runSessionsDelete(cmd *cobra.Command, id string) error {
 // per-call time budget) and stops at --limit or when nothing is left. Errors
 // are printed and returned so the command exits non-zero.
 func runSessionsReindex(cmd *cobra.Command, limit int, reset bool) error {
-	cfg, _, err := loadConfigForHome(cmd)
+	cfg, paths, err := loadConfigForHome(cmd)
 	if err != nil {
 		return err
 	}
@@ -206,8 +207,21 @@ func runSessionsReindex(cmd *cobra.Command, limit int, reset bool) error {
 		fmt.Fprintf(out, "reset: removed %d embedding(s) from other models\n", removed)
 	}
 
+	// Backfill spend belongs in the ledger like the background indexer's, with
+	// the same source/provider and per-token estimate.
+	profile := config.ProfileNameFromHome(paths.Home)
+	onUsage := func(u embeddings.Usage) {
+		_ = st.RecordUsage(ctx, store.UsageEntry{
+			Profile:      profile,
+			Source:       "embeddings",
+			Provider:     "embeddings",
+			Model:        model,
+			InputTokens:  u.PromptTokens,
+			EstimatedUSD: float64(u.PromptTokens) / 1e6 * ec.PricePerMTok,
+		})
+	}
 	indexer := embeddings.NewIndexer(st, client, model, ec.BatchSize,
-		time.Duration(ec.IndexEverySecs)*time.Second, ec.Dimensions, 0, nil, nil)
+		time.Duration(ec.IndexEverySecs)*time.Second, ec.Dimensions, 0, onUsage, nil)
 	total := 0
 	for {
 		// Cap each call at the remaining budget so --limit is exact even when

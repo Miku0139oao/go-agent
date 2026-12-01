@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go-agent/internal/config"
 	"go-agent/internal/store"
@@ -124,6 +125,20 @@ func TestSessionsReindexBackfillsAndIsIdempotent(t *testing.T) {
 	defer func() { _ = st.Close() }()
 	if n, err := st.CountMessageEmbeddings(context.Background(), "test-embed"); err != nil || n != want {
 		t.Fatalf("stored = %d, %v; want %d", n, err, want)
+	}
+	// Backfill usage is recorded in the ledger under source "embeddings".
+	totals, err := st.UsageTotalsBySourceSince(context.Background(), time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("usage totals: %v", err)
+	}
+	found := false
+	for _, t := range totals {
+		if t.Source == "embeddings" && t.InputTokens == want {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("embedding usage not recorded: %+v", totals)
 	}
 
 	// A second run finds nothing new.
