@@ -115,12 +115,16 @@ skills, scheduled jobs, MCP tool servers, and WhatsApp/Discord gateways.`,
 		newProfileCmd(),
 		newACPCmd(),
 		newGoalCmd(),
+		newUpgradeCmd(),
 	)
 	return cmd
 }
 
 // Execute runs the CLI and returns any error for main to report.
 func Execute() error {
+	// A Windows self-upgrade leaves the previous executable as <exe>.old;
+	// remove it once the process that owned it has exited.
+	cleanupOldBinary()
 	return NewRootCmd().Execute()
 }
 
