@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -122,6 +123,267 @@ var dangerRules = []dangerRule{
 
 var whitespaceRun = regexp.MustCompile(`\s+`)
 
+// commandStart anchors a command-name token at a command position: the start
+// of the string or the char after a shell separator (; & | or a subshell
+// paren), optionally behind a path such as /usr/bin or C:/Windows/System32.
+const commandStart = `(?:^|[;&|(])\s*(?:[a-z]:[\\/])?(?:\S*[\\/])?`
+
+// hardlineAnchoredRules match after wrapper words are removed (sudo, env,
+// command, …) and are anchored at a command position, so quoted prose (a
+// commit message mentioning mkfs) does not trip them.
+var hardlineAnchoredRules = []dangerRule{
+	{regexp.MustCompile(commandStart + `mkfs(?:\.[a-z0-9]+)?\b`), "format a filesystem (mkfs)"},
+	{regexp.MustCompile(commandStart + `dd\b[^|;&]*\bof=/dev/(?:sd|nvme|hd|mmcblk|vd|xvd)[a-z0-9]*`), "write to a raw block device (dd)"},
+	{regexp.MustCompile(commandStart + `kill\s+(?:-[^\s]+\s+)*-1\b`), "kill every process (kill -1)"},
+	{regexp.MustCompile(commandStart + `(?:shutdown|reboot|halt|poweroff)\b`), "system shutdown/reboot"},
+	{regexp.MustCompile(commandStart + `init\s+[06]\b`), "init 0/6 (shutdown/reboot)"},
+	{regexp.MustCompile(commandStart + `telinit\s+[06]\b`), "telinit 0/6 (shutdown/reboot)"},
+	{regexp.MustCompile(commandStart + `systemctl\s+(?:poweroff|reboot|halt|kexec)\b`), "systemctl poweroff/reboot"},
+	{regexp.MustCompile(commandStart + `(?:clear-disk|format-volume|stop-computer|restart-computer)\b`), "destructive Windows system command"},
+	{regexp.MustCompile(commandStart + `format(?:\.com)?\s+[a-z]:`), "format a drive (format X:)"},
+	{regexp.MustCompile(commandStart + `(?:del|erase|rd|rmdir)\b[^|;&]*\s["']?[a-z]:[\\/](?:\*|\.\*)?["']?(?:\s|$|[)|;&])`), "delete a drive root"},
+}
+
+// hardlinePositionlessRules have no command-name token to anchor (the redirect
+// appears mid-command, the fork bomb is a function definition), so they run
+// over the whole normalized command.
+var hardlinePositionlessRules = []dangerRule{
+	{regexp.MustCompile(`>\s*/dev/(?:sd|nvme|hd|mmcblk|vd|xvd)[a-z0-9]*\b`), "redirect to a raw block device"},
+	{regexp.MustCompile(`:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:`), "fork bomb"},
+}
+
+// shellCarriers are commands whose argument is executed as shell code, so the
+// quoted payload is scanned as a command rather than as prose.
+var shellCarriers = map[string]bool{
+	"eval": true, "sh": true, "bash": true, "zsh": true, "ksh": true,
+	"dash": true, "source": true, "pwsh": true, "powershell": true, "cmd": true,
+}
+
+// splitShellSegments splits a normalized command at shell separators so a
+// command position can be judged per segment. It does not understand quoting;
+// a separator inside a quoted string is treated as one, which can only make
+// the floor more conservative.
+func splitShellSegments(normalized string) []string {
+	return strings.FieldsFunc(normalized, func(r rune) bool {
+		switch r {
+		case ';', '&', '|', '(', ')', '\n', '\r':
+			return true
+		}
+		return false
+	})
+}
+
+// commandBase reduces a token to its command name: quotes and a directory
+// prefix stripped, backslashes normalized, .exe dropped.
+func commandBase(tok string) string {
+	tok = strings.Trim(tok, "\"'`")
+	tok = strings.ReplaceAll(tok, `\`, "/")
+	if idx := strings.LastIndex(tok, "/"); idx >= 0 {
+		tok = tok[idx+1:]
+	}
+	tok = strings.TrimSuffix(tok, ".exe")
+	return strings.ToLower(tok)
+}
+
+// protectedDeleteTarget reports whether an rm operand names a root whose
+// recursive forced deletion has no recovery path: /, a drive root, a POSIX
+// system directory, the home directory, or a Windows system directory.
+func protectedDeleteTarget(tok string) bool {
+	t := strings.ToLower(strings.Trim(tok, "\"'`"))
+	t = strings.ReplaceAll(t, `\`, "/")
+	t = strings.TrimSuffix(t, "*") // "/etc/*" names the directory itself
+	t = strings.TrimRight(t, "/")  // "/etc/" and "/" (which becomes empty)
+	if t == "" {
+		return true // "/"
+	}
+	if t == "~" || strings.HasPrefix(t, "~/") ||
+		t == "$home" || t == "${home}" ||
+		t == "%userprofile%" {
+		// Only the home directory itself (and ~/*, already canonicalized
+		// away); subpaths are ordinary project removals.
+		return true
+	}
+	if len(t) == 2 && t[1] == ':' && t[0] >= 'a' && t[0] <= 'z' {
+		return true // C:
+	}
+	cleaned := path.Clean(t)
+	switch cleaned {
+	case "/", "/home", "/root", "/etc", "/usr", "/var", "/bin", "/sbin", "/boot", "/lib":
+		return true
+	}
+	if len(cleaned) > 2 && cleaned[1] == ':' {
+		switch cleaned[2:] {
+		case "/windows", "/users", "/program files", "/programdata":
+			return true
+		}
+	}
+	return false
+}
+
+// hardlineSegmentReason inspects one shell segment. It resolves the command
+// after wrapper words (sudo/doas/command/exec/env), flags sudo's root-shell
+// and stdin-password forms, recurses into shell-carrier payloads (sh -c …,
+// eval …), and applies the procedural rm rule for recursive forced deletion
+// of a protected root.
+func hardlineSegmentReason(segment string, depth int) string {
+	fields := strings.Fields(segment)
+	i := 0
+	for i < len(fields) {
+		base := commandBase(fields[i])
+		switch base {
+		case "sudo", "doas":
+			i++
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") && !strings.HasPrefix(fields[i], "--") {
+				body := strings.TrimLeft(fields[i], "-")
+				if strings.Contains(body, "s") {
+					// -s opens a root shell, -S reads the password from
+					// stdin (the password-piping form); both are hardlined.
+					return "sudo -s/-S (root shell or stdin password)"
+				}
+				// Short flags that consume the next word as a value.
+				if len(body) == 1 && strings.ContainsRune("ugcprtUC", rune(body[0])) {
+					i++
+				}
+				i++
+			}
+			continue
+		case "command", "exec", "builtin", "nohup":
+			i++
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+				i++
+			}
+			continue
+		case "env":
+			i++
+			for i < len(fields) && (strings.HasPrefix(fields[i], "-") || strings.Contains(fields[i], "=")) {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	if i >= len(fields) {
+		return ""
+	}
+	base := commandBase(fields[i])
+	rest := strings.Join(fields[i:], " ")
+
+	// A shell carrier's argument is code, not prose: scan the payload as a
+	// command of its own (bounded depth). Flags between the carrier and the
+	// payload (-c, -lc, -Command, /c …) are skipped; for cmd.exe only its
+	// own /c and /k switches are flags (other /x tokens are paths).
+	if depth < 2 && shellCarriers[base] && i+1 < len(fields) {
+		j := i + 1
+		for j < len(fields) {
+			tok := fields[j]
+			isFlag := strings.HasPrefix(tok, "-") ||
+				(base == "cmd" && (strings.EqualFold(tok, "/c") || strings.EqualFold(tok, "/k")))
+			if !isFlag {
+				break
+			}
+			j++
+		}
+		if j < len(fields) {
+			payload := strings.Join(fields[j:], " ")
+			payload = strings.NewReplacer(`"`, " ", `'`, " ").Replace(payload)
+			if reason := hardlineReasonDepth(payload, depth+1); reason != "" {
+				return reason
+			}
+		}
+	}
+
+	if base == "rm" {
+		recursive, forced := false, false
+		var operands []string
+		endOfFlags := false
+		for _, a := range fields[i+1:] {
+			if !endOfFlags && a == "--" {
+				endOfFlags = true
+				continue
+			}
+			if !endOfFlags && strings.HasPrefix(a, "-") && a != "-" {
+				if strings.HasPrefix(a, "--") {
+					switch a {
+					case "--recursive":
+						recursive = true
+					case "--force":
+						forced = true
+					}
+					continue
+				}
+				body := a[1:]
+				if strings.ContainsAny(body, "rR") {
+					recursive = true
+				}
+				if strings.Contains(body, "f") {
+					forced = true
+				}
+				continue
+			}
+			operands = append(operands, a)
+		}
+		if recursive && forced {
+			for _, op := range operands {
+				if protectedDeleteTarget(op) {
+					return "recursive forced delete of a protected root (rm -rf)"
+				}
+			}
+		}
+	}
+
+	for _, rule := range hardlineAnchoredRules {
+		if rule.re.MatchString(rest) {
+			return rule.reason
+		}
+	}
+	return ""
+}
+
+// maskQuotedSpans blanks the contents of single- and double-quoted spans so
+// positionless rules do not fire on quoted prose.
+func maskQuotedSpans(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	var quote rune
+	for _, r := range s {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			}
+			b.WriteByte(' ')
+		case r == '"' || r == '\'':
+			quote = r
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// hardlineCommandReason returns a non-empty reason when cmd is on the
+// unconditional floor. It must never consult the approval mode: the floor
+// applies before yolo, deny-dangerous, ask-all and always-approve alike.
+func hardlineCommandReason(normalized string) string {
+	return hardlineReasonDepth(normalized, 0)
+}
+
+func hardlineReasonDepth(normalized string, depth int) string {
+	for _, segment := range splitShellSegments(normalized) {
+		if reason := hardlineSegmentReason(segment, depth); reason != "" {
+			return reason
+		}
+	}
+	masked := maskQuotedSpans(normalized)
+	for _, rule := range hardlinePositionlessRules {
+		if rule.re.MatchString(masked) {
+			return rule.reason
+		}
+	}
+	return ""
+}
+
 // ClassifyCommand inspects a shell command and reports whether it is
 // high-risk, together with a human-readable reason. It understands both POSIX
 // and Windows PowerShell/cmd syntax.
@@ -147,6 +409,36 @@ func classifyWithNetworkPolicy(cmd string, denyNetwork bool) (dangerous bool, re
 	return false, ""
 }
 
+// denyGlob is one compiled security.deny_commands rule: a case-insensitive
+// glob (* any run, ? one character) matched against the whole normalized
+// command.
+type denyGlob struct {
+	pattern string
+	re      *regexp.Regexp
+}
+
+func compileDenyGlob(pattern string) denyGlob {
+	normalized := strings.ToLower(strings.TrimSpace(whitespaceRun.ReplaceAllString(pattern, " ")))
+	var b strings.Builder
+	b.WriteString("^")
+	for _, r := range normalized {
+		switch r {
+		case '*':
+			b.WriteString(".*")
+		case '?':
+			b.WriteString(".")
+		default:
+			b.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	b.WriteString("$")
+	re, err := regexp.Compile(b.String())
+	if err != nil {
+		return denyGlob{pattern: pattern}
+	}
+	return denyGlob{pattern: pattern, re: re}
+}
+
 // CommandGuard applies an ApprovalMode to commands before execution.
 // It is safe for concurrent use.
 type CommandGuard struct {
@@ -155,6 +447,7 @@ type CommandGuard struct {
 	handler     ApprovalHandler
 	allowed     map[string]struct{} // session allowlist for DecisionAllowSession
 	denyNetwork bool                // security.network=off: network commands are dangerous
+	denyGlobs   []denyGlob          // security.deny_commands: unconditional refusals
 	nextID      uint64
 }
 
@@ -197,6 +490,44 @@ func (g *CommandGuard) SetDenyNetwork(deny bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.denyNetwork = deny
+}
+
+// SetDenyCommands installs the operator's security.deny_commands globs. Like
+// the built-in hardline floor, a match is refused in every approval mode —
+// including yolo and always-approve — so an "allow always" decision cannot
+// lift it.
+func (g *CommandGuard) SetDenyCommands(globs []string) {
+	compiled := make([]denyGlob, 0, len(globs))
+	for _, pattern := range globs {
+		if strings.TrimSpace(pattern) == "" {
+			continue
+		}
+		compiled = append(compiled, compileDenyGlob(pattern))
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.denyGlobs = compiled
+}
+
+// floorRefusal returns a refusal error for commands on the unconditional
+// floor: the hardline list or an operator deny glob. It is consulted before
+// the session allowlist and before any mode logic, so no decision (including
+// allow-always) can make these commands runnable. A nil error means the floor
+// does not apply.
+func (g *CommandGuard) floorRefusal(displayCmd string) error {
+	normalized := strings.ToLower(whitespaceRun.ReplaceAllString(strings.TrimSpace(displayCmd), " "))
+	if reason := hardlineCommandReason(normalized); reason != "" {
+		return fmt.Errorf("command refused: %s is blocked unconditionally (%s); this holds in every approval mode, including yolo and always-approve", displayCmd, reason)
+	}
+	g.mu.RLock()
+	globs := g.denyGlobs
+	g.mu.RUnlock()
+	for _, glob := range globs {
+		if glob.re != nil && glob.re.MatchString(normalized) {
+			return fmt.Errorf("command refused: %s matches the security.deny_commands rule %q; it cannot run in any approval mode", displayCmd, glob.pattern)
+		}
+	}
+	return nil
 }
 
 // AllowSession pre-approves an exact command for this session.
@@ -244,6 +575,12 @@ func approvalCacheKey(workingDir, key string) string {
 func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error {
 	if strings.TrimSpace(cmd) == "" {
 		return errors.New("refusing to run an empty command")
+	}
+	// The unconditional floor runs before the session allowlist and before
+	// any mode logic: yolo, always-approve and a stale session approval all
+	// still refuse these commands.
+	if err := g.floorRefusal(cmd); err != nil {
+		return err
 	}
 
 	cacheKey := approvalCacheKey(workingDir, cmd)
@@ -322,6 +659,9 @@ func (g *CommandGuard) CheckClassifiedKeyedDetail(ctx context.Context, cacheKey,
 func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd, detail, workingDir string, dangerous bool, reason string) error {
 	if strings.TrimSpace(displayCmd) == "" {
 		return errors.New("refusing to run an empty command")
+	}
+	if err := g.floorRefusal(displayCmd); err != nil {
+		return err
 	}
 	if strings.TrimSpace(cacheKey) == "" {
 		cacheKey = approvalCacheKey(workingDir, displayCmd)

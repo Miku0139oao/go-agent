@@ -269,7 +269,7 @@ func TestCommandGuardModes(t *testing.T) {
 	t.Run("ask prompts for dangerous commands", func(t *testing.T) {
 		h := &recordingHandler{decision: DecisionAllowOnce}
 		g := NewCommandGuard(ApprovalAsk, h)
-		if err := g.Check(ctx, "sudo rm -rf /", "/"); err != nil {
+		if err := g.Check(ctx, "git reset --hard HEAD", "/repo"); err != nil {
 			t.Fatalf("allow-once dangerous command refused: %v", err)
 		}
 		if h.calls() != 1 {
@@ -278,7 +278,7 @@ func TestCommandGuardModes(t *testing.T) {
 		h.mu.Lock()
 		req := h.requests[0]
 		h.mu.Unlock()
-		if req.Command != "sudo rm -rf /" || req.WorkingDir != "/" || req.ID == "" {
+		if req.Command != "git reset --hard HEAD" || req.WorkingDir != "/repo" || req.ID == "" {
 			t.Fatalf("unexpected approval request: %+v", req)
 		}
 		if req.Reason == "" {
@@ -329,7 +329,7 @@ func TestCommandGuardModes(t *testing.T) {
 
 	t.Run("ask without handler refuses dangerous commands", func(t *testing.T) {
 		g := NewCommandGuard(ApprovalAsk, nil)
-		err := g.Check(ctx, "rm -rf /", "/work")
+		err := g.Check(ctx, "git reset --hard HEAD", "/work")
 		if err == nil {
 			t.Fatal("expected refusal without handler for dangerous command")
 		}
@@ -344,7 +344,7 @@ func TestCommandGuardModes(t *testing.T) {
 		if err := g.Check(ctx, "echo hi", "/work"); err != nil {
 			t.Fatalf("safe command refused in default mode: %v", err)
 		}
-		if err := g.Check(ctx, "sudo rm -rf /", "/work"); err == nil {
+		if err := g.Check(ctx, "sudo rm -rf /work/x", "/work"); err == nil {
 			t.Fatal("expected dangerous command to be denied in default mode")
 		}
 		if h.calls() != 1 {
@@ -393,7 +393,7 @@ func TestCommandGuardModes(t *testing.T) {
 
 	t.Run("ask-all refuses every command without handler", func(t *testing.T) {
 		g := NewCommandGuard(ApprovalAskAll, nil)
-		for _, cmd := range []string{"echo hi", "rm -rf /"} {
+		for _, cmd := range []string{"echo hi", "git reset --hard HEAD"} {
 			err := g.Check(ctx, cmd, "/work")
 			if err == nil {
 				t.Fatalf("expected refusal without handler for %q", cmd)

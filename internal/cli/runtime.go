@@ -604,7 +604,10 @@ func (rt *Runtime) ApprovalGuard(mode string) *tools.CommandGuard {
 		mode = rt.Cfg.ApprovalMode
 	}
 	guard := tools.NewCommandGuard(toolsApprovalMode(mode), nil)
-	guard.SetDenyNetwork(rt.Cfg != nil && rt.Cfg.Security.NetworkOff())
+	if rt.Cfg != nil {
+		guard.SetDenyNetwork(rt.Cfg.Security.NetworkOff())
+		guard.SetDenyCommands(rt.Cfg.Security.DenyCommands)
+	}
 	return guard
 }
 

@@ -143,3 +143,34 @@ func TestSetFieldToolsetLists(t *testing.T) {
 		t.Fatal("SetField accepted an unknown tool name")
 	}
 }
+
+// TestDenyCommandsConfig pins the security.deny_commands surface: trimming,
+// validation of blank patterns, and config-set handling.
+func TestDenyCommandsConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Security.DenyCommands = []string{" git push* ", "", "npm publish*"}
+	cfg.applyDefaults()
+	if !reflect.DeepEqual(cfg.Security.DenyCommands, []string{"git push*", "npm publish*"}) {
+		t.Fatalf("deny_commands = %q", cfg.Security.DenyCommands)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("trimmed deny_commands rejected: %v", err)
+	}
+
+	cfg.Security.DenyCommands = []string{" "}
+	cfg.Security.DenyCommands = []string{" "} // bypass applyDefaults on purpose
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("Validate accepted a blank deny_commands pattern")
+	}
+
+	cfg2 := DefaultConfig()
+	if err := SetField(cfg2, "security.deny_commands", "curl  *"); err != nil {
+		t.Fatalf("set deny_commands: %v", err)
+	}
+	if !reflect.DeepEqual(cfg2.Security.DenyCommands, []string{"curl  *"}) {
+		t.Fatalf("set deny_commands = %q", cfg2.Security.DenyCommands)
+	}
+	if err := SetField(cfg2, "deny_commands", "wget*"); err != nil {
+		t.Fatalf("set deny_commands alias: %v", err)
+	}
+}

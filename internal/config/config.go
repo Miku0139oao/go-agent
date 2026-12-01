@@ -438,6 +438,12 @@ const (
 type SecurityConfig struct {
 	// Network is "allowed" (default) or "off". Empty means allowed.
 	Network string `yaml:"network,omitempty"`
+	// DenyCommands are command globs that are refused in every approval mode,
+	// including yolo and always-approve; they run before any mode logic, and
+	// an "allow always" decision cannot lift them. Each pattern matches the
+	// whole command after whitespace normalization, case-insensitively, with
+	// * (any run) and ? (one character). A match means "never run this".
+	DenyCommands []string `yaml:"deny_commands,omitempty"`
 }
 
 // NetworkOff reports whether the session must treat the network as denied.
@@ -975,6 +981,7 @@ func (c *Config) applyDefaults() {
 	if c.Retry.MaxBackoffMs == 0 {
 		c.Retry.MaxBackoffMs = d.Retry.MaxBackoffMs
 	}
+	c.Security.DenyCommands = trimList(c.Security.DenyCommands)
 	c.Tools.Enabled = trimList(c.Tools.Enabled)
 	c.Tools.Disabled = trimList(c.Tools.Disabled)
 	c.Tools.Webhook = trimList(c.Tools.Webhook)
@@ -1102,6 +1109,11 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("config: %s names unknown tool %q (fail closed; known tools: %s)",
 					list.key, name, strings.Join(BuiltinToolNames, ", "))
 			}
+		}
+	}
+	for _, glob := range c.Security.DenyCommands {
+		if strings.TrimSpace(glob) == "" {
+			return errors.New("config: security.deny_commands contains an empty pattern")
 		}
 	}
 	if c.Retry.MaxRetries < 0 {
@@ -1494,6 +1506,9 @@ func SetField(cfg *Config, dotPath, value string) error {
 	case "tools.cron":
 		cfg.Tools.Cron = splitList(value)
 		return cfg.Validate()
+	case "security.deny_commands", "security.deny-commands", "deny_commands", "deny-commands":
+		cfg.Security.DenyCommands = splitList(value)
+		return nil
 	}
 	if err := setPath(reflect.ValueOf(cfg).Elem(), parts, value); err != nil {
 		return fmt.Errorf("config: set %q: %w", dotPath, err)

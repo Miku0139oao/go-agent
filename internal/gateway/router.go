@@ -1381,6 +1381,7 @@ func (r *Router) newChat(platform, chatID string) *chatState {
 	if r.config().Security.NetworkOff() {
 		ch.guard.SetDenyNetwork(true)
 	}
+	ch.guard.SetDenyCommands(r.config().Security.DenyCommands)
 	ch.procMgr = tools.NewProcessManager(r.cfg.WorkingDir, ch.guard)
 	return ch
 }

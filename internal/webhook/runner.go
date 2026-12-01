@@ -45,6 +45,11 @@ type RunnerConfig struct {
 	TurnTimeout time.Duration
 	Now         func() time.Time
 	Logger      *slog.Logger
+	// DenyCommands and DenyNetwork carry the global security policy onto the
+	// per-hook guard the runner builds; a hook's own approval mode (even yolo)
+	// does not lift the floor.
+	DenyCommands []string
+	DenyNetwork  bool
 }
 
 // NewRunner builds the default Runner.
@@ -68,23 +73,27 @@ func NewRunner(cfg RunnerConfig) (Runner, error) {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &runner{
-		store:       cfg.Store,
-		newSession:  cfg.NewSession,
-		deliver:     cfg.Deliver,
-		turnTimeout: timeout,
-		now:         now,
-		logger:      logger,
+		store:        cfg.Store,
+		newSession:   cfg.NewSession,
+		deliver:      cfg.Deliver,
+		turnTimeout:  timeout,
+		now:          now,
+		logger:       logger,
+		denyCommands: cfg.DenyCommands,
+		denyNetwork:  cfg.DenyNetwork,
 	}, nil
 }
 
 // runner is the default Runner implementation.
 type runner struct {
-	store       *store.Store
-	newSession  SessionFactory
-	deliver     DeliveryFunc
-	turnTimeout time.Duration
-	now         func() time.Time
-	logger      *slog.Logger
+	store        *store.Store
+	newSession   SessionFactory
+	deliver      DeliveryFunc
+	turnTimeout  time.Duration
+	now          func() time.Time
+	logger       *slog.Logger
+	denyCommands []string
+	denyNetwork  bool
 }
 
 // Run executes one event. It always leaves the run record in a terminal state
@@ -126,6 +135,8 @@ func (r *runner) Run(ctx context.Context, hook Hook, ev Event) (res Result) {
 	}
 
 	guard := tools.NewCommandGuard(hook.ApprovalMode, nil)
+	guard.SetDenyCommands(r.denyCommands)
+	guard.SetDenyNetwork(r.denyNetwork)
 	if hook.ApprovalMode == tools.ApprovalYOLO {
 		r.logger.Warn("webhook: hook runs with approval_mode yolo", "hook", hook.Name)
 	}

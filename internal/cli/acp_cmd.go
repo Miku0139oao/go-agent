@@ -91,6 +91,8 @@ func (b *acpBackend) LoadSession(ctx context.Context, sessionID, cwd string, ser
 
 func (b *acpBackend) openSession(ctx context.Context, resumeID, cwd string, servers []acp.MCPServerSpec, ask acp.PermissionFunc) (acp.Session, error) {
 	guard := tools.NewCommandGuard(toolsApprovalMode(b.rt.Cfg.ApprovalMode), acpApprovalHandler{ask: ask})
+	guard.SetDenyNetwork(b.rt.Cfg.Security.NetworkOff())
+	guard.SetDenyCommands(b.rt.Cfg.Security.DenyCommands)
 
 	var (
 		mgr    *mcp.Manager
