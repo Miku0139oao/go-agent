@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -75,31 +76,67 @@ func TestPersistToolResultsIgnoresCanceledContext(t *testing.T) {
 	t.Fatal("tool result was not persisted after cancellation")
 }
 
-// TestPersistToolResultsSharesOneBatchDeadline pins that the batch budget is
-// shared, not renewed per row: with the budget already spent, every row is
-// still attempted (so none is skipped) and each fails fast instead of waiting
-// out a fresh timeout. This is the regression guard against N rows × 10s of
-// lock contention stalling a stopped turn.
-func TestPersistToolResultsSharesOneBatchDeadline(t *testing.T) {
-	h := newHarness(t)
-	runner := h.newRunner(&mockProvider{}, tools.NewRegistry())
-
+// TestPersistToolResultsGivesEveryRowAFreshWindow pins that a row which burns
+// its whole window on a held state.db lock does not consume the next row's
+// window: with one shared batch context, later rows would start already
+// expired and fail without writing, reopening the dangling-tool_calls hole.
+func TestPersistToolResultsGivesEveryRowAFreshWindow(t *testing.T) {
 	msgs := []*store.Message{
-		{SessionID: runner.SessionID(), Role: "tool", Content: "one", ToolCallID: "d1", ToolName: "a"},
-		{SessionID: runner.SessionID(), Role: "tool", Content: "two", ToolCallID: "d2", ToolName: "b"},
-		{SessionID: runner.SessionID(), Role: "tool", Content: "three", ToolCallID: "d3", ToolName: "c"},
+		{Role: "tool", Content: "one", ToolCallID: "w1", ToolName: "a"},
+		{Role: "tool", Content: "two", ToolCallID: "w2", ToolName: "b"},
+		{Role: "tool", Content: "three", ToolCallID: "w3", ToolName: "c"},
 	}
-	start := time.Now()
-	err := runner.persistToolResultsWithin(context.Background(), time.Nanosecond, msgs)
-	if err == nil {
-		t.Fatal("persistToolResultsWithin with an expired budget = nil, want per-row errors")
-	}
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("expired batch budget still took %s", elapsed)
-	}
-	for _, name := range []string{"a", "b", "c"} {
-		if !strings.Contains(err.Error(), "persist "+name+" result") {
-			t.Fatalf("row %q was not attempted: %v", name, err)
+	var mu sync.Mutex
+	var seen []string
+	appendFn := func(ctx context.Context, msg *store.Message) error {
+		mu.Lock()
+		seen = append(seen, msg.ToolName)
+		mu.Unlock()
+		if msg.ToolName == "a" {
+			<-ctx.Done() // burn the whole row window, like a held db lock
+			return ctx.Err()
 		}
+		return ctx.Err() // b and c must start with a live window
+	}
+
+	err := persistToolResultsWith(context.Background(), 100*time.Millisecond, 10*time.Second, msgs, appendFn)
+	if err == nil || !strings.Contains(err.Error(), "persist a result") {
+		t.Fatalf("err = %v, want row a's failure", err)
+	}
+	if strings.Contains(err.Error(), "persist b") || strings.Contains(err.Error(), "persist c") {
+		t.Fatalf("later rows inherited an expired window: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"a", "a", "b", "c"} // a retried once, then its siblings
+	if len(seen) != len(want) {
+		t.Fatalf("append calls = %v, want %v", seen, want)
+	}
+	for i := range want {
+		if seen[i] != want[i] {
+			t.Fatalf("append calls = %v, want %v", seen, want)
+		}
+	}
+}
+
+// TestPersistToolResultsReportsRowsBeyondTheBatchDeadline pins the batch
+// ceiling: once it has passed, remaining rows are reported as failed (never
+// silently skipped) without touching the store.
+func TestPersistToolResultsReportsRowsBeyondTheBatchDeadline(t *testing.T) {
+	msgs := []*store.Message{
+		{Role: "tool", Content: "one", ToolCallID: "t1", ToolName: "a"},
+		{Role: "tool", Content: "two", ToolCallID: "t2", ToolName: "b"},
+	}
+	calls := 0
+	err := persistToolResultsWith(context.Background(), time.Second, -time.Second, msgs,
+		func(context.Context, *store.Message) error {
+			calls++
+			return nil
+		})
+	if calls != 0 {
+		t.Fatalf("store called %d time(s) past the batch deadline", calls)
+	}
+	if err == nil || strings.Count(err.Error(), "batch persistence deadline exceeded") != 2 {
+		t.Fatalf("err = %v, want both rows reported past the batch deadline", err)
 	}
 }

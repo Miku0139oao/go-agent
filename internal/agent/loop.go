@@ -704,34 +704,46 @@ func (r *SessionRunner) persistAbortedToolResults(ctx context.Context, calls []l
 	return nil
 }
 
-// persistToolResultsTimeout bounds persisting one tool batch. It is detached
-// from the turn so an aborted turn still records its results, but the whole
-// batch shares it: a state.db held by another process must not stall a stopped
-// turn for one timeout per row.
-const persistToolResultsTimeout = 5 * time.Second
+const (
+	// persistToolResultTimeout bounds one tool-result row's write attempt. It
+	// matches SQLite's busy_timeout so a row whose predecessor waited out
+	// another process's lock still gets a fresh window (and one retry)
+	// instead of inheriting an already-expired batch context.
+	persistToolResultTimeout = 5 * time.Second
+	// persistToolResultsDeadline bounds the whole batch: a stopped turn must
+	// not stay blocked row after row when state.db is wedged. Rows that never
+	// get a window are reported as failed, never silently dropped.
+	persistToolResultsDeadline = 15 * time.Second
+)
 
-// persistToolResults writes one tool-result message per call. All rows share
-// one detached bounded context, and each row is attempted independently: one
-// bad or slow row must never skip its siblings, or the assistant's recorded
-// tool_calls would dangle and every later request in the session would fail
-// validation. Failures are joined and returned only after every row has been
-// attempted.
+// persistToolResults writes one tool-result message per call.
 func (r *SessionRunner) persistToolResults(ctx context.Context, msgs []*store.Message) error {
-	return r.persistToolResultsWithin(ctx, persistToolResultsTimeout, msgs)
+	return persistToolResultsWith(ctx, persistToolResultTimeout, persistToolResultsDeadline, msgs, r.cfg.Store.AppendMessage)
 }
 
-// persistToolResultsWithin is persistToolResults with an explicit batch
-// budget, separated so tests can exercise the deadline without waiting.
-func (r *SessionRunner) persistToolResultsWithin(ctx context.Context, timeout time.Duration, msgs []*store.Message) error {
-	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	defer cancel()
+// persistToolResultsWith is the scheduling core: each row gets its own fresh
+// detached bounded context (so a lock released between rows still lets later
+// rows land) and one retry while the batch deadline has not passed. Failures
+// never stop the remaining rows; they are joined after every row has been
+// attempted, or the assistant's recorded tool_calls would dangle and every
+// later request in the session would fail validation.
+func persistToolResultsWith(ctx context.Context, rowTimeout, batchTimeout time.Duration, msgs []*store.Message, appendFn func(context.Context, *store.Message) error) error {
+	base := context.WithoutCancel(ctx)
+	batchDeadline := time.Now().Add(batchTimeout)
 	var errs []error
 	for _, msg := range msgs {
-		err := r.cfg.Store.AppendMessage(persistCtx, msg)
-		if err != nil && persistCtx.Err() == nil {
-			// One immediate retry for a transient hold, inside the same batch
-			// budget; a timeout leaves no time to retry.
-			err = r.cfg.Store.AppendMessage(persistCtx, msg)
+		if time.Now().After(batchDeadline) {
+			errs = append(errs, fmt.Errorf("persist %s result: batch persistence deadline exceeded", msg.ToolName))
+			continue
+		}
+		var err error
+		for attempt := 0; attempt < 2; attempt++ {
+			attemptCtx, cancel := context.WithTimeout(base, rowTimeout)
+			err = appendFn(attemptCtx, msg)
+			cancel()
+			if err == nil || time.Now().After(batchDeadline) {
+				break
+			}
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("persist %s result: %w", msg.ToolName, err))
