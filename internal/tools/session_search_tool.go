@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"go-agent/internal/store"
 )
@@ -16,11 +17,24 @@ const DefaultSessionSearchLimit = 8
 // MaxSessionSearchLimit caps session_search results.
 const MaxSessionSearchLimit = 25
 
+// SessionSearcher is an optional hybrid search backend (full-text plus
+// semantic recall) that replaces the store's pure full-text search. The
+// embeddings package's Searcher satisfies it structurally, so this package
+// never imports embeddings.
+type SessionSearcher interface {
+	SearchSessions(ctx context.Context, query, excludeSessionID string, limit int) ([]store.SearchHit, error)
+}
+
 // SessionSearchTool searches conversation history across every session,
 // including messages hidden by context compression.
 type SessionSearchTool struct {
 	st               *store.Store
 	excludeSessionFn func() string
+	// searcher, when non-nil, answers queries with hybrid ranking. It is set
+	// once during registry construction, before the tool can be executed.
+	searcher SessionSearcher
+	warn     func(string)
+	warnOnce sync.Once
 }
 
 // NewSessionSearchTool creates a session_search tool. excludeSessionFn, when
@@ -30,14 +44,25 @@ func NewSessionSearchTool(st *store.Store, excludeSessionFn func() string) *Sess
 	return &SessionSearchTool{st: st, excludeSessionFn: excludeSessionFn}
 }
 
+// SetSearcher attaches a hybrid backend. warn, when non-nil, receives one
+// warning if the backend fails and the tool falls back to full-text search.
+func (t *SessionSearchTool) SetSearcher(s SessionSearcher, warn func(string)) {
+	t.searcher = s
+	t.warn = warn
+}
+
 // Name implements Tool.
 func (t *SessionSearchTool) Name() string { return "session_search" }
 
 // Description implements Tool.
 func (t *SessionSearchTool) Description() string {
-	return "Search past conversation history across all sessions using full-text search, " +
+	desc := "Search past conversation history across all sessions using full-text search, " +
 		"including messages that were compressed out of the active context window. " +
 		"Returns grouped snippets with session title, id, source, date and role."
+	if t.searcher != nil {
+		desc += " When semantic recall is enabled it also matches paraphrases."
+	}
+	return desc
 }
 
 // ParametersSchema implements Tool.
@@ -61,6 +86,24 @@ type sessionSearchArgs struct {
 	Query          string `json:"query"`
 	Limit          int    `json:"limit"`
 	IncludeCurrent bool   `json:"include_current"`
+}
+
+// search runs the hybrid backend when one is attached, degrading to the
+// store's full-text search on error (with a single warning) so semantic recall
+// can never break session_search. With no backend it is exactly the old path.
+func (t *SessionSearchTool) search(ctx context.Context, query, exclude string, limit int) ([]store.SearchHit, error) {
+	if t.searcher != nil {
+		hits, err := t.searcher.SearchSessions(ctx, query, exclude, limit)
+		if err == nil {
+			return hits, nil
+		}
+		t.warnOnce.Do(func() {
+			if t.warn != nil {
+				t.warn("session_search: semantic recall unavailable; using full-text search: " + err.Error())
+			}
+		})
+	}
+	return t.st.SearchMessages(ctx, query, exclude, limit)
 }
 
 // Execute implements Tool.
@@ -90,7 +133,7 @@ func (t *SessionSearchTool) Execute(ctx context.Context, raw json.RawMessage) (s
 		exclude = strings.TrimSpace(t.excludeSessionFn())
 	}
 
-	hits, err := t.st.SearchMessages(ctx, query, exclude, limit)
+	hits, err := t.search(ctx, query, exclude, limit)
 	if err != nil {
 		return "", fmt.Errorf("session_search: %w", err)
 	}
