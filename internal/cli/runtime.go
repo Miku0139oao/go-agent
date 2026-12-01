@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go-agent/internal/agent"
+	"go-agent/internal/auth"
 	"go-agent/internal/config"
 	"go-agent/internal/cron"
 	"go-agent/internal/llm"
@@ -44,6 +45,8 @@ type Runtime struct {
 	SkillsLoader  *skills.Loader
 	SkillsManager *skills.Manager
 	MCP           *mcp.Manager
+	// AuthStore holds subscription OAuth credentials under <home>/auth.
+	AuthStore *auth.Store
 
 	Provider        llm.Provider
 	SummaryProvider llm.Provider
@@ -212,6 +215,7 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 			cfg.Memory.MemoryCharLimit, cfg.Memory.UserCharLimit),
 		SkillsLoader: newSkillsLoader(cfg, paths),
 		MCP:          mcp.NewManager(),
+		AuthStore:    auth.NewStore(paths.AuthDir),
 	}
 	for _, warning := range st.Warnings() {
 		rt.addWarning(warning)
@@ -312,10 +316,65 @@ func (rt *Runtime) buildProvider(providerKind string) (llm.Provider, error) {
 	if kind == rt.Cfg.Provider {
 		baseURL = rt.Cfg.BaseURL
 	}
+	if rt.Cfg.Auth.Mode == config.AuthModeSubscription {
+		return rt.buildSubscriptionProvider(kind, baseURL)
+	}
 	return llm.NewProvider(llm.ProviderConfig{
 		Kind:    kind,
 		BaseURL: baseURL,
 		APIKey:  probe.ResolveAPIKey(),
+	})
+}
+
+// authSubscriptionKinds maps a subscription provider to the wire kind its
+// inference endpoint speaks and the configured provider names it may serve.
+// claude reuses the Anthropic Messages client; codex requires the Responses
+// wire that the ChatGPT backend speaks.
+func authSubscriptionKinds(provider string) (wireKind string, accepted map[string]struct{}, ok bool) {
+	desc, found := auth.Lookup(provider)
+	if !found {
+		return "", nil, false
+	}
+	switch desc.Name {
+	case auth.ProviderClaude:
+		return desc.WireKind, map[string]struct{}{"anthropic": {}, "claude": {}}, true
+	case auth.ProviderCodex:
+		return desc.WireKind, map[string]struct{}{"openai": {}, "openai-responses": {}, "codex": {}}, true
+	default:
+		return desc.WireKind, map[string]struct{}{string(desc.Name): {}}, true
+	}
+}
+
+// buildSubscriptionProvider builds the provider for auth.mode=subscription.
+// The stored OAuth credential replaces the API key, so only endpoints that
+// accept subscription tokens can be served.
+func (rt *Runtime) buildSubscriptionProvider(kind, baseURL string) (llm.Provider, error) {
+	provider := rt.Cfg.Auth.Provider
+	wireKind, accepted, ok := authSubscriptionKinds(provider)
+	if !ok {
+		return nil, fmt.Errorf("auth: subscription provider %q is not supported", provider)
+	}
+	if _, match := accepted[kind]; !match {
+		return nil, fmt.Errorf("auth: subscription login %q cannot serve provider %q; "+
+			"set provider: %s in config.yaml (or log in to %s)", provider, kind, wireKind, kind)
+	}
+	if rt.AuthStore == nil {
+		return nil, errors.New("auth: subscription credentials are not initialized")
+	}
+	if _, err := rt.AuthStore.Load(provider); err != nil {
+		if errors.Is(err, auth.ErrNotLoggedIn) {
+			return nil, fmt.Errorf("auth: no subscription login for %q; run `go-agent login %s`", provider, provider)
+		}
+		return nil, err
+	}
+	source, err := auth.NewTokenSource(rt.AuthStore, provider)
+	if err != nil {
+		return nil, err
+	}
+	return llm.NewProvider(llm.ProviderConfig{
+		Kind:        wireKind,
+		BaseURL:     baseURL,
+		TokenSource: source,
 	})
 }
 

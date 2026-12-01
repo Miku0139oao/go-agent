@@ -84,6 +84,21 @@ func TestRedactPatterns(t *testing.T) {
 			want:  redacted,
 		},
 		{
+			name:  "google oauth access token",
+			input: "token " + strings.Join([]string{"ya29", "a0AfH6SMBexampleexampleexample1234"}, ".") + " end",
+			want:  "token " + redacted + " end",
+		},
+		{
+			name:  "google oauth refresh token",
+			input: strings.Join([]string{"1//0gExampleRefreshTokenExampleExample1234"}, ""),
+			want:  redacted,
+		},
+		{
+			name:  "google oauth client secret",
+			input: strings.Join([]string{"GOCSPX", "abcdefghijklmnop1234"}, "-"),
+			want:  redacted,
+		},
+		{
 			name:  "authorization bearer",
 			input: "Authorization: Bearer abcdef123456789",
 			want:  "Authorization: Bearer " + redacted,

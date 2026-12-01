@@ -26,6 +26,7 @@ type AnthropicProvider struct {
 	apiKey       string
 	client       *http.Client
 	extraHeaders map[string]string
+	tokenSource  TokenSource
 }
 
 // NewAnthropicProvider constructs an Anthropic provider.
@@ -43,6 +44,7 @@ func NewAnthropicProvider(cfg ProviderConfig) *AnthropicProvider {
 		apiKey:       cfg.APIKey,
 		client:       client,
 		extraHeaders: copyHeaders(cfg.ExtraHeaders),
+		tokenSource:  cfg.TokenSource,
 	}
 }
 
@@ -350,7 +352,20 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req ChatRequest) (<-chan
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("anthropic-version", anthropicVersion)
-	if p.apiKey != "" {
+	if p.tokenSource != nil {
+		token, err := p.tokenSource.Token(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("llm: anthropic: subscription token: %w", err)
+		}
+		if token.AccessToken != "" {
+			// OAuth tokens use Authorization; sending x-api-key as well is
+			// rejected by the subscription endpoint.
+			httpReq.Header.Set("Authorization", "Bearer "+token.AccessToken)
+		}
+		for k, v := range token.Headers {
+			httpReq.Header.Set(k, v)
+		}
+	} else if p.apiKey != "" {
 		httpReq.Header.Set("x-api-key", p.apiKey)
 	}
 	for k, v := range p.extraHeaders {

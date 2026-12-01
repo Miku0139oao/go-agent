@@ -131,6 +131,11 @@ var fixedPatterns = []replacement{
 	{regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`), Placeholder},
 	// Slack bot/user/app/refresh tokens.
 	{regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{10,}\b`), Placeholder},
+	// Google OAuth access tokens (ya29....) and refresh tokens (1//...).
+	{regexp.MustCompile(`\bya29\.[A-Za-z0-9_-]{20,}`), Placeholder},
+	{regexp.MustCompile(`\b1//[A-Za-z0-9_-]{20,}`), Placeholder},
+	// Google OAuth client secrets.
+	{regexp.MustCompile(`\bGOCSPX-[A-Za-z0-9_-]{10,}\b`), Placeholder},
 	// URI userinfo keeps the user name, drops the password; excludes URL/JSON/HTML delimiters.
 	{regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@?#"',<>()[\]{};]+:)([^/\s@?#"',<>()[\]{};]+)(@)`), "${1}" + Placeholder + "${3}"},
 }

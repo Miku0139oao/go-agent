@@ -73,6 +73,7 @@ config.yaml   provider/model/agent settings      memories/   MEMORY.md, USER.md
 .env          secrets (API keys, bot tokens)     skills/     user-installed skills
 state.db      sessions, messages, cron jobs      profiles/   isolated profile homes
 whatsapp.db   paired WhatsApp device keys        SOUL.md     agent personality
+auth/         subscription OAuth credentials (0600, never in Git)
 tmp/          spilled tool output (over 16 KB or 200 lines)
 checkpoints/  per-turn file snapshots for /rollback
 service/      generated Windows Scheduled Task definition (service install)
@@ -153,6 +154,42 @@ spend cap: `budget.on_exceed: pause` (default) refuses further calls with an
 explicit error, `warn` only notices once. Prices for models outside the
 built-in table can be supplied under `budget.prices` (USD per million tokens,
 keyed by model prefix).
+
+### Subscription logins
+
+Claude and ChatGPT (Codex) subscriptions can be used in place of API keys:
+
+```sh
+./go-agent login claude     # open the URL, then paste the code it shows
+./go-agent login codex      # loopback callback on http://localhost:1455
+./go-agent auth status
+./go-agent logout codex
+```
+
+Then select the mode in `config.yaml`:
+
+```yaml
+provider: codex        # or anthropic for Claude
+model: gpt-5.3-codex
+auth:
+  mode: subscription
+  provider: codex
+```
+
+Credentials live in `<home>/auth/<provider>.json` at 0600 and are refreshed
+automatically before expiry (3-minute skew, single-flight per file). Tokens
+never enter `state.db`, logs, or Git. Only HTTP auth headers change: the system
+prompt, tool definitions and request body are exactly what API-key mode sends,
+so prompt caching is unaffected. Codex talks the Responses API against
+`chatgpt.com/backend-api/codex`; Claude reuses the Anthropic Messages client
+with the `oauth-2025-04-20` beta headers. A revoked refresh token
+(`invalid_grant`) is reported as "run `go-agent login <provider>`" instead of
+being retried.
+
+> The OAuth client IDs are the public ones the official CLIs use. Depending on
+> provider terms, subscriptions may not be licensed for third-party clients;
+> check before relying on this mode. Gemini/Antigravity logins are not
+> implemented yet.
 
 ### Project instructions
 

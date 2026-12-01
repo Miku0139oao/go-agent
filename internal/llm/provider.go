@@ -45,6 +45,26 @@ type ProviderConfig struct {
 	APIKey       string
 	HTTPClient   *http.Client
 	ExtraHeaders map[string]string
+	// TokenSource, when set, supplies OAuth credentials for subscription
+	// providers. It replaces APIKey authentication: the client sends the
+	// returned bearer token and provider headers on every request.
+	TokenSource TokenSource
+}
+
+// Token is one resolved subscription credential.
+type Token struct {
+	AccessToken string
+	// Headers are provider-specific request headers (for example
+	// anthropic-beta). They override client defaults but yield to
+	// ProviderConfig.ExtraHeaders.
+	Headers map[string]string
+}
+
+// TokenSource supplies OAuth credentials for subscription-authenticated
+// providers. Token is called for every request so an expiring access token is
+// refreshed transparently.
+type TokenSource interface {
+	Token(ctx context.Context) (Token, error)
 }
 
 // Kind identifiers accepted by NewProvider.
@@ -55,19 +75,27 @@ const (
 	KindLMStudio   = "lmstudio"
 	KindCustom     = "custom"
 	KindAnthropic  = "anthropic"
+	// KindOpenAIResponses is the OpenAI Responses API wire format.
+	KindOpenAIResponses = "openai-responses"
+	// KindCodex is the ChatGPT/Codex subscription endpoint, which speaks the
+	// Responses API at chatgpt.com/backend-api/codex.
+	KindCodex = "codex"
 )
 
 // NewProvider constructs a Provider for the requested kind.
 //
 // "openai" and the OpenAI-compatible aliases "openrouter", "ollama",
 // "lmstudio" and "custom" all map to the OpenAI chat-completions wire format;
-// "anthropic" (alias "claude") maps to the Anthropic Messages API.
+// "anthropic" (alias "claude") maps to the Anthropic Messages API;
+// "openai-responses" (alias "codex") maps to the Responses API.
 func NewProvider(cfg ProviderConfig) (Provider, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Kind)) {
 	case KindOpenAI, KindOpenRouter, KindOllama, KindLMStudio, KindCustom:
 		return NewOpenAIProvider(cfg), nil
 	case KindAnthropic, "claude":
 		return NewAnthropicProvider(cfg), nil
+	case KindOpenAIResponses, KindCodex:
+		return NewOpenAIResponsesProvider(cfg), nil
 	case "":
 		return nil, fmt.Errorf("llm: provider kind is required")
 	default:

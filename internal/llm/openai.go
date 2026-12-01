@@ -28,6 +28,7 @@ type OpenAIProvider struct {
 	apiKey       string
 	client       *http.Client
 	extraHeaders map[string]string
+	tokenSource  TokenSource
 }
 
 // NewOpenAIProvider constructs an OpenAI-compatible provider. Missing kind
@@ -51,6 +52,7 @@ func NewOpenAIProvider(cfg ProviderConfig) *OpenAIProvider {
 		apiKey:       cfg.APIKey,
 		client:       client,
 		extraHeaders: copyHeaders(cfg.ExtraHeaders),
+		tokenSource:  cfg.TokenSource,
 	}
 }
 
@@ -258,7 +260,18 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req ChatRequest) (<-chan St
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
-	if p.apiKey != "" {
+	if p.tokenSource != nil {
+		token, err := p.tokenSource.Token(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("llm: openai: subscription token: %w", err)
+		}
+		if token.AccessToken != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+token.AccessToken)
+		}
+		for k, v := range token.Headers {
+			httpReq.Header.Set(k, v)
+		}
+	} else if p.apiKey != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+p.apiKey)
 	}
 	for k, v := range p.extraHeaders {

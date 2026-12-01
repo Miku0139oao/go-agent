@@ -48,6 +48,9 @@ type Paths struct {
 	SkillsDir   string
 	// TmpDir holds runtime artifacts such as spilled tool output.
 	TmpDir string
+	// AuthDir holds subscription OAuth credentials (0700, one file per
+	// provider at 0600).
+	AuthDir string
 }
 
 // NewPaths derives the standard layout rooted at homeDir.
@@ -66,6 +69,7 @@ func NewPaths(homeDir string) Paths {
 		MemoriesDir: filepath.Join(home, "memories"),
 		SkillsDir:   filepath.Join(home, "skills"),
 		TmpDir:      filepath.Join(home, "tmp"),
+		AuthDir:     filepath.Join(home, "auth"),
 	}
 }
 
@@ -95,6 +99,13 @@ func (p Paths) EnsureDirs() error {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("config: create %s: %w", dir, err)
 		}
+	}
+	// Credentials deserve tighter permissions than the rest of the home.
+	if p.AuthDir != "" && p.AuthDir != "." {
+		if err := os.MkdirAll(p.AuthDir, 0o700); err != nil {
+			return fmt.Errorf("config: create %s: %w", p.AuthDir, err)
+		}
+		_ = os.Chmod(p.AuthDir, 0o700) // best-effort on Windows
 	}
 	return nil
 }

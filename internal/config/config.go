@@ -53,6 +53,25 @@ const (
 	DefaultSTTModel     = "whisper-1"
 )
 
+// Authentication modes for the main provider.
+const (
+	// AuthModeAPIKey authenticates with an API key from the environment.
+	AuthModeAPIKey = "api_key"
+	// AuthModeSubscription uses OAuth credentials stored by `go-agent login`
+	// under <home>/auth/<provider>.json.
+	AuthModeSubscription = "subscription"
+)
+
+// subscriptionAuthProviders are the subscription login providers go-agent
+// understands. Gemini and Antigravity are wired in a follow-up; validating
+// them here keeps config forward-compatible.
+var subscriptionAuthProviders = map[string]struct{}{
+	"claude":      {},
+	"codex":       {},
+	"gemini":      {},
+	"antigravity": {},
+}
+
 // Approval modes understood by the command guard:
 //
 //	"ask"            safe commands run immediately; dangerous commands prompt.
@@ -141,6 +160,9 @@ type Config struct {
 	Gateway GatewayConfig `yaml:"gateway"`
 	// STT transcribes voice/audio attachments received through gateways.
 	STT STTConfig `yaml:"stt"`
+	// Auth selects how the main provider authenticates: an API key (default)
+	// or a subscription OAuth login stored under <home>/auth/.
+	Auth AuthConfig `yaml:"auth"`
 	// Retry controls backoff for transient LLM request failures.
 	Retry RetryConfig `yaml:"retry"`
 	// Fallback selects an alternate provider/model when the primary fails.
@@ -387,6 +409,15 @@ type STTConfig struct {
 	Language string `yaml:"language,omitempty"`
 }
 
+// AuthConfig selects the main provider's authentication mode.
+type AuthConfig struct {
+	// Mode is "api_key" (default) or "subscription".
+	Mode string `yaml:"mode,omitempty"`
+	// Provider names the subscription account to use: claude, codex, gemini
+	// or antigravity. Required when Mode is "subscription".
+	Provider string `yaml:"provider,omitempty"`
+}
+
 // DefaultConfig returns a fully populated configuration.
 func DefaultConfig() *Config {
 	return &Config{
@@ -436,6 +467,7 @@ func DefaultConfig() *Config {
 			APIKeyEnv: DefaultSTTAPIKeyEnv,
 			Model:     DefaultSTTModel,
 		},
+		Auth: AuthConfig{Mode: AuthModeAPIKey},
 		Retry: RetryConfig{
 			MaxRetries:       DefaultRetryMaxRetries,
 			InitialBackoffMs: DefaultRetryInitialBackoffMs,
@@ -569,6 +601,11 @@ func (c *Config) applyDefaults() {
 		c.STT.Model = d.STT.Model
 	}
 	c.STT.Language = strings.TrimSpace(c.STT.Language)
+	if strings.TrimSpace(c.Auth.Mode) == "" {
+		c.Auth.Mode = d.Auth.Mode
+	}
+	c.Auth.Mode = strings.ToLower(strings.TrimSpace(c.Auth.Mode))
+	c.Auth.Provider = strings.ToLower(strings.TrimSpace(c.Auth.Provider))
 	// A zero backoff is never meaningful, so those fields fall back to the
 	// defaults. MaxRetries is deliberately not defaulted here: zero disables
 	// retries and must stay distinguishable from an unset field. Load starts
@@ -730,6 +767,19 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(c.STT.Model) == "" {
 			return errors.New("config: stt.model must not be empty when stt is enabled")
 		}
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Auth.Mode)) {
+	case "", AuthModeAPIKey:
+	case AuthModeSubscription:
+		provider := strings.ToLower(strings.TrimSpace(c.Auth.Provider))
+		if provider == "" {
+			return errors.New("config: auth.provider is required when auth.mode is subscription")
+		}
+		if _, ok := subscriptionAuthProviders[provider]; !ok {
+			return fmt.Errorf("config: invalid auth.provider %q (want claude, codex, gemini or antigravity)", c.Auth.Provider)
+		}
+	default:
+		return fmt.Errorf("config: invalid auth.mode %q (want api_key or subscription)", c.Auth.Mode)
 	}
 	return nil
 }
