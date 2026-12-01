@@ -20,13 +20,21 @@ type CronJob struct {
 	ScheduleType string `json:"schedule_type"`
 	ScheduleExpr string `json:"schedule_expr"`
 	Prompt       string `json:"prompt"`
-	// PreCheck is an optional shell command run before the agent is woken. Exit
-	// code 0 means "nothing to report": the run is recorded as skipped and the
-	// model is never called. A non-zero exit wakes the agent.
-	PreCheck string `json:"pre_check,omitempty"`
+	// PreCheck is an optional shell command run before the agent is woken.
+	// PreCheckTrigger decides which exit code wakes the agent: "on_zero"
+	// (default: exit 0 wakes, stdout is injected into the prompt) or
+	// "on_nonzero".
+	PreCheck        string `json:"pre_check,omitempty"`
+	PreCheckTrigger string `json:"pre_check_trigger,omitempty"`
 	// Script, when set, makes this a script-only job: the command runs directly
 	// (no LLM) and its output is delivered unless it is empty or [SILENT].
-	Script           string     `json:"script,omitempty"`
+	Script string `json:"script,omitempty"`
+	// NoAgent marks a script-only job whose Prompt holds the command to run
+	// directly, without calling the LLM.
+	NoAgent bool `json:"no_agent,omitempty"`
+	// Timezone is an IANA time zone name (e.g. "Asia/Taipei") used to evaluate
+	// the schedule; empty means UTC.
+	Timezone         string     `json:"timezone,omitempty"`
 	DeliveryPlatform string     `json:"delivery_platform,omitempty"`
 	DeliveryTarget   string     `json:"delivery_target,omitempty"`
 	AllowDangerous   bool       `json:"allow_dangerous"`
@@ -34,7 +42,13 @@ type CronJob struct {
 	NextRunAt        *time.Time `json:"next_run_at,omitempty"`
 	LastRunAt        *time.Time `json:"last_run_at,omitempty"`
 	LastStatus       string     `json:"last_status,omitempty"`
-	CreatedAt        time.Time  `json:"created_at"`
+	// RetryCount counts the retries already spent on the current streak of
+	// transient failures (0 when no retry is pending).
+	RetryCount int `json:"retry_count,omitempty"`
+	// LastErrorNotified is the error text most recently delivered, used to
+	// dedupe notifications for consecutive identical failures.
+	LastErrorNotified string    `json:"last_error_notified,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
 }
 
 // CronRun is one execution of a cron job.
@@ -53,7 +67,10 @@ const cronJobColumns = `id, name, schedule_type, schedule_expr, prompt,
 	COALESCE(delivery_platform, ''), COALESCE(delivery_target, ''),
 	COALESCE(allow_dangerous, 0), COALESCE(enabled, 1),
 	next_run_at, last_run_at,
-	COALESCE(last_status, ''), created_at`
+	COALESCE(last_status, ''), created_at,
+	COALESCE(timezone, ''), COALESCE(pre_check_trigger, ''),
+	COALESCE(no_agent, 0), COALESCE(retry_count, 0),
+	COALESCE(last_error_notified, '')`
 
 const cronRunColumns = `id, job_id, started_at, finished_at,
 	COALESCE(status, ''), COALESCE(output_summary, ''), COALESCE(error, '')`
@@ -71,6 +88,9 @@ func scanCronJob(sc rowScanner) (*CronJob, error) {
 		&job.AllowDangerous, &job.Enabled,
 		&nextRunAt, &lastRunAt,
 		&job.LastStatus, &job.CreatedAt,
+		&job.Timezone, &job.PreCheckTrigger,
+		&job.NoAgent, &job.RetryCount,
+		&job.LastErrorNotified,
 	); err != nil {
 		return nil, err
 	}
@@ -119,14 +139,17 @@ func (s *Store) CreateCronJob(ctx context.Context, job *CronJob) error {
 		`INSERT INTO cron_jobs (
 			id, name, schedule_type, schedule_expr, prompt, pre_check, script,
 			delivery_platform, delivery_target, allow_dangerous, enabled,
-			next_run_at, last_run_at, last_status, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			next_run_at, last_run_at, last_status, created_at,
+			timezone, pre_check_trigger, no_agent, retry_count, last_error_notified
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.ID, job.Name, job.ScheduleType, job.ScheduleExpr, job.Prompt,
 		job.PreCheck, job.Script,
 		job.DeliveryPlatform, job.DeliveryTarget,
 		boolToInt(job.AllowDangerous), boolToInt(job.Enabled),
 		formatDBTimePtr(job.NextRunAt), formatDBTimePtr(job.LastRunAt),
-		job.LastStatus, formatDBTime(job.CreatedAt))
+		job.LastStatus, formatDBTime(job.CreatedAt),
+		job.Timezone, job.PreCheckTrigger, boolToInt(job.NoAgent),
+		job.RetryCount, job.LastErrorNotified)
 	if err != nil {
 		return fmt.Errorf("store: create cron job: %w", err)
 	}
@@ -200,17 +223,20 @@ func (s *Store) SetCronJobEnabled(ctx context.Context, id string, enabled bool) 
 }
 
 // UpdateCronJobRunState records the outcome of a run: the next scheduled time
-// (nil for one-shot jobs that are finished), when the run happened, and its
-// status ("ok", "error", "skipped", ...).
-func (s *Store) UpdateCronJobRunState(ctx context.Context, id string, nextRunAt *time.Time, lastRunAt time.Time, lastStatus string) error {
+// (nil for one-shot jobs that are finished), when the run happened, its status
+// ("ok", "error", "skipped", "retrying", ...), the pending retry count and the
+// dedupe marker for failure notifications.
+func (s *Store) UpdateCronJobRunState(ctx context.Context, id string, nextRunAt *time.Time, lastRunAt time.Time, lastStatus string, retryCount int, lastErrorNotified string) error {
 	if strings.TrimSpace(id) == "" {
 		return ErrNotFound
 	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE cron_jobs
-		 SET next_run_at = ?, last_run_at = ?, last_status = ?
+		 SET next_run_at = ?, last_run_at = ?, last_status = ?,
+		     retry_count = ?, last_error_notified = ?
 		 WHERE id = ?`,
-		formatDBTimePtr(nextRunAt), formatDBTime(lastRunAt), lastStatus, id)
+		formatDBTimePtr(nextRunAt), formatDBTime(lastRunAt), lastStatus,
+		retryCount, lastErrorNotified, id)
 	if err != nil {
 		return fmt.Errorf("store: update cron job run state: %w", err)
 	}

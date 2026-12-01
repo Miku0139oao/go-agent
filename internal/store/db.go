@@ -155,6 +155,11 @@ func (s *Store) migrate(ctx context.Context) error {
 	for _, col := range []struct{ table, name, ddl string }{
 		{"cron_jobs", "pre_check", `ALTER TABLE cron_jobs ADD COLUMN pre_check TEXT DEFAULT ''`},
 		{"cron_jobs", "script", `ALTER TABLE cron_jobs ADD COLUMN script TEXT DEFAULT ''`},
+		{"cron_jobs", "timezone", `ALTER TABLE cron_jobs ADD COLUMN timezone TEXT DEFAULT ''`},
+		{"cron_jobs", "pre_check_trigger", `ALTER TABLE cron_jobs ADD COLUMN pre_check_trigger TEXT DEFAULT ''`},
+		{"cron_jobs", "no_agent", `ALTER TABLE cron_jobs ADD COLUMN no_agent INTEGER DEFAULT 0`},
+		{"cron_jobs", "retry_count", `ALTER TABLE cron_jobs ADD COLUMN retry_count INTEGER DEFAULT 0`},
+		{"cron_jobs", "last_error_notified", `ALTER TABLE cron_jobs ADD COLUMN last_error_notified TEXT DEFAULT ''`},
 	} {
 		exists, err := columnExists(ctx, tx, col.table, col.name)
 		if err != nil {
@@ -274,7 +279,12 @@ var schemaStatements = []string{
 		next_run_at       DATETIME,
 		last_run_at       DATETIME,
 		last_status       TEXT DEFAULT '',
-		created_at        DATETIME DEFAULT CURRENT_TIMESTAMP
+		created_at        DATETIME DEFAULT CURRENT_TIMESTAMP,
+		timezone          TEXT DEFAULT '',
+		pre_check_trigger TEXT DEFAULT '',
+		no_agent          INTEGER DEFAULT 0,
+		retry_count       INTEGER DEFAULT 0,
+		last_error_notified TEXT DEFAULT ''
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_cron_jobs_due
 		ON cron_jobs(enabled, next_run_at)`,

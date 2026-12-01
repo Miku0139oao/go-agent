@@ -1078,7 +1078,7 @@ func TestCronJobs(t *testing.T) {
 	if err := s.SetCronJobEnabled(ctx, jobs[0].ID, true); err != nil {
 		t.Fatalf("SetCronJobEnabled: %v", err)
 	}
-	if err := s.UpdateCronJobRunState(ctx, jobs[1].ID, &past2, now.Add(-time.Minute), "ok"); err != nil {
+	if err := s.UpdateCronJobRunState(ctx, jobs[1].ID, &past2, now.Add(-time.Minute), "ok", 0, ""); err != nil {
 		t.Fatalf("UpdateCronJobRunState: %v", err)
 	}
 	due, _ = s.ListDueCronJobs(ctx, now)
@@ -1087,7 +1087,7 @@ func TestCronJobs(t *testing.T) {
 	}
 
 	// Record run state: next run moves into the future, last status updates.
-	if err := s.UpdateCronJobRunState(ctx, jobs[0].ID, &future, now, "ok"); err != nil {
+	if err := s.UpdateCronJobRunState(ctx, jobs[0].ID, &future, now, "ok", 0, ""); err != nil {
 		t.Fatalf("UpdateCronJobRunState: %v", err)
 	}
 	alpha, _ = s.GetCronJob(ctx, jobs[0].ID)
@@ -1097,7 +1097,7 @@ func TestCronJobs(t *testing.T) {
 	if alpha.NextRunAt == nil || !alpha.NextRunAt.Equal(future) {
 		t.Fatalf("alpha next run = %v, want %v", alpha.NextRunAt, future)
 	}
-	if err := s.UpdateCronJobRunState(ctx, "missing", nil, now, "ok"); !errors.Is(err, ErrNotFound) {
+	if err := s.UpdateCronJobRunState(ctx, "missing", nil, now, "ok", 0, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("update missing = %v", err)
 	}
 

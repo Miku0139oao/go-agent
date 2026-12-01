@@ -18,9 +18,12 @@ type cronAddOptions struct {
 	name            string
 	schedule        string
 	once            bool
+	timezone        string
 	prompt          string
 	preCheck        string
+	preCheckTrigger string
 	script          string
+	noAgent         bool
 	deliverPlatform string
 	deliverTarget   string
 	allowDangerous  bool
@@ -54,9 +57,15 @@ func newCronCmd() *cobra.Command {
 	addCmd.Flags().StringVar(&addOpts.schedule, "schedule", "",
 		`5-field cron expression or @descriptor (e.g. "0 9 * * *", "@hourly"), or RFC3339 for --once`)
 	addCmd.Flags().BoolVar(&addOpts.once, "once", false, "run once at the given RFC3339 timestamp")
-	addCmd.Flags().StringVar(&addOpts.prompt, "prompt", "", "prompt the agent runs when the job fires (required unless --script is set)")
+	addCmd.Flags().StringVar(&addOpts.timezone, "timezone", "",
+		`IANA time zone for the schedule (e.g. "Asia/Taipei"); empty means UTC`)
+	addCmd.Flags().StringVar(&addOpts.prompt, "prompt", "", "prompt the agent runs when the job fires (required unless --script is set); with --no-agent, the shell command to run")
 	addCmd.Flags().StringVar(&addOpts.preCheck, "pre-check", "",
-		"shell command run before the agent; exit 0 skips the model, non-zero wakes it")
+		"shell command gate run before the agent; by default exit 0 wakes the model and its output is injected into the prompt")
+	addCmd.Flags().StringVar(&addOpts.preCheckTrigger, "pre-check-trigger", cron.PreCheckOnZero,
+		`which pre-check exit code wakes the agent: "on_zero" or "on_nonzero"`)
+	addCmd.Flags().BoolVar(&addOpts.noAgent, "no-agent", false,
+		"run --prompt as a shell command without the LLM (script-only job)")
 	addCmd.Flags().StringVar(&addOpts.script, "script", "",
 		"shell command run instead of the agent (script-only job)")
 	addCmd.Flags().StringVar(&addOpts.deliverPlatform, "deliver-platform", "", "deliver results to whatsapp or discord")
@@ -129,15 +138,18 @@ func runCronList(cmd *cobra.Command) error {
 		fmt.Fprintln(out, "no cron jobs")
 		return nil
 	}
-	fmt.Fprintf(out, "%-36s  %-7s  %-20s  %-22s  %-16s  %s\n",
+	fmt.Fprintf(out, "%-36s  %-7s  %-20s  %-30s  %-16s  %s\n",
 		"ID", "ENABLED", "NAME", "SCHEDULE", "NEXT RUN", "LAST STATUS")
 	for _, job := range jobs {
 		schedule := job.ScheduleType + " " + job.ScheduleExpr
-		fmt.Fprintf(out, "%-36s  %-7s  %-20s  %-22s  %-16s  %s\n",
+		if job.Timezone != "" {
+			schedule += " " + job.Timezone
+		}
+		fmt.Fprintf(out, "%-36s  %-7s  %-20s  %-30s  %-16s  %s\n",
 			job.ID,
 			boolLabel(job.Enabled),
 			clip(job.Name, 20),
-			clip(schedule, 22),
+			clip(schedule, 30),
 			formatOptionalTime(job.NextRunAt),
 			dash(job.LastStatus),
 		)
@@ -152,18 +164,29 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	preCheck := strings.TrimSpace(opts.preCheck)
 	script := strings.TrimSpace(opts.script)
 	schedule := strings.TrimSpace(opts.schedule)
+	timezone := strings.TrimSpace(opts.timezone)
 	platform := strings.ToLower(strings.TrimSpace(opts.deliverPlatform))
 	target := strings.TrimSpace(opts.deliverTarget)
 
 	switch {
 	case name == "":
 		return errors.New("cron add: --name is required")
+	case opts.noAgent && script != "":
+		return errors.New("cron add: use --no-agent with --prompt, or --script alone, not both")
 	case prompt == "" && script == "":
 		return errors.New("cron add: --prompt is required unless --script is set")
 	case prompt != "" && script != "":
 		return errors.New("cron add: use either --prompt (agent job) or --script (script-only job), not both")
 	case schedule == "":
 		return errors.New("cron add: --schedule is required")
+	}
+	trigger, err := cron.NormalizePreCheckTrigger(opts.preCheckTrigger)
+	if err != nil {
+		return fmt.Errorf("cron add: %w", err)
+	}
+	loc, err := cron.LocationForTimezone(timezone)
+	if err != nil {
+		return fmt.Errorf("cron add: %w", err)
 	}
 	if platform != "" && platform != "whatsapp" && platform != "discord" {
 		return fmt.Errorf("cron add: --deliver-platform must be \"whatsapp\" or \"discord\", got %q", platform)
@@ -176,7 +199,7 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	if opts.once {
 		scheduleType = cron.ScheduleTypeOnce
 	}
-	nextRunAt, err := cron.ParseAndNextRun(scheduleType, schedule, time.Now())
+	nextRunAt, err := cron.ParseAndNextRunIn(scheduleType, schedule, time.Now(), loc)
 	if err != nil {
 		return err
 	}
@@ -191,9 +214,12 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 		Name:             name,
 		ScheduleType:     scheduleType,
 		ScheduleExpr:     schedule,
+		Timezone:         timezone,
 		Prompt:           prompt,
 		PreCheck:         preCheck,
+		PreCheckTrigger:  trigger,
 		Script:           script,
+		NoAgent:          opts.noAgent,
 		DeliveryPlatform: platform,
 		DeliveryTarget:   target,
 		AllowDangerous:   opts.allowDangerous,
@@ -208,14 +234,20 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	fmt.Fprintf(out, "created cron job %s\n", job.ID)
 	fmt.Fprintf(out, "  name:     %s\n", job.Name)
 	fmt.Fprintf(out, "  schedule: %s %s\n", job.ScheduleType, job.ScheduleExpr)
+	if timezone != "" {
+		fmt.Fprintf(out, "  timezone: %s\n", timezone)
+	}
 	fmt.Fprintf(out, "  next run: %s\n", nextRunAt.Local().Format(time.RFC3339))
 	if platform != "" {
 		fmt.Fprintf(out, "  delivery: %s/%s\n", platform, target)
 	}
-	if script != "" {
+	if opts.noAgent {
+		fmt.Fprintf(out, "  mode:     no-agent (%s)\n", prompt)
+	} else if script != "" {
 		fmt.Fprintf(out, "  mode:     script (%s)\n", script)
-	} else if preCheck != "" {
-		fmt.Fprintf(out, "  pre-check: %s\n", preCheck)
+	}
+	if preCheck != "" {
+		fmt.Fprintf(out, "  pre-check: %s (wake on %s)\n", preCheck, trigger)
 	}
 	return nil
 }
@@ -268,7 +300,11 @@ func runCronResume(cmd *cobra.Command, id string) error {
 		}
 	case cron.ScheduleTypeCron:
 		if job.NextRunAt == nil {
-			next, perr := cron.ParseAndNextRun(cron.ScheduleTypeCron, job.ScheduleExpr, time.Now())
+			loc, lerr := cron.LocationForTimezone(job.Timezone)
+			if lerr != nil {
+				return lerr
+			}
+			next, perr := cron.ParseAndNextRunIn(cron.ScheduleTypeCron, job.ScheduleExpr, time.Now(), loc)
 			if perr != nil {
 				return perr
 			}
@@ -276,7 +312,7 @@ func runCronResume(cmd *cobra.Command, id string) error {
 			if job.LastRunAt != nil {
 				lastRun = *job.LastRunAt
 			}
-			if err := st.UpdateCronJobRunState(ctx, id, &next, lastRun, job.LastStatus); err != nil {
+			if err := st.UpdateCronJobRunState(ctx, id, &next, lastRun, job.LastStatus, job.RetryCount, job.LastErrorNotified); err != nil {
 				return err
 			}
 		}

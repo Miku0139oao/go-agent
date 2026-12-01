@@ -40,8 +40,11 @@ func (t *ManageTool) Description() string {
 		"A once job uses an RFC3339 timestamp, e.g. \"2026-03-01T09:00:00Z\". " +
 		"When a job fires its prompt is run by the agent; if delivery_platform (whatsapp or discord) " +
 		"and delivery_target are set, the result is delivered to that chat. " +
-		"Set pre_check to a shell command to skip the model without any token cost when it exits 0 " +
-		"(non-zero wakes the agent). Set script instead of prompt to run a command only, with no LLM. " +
+		"Set pre_check to a shell command gate: by default exit 0 wakes the agent and its stdout is " +
+		"injected into the prompt (pre_check_trigger \"on_nonzero\" flips the convention); a non-waking " +
+		"run costs zero tokens. Set no_agent to true to run the prompt itself as a shell command with " +
+		"no LLM, or script to run a separate command. Set timezone to an IANA name such as " +
+		"\"Asia/Taipei\" to evaluate the schedule in that zone (default UTC). " +
 		"A job result of [SILENT] suppresses delivery."
 }
 
@@ -74,15 +77,28 @@ func (t *ManageTool) ParametersSchema() map[string]any {
 			},
 			"prompt": map[string]any{
 				"type":        "string",
-				"description": "Instructions the agent runs when the job fires. Required unless script is set. Include [SILENT] instructions if the job should stay quiet when there is nothing to report.",
+				"description": "Instructions the agent runs when the job fires. Required unless script is set. With no_agent, this is the shell command to run instead. Include [SILENT] instructions if the job should stay quiet when there is nothing to report.",
 			},
 			"pre_check": map[string]any{
 				"type":        "string",
-				"description": "Optional shell command run before the agent. Exit code 0 skips the model run (zero token cost); non-zero wakes the agent.",
+				"description": "Optional shell command run before the agent. With the default trigger, exit 0 wakes the agent and stdout is injected into the prompt; other exits skip the run at zero token cost.",
+			},
+			"pre_check_trigger": map[string]any{
+				"type":        "string",
+				"enum":        []string{PreCheckOnZero, PreCheckOnNonzero},
+				"description": "Which pre_check exit code wakes the agent. Defaults to \"on_zero\".",
+			},
+			"no_agent": map[string]any{
+				"type":        "boolean",
+				"description": "Run prompt as a shell command instead of calling the LLM (script-only job). Output is delivered unless empty or [SILENT]; a non-zero exit records an error.",
 			},
 			"script": map[string]any{
 				"type":        "string",
 				"description": "Optional shell command run instead of the agent (script-only job). Its output is delivered unless empty or [SILENT]; a non-zero exit records an error.",
+			},
+			"timezone": map[string]any{
+				"type":        "string",
+				"description": "Optional IANA time zone for the schedule, e.g. \"Asia/Taipei\". Empty means UTC.",
 			},
 			"delivery_platform": map[string]any{
 				"type":        "string",
@@ -113,9 +129,12 @@ type manageArgs struct {
 	Name             string `json:"name"`
 	ScheduleType     string `json:"schedule_type"`
 	ScheduleExpr     string `json:"schedule_expr"`
+	Timezone         string `json:"timezone"`
 	Prompt           string `json:"prompt"`
 	PreCheck         string `json:"pre_check"`
+	PreCheckTrigger  string `json:"pre_check_trigger"`
 	Script           string `json:"script"`
+	NoAgent          bool   `json:"no_agent"`
 	DeliveryPlatform string `json:"delivery_platform"`
 	DeliveryTarget   string `json:"delivery_target"`
 	AllowDangerous   bool   `json:"allow_dangerous"`
@@ -194,11 +213,22 @@ func (t *ManageTool) create(ctx context.Context, args *manageArgs) (string, erro
 	prompt := strings.TrimSpace(args.Prompt)
 	preCheck := strings.TrimSpace(args.PreCheck)
 	script := strings.TrimSpace(args.Script)
-	if prompt == "" && script == "" {
+	switch {
+	case args.NoAgent && script != "":
+		return "", errors.New("cronjob_manage: use either no_agent (prompt is the command) or script, not both")
+	case prompt == "" && script == "":
 		return "", errors.New("cronjob_manage: prompt is required unless script is set")
-	}
-	if script != "" && prompt != "" {
+	case script != "" && prompt != "":
 		return "", errors.New("cronjob_manage: set either prompt (agent job) or script (script-only job), not both")
+	}
+	trigger, err := NormalizePreCheckTrigger(args.PreCheckTrigger)
+	if err != nil {
+		return "", fmt.Errorf("cronjob_manage: %w", err)
+	}
+	timezone := strings.TrimSpace(args.Timezone)
+	loc, err := LocationForTimezone(timezone)
+	if err != nil {
+		return "", fmt.Errorf("cronjob_manage: %w", err)
 	}
 
 	scheduleType := strings.ToLower(strings.TrimSpace(args.ScheduleType))
@@ -226,7 +256,7 @@ func (t *ManageTool) create(ctx context.Context, args *manageArgs) (string, erro
 	if args.AllowDangerous && t.DenyDangerous {
 		return "", errors.New("cronjob_manage: allow_dangerous is prohibited under deny-dangerous approval mode")
 	}
-	nextRunAt, err := ParseAndNextRun(scheduleType, scheduleExpr, t.now())
+	nextRunAt, err := ParseAndNextRunIn(scheduleType, scheduleExpr, t.now(), loc)
 	if err != nil {
 		return "", fmt.Errorf("cronjob_manage: %w", err)
 	}
@@ -235,9 +265,12 @@ func (t *ManageTool) create(ctx context.Context, args *manageArgs) (string, erro
 		Name:             name,
 		ScheduleType:     scheduleType,
 		ScheduleExpr:     scheduleExpr,
+		Timezone:         timezone,
 		Prompt:           prompt,
 		PreCheck:         preCheck,
+		PreCheckTrigger:  trigger,
 		Script:           script,
+		NoAgent:          args.NoAgent,
 		DeliveryPlatform: platform,
 		DeliveryTarget:   target,
 		AllowDangerous:   args.AllowDangerous,
@@ -285,7 +318,11 @@ func (t *ManageTool) resume(ctx context.Context, args *manageArgs) (string, erro
 	case ScheduleTypeCron:
 		if job.NextRunAt == nil {
 			// Only reachable for jobs inserted without a next run time.
-			next, perr := ParseAndNextRun(ScheduleTypeCron, job.ScheduleExpr, t.now())
+			loc, lerr := LocationForTimezone(job.Timezone)
+			if lerr != nil {
+				return "", fmt.Errorf("cronjob_manage: %w", lerr)
+			}
+			next, perr := ParseAndNextRunIn(ScheduleTypeCron, job.ScheduleExpr, t.now(), loc)
 			if perr != nil {
 				return "", fmt.Errorf("cronjob_manage: %w", perr)
 			}
@@ -293,7 +330,7 @@ func (t *ManageTool) resume(ctx context.Context, args *manageArgs) (string, erro
 			if job.LastRunAt != nil {
 				lastRun = *job.LastRunAt
 			}
-			if err := t.store.UpdateCronJobRunState(ctx, id, &next, lastRun, job.LastStatus); err != nil {
+			if err := t.store.UpdateCronJobRunState(ctx, id, &next, lastRun, job.LastStatus, job.RetryCount, job.LastErrorNotified); err != nil {
 				return "", fmt.Errorf("cronjob_manage: %w", err)
 			}
 			job.NextRunAt = &next

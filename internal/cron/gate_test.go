@@ -38,7 +38,62 @@ func newGateScheduler(st *store.Store, exec JobExecutor, deliver DeliveryFunc) *
 	return s
 }
 
-func TestPreCheckExitZeroSkipsAgentWithoutDelivery(t *testing.T) {
+func TestPreCheckExitZeroWakesAgentByDefault(t *testing.T) {
+	st := newTestStore(t)
+	job := newGateJob(t, st, func(j *store.CronJob) {
+		j.PreCheck = "check-site"
+		j.DeliveryPlatform = "discord"
+		j.DeliveryTarget = "chan-1"
+	})
+
+	var execCalls int32
+	var execPrompt string
+	var deliveries []string
+	s := newGateScheduler(st,
+		func(_ context.Context, j *store.CronJob) (string, error) {
+			atomic.AddInt32(&execCalls, 1)
+			execPrompt = j.Prompt
+			return "agent output", nil
+		},
+		func(_ context.Context, _, _, message string) error {
+			deliveries = append(deliveries, message)
+			return nil
+		})
+	s.RunCommand = func(_ context.Context, _ *store.CronJob, command string) (string, int, error) {
+		if command != "check-site" {
+			t.Errorf("pre_check command = %q", command)
+		}
+		return "3 commits behind upstream", 0, nil
+	}
+
+	run, err := s.RunJobNow(context.Background(), job.ID)
+	if err != nil {
+		t.Fatalf("RunJobNow: %v", err)
+	}
+	if run.Status != "ok" {
+		t.Fatalf("status = %q, want ok (%+v)", run.Status, run)
+	}
+	if got := atomic.LoadInt32(&execCalls); got != 1 {
+		t.Fatalf("agent executor ran %d times, want 1", got)
+	}
+	if !strings.Contains(execPrompt, "report anything unusual") ||
+		!strings.Contains(execPrompt, "[pre-check output]") ||
+		!strings.Contains(execPrompt, "3 commits behind upstream") {
+		t.Fatalf("woken prompt missing the pre-check output: %q", execPrompt)
+	}
+	if len(deliveries) != 1 || !strings.Contains(deliveries[0], "agent output") {
+		t.Fatalf("deliveries = %q", deliveries)
+	}
+	persisted, err := st.GetCronJob(context.Background(), job.ID)
+	if err != nil {
+		t.Fatalf("GetCronJob: %v", err)
+	}
+	if persisted.LastStatus != "ok" {
+		t.Fatalf("LastStatus = %q, want ok", persisted.LastStatus)
+	}
+}
+
+func TestPreCheckNonZeroSkipsAgentByDefault(t *testing.T) {
 	st := newTestStore(t)
 	job := newGateJob(t, st, func(j *store.CronJob) {
 		j.PreCheck = "check-site"
@@ -57,11 +112,8 @@ func TestPreCheckExitZeroSkipsAgentWithoutDelivery(t *testing.T) {
 			deliveries = append(deliveries, message)
 			return nil
 		})
-	s.RunCommand = func(_ context.Context, _ *store.CronJob, command string) (string, int, error) {
-		if command != "check-site" {
-			t.Errorf("pre_check command = %q", command)
-		}
-		return "site is healthy", 0, nil
+	s.RunCommand = func(context.Context, *store.CronJob, string) (string, int, error) {
+		return "nothing new", 3, nil
 	}
 
 	run, err := s.RunJobNow(context.Background(), job.ID)
@@ -70,6 +122,10 @@ func TestPreCheckExitZeroSkipsAgentWithoutDelivery(t *testing.T) {
 	}
 	if run.Status != "skipped" {
 		t.Fatalf("status = %q, want skipped (%+v)", run.Status, run)
+	}
+	if !strings.Contains(run.OutputSummary, "did not wake the agent") ||
+		!strings.Contains(run.OutputSummary, "nothing new") {
+		t.Fatalf("skipped summary = %q", run.OutputSummary)
 	}
 	if got := atomic.LoadInt32(&execCalls); got != 0 {
 		t.Fatalf("agent executor ran %d times, want 0", got)
@@ -86,19 +142,22 @@ func TestPreCheckExitZeroSkipsAgentWithoutDelivery(t *testing.T) {
 	}
 }
 
-func TestPreCheckNonZeroWakesAgent(t *testing.T) {
+func TestPreCheckNonZeroWakesAgentWithTrigger(t *testing.T) {
 	st := newTestStore(t)
 	job := newGateJob(t, st, func(j *store.CronJob) {
 		j.PreCheck = "check-site"
+		j.PreCheckTrigger = PreCheckOnNonzero
 		j.DeliveryPlatform = "discord"
 		j.DeliveryTarget = "chan-1"
 	})
 
 	var execCalls int32
+	var execPrompt string
 	var deliveries []string
 	s := newGateScheduler(st,
-		func(context.Context, *store.CronJob) (string, error) {
+		func(_ context.Context, j *store.CronJob) (string, error) {
 			atomic.AddInt32(&execCalls, 1)
+			execPrompt = j.Prompt
 			return "disk is 98% full", nil
 		},
 		func(_ context.Context, _, _, message string) error {
@@ -118,6 +177,9 @@ func TestPreCheckNonZeroWakesAgent(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&execCalls); got != 1 {
 		t.Fatalf("agent executor ran %d times, want 1", got)
+	}
+	if !strings.Contains(execPrompt, "disk pressure") {
+		t.Fatalf("woken prompt missing the pre-check output: %q", execPrompt)
 	}
 	if len(deliveries) != 1 || !strings.Contains(deliveries[0], "disk is 98% full") {
 		t.Fatalf("deliveries = %q", deliveries)
@@ -160,6 +222,71 @@ func TestScriptOnlyJobRunsWithoutAgent(t *testing.T) {
 	}
 	if len(deliveries) != 1 || !strings.Contains(deliveries[0], "load average: 0.2") {
 		t.Fatalf("deliveries = %q", deliveries)
+	}
+}
+
+func TestNoAgentJobRunsPromptAsCommand(t *testing.T) {
+	st := newTestStore(t)
+	job := newGateJob(t, st, func(j *store.CronJob) {
+		j.Prompt = "df -h | tail -1"
+		j.NoAgent = true
+		j.DeliveryPlatform = "discord"
+		j.DeliveryTarget = "chan-1"
+	})
+
+	var execCalls int32
+	var sawCommand string
+	var deliveries []string
+	s := newGateScheduler(st,
+		func(context.Context, *store.CronJob) (string, error) {
+			atomic.AddInt32(&execCalls, 1)
+			return "should not run", nil
+		},
+		func(_ context.Context, _, _, message string) error {
+			deliveries = append(deliveries, message)
+			return nil
+		})
+	s.RunCommand = func(_ context.Context, _ *store.CronJob, command string) (string, int, error) {
+		sawCommand = command
+		return "disk ok 42% used", 0, nil
+	}
+
+	run, err := s.RunJobNow(context.Background(), job.ID)
+	if err != nil {
+		t.Fatalf("RunJobNow: %v", err)
+	}
+	if run.Status != "ok" {
+		t.Fatalf("status = %q (%+v)", run.Status, run)
+	}
+	if got := atomic.LoadInt32(&execCalls); got != 0 {
+		t.Fatalf("agent ran for a no_agent job (%d calls)", got)
+	}
+	if sawCommand != "df -h | tail -1" {
+		t.Fatalf("command = %q, want the prompt", sawCommand)
+	}
+	if len(deliveries) != 1 || !strings.Contains(deliveries[0], "disk ok 42% used") {
+		t.Fatalf("deliveries = %q", deliveries)
+	}
+}
+
+func TestNoAgentJobFailureRecordsError(t *testing.T) {
+	st := newTestStore(t)
+	job := newGateJob(t, st, func(j *store.CronJob) {
+		j.Prompt = "broken-check"
+		j.NoAgent = true
+	})
+	s := newGateScheduler(st,
+		func(context.Context, *store.CronJob) (string, error) { return "", nil },
+		nil)
+	s.RunCommand = func(context.Context, *store.CronJob, string) (string, int, error) {
+		return "boom", 2, nil
+	}
+	run, err := s.RunJobNow(context.Background(), job.ID)
+	if err != nil {
+		t.Fatalf("RunJobNow: %v", err)
+	}
+	if run.Status != "error" || !strings.Contains(run.Error, "code 2") {
+		t.Fatalf("run = %+v, want an error mentioning code 2", run)
 	}
 }
 

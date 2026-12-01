@@ -1575,6 +1575,7 @@ Cron 讓 Agent 在指定時間自動執行提示詞，並可把結果推播到 D
 ./go-agent cron add \
   --name "morning brief" \
   --schedule "0 9 * * *" \
+  --timezone Asia/Taipei \
   --prompt "摘要這個 repo 昨晚的變更，列出需要我注意的三件事" \
   --deliver-platform discord \
   --deliver-target 123456789012345678
@@ -1585,7 +1586,12 @@ Cron 讓 Agent 在指定時間自動執行提示詞，並可把結果推播到 D
 | `--name` | 任務名稱（必填） |
 | `--schedule` | 5 欄位 Cron 表達式、`@hourly`／`@daily`／`@every 5m`，或 `--once` 時的 RFC3339 時間 |
 | `--once` | 只執行一次 |
-| `--prompt` | 時間到時要跑的提示詞（必填） |
+| `--timezone` | 排程用的 IANA 時區（例如 `Asia/Taipei`）；未指定時以 UTC 計算 |
+| `--prompt` | 時間到時要跑的提示詞（必填）；搭配 `--no-agent` 時改視為要執行的 shell 指令 |
+| `--pre-check` | 喚醒前的零 token 閘門指令（見下） |
+| `--pre-check-trigger` | `on_zero`（預設）或 `on_nonzero`，決定哪個 exit code 喚醒 Agent |
+| `--no-agent` | 純腳本模式：直接執行 `--prompt`，不呼叫 LLM |
+| `--script` | 純腳本模式：改執行這支指令（與 `--prompt`、`--no-agent` 互斥） |
 | `--deliver-platform` | `whatsapp` 或 `discord`（需與 target 一起給） |
 | `--deliver-target` | 目標聊天室／頻道 ID |
 | `--allow-dangerous` | 這個任務執行時放行危險指令（等同該任務使用 yolo，請謹慎） |
@@ -1605,11 +1611,19 @@ Cron 讓 Agent 在指定時間自動執行提示詞，並可把結果推播到 D
 
 - **排程器只在 `go-agent gateway start` 執行期間運作**。只想要排程器就加 `--cron-only`。
 - 任務預設使用 `deny-dangerous` 審批模式；加上 `--allow-dangerous` 才會全放行。
-- 時間以執行排程器的本機時區為準。
+- 排程預設以 **UTC** 計算；用 `--timezone` 指定 IANA 時區，讓 `0 9 * * *` 落在該地的早上九點（時區資料已內嵌，Windows 也能用）。
 - 推播目標：
   - Discord：填頻道 ID（右鍵頻道 → Copy Channel ID）。
   - WhatsApp：填聊天 JID，例如 `886912345678@s.whatsapp.net`。
 - 推播時對應平台的 adapter 必須已啟用並成功啟動，否則任務會執行但投遞失敗。
+
+**零 token 閘門與靜默模式**
+
+- `--pre-check <指令>`：時間到時先執行（逾時預設 30 秒）。預設 **exit code 0 才會喚醒 Agent**，且 stdout 會以 `[pre-check output]` 區段注入提示詞；其他 exit code 只記一筆 `skipped` 歷史，0 Token。若你的腳本習慣「有問題才回非零」，改用 `--pre-check-trigger on_nonzero`。
+- `--no-agent`：`--prompt` 直接當 shell 指令執行，完全不呼叫 LLM；或用 `--script` 指定另一支指令。輸出非空且不是 `[SILENT]` 就推播；非零 exit 記為錯誤。
+- Agent 最終回覆若以 `[SILENT]` 結尾（或整段只有它），不推播、只寫入 `cron_runs` 歷史。
+
+**失敗重試**：暫時性錯誤（連線被拒／中斷、逾時、429、5xx 等）會依 1 分 → 5 分 → 15 分退避重試，最多 3 次；重試期間紀錄狀態為 `retrying`、不推播，重試用盡才回報最終錯誤。連續相同的錯誤訊息只推播一次（成功一次後重新計算）。
 
 Agent 自己也能透過 `cronjob_manage` 工具管理任務，例如「每天早上九點幫我摘要郵件並丟到 Discord 的 #daily 頻道」。
 
@@ -1825,7 +1839,7 @@ Profile 會把設定、歷史、記憶、技能與金鑰全部隔離，比手動
 2. `go-agent cron list` 看 `ENABLED` 與 `NEXT RUN`。
 3. 任務是否被 `pause`？用 `cron resume <id>`。
 4. 一次性任務的時間是否已過？過去的 `--once` 任務無法 resume，請重新建立。
-5. 時區是否正確？排程使用執行機器的本機時區。
+5. 時區是否正確？排程預設用 UTC；需要當地時間請在任務上加 `--timezone Asia/Taipei` 這類 IANA 時區。
 6. 手動測試：`go-agent cron run <id>`，看 `history` 的錯誤訊息。
 7. 推播失敗：確認對應平台 adapter 已啟用、Token 正確、目標 ID 正確。
 

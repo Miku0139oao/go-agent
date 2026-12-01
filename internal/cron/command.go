@@ -11,8 +11,10 @@ import (
 )
 
 const (
-	// DefaultCommandTimeout bounds one pre_check or script command.
+	// DefaultCommandTimeout bounds one script or no_agent command.
 	DefaultCommandTimeout = 2 * time.Minute
+	// DefaultPreCheckTimeout bounds one pre_check command.
+	DefaultPreCheckTimeout = 30 * time.Second
 	// maxCommandOutput caps captured command output so a runaway script cannot
 	// exhaust memory before the timeout fires.
 	maxCommandOutput = 64 * 1024

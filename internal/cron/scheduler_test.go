@@ -882,10 +882,31 @@ func TestManageToolCRUD(t *testing.T) {
 		t.Errorf("delivery_platform = %v, want empty", got)
 	}
 
-	// list sees both jobs.
+	// no_agent jobs accept a timezone and a pre-check trigger.
+	noAgentJob := execTool(t, tool, map[string]any{
+		"action":            "create",
+		"name":              "uptime",
+		"schedule_type":     "cron",
+		"schedule_expr":     "0 9 * * *",
+		"timezone":          "Asia/Taipei",
+		"prompt":            "uptime",
+		"no_agent":          true,
+		"pre_check":         "true",
+		"pre_check_trigger": "on_nonzero",
+	})
+	noAgentID, _ := noAgentJob["id"].(string)
+	if noAgentID == "" {
+		t.Fatalf("no_agent create returned no id: %v", noAgentJob)
+	}
+	if noAgentJob["no_agent"] != true || noAgentJob["timezone"] != "Asia/Taipei" ||
+		noAgentJob["pre_check_trigger"] != PreCheckOnNonzero {
+		t.Errorf("no_agent job fields = %v", noAgentJob)
+	}
+
+	// list sees all jobs.
 	list := execTool(t, tool, map[string]any{"action": "list"})
-	if n, _ := list["count"].(float64); n != 2 {
-		t.Fatalf("list count = %v, want 2", list["count"])
+	if n, _ := list["count"].(float64); n != 3 {
+		t.Fatalf("list count = %v, want 3", list["count"])
 	}
 
 	// pause
@@ -955,6 +976,7 @@ func TestManageToolCRUD(t *testing.T) {
 		t.Errorf("run history survived the delete: %d rows", len(historyRuns))
 	}
 
+	execTool(t, tool, map[string]any{"action": "delete", "id": noAgentID})
 	list = execTool(t, tool, map[string]any{"action": "list"})
 	if n, _ := list["count"].(float64); n != 1 {
 		t.Errorf("list count after delete = %v, want 1", list["count"])
@@ -999,6 +1021,9 @@ func TestManageToolValidation(t *testing.T) {
 		{"unknown platform", base(map[string]any{"delivery_platform": "slack", "delivery_target": "x"})},
 		{"platform without target", base(map[string]any{"delivery_platform": "discord"})},
 		{"target without platform", base(map[string]any{"delivery_target": "chan"})},
+		{"invalid timezone", base(map[string]any{"timezone": "Not/AZone"})},
+		{"invalid pre-check trigger", base(map[string]any{"pre_check_trigger": "on_tuesday"})},
+		{"no_agent with script", base(map[string]any{"no_agent": true, "script": "echo x"})},
 		{"pause without id", map[string]any{"action": "pause"}},
 		{"resume without id", map[string]any{"action": "resume"}},
 		{"delete without id", map[string]any{"action": "delete"}},

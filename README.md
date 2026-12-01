@@ -164,12 +164,13 @@ prompt injection and credential access, and refuses on warnings unless
 
 ```sh
 ./go-agent cron add --name "morning brief" \
-  --schedule "0 9 * * *" --prompt "Summarize overnight changes in the repo" \
+  --schedule "0 9 * * *" --timezone Asia/Taipei \
+  --prompt "Summarize overnight changes in the repo" \
   --deliver-platform discord --deliver-target <channel-id>
 ./go-agent cron add --name "disk check" --schedule "*/30 * * * *" \
-  --script "df -h | tail -1"                     # script-only, zero LLM cost
+  --no-agent --prompt "df -h | tail -1"          # prompt runs as a command, zero LLM cost
 ./go-agent cron add --name "site watch" --schedule "*/10 * * * *" \
-  --pre-check "curl -fsS https://example.com/health" \
+  --pre-check "curl -fsS https://example.com/health | grep -q ok" \
   --prompt "Check the site logs and report what changed" --deliver-platform discord --deliver-target <channel-id>
 ./go-agent cron list
 ./go-agent cron run <id>          # execute now
@@ -178,18 +179,27 @@ prompt injection and credential access, and refuses on warnings unless
 ```
 
 Schedules are 5-field cron expressions or `@hourly`, `@daily`, `@every 5m`;
-`--once` takes an RFC3339 timestamp. Jobs run with `deny-dangerous` unless
-created with `--allow-dangerous`; the model can manage them via
-`cronjob_manage`.
+`--once` takes an RFC3339 timestamp. Schedules are evaluated in UTC unless the
+job sets `--timezone` (an IANA name such as `Asia/Taipei`). Jobs run with
+`deny-dangerous` unless created with `--allow-dangerous`; the model can manage
+them via `cronjob_manage`.
 
-Two zero-token gates keep routine monitoring quiet:
+Two zero-token gates keep routine monitoring quiet (pre-check commands time out
+after 30s):
 
-- `--pre-check <command>` runs before the model. Exit code 0 means "nothing to
-  report": the run is recorded as `skipped` and the model is never called. A
-  non-zero exit wakes the agent.
-- `--script <command>` runs a command instead of the agent. Its output is
-  delivered as the result, unless it is empty or contains the `[SILENT]`
-  sentinel.
+- `--pre-check <command>` runs before the model. By default **exit code 0 wakes
+  the agent** and the command's stdout is injected into the prompt; any other
+  exit records a `skipped` run and the model is never called. Set
+  `--pre-check-trigger on_nonzero` to flip the convention.
+- `--no-agent` runs `--prompt` itself as a shell command (or `--script` runs a
+  separate one) with no LLM. The output is delivered as the result, unless it
+  is empty or contains the `[SILENT]` sentinel.
+
+A job that fails with a transient error (connection refused, timeout, 429, …)
+is retried after 1m, then 5m, then 15m (at most three retries); intermediate
+attempts are recorded as `retrying` and do not notify. Notifications for
+consecutive identical terminal errors are deduped, so a persistently broken
+job posts its error once instead of every run.
 
 Agent jobs can also end with `[SILENT]` (as the whole reply or its own first or
 last line) to record a successful run without posting to chat. `[SILENT]` in

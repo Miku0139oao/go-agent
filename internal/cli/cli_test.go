@@ -435,6 +435,20 @@ func TestCronAddListPauseResumeRemove(t *testing.T) {
 		t.Fatalf("cron list should show the job enabled: %q", line)
 	}
 
+	// no_agent jobs run the prompt as a shell command with no LLM, and accept
+	// an IANA timezone for the schedule.
+	noAgentOut := mustRun(t, home, "", "cron", "add",
+		"--name", "uptime", "--schedule", "@hourly", "--no-agent",
+		"--prompt", "uptime", "--timezone", "Asia/Taipei")
+	if !strings.Contains(noAgentOut, "no-agent (uptime)") || !strings.Contains(noAgentOut, "timezone: Asia/Taipei") {
+		t.Fatalf("no-agent cron add output:\n%s", noAgentOut)
+	}
+	noAgentID := cronID(t, noAgentOut)
+	noAgentList := mustRun(t, home, "", "cron", "list")
+	if line := findLine(noAgentList, noAgentID); !strings.Contains(line, "Asia/Taipei") {
+		t.Fatalf("cron list should show the job timezone: %q", line)
+	}
+
 	mustRun(t, home, "", "cron", "pause", id)
 	if list := mustRun(t, home, "", "cron", "list"); !strings.Contains(findLine(list, id), "no") {
 		t.Fatalf("cron list after pause:\n%s", list)
@@ -447,6 +461,7 @@ func TestCronAddListPauseResumeRemove(t *testing.T) {
 
 	mustRun(t, home, "", "cron", "remove", id)
 	mustRun(t, home, "", "cron", "remove", scriptID)
+	mustRun(t, home, "", "cron", "remove", noAgentID)
 	if list := mustRun(t, home, "", "cron", "list"); !strings.Contains(list, "no cron jobs") {
 		t.Fatalf("cron list after remove:\n%s", list)
 	}
@@ -458,6 +473,18 @@ func TestCronAddListPauseResumeRemove(t *testing.T) {
 	if _, _, err := runCLI(t, home, "", "cron", "add",
 		"--name", "x", "--schedule", "@hourly", "--prompt", "p", "--script", "echo x"); err == nil {
 		t.Fatal("cron add with both --prompt and --script succeeded, want error")
+	}
+	if _, _, err := runCLI(t, home, "", "cron", "add",
+		"--name", "x", "--schedule", "@hourly", "--no-agent", "--prompt", "p", "--script", "echo x"); err == nil {
+		t.Fatal("cron add with both --no-agent and --script succeeded, want error")
+	}
+	if _, _, err := runCLI(t, home, "", "cron", "add",
+		"--name", "x", "--schedule", "@hourly", "--prompt", "p", "--timezone", "Not/AZone"); err == nil {
+		t.Fatal("cron add with an invalid timezone succeeded, want error")
+	}
+	if _, _, err := runCLI(t, home, "", "cron", "add",
+		"--name", "x", "--schedule", "@hourly", "--prompt", "p", "--pre-check-trigger", "on_tuesday"); err == nil {
+		t.Fatal("cron add with an invalid pre-check trigger succeeded, want error")
 	}
 	if _, _, err := runCLI(t, home, "", "cron", "add",
 		"--name", "x", "--schedule", "@hourly", "--prompt", "p",

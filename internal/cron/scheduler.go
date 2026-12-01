@@ -27,6 +27,11 @@ const (
 	// ScheduleTypeOnce marks a one-shot job driven by a timestamp.
 	ScheduleTypeOnce = "once"
 
+	// PreCheckOnZero wakes the agent when the pre-check exits 0 (default).
+	PreCheckOnZero = "on_zero"
+	// PreCheckOnNonzero wakes the agent when the pre-check exits non-zero.
+	PreCheckOnNonzero = "on_nonzero"
+
 	// DefaultPollInterval is how often the scheduler looks for due jobs.
 	DefaultPollInterval = 15 * time.Second
 	// DefaultMaxConcurrentJobs bounds how many jobs execute at the same time.
@@ -34,6 +39,10 @@ const (
 	// DefaultOutputSummaryLimit caps the output summary persisted per run.
 	DefaultOutputSummaryLimit = 4000
 )
+
+// RetryBackoffs are the waits before each retry of a transiently failing job
+// (network unreachable, 429, ...), in order: 1m, 5m, 15m for three attempts.
+var RetryBackoffs = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
 
 // scheduleParser accepts classic 5-field cron specs (minute hour dom month dow)
 // plus descriptors such as @hourly, @daily and @every 5m. It intentionally
@@ -64,28 +73,77 @@ func normalizeScheduleType(raw string) (string, error) {
 	}
 }
 
+// NormalizePreCheckTrigger canonicalizes a pre-check trigger. The empty string
+// selects the default, "on_zero": an exit code of 0 wakes the agent.
+func NormalizePreCheckTrigger(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", PreCheckOnZero:
+		return PreCheckOnZero, nil
+	case PreCheckOnNonzero:
+		return PreCheckOnNonzero, nil
+	default:
+		return "", fmt.Errorf("cron: unknown pre-check trigger %q (want %q or %q)", raw, PreCheckOnZero, PreCheckOnNonzero)
+	}
+}
+
+// LocationForTimezone resolves an IANA time zone name (e.g. "Asia/Taipei").
+// The empty string means UTC, so schedules stay deterministic across machines
+// unless a job opts into a zone.
+func LocationForTimezone(name string) (*time.Location, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return time.UTC, nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, fmt.Errorf("cron: invalid timezone %q: %w", name, err)
+	}
+	return loc, nil
+}
+
 // parseOnceTime parses a one-shot timestamp in RFC3339 or
-// "2006-01-02 15:04:05" (interpreted in the local time zone).
-func parseOnceTime(expr string) (time.Time, error) {
+// "2006-01-02 15:04:05" (interpreted in loc, nil = local time).
+func parseOnceTime(expr string, loc *time.Location) (time.Time, error) {
+	if loc == nil {
+		loc = time.Local
+	}
 	if t, err := time.Parse(time.RFC3339Nano, expr); err == nil {
 		return t, nil
 	}
-	if t, err := time.ParseInLocation("2006-01-02 15:04:05", expr, time.Local); err == nil {
+	if t, err := time.ParseInLocation("2006-01-02 15:04:05", expr, loc); err == nil {
 		return t, nil
 	}
 	return time.Time{}, fmt.Errorf("cron: invalid once timestamp %q (want RFC3339 or \"2006-01-02 15:04:05\")", expr)
 }
 
-// ParseAndNextRun validates scheduleType/scheduleExpr and returns the first run
-// strictly after from, in UTC.
-//
-//   - "cron" accepts standard 5-field expressions and @descriptors.
-//   - "once" accepts an RFC3339 timestamp or "2006-01-02 15:04:05" local time
-//     and must be strictly after from.
+// ParseAndNextRun keeps the original contract: cron schedules are evaluated in
+// UTC and a zone-less one-shot timestamp is interpreted in local time.
 func ParseAndNextRun(scheduleType, scheduleExpr string, from time.Time) (time.Time, error) {
 	st, err := normalizeScheduleType(scheduleType)
 	if err != nil {
 		return time.Time{}, err
+	}
+	loc := time.UTC
+	if st == ScheduleTypeOnce {
+		loc = time.Local
+	}
+	return ParseAndNextRunIn(scheduleType, scheduleExpr, from, loc)
+}
+
+// ParseAndNextRunIn validates scheduleType/scheduleExpr and returns the first
+// run strictly after from, in UTC.
+//
+//   - "cron" accepts standard 5-field expressions and @descriptors, evaluated
+//     in loc (nil or UTC evaluates in UTC).
+//   - "once" accepts an RFC3339 timestamp or "2006-01-02 15:04:05" (in loc)
+//     and must be strictly after from.
+func ParseAndNextRunIn(scheduleType, scheduleExpr string, from time.Time, loc *time.Location) (time.Time, error) {
+	st, err := normalizeScheduleType(scheduleType)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if loc == nil {
+		loc = time.UTC
 	}
 	expr := strings.TrimSpace(scheduleExpr)
 	if expr == "" {
@@ -98,14 +156,14 @@ func ParseAndNextRun(scheduleType, scheduleExpr string, from time.Time) (time.Ti
 		if err != nil {
 			return time.Time{}, fmt.Errorf("cron: invalid cron expression %q: %w", expr, err)
 		}
-		next := sched.Next(from.UTC())
+		next := sched.Next(from.In(loc))
 		if next.IsZero() {
 			return time.Time{}, fmt.Errorf("cron: expression %q has no next run time", expr)
 		}
 		return next.UTC(), nil
 
 	case ScheduleTypeOnce:
-		at, err := parseOnceTime(expr)
+		at, err := parseOnceTime(expr, loc)
 		if err != nil {
 			return time.Time{}, err
 		}
@@ -119,9 +177,15 @@ func ParseAndNextRun(scheduleType, scheduleExpr string, from time.Time) (time.Ti
 	return time.Time{}, fmt.Errorf("cron: unsupported schedule type %q", st)
 }
 
-// NextRunAfterFire computes the next run time after a job has just fired.
-// One-shot jobs return nil: they are finished and must be disabled.
+// NextRunAfterFire is NextRunAfterFireIn with UTC schedules.
 func NextRunAfterFire(scheduleType, scheduleExpr string, from time.Time) (*time.Time, error) {
+	return NextRunAfterFireIn(scheduleType, scheduleExpr, "", from)
+}
+
+// NextRunAfterFireIn computes the next run time after a job has just fired,
+// evaluating the schedule in the job's IANA timezone (empty = UTC). One-shot
+// jobs return nil: they are finished and must be disabled.
+func NextRunAfterFireIn(scheduleType, scheduleExpr, timezone string, from time.Time) (*time.Time, error) {
 	st, err := normalizeScheduleType(scheduleType)
 	if err != nil {
 		return nil, err
@@ -129,7 +193,11 @@ func NextRunAfterFire(scheduleType, scheduleExpr string, from time.Time) (*time.
 	if st == ScheduleTypeOnce {
 		return nil, nil
 	}
-	next, err := ParseAndNextRun(st, scheduleExpr, from)
+	loc, err := LocationForTimezone(timezone)
+	if err != nil {
+		return nil, err
+	}
+	next, err := ParseAndNextRunIn(st, scheduleExpr, from, loc)
 	if err != nil {
 		return nil, err
 	}
@@ -202,11 +270,14 @@ type Scheduler struct {
 	NowFunc func() time.Time
 	// RunCommand executes a job's pre_check or script command and reports its
 	// combined output and exit code. Optional; nil uses the platform shell with
-	// CommandTimeout.
+	// PreCheckTimeout (pre_check) or CommandTimeout (script/no_agent).
 	RunCommand func(ctx context.Context, job *store.CronJob, command string) (output string, exitCode int, err error)
-	// CommandTimeout bounds one pre_check or script command. Defaults to
+	// CommandTimeout bounds one script or no_agent command. Defaults to
 	// DefaultCommandTimeout when <= 0.
 	CommandTimeout time.Duration
+	// PreCheckTimeout bounds one pre_check command. Defaults to
+	// DefaultPreCheckTimeout when <= 0.
+	PreCheckTimeout time.Duration
 	// Logger receives non-fatal errors. Defaults to the standard logger.
 	Logger *log.Logger
 
@@ -366,10 +437,15 @@ func (s *Scheduler) Wait() {
 // RunJobNow executes one job immediately, persists the CronRun together with
 // the job's new run state, and (when configured) delivers a notification.
 //
+// A transient failure (network unreachable, 429, timeout, ...) is retried on
+// the RetryBackoffs schedule (1m, 5m, 15m; at most three times) before it is
+// reported: a retrying run gets status "retrying" and records no delivery, and
+// notifications for consecutive identical terminal errors are deduped.
+//
 // The returned error covers only infrastructure failures (job lookup or
 // persistence). An executor failure is not returned as an error: it is
-// recorded on the run as status "error" with the message in CronRun.Error, so
-// callers should inspect the run.
+// recorded on the run as status "error" (or "retrying") with the message in
+// CronRun.Error, so callers should inspect the run.
 func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun, error) {
 	if s == nil || s.Store == nil {
 		return nil, errors.New("cron: scheduler has no store")
@@ -396,7 +472,9 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 	switch {
 	case skipped:
 		run.Status = "skipped"
-		run.OutputSummary = "pre-check exited 0; the agent was not woken"
+		if strings.TrimSpace(run.OutputSummary) == "" {
+			run.OutputSummary = "pre-check did not wake the agent"
+		}
 	case execErr != nil:
 		run.Status = "error"
 		run.Error = execErr.Error()
@@ -404,17 +482,42 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 	finishedAt := s.now()
 	run.FinishedAt = &finishedAt
 
-	// Advance the schedule. A stored schedule that no longer parses must not
-	// crash the scheduler: record the failure and stop rescheduling the job.
-	nextRunAt, scheduleErr := NextRunAfterFire(job.ScheduleType, job.ScheduleExpr, finishedAt)
-	if scheduleErr != nil {
-		run.Status = "error"
-		if run.Error == "" {
-			run.Error = scheduleErr.Error()
-		} else {
-			run.Error += "; " + scheduleErr.Error()
+	// Advance the schedule, or schedule a backoff retry for a transient
+	// failure. A stored schedule that no longer parses must not crash the
+	// scheduler: record the failure and stop rescheduling the job.
+	var nextRunAt *time.Time
+	retryCount := 0
+	if execErr != nil && isRetryableError(execErr) && job.RetryCount < len(RetryBackoffs) {
+		delay := RetryBackoffs[job.RetryCount]
+		retryCount = job.RetryCount + 1
+		next := finishedAt.Add(delay)
+		nextRunAt = &next
+		run.Status = "retrying"
+		run.Error = fmt.Sprintf("%s (retry %d/%d in %s)", execErr.Error(), retryCount, len(RetryBackoffs), delay)
+		s.logf("cron: job %s failed transiently, retry %d/%d in %s: %v",
+			job.ID, retryCount, len(RetryBackoffs), delay, execErr)
+	} else {
+		nextRunAt, err = NextRunAfterFireIn(job.ScheduleType, job.ScheduleExpr, job.Timezone, finishedAt)
+		if err != nil {
+			run.Status = "error"
+			if run.Error == "" {
+				run.Error = err.Error()
+			} else {
+				run.Error += "; " + err.Error()
+			}
+			nextRunAt = nil
 		}
-		nextRunAt = nil
+	}
+
+	// Dedupe notifications for consecutive identical terminal errors. A
+	// retrying run keeps the previous marker: it is not a terminal outcome.
+	lastErrorNotified := job.LastErrorNotified
+	suppressDelivery := run.Status == "error" && lastErrorNotified != "" && run.Error == lastErrorNotified
+	switch run.Status {
+	case "error":
+		lastErrorNotified = run.Error
+	case "ok", "skipped":
+		lastErrorNotified = ""
 	}
 
 	// Persist with a context that ignores cancellation: a job that already
@@ -424,7 +527,7 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 	if err := s.Store.RecordCronRun(persistCtx, run); err != nil {
 		return run, err
 	}
-	if err := s.Store.UpdateCronJobRunState(persistCtx, job.ID, nextRunAt, startedAt, run.Status); err != nil {
+	if err := s.Store.UpdateCronJobRunState(persistCtx, job.ID, nextRunAt, startedAt, run.Status, retryCount, lastErrorNotified); err != nil {
 		return run, err
 	}
 	if nextRunAt == nil {
@@ -434,7 +537,7 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		}
 	}
 
-	if !skipped && !silent && s.Deliver != nil &&
+	if !skipped && !silent && run.Status != "retrying" && !suppressDelivery && s.Deliver != nil &&
 		strings.TrimSpace(job.DeliveryPlatform) != "" &&
 		strings.TrimSpace(job.DeliveryTarget) != "" {
 		message := FormatDeliveryMessage(job, run)
@@ -447,14 +550,68 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 	return run, nil
 }
 
-// executeJob applies a job's zero-LLM gates. Script jobs run directly; jobs
-// with a pre_check command wake the agent only when that command exits
-// non-zero. silent reports that delivery should be suppressed ([SILENT] or an
-// empty script result); skipped reports that the pre-check decided there is
-// nothing to do.
+// isRetryableError reports whether err looks like a transient network or
+// rate-limit failure worth retrying on the backoff schedule.
+func isRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, pattern := range retryableErrorPatterns {
+		if strings.Contains(low, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+// retryableErrorPatterns are lowercase substrings that mark a failure as
+// transient. Bare "unavailable" is deliberately absent so permanent
+// configuration errors are not retried.
+var retryableErrorPatterns = []string{
+	"connection refused",
+	"connection reset",
+	"connection closed",
+	"broken pipe",
+	"no such host",
+	"network is unreachable",
+	"i/o timeout",
+	"deadline exceeded",
+	"timed out",
+	"timeout",
+	"temporary failure",
+	"temporarily unavailable",
+	"rate limit",
+	"too many requests",
+	"error 429",
+	"status 429",
+	"http 429",
+	"error 502",
+	"error 503",
+	"error 504",
+	"status 502",
+	"status 503",
+	"status 504",
+	"unexpected eof",
+	": eof",
+}
+
+// executeJob applies a job's zero-LLM gates. no_agent and script jobs run a
+// command directly; agent jobs with a pre_check run it first and wake the
+// model only when the job's trigger matches the exit code, injecting the
+// command's stdout into the prompt. silent reports that delivery should be
+// suppressed ([SILENT] or an empty script result); skipped reports that the
+// pre-check decided there is nothing to do.
 func (s *Scheduler) executeJob(ctx context.Context, job *store.CronJob) (output string, skipped, silent bool, err error) {
-	if command := strings.TrimSpace(job.Script); command != "" {
-		out, code, runErr := s.runCommand(ctx, job, command)
+	if job.NoAgent || strings.TrimSpace(job.Script) != "" {
+		command := strings.TrimSpace(job.Script)
+		if command == "" {
+			command = strings.TrimSpace(job.Prompt)
+		}
+		if command == "" {
+			return "", false, false, errors.New("no_agent job has no command")
+		}
+		out, code, runErr := s.runCommand(ctx, job, command, s.scriptTimeout())
 		if runErr != nil {
 			return out, false, false, fmt.Errorf("script: %w", runErr)
 		}
@@ -467,28 +624,63 @@ func (s *Scheduler) executeJob(ctx context.Context, job *store.CronJob) (output 
 		return out, false, false, nil
 	}
 
+	wokenJob := job
 	if command := strings.TrimSpace(job.PreCheck); command != "" {
-		out, code, runErr := s.runCommand(ctx, job, command)
+		out, code, runErr := s.runCommand(ctx, job, command, s.preCheckTimeout())
 		if runErr != nil {
 			return out, false, false, fmt.Errorf("pre_check: %w", runErr)
 		}
-		if code == 0 {
-			s.logf("cron: job %s pre_check exited 0; skipping agent run", job.ID)
-			return out, true, false, nil
+		trigger, terr := NormalizePreCheckTrigger(job.PreCheckTrigger)
+		if terr != nil {
+			return out, false, false, fmt.Errorf("pre_check: %w", terr)
 		}
-		s.logf("cron: job %s pre_check exited %d; waking agent", job.ID, code)
+		wake := code == 0
+		if trigger == PreCheckOnNonzero {
+			wake = code != 0
+		}
+		if !wake {
+			s.logf("cron: job %s pre_check exit %d did not match trigger %s; skipping agent run",
+				job.ID, code, trigger)
+			summary := fmt.Sprintf("pre-check exit %d did not wake the agent (trigger: %s)", code, trigger)
+			if trimmed := strings.TrimSpace(out); trimmed != "" {
+				summary += "\n\n" + trimmed
+			}
+			return summary, true, false, nil
+		}
+		s.logf("cron: job %s pre_check exit %d matched trigger %s; waking agent", job.ID, code, trigger)
+		if trimmed := strings.TrimSpace(out); trimmed != "" {
+			clone := *job
+			clone.Prompt = strings.TrimSpace(job.Prompt) + "\n\n[pre-check output]\n" + trimmed
+			wokenJob = &clone
+		}
 	}
 
-	out, execErr := s.Exec(ctx, job)
+	out, execErr := s.Exec(ctx, wokenJob)
 	if execErr == nil && IsSilentResponse(out) {
 		return out, false, true, nil
 	}
 	return out, false, false, execErr
 }
 
-func (s *Scheduler) runCommand(ctx context.Context, job *store.CronJob, command string) (string, int, error) {
+// scriptTimeout bounds script/no_agent commands.
+func (s *Scheduler) scriptTimeout() time.Duration {
+	if s.CommandTimeout > 0 {
+		return s.CommandTimeout
+	}
+	return DefaultCommandTimeout
+}
+
+// preCheckTimeout bounds pre-check commands.
+func (s *Scheduler) preCheckTimeout() time.Duration {
+	if s.PreCheckTimeout > 0 {
+		return s.PreCheckTimeout
+	}
+	return DefaultPreCheckTimeout
+}
+
+func (s *Scheduler) runCommand(ctx context.Context, job *store.CronJob, command string, timeout time.Duration) (string, int, error) {
 	if s.RunCommand != nil {
 		return s.RunCommand(ctx, job, command)
 	}
-	return runShellCommand(ctx, command, s.CommandTimeout)
+	return runShellCommand(ctx, command, timeout)
 }
