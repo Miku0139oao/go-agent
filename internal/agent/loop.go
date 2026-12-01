@@ -432,6 +432,7 @@ func (r *SessionRunner) Stats(ctx context.Context) (SessionStats, error) {
 		InputTokens:     sess.InputTokens,
 		OutputTokens:    sess.OutputTokens,
 		CacheReadTokens: sess.CacheReadTokens,
+		PromptTokens:    r.lastPromptTokens,
 	}
 	if denom := sess.InputTokens + sess.CacheReadTokens; denom > 0 {
 		stats.CacheHitRate = float64(sess.CacheReadTokens) / float64(denom)
@@ -1065,17 +1066,18 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink 
 	result.Usage.CacheCreationTokens += resp.Usage.CacheCreationTokens
 
 	usage := resp.Usage
-	emit(sink, Event{Type: EventUsage, Usage: &usage})
+	// A fallback provider that took over reports its own usage encoding;
+	// price and measure the call by the adapter that actually served it.
+	servedProvider, servedModel := resp.Usage.Serving(r.providerName, r.modelName)
+	promptTokens := llm.EffectivePromptTokens(servedProvider, resp.Usage)
+	emit(sink, Event{Type: EventUsage, Usage: &usage, PromptTokens: promptTokens})
 	if err := r.cfg.Store.AddTokenUsage(ctx, r.session.ID,
 		resp.Usage.InputTokens, resp.Usage.OutputTokens, resp.Usage.CacheReadTokens); err != nil {
 		return nil, fmt.Errorf("agent: record usage: %w", err)
 	}
-	// A fallback provider that took over reports its own usage encoding;
-	// price and measure the call by the adapter that actually served it.
-	servedProvider, servedModel := resp.Usage.Serving(r.providerName, r.modelName)
 	r.recordUsageLedger(ctx, r.cfg.Source, servedProvider, servedModel, resp.Usage)
-	if n := llm.EffectivePromptTokens(servedProvider, resp.Usage); n > 0 {
-		r.lastPromptTokens = n
+	if promptTokens > 0 {
+		r.lastPromptTokens = promptTokens
 	}
 	return resp, nil
 }

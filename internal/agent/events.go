@@ -48,6 +48,10 @@ type Event struct {
 	ToolErr      error
 	ToolDuration time.Duration
 	Usage        *llm.Usage
+	// PromptTokens is the effective prompt size the provider reported for
+	// this call (input plus cache reads/writes where the provider bills them
+	// separately). It is the current context size, not a session total.
+	PromptTokens int
 	Err          error
 }
 
@@ -89,6 +93,9 @@ type SessionStats struct {
 	OutputTokens    int     `json:"output_tokens"`
 	CacheReadTokens int     `json:"cache_read_tokens"`
 	CacheHitRate    float64 `json:"cache_hit_rate"`
+	// PromptTokens is the provider-reported prompt size of the most recent
+	// model call: the live context occupancy.
+	PromptTokens int `json:"prompt_tokens"`
 }
 
 // ---------------------------------------------------------------------------

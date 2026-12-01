@@ -547,7 +547,7 @@ func (m *Model) selectedText() string {
 // the right.
 func (m *Model) headerView() string {
 	left := " " + m.pal.muted.Render(abbreviatePath(m.workDir()))
-	used := shortTokens(m.totalTokens())
+	used := shortTokens(m.contextTokens)
 	window := shortTokens(m.contextWindow())
 	right := m.pal.brand.Render(used) + m.pal.faint.Render(" / "+window) + " "
 	gap := m.width - ansi.StringWidth(left) - ansi.StringWidth(right)
@@ -649,12 +649,24 @@ func (m *Model) composerStatus() string {
 }
 
 // composerView draws the boxed input with the status embedded in its bottom
-// border.
+// border. Pending clipboard images show as a chip in the top border.
 func (m *Model) composerView() []string {
 	width := max(24, m.width)
 	inner := width - 2
 	b := m.pal.border
-	lines := []string{b.Render("╭" + strings.Repeat("─", inner) + "╮")}
+	top := b.Render("╭" + strings.Repeat("─", inner) + "╮")
+	if n := len(m.pendingImages); n > 0 {
+		label := fmt.Sprintf(" %d image", n)
+		if n != 1 {
+			label += "s"
+		}
+		label += " · alt+x clear "
+		if w := ansi.StringWidth(label); w <= inner-2 {
+			top = b.Render("╭──") + m.pal.accent.Render(label) +
+				b.Render(strings.Repeat("─", inner-2-w)+"╮")
+		}
+	}
+	lines := []string{top}
 	body := m.input.View()
 	for _, ln := range strings.Split(body, "\n") {
 		lines = append(lines, b.Render("│")+" "+padRight(ln, width-4)+" "+b.Render("│"))
@@ -794,6 +806,8 @@ func (m *Model) shortcutsView() string {
 		{"Shift+Enter", "insert a newline"},
 		{"Tab", "complete, or focus the scrollback"},
 		{"Shift+Tab", "cycle approval mode"},
+		{"Alt+V", "attach a clipboard image"},
+		{"Alt+X", "clear pending attachments"},
 		{"Ctrl+O", "expand or collapse tool output"},
 		{"Esc", "stop the running turn"},
 		{"Ctrl+C", "quit (twice)"},

@@ -28,19 +28,32 @@ import (
 // ---------------------------------------------------------------------------
 
 // mockProvider is a scripted llm.Provider. Each Stream call consumes the next
-// reply function.
+// reply function and records the request it received.
 type mockProvider struct {
-	mu      sync.Mutex
-	replies []func(llm.ChatRequest) *llm.CompletionResponse
-	calls   int
+	mu       sync.Mutex
+	replies  []func(llm.ChatRequest) *llm.CompletionResponse
+	calls    int
+	requests []llm.ChatRequest
 }
 
 func (p *mockProvider) Name() string { return "mock" }
+
+// lastRequest returns the most recent request the provider received.
+func (p *mockProvider) lastRequest(t *testing.T) llm.ChatRequest {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.requests) == 0 {
+		t.Fatal("provider received no requests")
+	}
+	return p.requests[len(p.requests)-1]
+}
 
 func (p *mockProvider) Stream(_ context.Context, req llm.ChatRequest) (<-chan llm.StreamEvent, error) {
 	p.mu.Lock()
 	call := p.calls
 	p.calls++
+	p.requests = append(p.requests, req)
 	var reply func(llm.ChatRequest) *llm.CompletionResponse
 	if call < len(p.replies) {
 		reply = p.replies[call]

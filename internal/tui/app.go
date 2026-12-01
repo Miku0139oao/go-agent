@@ -16,6 +16,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/clipboard"
 	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/store"
 	"github.com/Miku0139oao/go-agent/internal/tools"
@@ -60,6 +61,50 @@ type refIndexMsg struct{ idx *refIndex }
 
 // toastExpireMsg clears a transient footer message.
 type toastExpireMsg struct{ seq int }
+
+// pasteImageMsg carries the outcome of an asynchronous clipboard read.
+type pasteImageMsg struct {
+	part llm.ImagePart
+	err  error
+}
+
+// attachmentName is the display name for a pasted image in markers and toasts.
+func attachmentName(part llm.ImagePart) string {
+	if name := strings.TrimSpace(part.Filename); name != "" {
+		return name
+	}
+	return "image"
+}
+
+// shortBytes renders a byte count compactly for status toasts.
+func shortBytes(n int) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1024*1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	}
+}
+
+// pasteClipboardImage reads the clipboard on a goroutine so the UI keeps
+// painting; the result arrives as pasteImageMsg.
+func (m *Model) pasteClipboardImage() tea.Cmd {
+	read := m.readClipboardImage
+	if read == nil {
+		return m.setToast("✗ clipboard images are not supported here")
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(m.baseCtx, 5*time.Second)
+		defer cancel()
+		part, err := read(ctx)
+		if err != nil {
+			return pasteImageMsg{err: err}
+		}
+		return pasteImageMsg{part: part}
+	}
+}
 
 // approvalRequest is one pending decision. The tool goroutine blocks on reply.
 type approvalRequest struct {
@@ -213,6 +258,11 @@ type Model struct {
 	menu         *menuState
 	recentModels []modelChoice
 
+	// images attached to the next turn (Alt+V pastes from the clipboard)
+	pendingImages []llm.ImagePart
+	// readClipboardImage is injectable so tests never touch the real clipboard.
+	readClipboardImage func(context.Context) (llm.ImagePart, error)
+
 	// render bookkeeping: contentSig keys the last transcript written to the
 	// viewport, and the stream fields throttle rerenders while deltas arrive.
 	contentSig         uint64
@@ -226,6 +276,10 @@ type Model struct {
 	usage    llm.Usage
 	stats    agent.SessionStats
 	hasStats bool
+	// contextTokens is the provider-reported prompt size of the most recent
+	// model call (live context occupancy), unlike the cumulative session
+	// totals.
+	contextTokens int
 }
 
 // NewModel builds the interactive model. ctx bounds background work (turn
@@ -246,6 +300,13 @@ func NewModel(ctx context.Context, opts Options) *Model {
 	}
 	m.pal = newPalette(true)
 	m.spin = spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(m.pal.accent))
+	m.readClipboardImage = func(ctx context.Context) (llm.ImagePart, error) {
+		img, err := clipboard.ReadImage(ctx)
+		if err != nil {
+			return llm.ImagePart{}, err
+		}
+		return llm.ImagePart{MIMEType: img.MIMEType, Filename: img.Filename, Data: img.Data}, nil
+	}
 
 	m.viewport = viewport.New(viewport.WithWidth(80), viewport.WithHeight(20))
 	m.viewport.SoftWrap = false // lines are pre-wrapped, so block spans stay exact
@@ -426,6 +487,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case pasteImageMsg:
+		if msg.err != nil {
+			return m, m.setToast("✗ clipboard: " + msg.err.Error())
+		}
+		if len(msg.part.Data) == 0 {
+			return m, m.setToast("✗ clipboard: the image is empty")
+		}
+		m.pendingImages = append(m.pendingImages, msg.part)
+		m.rerender()
+		return m, m.setToast("attached " + attachmentName(msg.part) + " (" + shortBytes(len(msg.part.Data)) + ")")
+
 	case tea.MouseWheelMsg:
 		m.viewport, _ = m.viewport.Update(msg)
 		m.follow = m.viewport.AtBottom()
@@ -605,6 +677,17 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "ctrl+o":
 		m.toggleToolExpansion()
+		return m, nil
+
+	case "alt+v":
+		return m, m.pasteClipboardImage()
+
+	case "alt+x":
+		if len(m.pendingImages) > 0 {
+			m.pendingImages = nil
+			m.rerender()
+			return m, m.setToast("attachments cleared")
+		}
 		return m, nil
 
 	case "tab":
@@ -914,10 +997,12 @@ func (m *Model) toggleToolExpansion() {
 // ---------------------------------------------------------------------------
 
 // submit sends the composer contents: slash commands are dispatched locally,
-// anything else starts an agent turn.
+// anything else starts an agent turn. Pending clipboard images ride along with
+// a normal prompt; slash commands and steering are text-only.
 func (m *Model) submit() tea.Cmd {
 	value := strings.TrimSpace(m.input.Value())
-	if value == "" {
+	images := m.pendingImages
+	if value == "" && len(images) == 0 {
 		return nil
 	}
 	m.menu = nil
@@ -926,11 +1011,22 @@ func (m *Model) submit() tea.Cmd {
 		m.rerender()
 		return nil
 	}
+	if len(images) > 0 && strings.HasPrefix(value, "/") {
+		m.appendNotice("slash commands can't carry image attachments — alt+x clears them")
+		m.rerender()
+		return nil
+	}
 	if m.busy {
+		if len(images) > 0 {
+			m.appendNotice("a turn is running — image attachments need it to finish (alt+x clears)")
+			m.rerender()
+			return nil
+		}
 		return m.submitWhileBusy(value)
 	}
 
 	m.input.Reset()
+	m.pendingImages = nil
 
 	if strings.HasPrefix(value, "/") {
 		// /steer with no active turn is simply the next prompt.
@@ -951,19 +1047,29 @@ func (m *Model) submit() tea.Cmd {
 		return nil
 	}
 
-	m.history = append(m.history, value)
-	m.histIndex = len(m.history)
+	// Keep the transcript readable: show attachment names, not image bytes.
+	display := value
+	for _, part := range images {
+		if display != "" && !strings.HasSuffix(display, "\n") {
+			display += "\n"
+		}
+		display += "[attached image: " + attachmentName(part) + "]"
+	}
+	if value != "" {
+		m.history = append(m.history, value)
+		m.histIndex = len(m.history)
+	}
 	m.follow = true
 	m.focus = focusPrompt
 	m.fullscreen = false
 	m.turnStarts = append(m.turnStarts, len(m.items))
-	m.items = append(m.items, &block{kind: blockUser, text: value, at: time.Now()})
+	m.items = append(m.items, &block{kind: blockUser, text: display, at: time.Now()})
 	m.selected = -1
 	m.activeAssistant = nil
 	m.activeThinking = nil
 	m.resetRefCompletion()
 	m.rerender() // clear the composer and show the message immediately
-	return m.startTurn(value, true)
+	return m.startTurn(value, true, images)
 }
 
 // submitWhileBusy turns composer input into steering for the running turn
@@ -1008,8 +1114,8 @@ func (m *Model) submitWhileBusy(value string) tea.Cmd {
 // startTurn launches one agent turn in a goroutine, streaming events into the
 // model's message queue. expand controls whether @ references in prompt are
 // expanded first; /retry replays an already-expanded prompt and must not
-// expand again.
-func (m *Model) startTurn(prompt string, expand bool) tea.Cmd {
+// expand again. images carries the turn's inline image attachments.
+func (m *Model) startTurn(prompt string, expand bool, images []llm.ImagePart) tea.Cmd {
 	runner := m.sess.Runner
 	ctx, cancel := context.WithCancel(m.baseCtx)
 	m.busy = true
@@ -1048,7 +1154,7 @@ func (m *Model) startTurn(prompt string, expand bool) tea.Cmd {
 			}
 			prompt = expanded.Prompt
 		}
-		_, err := runner.RunTurn(ctx, prompt, emit)
+		_, err := runner.RunTurnWithMedia(ctx, prompt, images, emit)
 		select {
 		case events <- turnDoneMsg{err: err}:
 		case <-done:
@@ -1213,6 +1319,9 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 				m.turnTokens += ev.Usage.OutputTokens
 			}
 		}
+		if ev.PromptTokens > 0 {
+			m.contextTokens = ev.PromptTokens
+		}
 
 	case agent.EventError:
 		if ev.Err != nil {
@@ -1265,6 +1374,9 @@ func (m *Model) refreshStats() {
 	if stats, err := runner.Stats(ctx); err == nil {
 		m.stats = stats
 		m.hasStats = true
+		if stats.PromptTokens > 0 {
+			m.contextTokens = stats.PromptTokens
+		}
 	}
 }
 
@@ -1364,6 +1476,8 @@ func (m *Model) resetTranscript() {
 	m.usage = llm.Usage{}
 	m.stats = agent.SessionStats{}
 	m.hasStats = false
+	m.contextTokens = 0
+	m.pendingImages = nil
 }
 
 // undoLastTurn removes the newest turn from the session and prunes its
@@ -1424,7 +1538,7 @@ func (m *Model) retryLastTurn() tea.Cmd {
 	m.appendNotice("↻ retrying: " + clipLine(prompt, 80))
 	m.follow = true
 	m.rerender()
-	return m.startTurn(prompt, false)
+	return m.startTurn(prompt, false, nil)
 }
 
 // pruneLastTurnItems drops the conversation items belonging to the most recent
