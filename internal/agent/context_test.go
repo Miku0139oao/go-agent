@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"go-agent/internal/llm"
+	"go-agent/internal/store"
 	"go-agent/internal/tools"
 )
 
@@ -186,5 +187,102 @@ func TestReadFileInjectsLocalContextOnce(t *testing.T) {
 	}
 	if systemCount != 1 {
 		t.Fatalf("stored local context messages = %d, want 1", systemCount)
+	}
+}
+
+// TestSelectCompressionSpanKeepsLocalContext verifies that an injected
+// local-instructions message inside the compressible span is neither
+// compressed nor handed to the summarizer, and that the summary lands at the
+// first message that is actually compressed.
+func TestSelectCompressionSpanKeepsLocalContext(t *testing.T) {
+	injected := localContextHeaderPrefix + "pkg/AGENTS.md" + localContextHeaderSuffix + "\n\nUse tabs."
+	msgs := []*store.Message{
+		{ID: 1, Seq: 1, Role: "user", Content: "hello"},
+		{ID: 2, Seq: 2, Role: "assistant", Content: "hi"},
+		{ID: 3, Seq: 3, Role: "system", Content: injected},
+		{ID: 4, Seq: 4, Role: "user", Content: "more"},
+		{ID: 5, Seq: 5, Role: "assistant", Content: "sure"},
+	}
+	ids, middle, summarySeq := SelectCompressionSpan(msgs, 1, 1)
+	if len(ids) != 2 || ids[0] != 2 || ids[1] != 4 {
+		t.Fatalf("compressed ids = %v, want [2 4]", ids)
+	}
+	if summarySeq != 2 {
+		t.Fatalf("summary seq = %d, want 2 (first compressed message)", summarySeq)
+	}
+	for _, m := range middle {
+		if m.ID == 3 {
+			t.Fatal("injected local instructions included in the compression transcript")
+		}
+	}
+}
+
+// TestSelectCompressionSpanAllLocalContext pins that a span holding nothing but
+// injected instructions is left uncompressed instead of shrinking to nothing.
+func TestSelectCompressionSpanAllLocalContext(t *testing.T) {
+	msg := func(id int64, rel string) *store.Message {
+		return &store.Message{
+			ID:      id,
+			Seq:     int(id),
+			Role:    "system",
+			Content: localContextHeaderPrefix + rel + localContextHeaderSuffix + "\n\nrules",
+		}
+	}
+	msgs := []*store.Message{
+		{ID: 1, Seq: 1, Role: "user", Content: "hello"},
+		msg(2, "a/AGENTS.md"),
+		msg(3, "b/AGENTS.md"),
+		{ID: 4, Seq: 4, Role: "assistant", Content: "sure"},
+	}
+	if ids, middle, seq := SelectCompressionSpan(msgs, 1, 1); ids != nil || middle != nil || seq != 0 {
+		t.Fatalf("all-protected span compressed: ids=%v middle=%d seq=%d", ids, len(middle), seq)
+	}
+}
+
+// TestResumeKeepsInjectedLocalContext verifies that a resumed session restores
+// the injected set from history and does not append a second copy of a
+// directory's AGENTS.md.
+func TestResumeKeepsInjectedLocalContext(t *testing.T) {
+	h := newHarness(t)
+	pkg := filepath.Join(h.workDir, "pkg")
+	writeContextFile(t, pkg, "AGENTS.md", "Use tabs in pkg.")
+	writeContextFile(t, pkg, "main.go", "package main\n")
+
+	registry := tools.NewRegistry()
+	registry.Register(tools.NewReadFileTool(h.workDir))
+
+	first := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", readFileCall("r1", "pkg/main.go")),
+		textReply("done"),
+	}}
+	runner := h.newRunner(first, registry)
+	if _, err := runner.RunTurn(context.Background(), "read pkg/main.go", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	second := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", readFileCall("r2", "pkg/main.go")),
+		textReply("done again"),
+	}}
+	resumed, err := NewSessionRunner(context.Background(), h.cfg(second, registry), runner.SessionID())
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if _, err := resumed.RunTurn(context.Background(), "read it again", nil); err != nil {
+		t.Fatalf("RunTurn after resume: %v", err)
+	}
+
+	msgs, err := h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetActiveMessages: %v", err)
+	}
+	count := 0
+	for _, m := range msgs {
+		if isLocalContextMessage(m) {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("local context messages after resume = %d, want 1", count)
 	}
 }

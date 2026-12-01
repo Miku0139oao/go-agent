@@ -212,6 +212,9 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 		r.session = sess
 		r.providerName = firstNonEmpty(sess.Provider, r.providerName)
 		r.modelName = firstNonEmpty(sess.Model, r.modelName)
+		// History may already carry injected local instructions; rebuilding the
+		// set keeps a resumed session from appending them a second time.
+		r.restoreInjectedContexts(ctx)
 	} else {
 		sess := &store.Session{
 			Source:         firstNonEmpty(cfg.Source, "cli"),

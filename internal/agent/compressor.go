@@ -92,7 +92,9 @@ func EstimateTokens(systemPrompt string, tools []llm.ToolDef, msgs []llm.Message
 // The first headKeep and last tailKeep active messages are protected. The span
 // is then expanded outward so that an assistant message carrying tool calls is
 // never separated from the tool result messages that follow it: a boundary
-// landing inside such a group moves to the group's edge.
+// landing inside such a group moves to the group's edge. Injected local
+// project-instructions messages are never compressed or included in the
+// transcript: they carry standing rules and must survive in context.
 //
 // It returns the middle messages' IDs, the messages themselves, and the seq at
 // which the summary should be spliced (the first compressed message's seq). It
@@ -139,7 +141,14 @@ func SelectCompressionSpan(msgs []*store.Message, headKeep, tailKeep int) (middl
 
 	middle := msgs[start:end]
 	ids := make([]int64, 0, len(middle))
+	kept := make([]*store.Message, 0, len(middle))
 	for _, m := range middle {
+		if isLocalContextMessage(m) {
+			// Injected project instructions stay in context: summarizing them
+			// away would silently drop rules the agent must keep following.
+			continue
+		}
+		kept = append(kept, m)
 		if m.ID > 0 {
 			ids = append(ids, m.ID)
 		}
@@ -147,7 +156,7 @@ func SelectCompressionSpan(msgs []*store.Message, headKeep, tailKeep int) (middl
 	if len(ids) == 0 {
 		return nil, nil, 0
 	}
-	return ids, middle, msgs[start].Seq
+	return ids, kept, kept[0].Seq
 }
 
 // isToolResult reports whether m is a tool-result message.

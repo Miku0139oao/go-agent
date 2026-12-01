@@ -17,6 +17,60 @@ import (
 // and its ancestors; these cover directories below it.
 var localContextNames = []string{".go-agent.md", "AGENTS.md"}
 
+// Injected local-instructions messages use a fixed header. The format is parsed
+// back when a session resumes (restoreInjectedContexts) and when compression
+// identifies messages it must keep (isLocalContextMessage), so keep it stable.
+const (
+	localContextHeaderPrefix = "[Local project instructions from "
+	localContextHeaderSuffix = " — apply them to files in that directory and below.]"
+)
+
+// localContextPath extracts the workspace-relative path recorded in an
+// injected local-instructions message.
+func localContextPath(m *store.Message) (string, bool) {
+	if m == nil || m.Role != "system" || !strings.HasPrefix(m.Content, localContextHeaderPrefix) {
+		return "", false
+	}
+	rest := m.Content[len(localContextHeaderPrefix):]
+	end := strings.Index(rest, localContextHeaderSuffix)
+	if end < 0 {
+		return "", false
+	}
+	rel := strings.TrimSpace(rest[:end])
+	if rel == "" {
+		return "", false
+	}
+	return rel, true
+}
+
+// isLocalContextMessage reports whether m is an injected local-instructions
+// system message. Matching by prefix alone also protects messages whose path
+// cannot be parsed.
+func isLocalContextMessage(m *store.Message) bool {
+	return m != nil && m.Role == "system" && strings.HasPrefix(m.Content, localContextHeaderPrefix)
+}
+
+// restoreInjectedContexts rebuilds the per-session injected set from active
+// history, so a resumed session never appends a second copy of instructions
+// its context already carries.
+func (r *SessionRunner) restoreInjectedContexts(ctx context.Context) {
+	root, ok := workspaceRoot(r.cfg.WorkingDir)
+	if !ok {
+		return
+	}
+	msgs, err := r.cfg.Store.GetActiveMessages(ctx, r.session.ID)
+	if err != nil {
+		return
+	}
+	for _, m := range msgs {
+		rel, ok := localContextPath(m)
+		if !ok {
+			continue
+		}
+		r.injectedContexts[filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))] = true
+	}
+}
+
 // injectLocalContext appends a system message for each not-yet-injected local
 // project instruction file found between the workspace root and the directory
 // of every file successfully read in this tool batch. Each file is injected
@@ -63,9 +117,8 @@ func (r *SessionRunner) injectLocalContext(ctx context.Context, calls []llm.Tool
 				msg := &store.Message{
 					SessionID: r.session.ID,
 					Role:      "system",
-					Content: fmt.Sprintf(
-						"[Local project instructions from %s — apply them to files in that directory and below.]\n\n%s",
-						rel, content),
+					Content: fmt.Sprintf("%s%s%s\n\n%s",
+						localContextHeaderPrefix, rel, localContextHeaderSuffix, content),
 				}
 				if err := r.cfg.Store.AppendMessage(ctx, msg); err != nil {
 					emit(sink, Event{Type: EventNotice, Text: "local context injection skipped: " + err.Error()})
