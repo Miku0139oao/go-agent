@@ -1049,7 +1049,7 @@ func TestEnsureFreshRetriesUnpersistedRotation(t *testing.T) {
 
 func TestLockCredentialFileReclaimsStaleLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "claude.json")
-	release, err := lockCredentialFile(path)
+	release, err := lockCredentialFile(path, credentialLockTimeout)
 	if err != nil {
 		t.Fatalf("lockCredentialFile: %v", err)
 	}
@@ -1069,7 +1069,7 @@ func TestLockCredentialFileReclaimsStaleLock(t *testing.T) {
 	if err := os.Chtimes(path+".lock", old, old); err != nil {
 		t.Fatal(err)
 	}
-	release, err = lockCredentialFile(path)
+	release, err = lockCredentialFile(path, credentialLockTimeout)
 	if err != nil {
 		t.Fatalf("stale lock not reclaimed: %v", err)
 	}
@@ -1131,5 +1131,95 @@ func TestLoopbackWaitRejectsMismatchedCallbackState(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for the loopback result")
+	}
+}
+
+// TestSaveAndDeleteTakeTheCrossProcessLock pins lock unification: writers use
+// the same sentinel lock as refreshes, so a credential is never rewritten
+// while another process rotates it.
+func TestSaveAndDeleteTakeTheCrossProcessLock(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	store.lockTimeout = 50 * time.Millisecond
+	path := filepath.Join(dir, "claude.json")
+	cred := &Credential{
+		Provider:     "claude",
+		AccessToken:  "access-abcdef",
+		RefreshToken: "refresh-abcdef",
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}
+
+	if err := os.WriteFile(path+".lock", []byte("1 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(cred); err == nil || !strings.Contains(err.Error(), "credential lock") {
+		t.Fatalf("Save under a held lock = %v, want the lock timeout error", err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal("Save wrote the credential despite the held lock")
+	}
+	if err := store.Delete("claude"); err == nil || !strings.Contains(err.Error(), "credential lock") {
+		t.Fatalf("Delete under a held lock = %v, want the lock timeout error", err)
+	}
+
+	// A stale lock belongs to a crashed process and is reclaimed.
+	old := time.Now().Add(-credentialLockStale - time.Minute)
+	if err := os.Chtimes(path+".lock", old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(cred); err != nil {
+		t.Fatalf("Save with a stale lock: %v", err)
+	}
+	if _, err := store.Load("claude"); err != nil {
+		t.Fatalf("Load after Save: %v", err)
+	}
+}
+
+// TestEnsureFreshFallsBackToValidTokenWhenLocked pins availability: a lock
+// wait that times out must not fail a request whose access token is still
+// valid, and must still fail once the token has actually expired.
+func TestEnsureFreshFallsBackToValidTokenWhenLocked(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStore(dir)
+	store.lockTimeout = 50 * time.Millisecond
+	path := filepath.Join(dir, "claude.json")
+	// Inside the refresh window (3 min) but not expired.
+	cred := &Credential{
+		Provider:     "claude",
+		AccessToken:  "still-valid-abcdef",
+		RefreshToken: "refresh-abcdef",
+		ExpiresAt:    time.Now().Add(time.Minute),
+	}
+	if err := store.Save(cred); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	// Point the token endpoint at a dead address so a refresh attempt would
+	// fail loudly rather than being masked.
+	store.tokenURLOverride = map[Provider]string{ProviderClaude: "http://127.0.0.1:1/token"}
+
+	if err := os.WriteFile(path+".lock", []byte("1 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.EnsureFresh(context.Background(), "claude")
+	if err != nil {
+		t.Fatalf("EnsureFresh with a valid token under a held lock = %v, want the current credential", err)
+	}
+	if got.AccessToken != "still-valid-abcdef" {
+		t.Fatalf("access token = %q, want the stored one", got.AccessToken)
+	}
+
+	// Once the token is actually expired, the lock failure is fatal.
+	if err := os.Remove(path + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	cred.ExpiresAt = time.Now().Add(-time.Minute)
+	if err := store.Save(cred); err != nil {
+		t.Fatalf("Save expired credential: %v", err)
+	}
+	if err := os.WriteFile(path+".lock", []byte("1 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.EnsureFresh(context.Background(), "claude"); err == nil || !strings.Contains(err.Error(), "credential lock") {
+		t.Fatalf("EnsureFresh with an expired token under a held lock = %v, want the lock error", err)
 	}
 }

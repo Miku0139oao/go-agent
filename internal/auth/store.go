@@ -40,6 +40,9 @@ type Store struct {
 	// tokenURLOverride redirects token exchanges during tests. Production
 	// stores leave it nil and use the descriptor's endpoint.
 	tokenURLOverride map[Provider]string
+	// lockTimeout bounds how long a cross-process credential lock wait may
+	// take. Zero selects credentialLockTimeout; tests shorten it.
+	lockTimeout time.Duration
 	// cloudCodeBaseOverride, userInfoURLOverride and resourceManagerURLOverride
 	// redirect Google provisioning calls during tests.
 	cloudCodeBaseOverride      string
@@ -171,6 +174,13 @@ func (s *Store) Save(cred *Credential) error {
 	lock := lockFor(path)
 	lock.Lock()
 	defer lock.Unlock()
+	// Writers take the same cross-process lock refreshes take, so a login in
+	// one process cannot interleave with a rotation in another.
+	release, err := s.lockCredentialFile(path)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := s.saveLocked(path, cred); err != nil {
 		return err
 	}
@@ -235,6 +245,11 @@ func (s *Store) Delete(provider string) error {
 	lock := lockFor(path)
 	lock.Lock()
 	defer lock.Unlock()
+	release, err := s.lockCredentialFile(path)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := os.Remove(path); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return ErrNotLoggedIn
@@ -309,14 +324,30 @@ const (
 	credentialLockStale = 2 * time.Minute
 )
 
-// lockCredentialFile extends refresh serialisation across processes that share
-// the credential directory (the gateway service and a CLI, for example) by
-// creating a sentinel file next to the credential. The returned function
-// removes the sentinel. A lock older than credentialLockStale is assumed to be
-// left behind by a crashed process and removed.
-func lockCredentialFile(path string) (func(), error) {
+// lockCredentialFile acquires the cross-process credential lock, waiting at
+// most the store's configured bound. The credential directory is created
+// first (0700): a save to a fresh store must be able to lock before its own
+// atomic-write path creates anything.
+func (s *Store) lockCredentialFile(path string) (func(), error) {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("auth: create %s: %w", dir, err)
+	}
+	timeout := s.lockTimeout
+	if timeout <= 0 {
+		timeout = credentialLockTimeout
+	}
+	return lockCredentialFile(path, timeout)
+}
+
+// lockCredentialFile extends write and refresh serialisation across processes
+// that share the credential directory (the gateway service and a CLI, for
+// example) by creating a sentinel file next to the credential. The returned
+// function removes the sentinel. A lock older than credentialLockStale is
+// assumed to be left behind by a crashed process and removed.
+func lockCredentialFile(path string, timeout time.Duration) (func(), error) {
 	lockPath := path + ".lock"
-	deadline := time.Now().Add(credentialLockTimeout)
+	deadline := time.Now().Add(timeout)
 	for {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {

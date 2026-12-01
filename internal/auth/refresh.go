@@ -94,10 +94,14 @@ func (s *Store) EnsureFresh(ctx context.Context, provider string) (*Credential, 
 	}
 	if !cred.expiresWithin(s.nowTime(), refreshSkew) {
 		if cached != nil {
-			// Retry persisting the unpersisted rotation; the credential stays
-			// usable in memory even when this keeps failing.
-			if err := s.saveLocked(path, cached); err == nil {
-				s.refreshed.Delete(path)
+			// Retry persisting the unpersisted rotation under the same
+			// cross-process lock writers use; while it cannot be taken, the
+			// credential stays usable in memory and the next call tries again.
+			if release, lockErr := s.lockCredentialFile(path); lockErr == nil {
+				if err := s.saveLocked(path, cached); err == nil {
+					s.refreshed.Delete(path)
+				}
+				release()
 			}
 		}
 		return cred, nil
@@ -107,8 +111,14 @@ func (s *Store) EnsureFresh(ctx context.Context, provider string) (*Credential, 
 			ErrReauthRequired, cred.Provider, cred.Provider)
 	}
 
-	release, err := lockCredentialFile(path)
+	release, err := s.lockCredentialFile(path)
 	if err != nil {
+		// Another process holds the refresh lock. When the token on hand is
+		// still valid (just inside the refresh window), keep working with it
+		// instead of failing the request; the next call retries the refresh.
+		if !cred.expiresWithin(s.nowTime(), 0) {
+			return cred, nil
+		}
 		return nil, err
 	}
 	defer release()
