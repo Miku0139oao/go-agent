@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
 	"sort"
 	"strings"
@@ -300,21 +301,21 @@ func marshalToolCalls(calls []llm.ToolCall) (string, error) {
 	return string(data), nil
 }
 
-// summarizeToolArgs renders args for display, collapsing whitespace.
-func summarizeToolArgs(raw string) string {
+// canonicalToolArgs renders args for display: whitespace is compacted but the
+// payload keeps its original key order and UTF-8 (no HTML-escaping round trip,
+// no byte truncation; display width is the renderer's job). Invalid JSON is
+// returned trimmed and unchanged so partial calls stay inspectable.
+func canonicalToolArgs(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "{}"
 	}
-	var v any
-	if err := json.Unmarshal([]byte(trimmed), &v); err == nil {
-		if compact, err := json.Marshal(v); err == nil {
-			trimmed = string(compact)
-		}
+	if !json.Valid([]byte(trimmed)) {
+		return trimmed
 	}
-	const max = 400
-	if len(trimmed) > max {
-		return trimmed[:max] + "…"
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, []byte(trimmed)); err != nil {
+		return trimmed
 	}
-	return trimmed
+	return buf.String()
 }

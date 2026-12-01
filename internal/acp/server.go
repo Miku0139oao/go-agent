@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/Miku0139oao/go-agent/internal/toolfmt"
 )
 
 // sessionPermission is the PermissionFunc handed to a Backend. The session ID
@@ -639,6 +641,10 @@ func (s *Server) emitUpdate(sessionID string, ev TurnEvent) {
 			if text == "" {
 				text = ev.Err.Error()
 			}
+		} else if toolfmt.EndStatus(ev.ToolName, ev.Output, nil) != toolfmt.OK {
+			// The tool's own status line is authoritative: a non-zero exit
+			// reported in the output must not surface as "completed".
+			status = ToolStatusFailed
 		}
 		s.emitRawUpdate(UpdatePayload{
 			SessionUpdate: UpdateToolCallUpdate,

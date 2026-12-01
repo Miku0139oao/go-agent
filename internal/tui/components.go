@@ -8,11 +8,13 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/toolfmt"
 	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
@@ -117,6 +119,17 @@ type toolCard struct {
 	duration time.Duration
 	running  bool
 	started  time.Time
+
+	// summary/kind/fields are computed once at EventToolStart so rendering
+	// never re-parses large argument payloads.
+	summary string
+	kind    toolfmt.Kind
+	fields  []toolfmt.Field
+	// status is the terminal state; zero value OK matches old cards.
+	status toolfmt.Status
+	// liveElapsed is the coarse elapsed bucket shown while running. The
+	// spinner tick updates it and only re-renders when the bucket changes.
+	liveElapsed string
 }
 
 // block is one addressable entry in the transcript. Blocks are the unit of
@@ -357,53 +370,214 @@ func thoughtDuration(d time.Duration) string {
 	return formatDuration(d)
 }
 
-// toolBlockLines renders the one-line tool summary and, when expanded, the
-// captured output.
+// toolBlockLines renders the one-line tool card and, when expanded, the
+// argument fields and captured output. A collapsed card is always exactly one
+// line: the meta is never truncated, the summary yields space first, then the
+// name, and at the narrowest width the row degrades to glyph + meta.
 func (m *Model) toolBlockLines(b *block) []string {
 	tc := b.tool
 	if tc == nil {
 		return nil
 	}
-	status := m.pal.ok.Render("✓")
+	header := m.toolHeaderLine(b, m.contentWidth())
+	if b.folded {
+		return []string{header}
+	}
+	return append([]string{header}, m.toolBodyLines(b)...)
+}
+
+// toolHeaderLine renders the card row shared by the collapsed, expanded and
+// fullscreen views.
+func (m *Model) toolHeaderLine(b *block, width int) string {
+	tc := b.tool
+	if tc == nil || width <= 0 {
+		return ""
+	}
+	marker := ""
+	if !b.folded {
+		marker = "▾ "
+	}
+	glyphStyle := m.pal.faint
+	glyph := "◌"
 	switch {
 	case tc.running:
-		// A static glyph keeps the block render cache stable; the animated
-		// spinner lives on the status line.
-		status = m.pal.faint.Render("◌")
-	case tc.err != nil:
-		status = m.pal.errStyle.Render("✗")
+	case tc.status == toolfmt.Failed:
+		glyph, glyphStyle = "✗", m.pal.errStyle
+	case tc.status == toolfmt.Cancelled:
+		glyph, glyphStyle = "⊘", m.pal.muted
+	default:
+		glyph, glyphStyle = "✓", m.pal.ok
 	}
-	name := m.pal.tool.Bold(true).Render(tc.name)
-	argsWidth := max(16, m.contentWidth()-len(tc.name)-18)
-	args := m.pal.faint.Render(clipLine(tc.args, argsWidth))
-	meta := ""
-	if tc.running {
-		meta = m.pal.faint.Render(" …")
-	} else if tc.duration > 0 {
-		meta = m.pal.faint.Render(" · " + formatDuration(tc.duration))
-	}
-	lines := []string{status + " " + name + " " + args + meta}
+	prefixW := ansi.StringWidth(marker) + 2 // marker + glyph + space
 
-	if b.folded || tc.running {
+	meta := ""
+	switch {
+	case tc.running:
+		if tc.liveElapsed != "" {
+			meta = "· " + tc.liveElapsed
+		}
+	case tc.duration > 0:
+		meta = "· " + toolfmt.Duration(tc.duration)
+	case tc.liveElapsed != "":
+		meta = "· " + tc.liveElapsed
+	}
+	metaW := ansi.StringWidth(meta)
+	if meta != "" {
+		metaW++ // at least one gap cell before the meta
+	}
+
+	renderPrefix := func() string {
+		return m.pal.faint.Render(marker) + glyphStyle.Render(glyph) + " "
+	}
+	statusRow := func() string {
+		left := marker + glyph
+		leftW := ansi.StringWidth(left)
+		if meta == "" || leftW+metaW > width {
+			return renderPrefix()
+		}
+		return m.pal.faint.Render(marker) + glyphStyle.Render(glyph) +
+			strings.Repeat(" ", width-leftW-metaW+1) + m.pal.faint.Render(meta)
+	}
+
+	// Reserve the meta first; the name and summary share what remains.
+	leftBudget := width - metaW
+	if leftBudget <= prefixW {
+		return statusRow()
+	}
+	name := toolfmt.Sanitize(tc.name)
+	summary := tc.summary
+	nameBudget := leftBudget - prefixW
+	if nameBudget < 1 {
+		return statusRow()
+	}
+	if ansi.StringWidth(name) > nameBudget {
+		// The name only truncates after the summary has yielded entirely.
+		name = ansi.Truncate(name, nameBudget, "…")
+		summary = ""
+	}
+	nameW := ansi.StringWidth(name)
+
+	if summary != "" {
+		summaryBudget := leftBudget - prefixW - nameW - 1
+		if summaryBudget >= 4 {
+			summary = toolfmt.Fit(summary, summaryBudget, tc.kind)
+		} else {
+			summary = ""
+		}
+	}
+
+	var bld strings.Builder
+	bld.WriteString(renderPrefix())
+	bld.WriteString(m.pal.tool.Bold(true).Render(name))
+	used := prefixW + nameW
+	if summary != "" {
+		bld.WriteString(" ")
+		bld.WriteString(m.pal.muted.Render(summary))
+		used += 1 + ansi.StringWidth(summary)
+	}
+	if meta != "" {
+		gap := width - used - ansi.StringWidth(meta)
+		if gap < 1 {
+			gap = 1
+		}
+		bld.WriteString(strings.Repeat(" ", gap))
+		bld.WriteString(m.pal.faint.Render(meta))
+	}
+	return bld.String()
+}
+
+// toolBodyLines renders the expanded argument fields and the captured output.
+func (m *Model) toolBodyLines(b *block) []string {
+	tc := b.tool
+	width := m.contentWidth()
+	inner := width - 4
+	if inner < 8 {
+		inner = 8
+	}
+	labelW := 0
+	for _, f := range tc.fields {
+		if w := ansi.StringWidth(f.Label); w > labelW {
+			labelW = w
+		}
+	}
+	if labelW > 12 {
+		labelW = 12
+	}
+	if limit := inner - 2 - 8; labelW > limit {
+		labelW = limit
+	}
+	if labelW < 0 {
+		labelW = 0
+	}
+
+	var lines []string
+	addRows := func(label, value string, kind toolfmt.Kind) {
+		labelText := ansi.Truncate(label, labelW, "…")
+		labelText += strings.Repeat(" ", max(0, labelW-ansi.StringWidth(labelText)))
+		valBudget := inner - labelW - 2
+		if valBudget < 8 {
+			valBudget = 8
+		}
+		lines = append(lines, "    "+m.pal.faint.Render(labelText)+"  "+
+			m.pal.muted.Render(toolfmt.Fit(value, valBudget, kind)))
+	}
+	for _, f := range tc.fields {
+		if f.Label == "raw" {
+			addRows("raw", "", toolfmt.Text)
+			for _, ln := range outputLines(f.Content, f.Value, inner) {
+				lines = append(lines, "    "+m.pal.muted.Render(ln))
+			}
+			continue
+		}
+		addRows(f.Label, f.Value, f.Kind)
+	}
+	if tc.err != nil {
+		msg := toolfmt.Fit(toolfmt.Sanitize(tc.err.Error()), max(8, inner-7), toolfmt.Text)
+		lines = append(lines, "    "+m.pal.errStyle.Render("error")+": "+m.pal.errStyle.Render(msg))
+	}
+	if tc.status == toolfmt.Cancelled && strings.TrimSpace(tc.output) == "" {
+		lines = append(lines, "    "+m.pal.faint.Render("cancelled"))
 		return lines
 	}
-	body := strings.TrimRight(tc.output, "\n")
-	if tc.err != nil {
-		body = "error: " + tc.err.Error()
-	}
-	if strings.TrimSpace(body) == "" {
-		body = "(no output)"
-	}
-	bodyLines := strings.Split(body, "\n")
-	const maxLines = 14
-	for i, ln := range bodyLines {
-		if i >= maxLines {
-			lines = append(lines, "    "+m.pal.faint.Render(fmt.Sprintf("… %d more line(s)", len(bodyLines)-maxLines)))
-			break
+	out := toolfmt.SanitizeBlock(strings.TrimRight(tc.output, "\n"))
+	if strings.TrimSpace(out) == "" {
+		if tc.err == nil {
+			lines = append(lines, "    "+m.pal.faint.Render("(no output)"))
 		}
-		lines = append(lines, "    "+m.pal.muted.Render(clipLine(ln, m.contentWidth()-4)))
+		return lines
+	}
+	for _, ln := range outputLines(out, "", inner) {
+		lines = append(lines, "    "+m.pal.muted.Render(ln))
 	}
 	return lines
+}
+
+// outputLines splits s into display rows of at most inner cells: up to 15
+// logical lines are shown whole, longer output keeps the first 9 and last 6
+// with a marker between them. A lone '\r' counts as a line break.
+func outputLines(s, fallback string, inner int) []string {
+	if strings.TrimSpace(s) == "" {
+		s = fallback
+	}
+	norm := strings.ReplaceAll(s, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	norm = strings.TrimRight(norm, "\n")
+	if norm == "" {
+		return nil
+	}
+	raw := strings.Split(norm, "\n")
+	for i, ln := range raw {
+		raw[i] = toolfmt.Fit(toolfmt.Sanitize(ln), inner, toolfmt.Text)
+	}
+	const showAll, headN, tailN = 15, 9, 6
+	if len(raw) <= showAll {
+		return raw
+	}
+	out := make([]string, 0, headN+tailN+1)
+	out = append(out, raw[:headN]...)
+	out = append(out, fmt.Sprintf("… +%d lines", len(raw)-headN-tailN))
+	out = append(out, raw[len(raw)-tailN:]...)
+	return out
 }
 
 // noticeBlockLines renders system notices and errors.
@@ -466,29 +640,68 @@ func (m *Model) toolFullLines(b *block) []string {
 	if tc == nil {
 		return nil
 	}
-	status := m.pal.ok.Render("✓")
-	if tc.running {
-		status = m.pal.faint.Render("◌")
-	} else if tc.err != nil {
-		status = m.pal.errStyle.Render("✗")
+	width := m.contentWidth()
+	lines := []string{m.toolHeaderLine(b, width), ""}
+	labelW := 0
+	for _, f := range tc.fields {
+		if w := ansi.StringWidth(f.Label); w > labelW {
+			labelW = w
+		}
 	}
-	lines := []string{status + " " + m.pal.tool.Bold(true).Render(tc.name) + " " + m.pal.faint.Render(tc.args)}
-	body := strings.TrimRight(tc.output, "\n")
-	if tc.err != nil {
-		body = "error: " + tc.err.Error()
+	if labelW > 16 {
+		labelW = 16
 	}
-	if strings.TrimSpace(body) == "" {
-		body = "(no output)"
-	}
-	lines = append(lines, "")
-	for _, ln := range strings.Split(body, "\n") {
-		if ln == "" {
-			lines = append(lines, "")
+	for _, f := range tc.fields {
+		labelText := ansi.Truncate(f.Label, labelW, "…")
+		labelText += strings.Repeat(" ", max(0, labelW-ansi.StringWidth(labelText)))
+		if !f.Blob {
+			valBudget := width - 4 - labelW - 2
+			if valBudget < 8 {
+				valBudget = 8
+			}
+			lines = append(lines, "    "+m.pal.faint.Render(labelText)+"  "+
+				m.pal.muted.Render(toolfmt.Fit(f.Value, valBudget, f.Kind)))
 			continue
 		}
-		lines = append(lines, m.pal.muted.Render(ln))
+		lines = append(lines, "    "+m.pal.faint.Render(labelText)+"  "+m.pal.faint.Render(f.Value))
+		for _, ln := range headTailLines(toolfmt.SanitizeBlock(f.Content), 24<<10, 8<<10) {
+			lines = append(lines, "    "+m.pal.muted.Render(toolfmt.Fit(ln, max(8, width-4), toolfmt.Text)))
+		}
+	}
+	if tc.err != nil {
+		errText := toolfmt.Fit(toolfmt.Sanitize(tc.err.Error()), max(8, width-11), toolfmt.Text)
+		lines = append(lines, "    "+m.pal.errStyle.Render("error")+": "+m.pal.errStyle.Render(errText))
+	}
+	if tc.status == toolfmt.Cancelled && strings.TrimSpace(tc.output) == "" {
+		lines = append(lines, "", "    "+m.pal.faint.Render("cancelled"))
+		return lines
+	}
+	out := toolfmt.SanitizeBlock(strings.TrimRight(tc.output, "\n"))
+	if strings.TrimSpace(out) != "" {
+		lines = append(lines, "")
+		for _, ln := range headTailLines(out, 24<<10, 8<<10) {
+			lines = append(lines, m.pal.muted.Render(toolfmt.Fit(ln, width, toolfmt.Text)))
+		}
 	}
 	return lines
+}
+
+// headTailLines splits s into lines, keeping head bytes from the start and tail
+// bytes from the end when the value exceeds both budgets (a 2 MB file content
+// must not be laid out in the fullscreen view).
+func headTailLines(s string, headBytes, tailBytes int) []string {
+	if len(s) > headBytes+tailBytes {
+		for headBytes > 0 && headBytes < len(s) && !utf8.RuneStart(s[headBytes]) {
+			headBytes--
+		}
+		tail := s[len(s)-tailBytes:]
+		for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+			tail = tail[1:]
+		}
+		omitted := len(s) - headBytes - len(tail)
+		s = s[:headBytes] + fmt.Sprintf("\n… (%d bytes truncated) …\n", omitted) + tail
+	}
+	return strings.Split(strings.TrimRight(s, "\n"), "\n")
 }
 
 func (m *Model) blockLabel(b *block) string {

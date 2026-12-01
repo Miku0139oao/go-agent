@@ -19,6 +19,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/clipboard"
 	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/toolfmt"
 	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
@@ -438,11 +439,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.busy {
 			return m, nil
 		}
-		// Only the spinner frame changes; View re-evaluates the status row.
-		// Rerendering the transcript here is what froze typing in the first
-		// place, so it is deliberately omitted.
 		var cmd tea.Cmd
 		m.spin, cmd = m.spin.Update(msg)
+		// Running tool cards show coarse elapsed labels. Only a bucket change
+		// touches the transcript; the spinner frame alone never re-renders it.
+		if m.updateRunningElapsed(time.Now()) {
+			m.rerender()
+		}
 		return m, cmd
 
 	case agentEventMsg:
@@ -1216,6 +1219,7 @@ func (m *Model) finishTurn(msg turnDoneMsg) {
 		m.cancelTurn()
 		m.cancelTurn = nil
 	}
+	m.settleRunningTools()
 	m.finalizeThinking()
 	m.deactivateAssistant()
 	m.follow = true
@@ -1234,6 +1238,42 @@ func (m *Model) finishTurn(msg turnDoneMsg) {
 	}
 	m.refreshStats()
 	m.menu = nil // the ref index was just dropped; the menu is stale
+}
+
+// settleRunningTools marks cards whose ToolEnd never arrived (for example a
+// canceled turn) as cancelled so no card is left spinning.
+func (m *Model) settleRunningTools() {
+	for _, b := range m.items {
+		if b.kind != blockTool || b.tool == nil || !b.tool.running {
+			continue
+		}
+		b.tool.running = false
+		b.tool.status = toolfmt.Cancelled
+		if b.tool.duration <= 0 {
+			b.tool.duration = time.Since(b.tool.started)
+		}
+		b.touch()
+	}
+}
+
+// updateRunningElapsed refreshes running cards' coarse elapsed labels. It
+// returns true when at least one label changed; the caller re-renders only
+// then, so a long tool costs one transcript pass per bucket change, not one
+// per spinner frame.
+func (m *Model) updateRunningElapsed(now time.Time) bool {
+	changed := false
+	for _, b := range m.items {
+		if b.kind != blockTool || b.tool == nil || !b.tool.running {
+			continue
+		}
+		label := toolfmt.LiveDuration(now.Sub(b.tool.started))
+		if label != b.tool.liveElapsed {
+			b.tool.liveElapsed = label
+			b.touch()
+			changed = true
+		}
+	}
+	return changed
 }
 
 // interrupt cancels the in-flight turn without quitting.
@@ -1316,12 +1356,18 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 	case agent.EventToolStart:
 		m.finalizeThinking()
 		m.deactivateAssistant()
+		analysis := toolfmt.Analyze(ev.ToolName, ev.ToolArgs)
 		card := &toolCard{
-			id:      ev.ToolCallID,
-			name:    ev.ToolName,
-			args:    ev.ToolArgs,
-			running: true,
-			started: time.Now(),
+			id:          ev.ToolCallID,
+			name:        ev.ToolName,
+			args:        ev.ToolArgs,
+			summary:     analysis.Summary,
+			kind:        analysis.Kind,
+			fields:      analysis.Fields,
+			status:      toolfmt.Running,
+			running:     true,
+			started:     time.Now(),
+			liveElapsed: "0s",
 		}
 		m.items = append(m.items, &block{kind: blockTool, tool: card, at: time.Now(), folded: !m.expandTools})
 		m.phase = phaseTool
@@ -1337,6 +1383,12 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 			card.duration = ev.ToolDuration
 			if card.duration <= 0 {
 				card.duration = time.Since(card.started)
+			}
+			card.status = toolfmt.EndStatus(card.name, ev.ToolOutput, ev.ToolErr)
+			if card.status == toolfmt.Failed && item.folded {
+				// A failed tool with only a one-line card hides the reason;
+				// unfold it like the reference pager does for user commands.
+				item.folded = false
 			}
 			item.touch()
 		}

@@ -1389,7 +1389,7 @@ func (r *SessionRunner) runSequential(ctx context.Context, call llm.ToolCall, ou
 		Type:       EventToolStart,
 		ToolCallID: call.ID,
 		ToolName:   call.Name,
-		ToolArgs:   summarizeToolArgs(call.Arguments),
+		ToolArgs:   canonicalToolArgs(call.Arguments),
 	})
 
 	text, err := "", error(nil)
@@ -1408,7 +1408,7 @@ func (r *SessionRunner) runSequential(ctx context.Context, call llm.ToolCall, ou
 		Type:         EventToolEnd,
 		ToolCallID:   call.ID,
 		ToolName:     call.Name,
-		ToolArgs:     summarizeToolArgs(call.Arguments),
+		ToolArgs:     canonicalToolArgs(call.Arguments),
 		ToolOutput:   text,
 		ToolErr:      err,
 		ToolDuration: out.duration,

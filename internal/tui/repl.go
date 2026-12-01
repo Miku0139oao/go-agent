@@ -25,6 +25,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/memory"
 	"github.com/Miku0139oao/go-agent/internal/skills"
 	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/toolfmt"
 	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
@@ -898,13 +899,21 @@ func (p *streamPrinter) sink(ev agent.Event) {
 	case agent.EventThinkingDelta:
 		// Reasoning stays out of the plain transcript.
 	case agent.EventToolStart:
-		fmt.Fprintf(p.logOut, "  → %s %s\n", ev.ToolName, clipLine(ev.ToolArgs, 100))
+		an := toolfmt.Analyze(ev.ToolName, ev.ToolArgs)
+		line := toolfmt.Sanitize(ev.ToolName)
+		if summary := toolfmt.Fit(an.Summary, 100, an.Kind); summary != "" {
+			line += " " + summary
+		}
+		fmt.Fprintf(p.logOut, "  → %s\n", line)
 	case agent.EventToolEnd:
 		status := "✓"
-		if ev.ToolErr != nil {
+		switch toolfmt.EndStatus(ev.ToolName, ev.ToolOutput, ev.ToolErr) {
+		case toolfmt.Failed:
 			status = "✗"
+		case toolfmt.Cancelled:
+			status = "⊘"
 		}
-		fmt.Fprintf(p.logOut, "  %s %s (%s)\n", status, ev.ToolName, formatDuration(ev.ToolDuration))
+		fmt.Fprintf(p.logOut, "  %s %s (%s)\n", status, toolfmt.Sanitize(ev.ToolName), toolfmt.Duration(ev.ToolDuration))
 	case agent.EventNotice:
 		fmt.Fprintf(p.logOut, "  · %s\n", ev.Text)
 	case agent.EventCompressed:
