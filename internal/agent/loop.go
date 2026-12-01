@@ -1131,7 +1131,16 @@ func (r *SessionRunner) runSequential(ctx context.Context, call llm.ToolCall, ou
 		ToolArgs:   summarizeToolArgs(call.Arguments),
 	})
 
-	text, err := r.invokeTool(ctx, call)
+	text, err := "", error(nil)
+	if cerr := ctx.Err(); cerr != nil {
+		// The turn was canceled before this call started (an earlier tool in
+		// the batch already returned, or the batch began under a canceled
+		// context). Do not start work the user interrupted; record the
+		// interruption so the call still gets its tool result row.
+		text, err = "interrupted by user", cerr
+	} else {
+		text, err = r.invokeTool(ctx, call)
+	}
 	out.text, out.err, out.duration = text, err, time.Since(start)
 
 	emit(sink, Event{
