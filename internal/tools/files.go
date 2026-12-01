@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -97,46 +98,113 @@ func (t *ReadFileTool) Execute(_ context.Context, raw json.RawMessage) (string, 
 	if info.IsDir() {
 		return "", fmt.Errorf("read_file: %s is a directory (use search_files to list files)", path)
 	}
-	data, err := os.ReadFile(path)
+	// Stream the file line by line instead of reading it whole: a multi-GB
+	// file or log must not be allocated just because the model asked for a
+	// 64KB window. Line numbering and CRLF handling match splitLines.
+	f, err := os.Open(path)
 	if err != nil {
 		return "", fmt.Errorf("read_file: %w", err)
 	}
-	if isBinary(data) {
-		return "", fmt.Errorf("read_file: %s appears to be a binary file", path)
-	}
+	defer f.Close()
 
-	lines := splitLines(data)
-	total := len(lines)
 	start := args.StartLine
 	if start <= 0 {
 		start = 1
 	}
 	end := args.EndLine
-	if end <= 0 || end > total {
-		end = total
+	if end < 0 {
+		end = 0
 	}
-	if start > total {
-		return "", fmt.Errorf("read_file: start_line %d is beyond the end of %s (%d lines)", start, path, total)
-	}
-	if end < start {
+	if end > 0 && end < start {
 		return "", fmt.Errorf("read_file: end_line %d is before start_line %d", end, start)
+	}
+
+	br := bufio.NewReaderSize(f, 64*1024)
+	if head, _ := br.Peek(binarySniffLen); isBinary(head) {
+		return "", fmt.Errorf("read_file: %s appears to be a binary file", path)
 	}
 
 	var b strings.Builder
 	truncated := false
-	for i := start - 1; i < end; i++ {
-		line := fmt.Sprintf("%d\t%s\n", i+1, lines[i])
-		if b.Len()+len(line) > maxReadOutputBytes {
-			truncated = true
+	lineNo := 0
+	eofReached := false
+	for {
+		line, lineErr := readFileLine(br)
+		if lineErr != nil && !errors.Is(lineErr, io.EOF) {
+			return "", fmt.Errorf("read_file: %w", lineErr)
+		}
+		final := errors.Is(lineErr, io.EOF)
+		if line == nil && final {
+			// The file ended cleanly after a newline; splitLines would drop
+			// the resulting empty element too.
+			eofReached = true
 			break
 		}
-		b.WriteString(line)
+		lineNo++
+		stop := false
+		if lineNo >= start {
+			text := fmt.Sprintf("%d\t%s\n", lineNo, line)
+			if b.Len()+len(text) > maxReadOutputBytes {
+				truncated, stop = true, true
+			} else {
+				b.WriteString(text)
+				stop = end > 0 && lineNo >= end
+			}
+		}
+		if final {
+			eofReached = true
+			break
+		}
+		if stop {
+			break
+		}
 	}
+	if start > lineNo && eofReached {
+		return "", fmt.Errorf("read_file: start_line %d is beyond the end of %s (%d lines)", start, path, lineNo)
+	}
+
 	if truncated {
 		fmt.Fprintf(&b, "... [truncated: output exceeds %d bytes; use start_line/end_line to read more]\n", maxReadOutputBytes)
 	}
 	// Defence in depth: credentials in a file never reach the model verbatim.
 	return redact.Redact(b.String()), nil
+}
+
+// readFileLine reads one line and returns it without its terminator, keeping
+// at most maxReadOutputBytes bytes; a longer line's tail is discarded so line
+// counting stays exact without holding the line in memory. The last line of a
+// file may come back together with io.EOF.
+func readFileLine(br *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := br.ReadSlice('\n')
+		if room := maxReadOutputBytes - len(line); room > 0 && len(chunk) > 0 {
+			if len(chunk) > room {
+				chunk = chunk[:room]
+			}
+			line = append(line, chunk...)
+		}
+		switch {
+		case err == nil:
+			return trimLineTerminator(line), nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		default:
+			return trimLineTerminator(line), err
+		}
+	}
+}
+
+// trimLineTerminator drops a trailing "\n" and then a trailing "\r", the same
+// normalization splitLines applies per line.
+func trimLineTerminator(line []byte) []byte {
+	if n := len(line); n > 0 && line[n-1] == '\n' {
+		line = line[:n-1]
+	}
+	if n := len(line); n > 0 && line[n-1] == '\r' {
+		line = line[:n-1]
+	}
+	return line
 }
 
 // ---------------------------------------------------------------------------
@@ -609,24 +677,6 @@ func resolveToolPath(p, base string, confine bool) (string, error) {
 		return "", fmt.Errorf("%q escapes the isolated worktree", p)
 	}
 	return resolved, nil
-}
-
-// splitLines splits data into lines, trimming a trailing CR from CRLF input.
-func splitLines(data []byte) []string {
-	s := string(data)
-	if s == "" {
-		return nil
-	}
-	lines := strings.Split(s, "\n")
-	// A trailing newline produces a final empty element; drop it so line
-	// counts match the editor's view of the file.
-	if len(lines) > 0 && lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
-	}
-	for i, l := range lines {
-		lines[i] = strings.TrimSuffix(l, "\r")
-	}
-	return lines
 }
 
 // isBinary sniffs for NUL bytes in the head of the data.
