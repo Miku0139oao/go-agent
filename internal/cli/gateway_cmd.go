@@ -81,13 +81,8 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	printWarnings(cmd, rt.WarningsSnapshot())
 
 	cfg := rt.Cfg
-	transcriber, err := buildTranscriber(cfg, rt.Paths.EnvFile)
-	if err != nil {
-		return err
-	}
-	waEnabled := cfg.Gateway.WhatsApp.Enabled
-	discordEnabled := cfg.Gateway.Discord.Enabled
-	if !waEnabled && !discordEnabled && !cfg.Webhook.Enabled && !cronOnly {
+	waEnabled, discordEnabled, webhookEnabled := gatewaySurfaces(cronOnly, noWebhook, cfg)
+	if !waEnabled && !discordEnabled && !webhookEnabled && !cronOnly {
 		return fmt.Errorf(
 			"gateway: no messaging adapters are enabled\n"+
 				"  enable one in %s, e.g.\n"+
@@ -96,6 +91,15 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 				"  enable the webhook endpoint with `go-agent config set webhook.enabled true`\n"+
 				"  or pass --cron-only to run just the scheduler",
 			rt.Paths.ConfigFile)
+	}
+	// Transcription serves voice notes in messaging adapters only; an idle STT
+	// key must not block a run that has no adapters to feed.
+	var transcriber stt.Transcriber
+	if waEnabled || discordEnabled {
+		transcriber, err = buildTranscriber(cfg, rt.Paths.EnvFile)
+		if err != nil {
+			return err
+		}
 	}
 
 	router := gateway.NewRouter(gateway.RouterConfig{
@@ -153,14 +157,14 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		webhookAddr    string
 		webhookHooks   int
 	)
-	if cfg.Webhook.Enabled && !noWebhook {
+	if webhookEnabled {
 		webhookServer, webhookHandler, webhookHooks, err = newWebhookServer(rt, router.Deliver, nil)
 		if err != nil {
 			return fmt.Errorf("gateway: webhook: %w", err)
 		}
 		webhookAddr = webhookServer.Addr().String()
 	}
-	printGatewaySummary(cmd, cfg, waEnabled, discordEnabled, len(enabledJobs), webhookAddr, webhookHooks)
+	printGatewaySummary(cmd, cfg, cronOnly, waEnabled, discordEnabled, len(enabledJobs), webhookAddr, webhookHooks)
 
 	schedCtx, cancelSched := context.WithCancel(ctx)
 	defer cancelSched()
@@ -200,10 +204,25 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	return runErr
 }
 
+// gatewaySurfaces reports which surfaces `gateway start` should bring up.
+// --cron-only overrides the configuration entirely: only the cron scheduler
+// runs, and enabled adapters or a webhook endpoint are left down.
+func gatewaySurfaces(cronOnly, noWebhook bool, cfg *config.Config) (whatsapp, discord, webhookEndpoint bool) {
+	if cronOnly {
+		return false, false, false
+	}
+	return cfg.Gateway.WhatsApp.Enabled,
+		cfg.Gateway.Discord.Enabled,
+		cfg.Webhook.Enabled && !noWebhook
+}
+
 // printGatewaySummary reports what is running.
-func printGatewaySummary(cmd *cobra.Command, cfg *config.Config, waEnabled, discordEnabled bool, enabledJobs int, webhookAddr string, webhookHooks int) {
+func printGatewaySummary(cmd *cobra.Command, cfg *config.Config, cronOnly, waEnabled, discordEnabled bool, enabledJobs int, webhookAddr string, webhookHooks int) {
 	out := cmd.OutOrStdout()
 	fmt.Fprintln(out, "go-agent gateway")
+	if cronOnly {
+		fmt.Fprintln(out, "  mode:     cron only — messaging adapters and webhook are not started")
+	}
 	if waEnabled {
 		wa := cfg.Gateway.WhatsApp
 		fmt.Fprintf(out, "  whatsapp: enabled (allowlist: %d phone(s), %d jid(s), self-chat %s)\n",
