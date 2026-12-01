@@ -267,3 +267,26 @@ func TestJumpArrowWhenScrolledUp(t *testing.T) {
 		t.Fatalf("clicking the arrow did not jump to the latest output")
 	}
 }
+
+// TestTranscriptLinesFitWidth guards the layout invariants across terminal
+// sizes: no rendered line may exceed the window width.
+func TestTranscriptLinesFitWidth(t *testing.T) {
+	m := newBlockModel(t)
+	m.items = []*block{
+		{kind: blockUser, text: "explain the universe, briefly, and mention what it looks like on the largest scales 中文", at: time.Now()},
+		{kind: blockThinking, text: "weighing the options for a concise explanation", at: time.Now(), duration: 2 * time.Second, folded: true},
+		{kind: blockAssistant, text: "## The Universe, briefly\n\nThe universe is everything that exists in space and time: matter, energy, the laws of physics, and the spacetime that holds it all.\n\n```go\nfmt.Println(\"a long code line that should still fit the viewport after wrapping\")\n```", at: time.Now()},
+		{kind: blockTool, tool: &toolCard{name: "read_file", args: `{"path":"a/very/long/path/that/keeps/going/for/a/while.txt"}`, output: strings.Repeat("output line\n", 20), duration: 120 * time.Millisecond}, at: time.Now(), folded: false},
+		{kind: blockNotice, text: "a system notice that is long enough to wrap onto several lines in a narrow terminal", at: time.Now()},
+	}
+	for _, width := range []int{20, 30, 40, 60, 80, 120} {
+		m.width = width
+		m.height = 24
+		m.rerender()
+		for i, ln := range strings.Split(m.viewport.GetContent(), "\n") {
+			if w := ansi.StringWidth(ln); w > width {
+				t.Fatalf("width %d: transcript line %d is %d columns: %q", width, i, w, stripANSI(ln))
+			}
+		}
+	}
+}
