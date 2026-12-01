@@ -15,6 +15,7 @@ import (
 	"go-agent/internal/auth"
 	"go-agent/internal/config"
 	"go-agent/internal/cron"
+	"go-agent/internal/embeddings"
 	"go-agent/internal/hooks"
 	"go-agent/internal/llm"
 	"go-agent/internal/mcp"
@@ -55,6 +56,10 @@ type Runtime struct {
 	AuthStore *auth.Store
 	// Hooks runs the configured lifecycle hooks. Nil when none are configured.
 	Hooks *hooks.Runner
+
+	// Embeddings holds the semantic-recall service (HTTP client, hybrid
+	// searcher, background indexer). Nil unless embeddings.enabled is set.
+	Embeddings *embeddings.Service
 
 	Provider        llm.Provider
 	SummaryProvider llm.Provider
@@ -252,6 +257,13 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		}
 	}
 	rt.resolveAuxiliary()
+
+	// Semantic recall is an optional enhancement: a misconfigured or offline
+	// embeddings endpoint degrades to a warning and pure-FTS search, never a
+	// startup failure.
+	if err := rt.initEmbeddings(); err != nil {
+		rt.addWarning(err.Error())
+	}
 
 	if !opts.SkipMCP {
 		rt.connectMCP(ctx)
@@ -571,6 +583,10 @@ func (rt *Runtime) Close() error {
 		}
 	}
 
+	// Stop the embedding indexer before closing SQLite so it cannot write to a
+	// closed database.
+	_ = rt.stopEmbeddings(shutdownCtx)
+
 	var errs []error
 	if rt.MCP != nil {
 		errs = append(errs, rt.MCP.Close())
@@ -685,6 +701,8 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		Store:              rt.Store,
 		OnSkillUse:         rt.recordSkillUse,
 		ExcludeSessionID:   excludeSessionID,
+		SessionSearcher:    rt.SessionSearcher(),
+		Warn:               rt.addWarning,
 		EnableWeb:          true,
 		WebMaxExtractChars: cfg.Web.MaxExtractChars,
 		EnableRunGo:        true,
