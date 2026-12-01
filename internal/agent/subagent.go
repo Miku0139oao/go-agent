@@ -57,8 +57,10 @@ type SubagentConfig struct {
 	// AsyncManager is shared with child runners so nested delegation controls
 	// the same job set.
 	AsyncManager *AsyncAgentManager
-	// OnUsage, when set, receives the usage of every child completion.
-	OnUsage func(provider, model string, usage llm.Usage)
+	// OnUsage, when set, receives the session the child worked for and the
+	// usage of every child completion, so ledger rows can be attributed to
+	// that session's USD limit.
+	OnUsage func(sessionID, provider, model string, usage llm.Usage)
 	// Hooks run the parent's lifecycle hooks for child tool calls too, so an
 	// on_tool_before policy applies uniformly.
 	Hooks *hooks.Runner
@@ -361,7 +363,11 @@ func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInp
 			return finalText.String(), iterations, err
 		}
 		if r.cfg.OnUsage != nil {
-			r.cfg.OnUsage(r.cfg.Provider.Name(), r.cfg.Model, resp.Usage)
+			sessionID := ""
+			if r.cfg.SessionID != nil {
+				sessionID = r.cfg.SessionID()
+			}
+			r.cfg.OnUsage(sessionID, r.cfg.Provider.Name(), r.cfg.Model, resp.Usage)
 		}
 
 		if resp.Content != "" {

@@ -1172,6 +1172,9 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		SessionID:        sessionID,
 		Budget:           cfg.Budget,
 		Hooks:            r.cfg.Hooks,
+		OnUsage: func(sessionID, providerName, usedModel string, usage llm.Usage) {
+			r.recordUsage("subagent", sessionID, providerName, usedModel, usage)
+		},
 	}, 0)
 	registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
 	jobs := sub.AgentJobs()
@@ -1179,6 +1182,31 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		registry.Register(tools.NewAgentManageTool(jobs))
 	}
 	return registry, jobs, nil
+}
+
+// recordUsage appends one auxiliary API call (delegated child work) to the
+// usage ledger, attributed to the session that incurred it so the configured
+// session USD limit counts it. Failures are ignored: accounting never breaks
+// delivery.
+func (r *Router) recordUsage(source, sessionID, provider, model string, usage llm.Usage) {
+	if r.cfg.Store == nil {
+		return
+	}
+	var prices map[string]llm.ModelPrice
+	if r.cfg.Config != nil {
+		prices = agent.PriceOverrides(r.cfg.Config.Budget.Prices)
+	}
+	_ = r.cfg.Store.RecordUsage(context.Background(), store.UsageEntry{
+		Source:           source,
+		SessionID:        sessionID,
+		Provider:         provider,
+		Model:            model,
+		InputTokens:      usage.InputTokens,
+		OutputTokens:     usage.OutputTokens,
+		CacheReadTokens:  usage.CacheReadTokens,
+		CacheWriteTokens: usage.CacheCreationTokens,
+		EstimatedUSD:     llm.EstimateCostUSD(provider, model, usage, prices),
+	})
 }
 
 // chatFor returns the persistent state for a chat, creating it on first use.

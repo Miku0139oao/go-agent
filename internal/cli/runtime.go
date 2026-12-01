@@ -110,30 +110,23 @@ func (rt *Runtime) WarningsSnapshot() []string {
 
 // modelPrices converts budget.prices for the pricing table.
 func (rt *Runtime) modelPrices() map[string]llm.ModelPrice {
-	if rt.Cfg == nil || len(rt.Cfg.Budget.Prices) == 0 {
+	if rt.Cfg == nil {
 		return nil
 	}
-	out := make(map[string]llm.ModelPrice, len(rt.Cfg.Budget.Prices))
-	for model, p := range rt.Cfg.Budget.Prices {
-		out[strings.ToLower(strings.TrimSpace(model))] = llm.ModelPrice{
-			Input:      p.InputPerMTok,
-			Output:     p.OutputPerMTok,
-			CacheRead:  p.CacheReadPerMTok,
-			CacheWrite: p.CacheWritePerMTok,
-		}
-	}
-	return out
+	return agent.PriceOverrides(rt.Cfg.Budget.Prices)
 }
 
 // recordUsage appends one auxiliary API call (subagent and similar) to the
-// usage ledger. Failures are ignored: accounting never breaks the work.
-func (rt *Runtime) recordUsage(source, provider, model string, usage llm.Usage) {
+// usage ledger, attributed to the session that incurred it so the session USD
+// limit counts it. Failures are ignored: accounting never breaks the work.
+func (rt *Runtime) recordUsage(source, sessionID, provider, model string, usage llm.Usage) {
 	if rt.Store == nil {
 		return
 	}
 	_ = rt.Store.RecordUsage(context.Background(), store.UsageEntry{
 		Profile:          rt.Profile,
 		Source:           source,
+		SessionID:        sessionID,
 		Provider:         provider,
 		Model:            model,
 		InputTokens:      usage.InputTokens,
@@ -762,7 +755,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 			if err != nil {
 				return "", err
 			}
-			rt.recordUsage("vision", provider.Name(), model, resp.Usage)
+			rt.recordUsage("vision", budgetSession, provider.Name(), model, resp.Usage)
 			return resp.Content, nil
 		}))
 	}
@@ -797,8 +790,8 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		SessionID:        excludeSessionID,
 		Budget:           cfg.Budget,
 		Hooks:            rt.Hooks,
-		OnUsage: func(providerName, usedModel string, usage llm.Usage) {
-			rt.recordUsage("subagent", providerName, usedModel, usage)
+		OnUsage: func(sessionID, providerName, usedModel string, usage llm.Usage) {
+			rt.recordUsage("subagent", sessionID, providerName, usedModel, usage)
 		},
 	}, 0)
 	registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))

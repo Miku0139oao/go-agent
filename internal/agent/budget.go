@@ -24,9 +24,10 @@ func (r *SessionRunner) now() time.Time {
 	return time.Now()
 }
 
-// priceOverridesFromConfig converts budget.prices entries for the pricing
-// table.
-func priceOverridesFromConfig(prices map[string]config.PriceConfig) map[string]llm.ModelPrice {
+// PriceOverrides converts budget.prices entries for the pricing table. Every
+// call site that writes ledger rows shares it so estimated costs stay
+// consistent wherever usage is recorded.
+func PriceOverrides(prices map[string]config.PriceConfig) map[string]llm.ModelPrice {
 	if len(prices) == 0 {
 		return nil
 	}

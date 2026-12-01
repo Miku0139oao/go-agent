@@ -224,3 +224,41 @@ func TestCheckSpendBudgetSkipsCanceledContext(t *testing.T) {
 		t.Fatalf("CheckSpendBudget with canceled ctx = exceeded (%q), want skipped", msg)
 	}
 }
+
+// TestSubagentOnUsageCarriesSession pins the ledger attribution: child usage
+// is reported with the parent session ID so session_usd_limit counts it.
+func TestSubagentOnUsageCarriesSession(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply("done"),
+	}}
+	var gotSession, gotProvider, gotModel string
+	var gotUsage llm.Usage
+	sub := NewSubagentRunner(SubagentConfig{
+		Provider:       provider,
+		Model:          "mock-model",
+		MaxTokens:      1024,
+		MaxDepth:       1,
+		MaxIterations:  3,
+		BaseRegistry:   tools.NewRegistry(),
+		DefaultWorkDir: h.workDir,
+		Store:          h.store,
+		SessionID:      func() string { return "sess-usage" },
+		OnUsage: func(sessionID, providerName, model string, usage llm.Usage) {
+			gotSession, gotProvider, gotModel, gotUsage = sessionID, providerName, model, usage
+		},
+	}, 0)
+
+	if _, err := sub.RunTasks(context.Background(), []tools.DelegateTaskInput{{Goal: "do work"}}); err != nil {
+		t.Fatalf("RunTasks: %v", err)
+	}
+	if gotSession != "sess-usage" {
+		t.Fatalf("OnUsage session = %q, want sess-usage", gotSession)
+	}
+	if gotProvider == "" || gotModel != "mock-model" {
+		t.Fatalf("OnUsage provider/model = %q/%q", gotProvider, gotModel)
+	}
+	if gotUsage.InputTokens == 0 {
+		t.Fatalf("OnUsage usage = %+v, want token counts", gotUsage)
+	}
+}

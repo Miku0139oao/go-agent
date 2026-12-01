@@ -202,7 +202,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 	}
 	r.reasoningEffort = strings.ToLower(strings.TrimSpace(cfg.Config.ReasoningEffort))
 	r.profile = config.ProfileNameFromHome(cfg.Paths.Home)
-	r.prices = priceOverridesFromConfig(cfg.Config.Budget.Prices)
+	r.prices = PriceOverrides(cfg.Config.Budget.Prices)
 
 	if strings.TrimSpace(resumeSessionID) != "" {
 		sess, err := cfg.Store.GetSession(ctx, resumeSessionID)
