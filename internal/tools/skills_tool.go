@@ -97,11 +97,19 @@ type SkillViewTool struct {
 	// OnUse, when set, is called after a skill loads successfully so callers
 	// can record usage metadata for the curator.
 	OnUse func(name string)
+	// reads, when set, records what was loaded for unattended read-before-write
+	// enforcement in skill_manage.
+	reads *SkillReadTracker
 }
 
 // NewSkillViewTool creates a skill_view tool.
 func NewSkillViewTool(loader *skills.Loader) *SkillViewTool {
 	return &SkillViewTool{loader: loader}
+}
+
+// SetReadTracker makes the tool record successful loads in tracker.
+func (t *SkillViewTool) SetReadTracker(tracker *SkillReadTracker) {
+	t.reads = tracker
 }
 
 // Name implements Tool.
@@ -154,6 +162,7 @@ func (t *SkillViewTool) Execute(_ context.Context, raw json.RawMessage) (string,
 			return "", fmt.Errorf("skill_view: %w", err)
 		}
 		t.recordUse(name)
+		t.recordRead(name, file)
 		return fmt.Sprintf("# %s / %s\n\n%s", name, file, content), nil
 	}
 
@@ -162,6 +171,7 @@ func (t *SkillViewTool) Execute(_ context.Context, raw json.RawMessage) (string,
 		return "", fmt.Errorf("skill_view: %w", err)
 	}
 	t.recordUse(name)
+	t.recordRead(name, "")
 
 	var b strings.Builder
 	b.WriteString("# ")
@@ -196,6 +206,13 @@ func (t *SkillViewTool) recordUse(name string) {
 	}
 }
 
+// recordRead marks the loaded file for unattended read-before-write checks.
+func (t *SkillViewTool) recordRead(name, file string) {
+	if t.reads != nil {
+		t.reads.Record(name, file)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // skill_manage
 // ---------------------------------------------------------------------------
@@ -207,11 +224,22 @@ type SkillManageTool struct {
 	// InstallOptions overrides installer settings. Production uses the zero
 	// value (GitHub defaults); tests point it at a local archive server.
 	InstallOptions skills.InstallOptions
+	// unattended, when non-nil, enables the background-reviewer restrictions:
+	// skill deletion and installation are refused, and patch/write_file of an
+	// existing file require that the file was loaded through skill_view during
+	// the current review pass (the tracker records those loads).
+	unattended *SkillReadTracker
 }
 
 // NewSkillManageTool creates a skill_manage tool.
 func NewSkillManageTool(mgr *skills.Manager) *SkillManageTool {
 	return &SkillManageTool{mgr: mgr}
+}
+
+// SetUnattended switches the tool into unattended-review mode. tracker must be
+// the same tracker given to the reviewer's skill_view tool.
+func (t *SkillManageTool) SetUnattended(tracker *SkillReadTracker) {
+	t.unattended = tracker
 }
 
 // Name implements Tool.
@@ -312,6 +340,9 @@ func (t *SkillManageTool) Execute(ctx context.Context, raw json.RawMessage) (str
 		if args.OldText == "" {
 			return "", errors.New("skill_manage: patch requires old_text")
 		}
+		if err := t.requireRead(name, ""); err != nil {
+			return "", err
+		}
 		warnings, err := t.mgr.Patch(name, args.OldText, args.NewText)
 		if err != nil {
 			return "", fmt.Errorf("skill_manage: patch failed: %w", err)
@@ -330,6 +361,9 @@ func (t *SkillManageTool) Execute(ctx context.Context, raw json.RawMessage) (str
 		if strings.TrimSpace(args.FilePath) == "" {
 			return "", errors.New("skill_manage: write_file requires file_path")
 		}
+		if err := t.requireRead(name, args.FilePath); err != nil {
+			return "", err
+		}
 		warnings, err := t.mgr.WriteSupportFile(name, args.FilePath, args.Content)
 		if err != nil {
 			return "", fmt.Errorf("skill_manage: write_file failed: %w", err)
@@ -345,6 +379,9 @@ func (t *SkillManageTool) Execute(ctx context.Context, raw json.RawMessage) (str
 		return b.String(), nil
 
 	case "delete":
+		if t.unattended != nil {
+			return "", errors.New("skill_manage: the background reviewer may not delete skills; only the user can remove a skill")
+		}
 		if err := t.mgr.Delete(name); err != nil {
 			return "", fmt.Errorf("skill_manage: delete failed: %w", err)
 		}
@@ -354,6 +391,9 @@ func (t *SkillManageTool) Execute(ctx context.Context, raw json.RawMessage) (str
 		return fmt.Sprintf("Deleted skill %q.", name), nil
 
 	case "install":
+		if t.unattended != nil {
+			return "", errors.New("skill_manage: the background reviewer may not install skills; ask the user to run `go-agent skills install <source>`")
+		}
 		return t.install(ctx, args)
 
 	case "search":
@@ -442,6 +482,29 @@ func (t *SkillManageTool) search(args skillManageArgs) (string, error) {
 		return fmt.Sprintf("No skills match %q. Use skill_manage with action \"search\" and a broader query, \"install\" to add skills from GitHub, or \"create\" to write one.", strings.TrimSpace(args.Query)), nil
 	}
 	return b.String(), nil
+}
+
+// requireRead enforces read-before-write in unattended mode for targets that
+// already exist; creating a brand-new support file cannot require a prior
+// read. file "" means SKILL.md.
+func (t *SkillManageTool) requireRead(name, file string) error {
+	if t.unattended == nil {
+		return nil
+	}
+	exists, err := t.mgr.FileExists(name, file)
+	if err != nil {
+		return fmt.Errorf("skill_manage: %w", err)
+	}
+	if !exists || t.unattended.Has(name, file) {
+		return nil
+	}
+	target := "SKILL.md"
+	example := fmt.Sprintf("skill_view with name %q", name)
+	if strings.TrimSpace(file) != "" {
+		target = fmt.Sprintf("file %q", file)
+		example = fmt.Sprintf("skill_view with name %q and file %q", name, file)
+	}
+	return fmt.Errorf("skill_manage: unattended review must load the current %s of skill %q before writing it; call %s first, then retry", target, name, example)
 }
 
 // appendLintWarnings renders lint warnings, if any, into the tool result.

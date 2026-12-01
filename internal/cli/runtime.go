@@ -761,7 +761,8 @@ func resolvedAllowedTools(cfg *config.Config, sessionAllowed []string) []string 
 
 // ReviewMemoryWriter returns the backend for background-reviewer memory writes:
 // a staged writer when memory.write_approval is enabled, else nil (the reviewer
-// uses the live store).
+// then wraps the live store in memory.ReviewWriter, applying adds but staging
+// replacements and removals as proposals).
 func (rt *Runtime) ReviewMemoryWriter() tools.MemoryStore {
 	if rt == nil || rt.Cfg == nil || !rt.Cfg.Memory.WriteApproval || rt.Memory == nil {
 		return nil

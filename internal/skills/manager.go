@@ -340,6 +340,35 @@ func (m *Manager) Delete(name string) error {
 	return nil
 }
 
+// FileExists reports whether a file of the named primary skill currently
+// exists: file "" means SKILL.md, anything else is a support file path valid
+// for write_file. It lets unattended reviewers apply read-before-write only to
+// targets that already exist (new files cannot have been read).
+func (m *Manager) FileExists(name, file string) (bool, error) {
+	skillDir, err := m.findPrimarySkillDir(name)
+	if err != nil {
+		return false, err
+	}
+	target := filepath.Join(skillDir, SkillFileName)
+	if strings.TrimSpace(file) != "" {
+		clean, err := validateSupportPath(file)
+		if err != nil {
+			return false, err
+		}
+		full, err := secureJoin(skillDir, clean)
+		if err != nil {
+			return false, err
+		}
+		target = full
+	}
+	if _, err := os.Stat(target); err == nil {
+		return true, nil
+	} else if !os.IsNotExist(err) {
+		return false, fmt.Errorf("skills: stat %q: %w", target, err)
+	}
+	return false, nil
+}
+
 // findPrimarySkillDir locates a skill directory by name (frontmatter name or
 // directory basename) strictly inside primaryDir.
 func (m *Manager) findPrimarySkillDir(name string) (string, error) {

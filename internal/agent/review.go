@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/memory"
 	"github.com/Miku0139oao/go-agent/internal/skills"
 	"github.com/Miku0139oao/go-agent/internal/tools"
 )
@@ -40,6 +41,8 @@ Save something only when it is durable and would change future behavior:
 Never store transient task state, file contents, command output, secrets or credentials.
 Read existing memory and skills before adding so you do not duplicate entries.
 You have only these tools: memory, skills_list, skill_view, skill_manage. You cannot run commands or edit files.
+Memory additions apply immediately; replacing or removing a memory entry is only staged as a proposal for the user to approve.
+You cannot delete or install skills. Before patching SKILL.md or overwriting an existing support file, load it with skill_view first; the write is refused otherwise.
 If nothing durable was learned, reply with exactly NOOP and make no tool calls.
 Otherwise make the tool calls and finish with a one-line summary of what you saved.`
 
@@ -79,6 +82,8 @@ type BackgroundReviewer struct {
 
 	registry *tools.Registry
 	toolDefs []llm.ToolDef
+	// reads tracks skill files loaded this review pass for read-before-write.
+	reads *tools.SkillReadTracker
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -108,15 +113,34 @@ func NewBackgroundReviewer(cfg BackgroundReviewerConfig) *BackgroundReviewer {
 	}
 
 	registry := tools.NewRegistry()
-	if cfg.Memory != nil {
-		registry.Register(tools.NewMemoryTool(cfg.Memory))
+	// Memory: a raw store is wrapped so that the unattended reviewer can add
+	// entries directly but replacing or removing one is only a staged proposal.
+	// A staged writer configured by memory.write_approval is already safe.
+	reviewMemory := cfg.Memory
+	if store, ok := reviewMemory.(*memory.Store); ok && store != nil {
+		reviewMemory = memory.NewReviewWriter(store)
+	}
+	if reviewMemory != nil {
+		registry.Register(tools.NewMemoryTool(reviewMemory))
+	}
+	var reads *tools.SkillReadTracker
+	if cfg.SkillsManager != nil {
+		reads = tools.NewSkillReadTracker()
 	}
 	if cfg.SkillsLoader != nil {
 		registry.Register(tools.NewSkillsListTool(cfg.SkillsLoader))
-		registry.Register(tools.NewSkillViewTool(cfg.SkillsLoader))
+		view := tools.NewSkillViewTool(cfg.SkillsLoader)
+		if reads != nil {
+			view.SetReadTracker(reads)
+		}
+		registry.Register(view)
 	}
 	if cfg.SkillsManager != nil {
-		registry.Register(tools.NewSkillManageTool(cfg.SkillsManager))
+		manage := tools.NewSkillManageTool(cfg.SkillsManager)
+		// Unattended: no deletes or installs, and patch/write_file require the
+		// target to have been loaded with skill_view in the same review pass.
+		manage.SetUnattended(reads)
+		registry.Register(manage)
 	}
 	if registry.Len() == 0 {
 		return nil
@@ -135,6 +159,7 @@ func NewBackgroundReviewer(cfg BackgroundReviewerConfig) *BackgroundReviewer {
 		maxIterations:  backgroundReviewMaxIterations,
 		registry:       registry,
 		toolDefs:       sortedToolDefs(registry),
+		reads:          reads,
 		baseCtx:        baseCtx,
 		baseCancel:     baseCancel,
 		beforeCall:     cfg.BeforeCall,
@@ -270,6 +295,9 @@ func (r *BackgroundReviewer) Wait() {
 // review is the isolated ReAct loop. It stops at the first response without
 // tool calls (the NOOP path) or after maxIterations.
 func (r *BackgroundReviewer) review(ctx context.Context, snippet string) {
+	// Read-before-write is scoped to one pass: a previous pass must not
+	// authorize writing content it never loaded.
+	r.reads.Reset()
 	snippet = capString(snippet, backgroundReviewSnippetCap)
 	messages := []llm.Message{{
 		Role:    llm.RoleUser,

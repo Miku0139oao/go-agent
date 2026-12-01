@@ -84,6 +84,77 @@ func TestBackgroundReviewFlushStartsWhenIdle(t *testing.T) {
 	}
 }
 
+// TestBackgroundReviewerUnattendedGuards pins the unattended rules: memory
+// adds apply, memory replace/remove are only staged proposals, and the
+// reviewer cannot delete skills.
+func TestBackgroundReviewerUnattendedGuards(t *testing.T) {
+	h := newHarness(t)
+	if _, _, err := h.manager.Create("deploy", "", "Deploy steps", "# Deploy\nRun it.", nil); err != nil {
+		t.Fatalf("create skill: %v", err)
+	}
+	if _, err := h.mem.Add(memory.TargetMemory, "likes tea"); err != nil {
+		t.Fatalf("seed memory: %v", err)
+	}
+
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", llm.ToolCall{ID: "m1", Name: "memory", Arguments: `{"target":"memory","action":"add","content":"reviewer added fact"}`}),
+		toolReply("", llm.ToolCall{ID: "m2", Name: "memory", Arguments: `{"target":"memory","action":"replace","old_text":"likes tea","content":"likes coffee"}`}),
+		toolReply("", llm.ToolCall{ID: "s1", Name: "skill_manage", Arguments: `{"action":"delete","name":"deploy"}`}),
+		textReply("done"),
+	}}
+	reviewer := NewBackgroundReviewer(BackgroundReviewerConfig{
+		Provider:      provider,
+		Memory:        h.mem,
+		SkillsLoader:  h.skills,
+		SkillsManager: h.manager,
+	})
+	if reviewer == nil {
+		t.Fatal("reviewer was not constructed")
+	}
+	reviewer.Schedule(context.Background(), "turn excerpt")
+	reviewer.Wait()
+
+	// The add applied directly.
+	content, _, err := h.mem.Read(memory.TargetMemory)
+	if err != nil {
+		t.Fatalf("read memory: %v", err)
+	}
+	if !strings.Contains(content, "reviewer added fact") {
+		t.Fatalf("reviewer add not applied: %q", content)
+	}
+	// The replace is only staged.
+	if strings.Contains(content, "likes coffee") || !strings.Contains(content, "likes tea") {
+		t.Fatalf("reviewer replace applied without approval: %q", content)
+	}
+	ops, err := memory.ListPendingOperations(memory.PendingDir(h.mem.Dir()))
+	if err != nil {
+		t.Fatalf("ListPendingOperations: %v", err)
+	}
+	if len(ops) != 1 || ops[0].Action != memory.PendingReplace {
+		t.Fatalf("pending ops = %+v, want one replace proposal", ops)
+	}
+	// The skill delete was refused: the skill still loads.
+	if _, err := h.skills.View("deploy"); err != nil {
+		t.Fatalf("skill was deleted by the reviewer: %v", err)
+	}
+	last := provider.lastRequest(t)
+	foundRefusal, foundProposal := false, false
+	for _, m := range last.Messages {
+		if strings.Contains(m.Content, "may not delete skills") {
+			foundRefusal = true
+		}
+		if strings.Contains(m.Content, "staged as a proposal") {
+			foundProposal = true
+		}
+	}
+	if !foundRefusal {
+		t.Fatalf("delete refusal missing from reviewer tool results: %+v", last.Messages)
+	}
+	if !foundProposal {
+		t.Fatalf("replace proposal notice missing from reviewer tool results: %+v", last.Messages)
+	}
+}
+
 // TestRunnerReviewerUsesStagedMemoryWriter verifies the write-approval wiring:
 // with ReviewMemory set, reviewer memory writes land in the pending directory
 // and MEMORY.md stays untouched until the user approves.

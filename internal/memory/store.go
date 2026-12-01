@@ -151,6 +151,14 @@ func (s *Store) readFile(target Target) (string, Stats, error) {
 	return content, statsFor(target, content, limit), nil
 }
 
+// readRaw returns the on-disk content without threat sanitization. Internal
+// callers use it to preview or verify staged operations; agents must use Read.
+func (s *Store) readRaw(target Target) (string, Stats, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.readFile(target)
+}
+
 // readSanitized reads target and replaces threat-matched entries with
 // [BLOCKED] markers, computing stats over the sanitized view the model sees.
 // The raw file on disk is left untouched.

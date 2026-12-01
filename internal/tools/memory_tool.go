@@ -80,10 +80,23 @@ const memoryStagedNotice = "\nNote: memory.write_approval is on, so this change 
 	"The user can review it with /memory pending and approve with /memory approve all (or discard it). " +
 	"Write only durable facts; do not retry staged writes."
 
+// memoryProposalNotice tells the model that a destructive change was staged by
+// an unattended backend (the background reviewer) as a proposal, while adds
+// would apply directly.
+const memoryProposalNotice = "\nNote: this change was staged as a proposal for the user to approve with /memory pending; it was not applied. " +
+	"Do not retry staged writes."
+
 // stagedBackend reports whether a backend stages its writes for approval.
 func (t *MemoryTool) staged() bool {
 	s, ok := t.mem.(interface{ Staged() bool })
 	return ok && s.Staged()
+}
+
+// stagedDestructive reports whether the backend defers replace/remove for
+// approval even though adds apply directly (the unattended reviewer).
+func (t *MemoryTool) stagedDestructive() bool {
+	s, ok := t.mem.(interface{ StagesDestructiveOps() bool })
+	return ok && s.StagesDestructiveOps()
 }
 
 type memoryArgs struct {
@@ -147,6 +160,9 @@ func (t *MemoryTool) Execute(_ context.Context, raw json.RawMessage) (string, er
 		if t.staged() {
 			return "Staged replace for " + string(target) + " memory (not applied yet).\n" + memoryStagedNotice, nil
 		}
+		if t.stagedDestructive() {
+			return "Staged replace for " + string(target) + " memory (not applied yet).\n" + memoryProposalNotice, nil
+		}
 		content, _, readErr := t.mem.Read(target)
 		if readErr != nil {
 			content = ""
@@ -163,6 +179,9 @@ func (t *MemoryTool) Execute(_ context.Context, raw json.RawMessage) (string, er
 		}
 		if t.staged() {
 			return "Staged removal from " + string(target) + " memory (not applied yet).\n" + memoryStagedNotice, nil
+		}
+		if t.stagedDestructive() {
+			return "Staged removal from " + string(target) + " memory (not applied yet).\n" + memoryProposalNotice, nil
 		}
 		content, _, readErr := t.mem.Read(target)
 		if readErr != nil {
