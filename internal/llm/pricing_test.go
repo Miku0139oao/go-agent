@@ -92,3 +92,36 @@ func TestEffectivePromptTokensProviderEncoding(t *testing.T) {
 		}
 	}
 }
+
+// TestEstimateCostUSDByProviderNotModel pins that usage encoding is decided by
+// the API adapter, not the model name: an OpenRouter-hosted Claude model
+// reports OpenAI-style inclusive prompt_tokens, while a direct Anthropic
+// provider reports cache reads outside input_tokens.
+func TestEstimateCostUSDByProviderNotModel(t *testing.T) {
+	prices := map[string]ModelPrice{
+		"claude-sonnet-4-5": {Input: 3, Output: 15}, // cache read derives to 0.3
+	}
+	u := Usage{InputTokens: 1_000_000, CacheReadTokens: 400_000}
+
+	// OpenRouter: prompt_tokens already includes the cached subset, so only
+	// the uncached 600k bills at the input rate.
+	wantOR := 600_000*3/1e6 + 400_000*0.3/1e6
+	if got := EstimateCostUSD("openrouter", "anthropic/claude-sonnet-4-5", u, prices); math.Abs(got-wantOR) > 1e-9 {
+		t.Fatalf("openrouter claude cost = %v, want %v", got, wantOR)
+	}
+
+	// Direct Anthropic: cache reads are separate from input_tokens.
+	wantDirect := 1_000_000*3/1e6 + 400_000*0.3/1e6
+	if got := EstimateCostUSD("anthropic", "claude-sonnet-4-5", u, prices); math.Abs(got-wantDirect) > 1e-9 {
+		t.Fatalf("anthropic cost = %v, want %v", got, wantDirect)
+	}
+
+	// A gateway reporting Anthropic-style (exclusive) numbers under the OpenAI
+	// schema cannot have cache reads exceed the prompt total; the input total
+	// is already uncached and must not go negative.
+	u = Usage{InputTokens: 500, CacheReadTokens: 900}
+	wantEdge := 500*3/1e6 + 900*0.3/1e6
+	if got := EstimateCostUSD("openai", "claude-sonnet-4-5", u, prices); math.Abs(got-wantEdge) > 1e-9 {
+		t.Fatalf("exclusive-under-openai cost = %v, want %v", got, wantEdge)
+	}
+}

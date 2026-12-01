@@ -87,18 +87,29 @@ func ResolveModelPrice(model string, overrides map[string]ModelPrice) (ModelPric
 	return price.withDerivedCache(), true
 }
 
-// EstimateCostUSD approximates one completion's cost in USD. Anthropic's
-// input_tokens excludes cache tokens, while OpenAI-compatible APIs include
-// cached tokens in prompt_tokens, so the billable input is adjusted for the
-// latter to avoid double billing.
+// EstimateCostUSD approximates one completion's cost in USD. The usage
+// encoding follows the API adapter that reported it, not the model name: a
+// direct Anthropic provider reports cache tokens outside input_tokens, while
+// OpenAI-compatible adapters (OpenAI, OpenRouter, Gemini, ...) report a
+// prompt_tokens total that already includes cached tokens — even when the
+// model behind them is an Anthropic one (for example a Claude model served by
+// OpenRouter). Subtracting cache reads for the latter avoids double billing.
 func EstimateCostUSD(provider, model string, usage Usage, overrides map[string]ModelPrice) float64 {
 	price, ok := ResolveModelPrice(model, overrides)
 	if !ok {
 		return 0
 	}
 	billableInput := usage.InputTokens
-	if !anthropicLike(provider, model) {
-		billableInput -= usage.CacheReadTokens
+	if !anthropicUsage(provider) {
+		if usage.CacheReadTokens > usage.InputTokens {
+			// The cache count exceeds the prompt total, which is impossible
+			// for an inclusive prompt_tokens; the endpoint reports
+			// Anthropic-style numbers under the OpenAI schema, so the input
+			// total is already the uncached part.
+			billableInput = usage.InputTokens
+		} else {
+			billableInput -= usage.CacheReadTokens
+		}
 		if billableInput < 0 {
 			billableInput = 0
 		}
@@ -110,12 +121,14 @@ func EstimateCostUSD(provider, model string, usage Usage, overrides map[string]M
 	return cost / 1_000_000
 }
 
-// anthropicLike reports whether usage follows Anthropic's cache-token
-// accounting.
-func anthropicLike(provider, model string) bool {
-	p := strings.ToLower(strings.TrimSpace(provider))
-	m := strings.ToLower(strings.TrimSpace(model))
-	return strings.Contains(p, "anthropic") || strings.HasPrefix(m, "claude")
+// anthropicUsage reports whether provider speaks the Anthropic Messages API
+// (the "claude" subscription-login name is the same adapter).
+func anthropicUsage(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "anthropic", "claude":
+		return true
+	}
+	return false
 }
 
 // EffectivePromptTokens reports how many prompt tokens one call presented to
@@ -132,14 +145,4 @@ func EffectivePromptTokens(provider string, usage Usage) int {
 		return usage.InputTokens + usage.CacheReadTokens + usage.CacheCreationTokens
 	}
 	return usage.InputTokens
-}
-
-// anthropicUsage reports whether provider speaks the Anthropic Messages API
-// (the "claude" subscription-login name is the same adapter).
-func anthropicUsage(provider string) bool {
-	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "anthropic", "claude":
-		return true
-	}
-	return false
 }
