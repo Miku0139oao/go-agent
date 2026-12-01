@@ -100,7 +100,7 @@ func NewSubagentRunner(cfg SubagentConfig, currentDepth int) *SubagentRunner {
 	r := &SubagentRunner{cfg: cfg, currentDepth: currentDepth}
 	r.async = cfg.AsyncManager
 	if r.async == nil && cfg.Store != nil {
-		r.async = newAsyncAgentManager(cfg.Store)
+		r.async = newAsyncAgentManager(cfg.Store, cfg.SessionID)
 	}
 	return r
 }

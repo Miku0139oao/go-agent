@@ -46,15 +46,28 @@ func (j *asyncJob) drainSteer() []string {
 // state.db; this type only holds cancellation and steering handles.
 type AsyncAgentManager struct {
 	store *store.Store
+	// sessionID scopes job history to the owning session, so agent_manage in
+	// one chat can never list or read another chat's delegated work. Nil or
+	// empty keeps the unscoped whole-store behavior.
+	sessionID func() string
 
 	mu   sync.Mutex
 	live map[string]*asyncJob
 	wg   sync.WaitGroup
 }
 
-// newAsyncAgentManager creates a manager backed by st.
-func newAsyncAgentManager(st *store.Store) *AsyncAgentManager {
-	return &AsyncAgentManager{store: st, live: make(map[string]*asyncJob)}
+// newAsyncAgentManager creates a manager backed by st, scoped to the session
+// returned by sessionID (nil for an unscoped manager).
+func newAsyncAgentManager(st *store.Store, sessionID func() string) *AsyncAgentManager {
+	return &AsyncAgentManager{store: st, sessionID: sessionID, live: make(map[string]*asyncJob)}
+}
+
+// owner returns the session jobs are scoped to, or "" when unscoped.
+func (m *AsyncAgentManager) owner() string {
+	if m == nil || m.sessionID == nil {
+		return ""
+	}
+	return strings.TrimSpace(m.sessionID())
 }
 
 func (m *AsyncAgentManager) track(id string, cancel context.CancelFunc) *asyncJob {
@@ -79,10 +92,19 @@ func (m *AsyncAgentManager) running(id string) (*asyncJob, bool) {
 }
 
 // List implements tools.AgentJobManager, returning the newest jobs first.
+// Only the owning session's jobs are visible.
 func (m *AsyncAgentManager) List(limit int) ([]tools.AgentJobInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	jobs, err := m.store.ListSubagentJobs(ctx, limit)
+	var (
+		jobs []*store.SubagentJob
+		err  error
+	)
+	if owner := m.owner(); owner != "" {
+		jobs, err = m.store.ListSubagentJobsBySession(ctx, owner, limit)
+	} else {
+		jobs, err = m.store.ListSubagentJobs(ctx, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -93,11 +115,20 @@ func (m *AsyncAgentManager) List(limit int) ([]tools.AgentJobInfo, error) {
 	return out, nil
 }
 
-// Get implements tools.AgentJobManager.
+// Get implements tools.AgentJobManager. A job owned by another session is
+// reported as not found.
 func (m *AsyncAgentManager) Get(id string) (tools.AgentJobInfo, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	job, err := m.store.GetSubagentJob(ctx, id)
+	var (
+		job *store.SubagentJob
+		err error
+	)
+	if owner := m.owner(); owner != "" {
+		job, err = m.store.GetSubagentJobForSession(ctx, id, owner)
+	} else {
+		job, err = m.store.GetSubagentJob(ctx, id)
+	}
 	if err != nil {
 		return tools.AgentJobInfo{}, false
 	}

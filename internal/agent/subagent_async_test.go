@@ -237,3 +237,37 @@ func TestSyncWorktreeIsolation(t *testing.T) {
 		t.Fatalf("worktree branch = %q (err %v), want %q", branch, err, out.Branch)
 	}
 }
+
+// agent_manage must not leak delegated work across sessions: a manager bound
+// to one chat only lists and reads its own jobs.
+func TestAgentJobsScopedToSession(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	job := &store.SubagentJob{ID: "job-a", SessionID: "sess-a", Goal: "g", Status: store.SubagentCompleted}
+	if err := h.store.CreateSubagentJob(ctx, job); err != nil {
+		t.Fatalf("CreateSubagentJob: %v", err)
+	}
+
+	a := newAsyncAgentManager(h.store, func() string { return "sess-a" })
+	b := newAsyncAgentManager(h.store, func() string { return "sess-b" })
+
+	infosA, err := a.List(10)
+	if err != nil || len(infosA) != 1 || infosA[0].ID != "job-a" {
+		t.Fatalf("owner List = %+v, %v", infosA, err)
+	}
+	if infosB, err := b.List(10); err != nil || len(infosB) != 0 {
+		t.Fatalf("other session List = %+v, %v (cross-session leak)", infosB, err)
+	}
+	if _, ok := b.Get("job-a"); ok {
+		t.Fatal("other session Get leaked a job")
+	}
+	if info, ok := a.Get("job-a"); !ok || info.ID != "job-a" {
+		t.Fatalf("owner Get = %+v, %v", info, ok)
+	}
+
+	// An unscoped manager (non-session contexts, tests) still sees everything.
+	all := newAsyncAgentManager(h.store, nil)
+	if infos, err := all.List(10); err != nil || len(infos) != 1 {
+		t.Fatalf("unscoped List = %+v, %v", infos, err)
+	}
+}
