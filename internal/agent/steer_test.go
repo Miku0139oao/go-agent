@@ -250,6 +250,47 @@ func TestStallDetectionAbortsRepeatedToolBatch(t *testing.T) {
 	if provider.calls != defaultStallRepeats {
 		t.Fatalf("provider calls = %d, want %d", provider.calls, defaultStallRepeats)
 	}
+
+	// The abort must leave no dangling tool_calls: every recorded call needs a
+	// matching tool result, or every later request in the session fails.
+	msgs, err := h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetActiveMessages: %v", err)
+	}
+	pending := make(map[string]bool)
+	var aborted int
+	for _, m := range msgs {
+		switch m.Role {
+		case "assistant":
+			for _, tc := range decodeToolCalls(t, m.ToolCallsJSON) {
+				pending[tc.ID] = true
+			}
+		case "tool":
+			delete(pending, m.ToolCallID)
+			if strings.Contains(m.Content, "aborted: stall detected") {
+				aborted++
+			}
+		}
+	}
+	if len(pending) != 0 {
+		t.Fatalf("dangling tool_calls after stall abort: %v", pending)
+	}
+	if aborted != 1 {
+		t.Fatalf("aborted tool results = %d, want 1", aborted)
+	}
+}
+
+// decodeToolCalls unmarshals a persisted tool_calls column.
+func decodeToolCalls(t *testing.T, raw string) []llm.ToolCall {
+	t.Helper()
+	if raw == "" {
+		return nil
+	}
+	var calls []llm.ToolCall
+	if err := json.Unmarshal([]byte(raw), &calls); err != nil {
+		t.Fatalf("decode tool calls: %v", err)
+	}
+	return calls
 }
 
 func TestEmptySteerIsRejected(t *testing.T) {

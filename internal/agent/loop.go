@@ -594,9 +594,17 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 			}
 			if repeatedBatches >= defaultStallRepeats {
 				r.finishTurn(usedTools)
-				err := fmt.Errorf("agent: aborted after %d identical tool-call rounds without progress (possible loop)", repeatedBatches)
-				emit(sink, Event{Type: EventError, Err: err})
-				return result, err
+				// The assistant message above already recorded these tool_calls;
+				// write one aborted tool result per call with the same detached
+				// bounded context the normal path uses. Without them the batch
+				// dangles in the transcript and every later request fails.
+				stallErr := fmt.Errorf("agent: aborted after %d identical tool-call rounds without progress (possible loop)", repeatedBatches)
+				if perr := r.persistAbortedToolResults(ctx, resp.ToolCalls, "aborted: stall detected"); perr != nil {
+					emit(sink, Event{Type: EventError, Err: perr})
+					return result, perr
+				}
+				emit(sink, Event{Type: EventError, Err: stallErr})
+				return result, stallErr
 			}
 		}
 
@@ -663,6 +671,33 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	err := fmt.Errorf("agent: reached max iterations (%d) without a final answer", r.maxIterations)
 	emit(sink, Event{Type: EventError, Err: err})
 	return result, err
+}
+
+// persistAbortedToolResults writes one tool message per abandoned call so an
+// assistant row that recorded tool_calls never dangles; a dangling batch makes
+// every later request in the session fail validation. It mirrors the normal
+// persistence path's detached bounded context so cancellation cannot lose the
+// rows. The caller reports its own abort error; this only returns persistence
+// failures.
+func (r *SessionRunner) persistAbortedToolResults(ctx context.Context, calls []llm.ToolCall, content string) error {
+	if len(calls) == 0 {
+		return nil
+	}
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelPersist()
+	for _, tc := range calls {
+		msg := &store.Message{
+			SessionID:  r.session.ID,
+			Role:       "tool",
+			Content:    content,
+			ToolCallID: tc.ID,
+			ToolName:   tc.Name,
+		}
+		if err := r.cfg.Store.AppendMessage(persistCtx, msg); err != nil {
+			return fmt.Errorf("agent: persist aborted tool result: %w", err)
+		}
+	}
+	return nil
 }
 
 // Steer queues mid-turn guidance for the running turn. It is delivered to the
