@@ -63,8 +63,7 @@ const (
 )
 
 // subscriptionAuthProviders are the subscription login providers go-agent
-// understands. Gemini and Antigravity are wired in a follow-up; validating
-// them here keeps config forward-compatible.
+// understands.
 var subscriptionAuthProviders = map[string]struct{}{
 	"claude":      {},
 	"codex":       {},
@@ -96,12 +95,16 @@ var validApprovalModes = map[string]struct{}{
 // primary provider is not restricted to this set (a custom gateway is fine),
 // but a configured fallback provider must be one the backend can build.
 var knownProviders = map[string]struct{}{
-	"openai":     {},
-	"anthropic":  {},
-	"openrouter": {},
-	"ollama":     {},
-	"lmstudio":   {},
-	"custom":     {},
+	"openai":           {},
+	"anthropic":        {},
+	"openrouter":       {},
+	"ollama":           {},
+	"lmstudio":         {},
+	"custom":           {},
+	"openai-responses": {},
+	"codex":            {},
+	"gemini":           {},
+	"antigravity":      {},
 }
 
 // Config is the root of config.yaml.
@@ -780,6 +783,17 @@ func (c *Config) Validate() error {
 		}
 	default:
 		return fmt.Errorf("config: invalid auth.mode %q (want api_key or subscription)", c.Auth.Mode)
+	}
+	// The Gemini and Antigravity wire endpoints accept subscription OAuth
+	// tokens only; an API-key configuration would fail on every request.
+	switch providerKind := strings.ToLower(strings.TrimSpace(c.Provider)); providerKind {
+	case "gemini", "antigravity":
+		if !strings.EqualFold(strings.TrimSpace(c.Auth.Mode), AuthModeSubscription) {
+			return fmt.Errorf("config: provider %q requires auth.mode: subscription (run `go-agent login %s`)", c.Provider, providerKind)
+		}
+		if !strings.EqualFold(strings.TrimSpace(c.Auth.Provider), providerKind) {
+			return fmt.Errorf("config: provider %q requires auth.provider: %s, got %q", c.Provider, providerKind, c.Auth.Provider)
+		}
 	}
 	return nil
 }

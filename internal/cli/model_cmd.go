@@ -107,8 +107,12 @@ func runModelSet(cmd *cobra.Command, arg string) error {
 		return err
 	}
 	// Validate the provider kind before saving, so a typo cannot brick startup.
-	if _, err := llm.NewProvider(llm.ProviderConfig{Kind: cfg.Provider, APIKey: ""}); err != nil {
-		return err
+	// Subscription-only kinds cannot be constructed without a login, so for
+	// those the config pairing checks (Validate above) are the gate.
+	if !llm.RequiresSubscription(cfg.Provider) {
+		if _, err := llm.NewProvider(llm.ProviderConfig{Kind: cfg.Provider, APIKey: ""}); err != nil {
+			return err
+		}
 	}
 	if providerChanged && isKnownDefaultBaseURL(cfg.BaseURL) {
 		cfg.BaseURL = ""

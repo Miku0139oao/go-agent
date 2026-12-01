@@ -1550,6 +1550,10 @@ func (r *Router) defaultProviderFactory(providerKind, _ string) (llm.Provider, e
 	baseURL := ""
 	if strings.EqualFold(kind, cfg.Provider) {
 		baseURL = cfg.BaseURL
+	} else {
+		// Keep the primary provider's named key out of other providers'
+		// requests; each kind resolves its own conventional variable.
+		probe.APIKeyEnv = ""
 	}
 	return llm.NewProvider(llm.ProviderConfig{
 		Kind:    kind,

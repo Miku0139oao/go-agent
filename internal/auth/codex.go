@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"time"
 )
 
 // Codex CLI identity headers. The ChatGPT backend validates the originator and
@@ -17,7 +16,6 @@ const (
 	codexOriginator     = "codex_cli_rs"
 	codexVersion        = "0.146.0"
 	codexUserAgent      = "codex_cli_rs/0.146.0 (Ubuntu 22.4.0; x86_64) xterm-256color"
-	codexCallbackWait   = 10 * time.Minute
 	codexRefreshScopes  = "openid profile email"
 	codexRefreshGrant   = "refresh_token"
 	codexAuthCodeGrant  = "authorization_code"
@@ -67,7 +65,7 @@ func loginCodex(ctx context.Context, store *Store, desc Descriptor, opts LoginOp
 	var code, gotState string
 	if listenErr == nil {
 		fmt.Fprintf(opts.Err, "Waiting for the browser callback on %s ...\n", listener.url)
-		res, err := listener.wait(ctx, state, codexCallbackWait)
+		res, err := listener.wait(ctx, state, loginCallbackWait)
 		if err != nil {
 			return nil, err
 		}

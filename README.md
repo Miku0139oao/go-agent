@@ -157,39 +157,50 @@ keyed by model prefix).
 
 ### Subscription logins
 
-Claude and ChatGPT (Codex) subscriptions can be used in place of API keys:
+Claude, ChatGPT (Codex), Gemini and Antigravity subscriptions can be used in
+place of API keys:
 
 ```sh
-./go-agent login claude     # open the URL, then paste the code it shows
-./go-agent login codex      # loopback callback on http://localhost:1455
+./go-agent login claude       # open the URL, then paste the code it shows
+./go-agent login codex        # loopback callback on http://localhost:1455
+./go-agent login gemini       # paste the Google authorization code
+./go-agent login antigravity  # loopback callback on http://localhost:8085
 ./go-agent auth status
-./go-agent logout codex
+./go-agent logout gemini
 ```
 
 Then select the mode in `config.yaml`:
 
 ```yaml
-provider: codex        # or anthropic for Claude
-model: gpt-5.3-codex
+provider: gemini       # claude/anthropic, codex, gemini or antigravity
+model: gemini-3-flash
 auth:
   mode: subscription
-  provider: codex
+  provider: gemini
 ```
 
 Credentials live in `<home>/auth/<provider>.json` at 0600 and are refreshed
 automatically before expiry (3-minute skew, single-flight per file). Tokens
-never enter `state.db`, logs, or Git. Only HTTP auth headers change: the system
-prompt, tool definitions and request body are exactly what API-key mode sends,
-so prompt caching is unaffected. Codex talks the Responses API against
-`chatgpt.com/backend-api/codex`; Claude reuses the Anthropic Messages client
-with the `oauth-2025-04-20` beta headers. A revoked refresh token
-(`invalid_grant`) is reported as "run `go-agent login <provider>`" instead of
-being retried.
+never enter `state.db`, logs, or Git. Claude and Codex change only HTTP auth
+headers, so the system prompt, tool definitions and request body are exactly
+what API-key mode sends and prompt caching is unaffected. A revoked refresh
+token (`invalid_grant`) is reported as "run `go-agent login <provider>`"
+instead of being retried.
 
-> The OAuth client IDs are the public ones the official CLIs use. Depending on
-> provider terms, subscriptions may not be licensed for third-party clients;
-> check before relying on this mode. Gemini/Antigravity logins are not
-> implemented yet.
+Provider wire formats: Claude reuses the Anthropic Messages client with the
+`oauth-2025-04-20` beta headers; Codex talks the Responses API against
+`chatgpt.com/backend-api/codex`; Gemini and Antigravity use Google's Cloud Code
+`v1internal:streamGenerateContent` protocol. At login, go-agent provisions a
+Cloud Code project (`loadCodeAssist`/`onboardUser`) and stores it with the
+credential — Gemini without one falls back to the AI Studio endpoint, while
+Antigravity requires one. Antigravity also prepends the identity preamble its
+backend mandates and sends `toolConfig: VALIDATED`; that prefix is deterministic
+for the session, never mixed into API-key mode. Model names are passed through,
+so use the provider's catalog (`auth status` shows the resolved plan).
+
+> The OAuth client IDs and Google client secrets are the public ones the
+> official CLIs ship. Depending on provider terms, subscriptions may not be
+> licensed for third-party clients; check before relying on this mode.
 
 ### Project instructions
 

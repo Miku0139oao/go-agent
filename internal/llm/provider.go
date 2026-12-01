@@ -58,6 +58,10 @@ type Token struct {
 	// anthropic-beta). They override client defaults but yield to
 	// ProviderConfig.ExtraHeaders.
 	Headers map[string]string
+	// Attributes carry provider-specific request parameters resolved with the
+	// credential, such as Gemini's cloud project or plan tier. They never hold
+	// secrets.
+	Attributes map[string]string
 }
 
 // TokenSource supplies OAuth credentials for subscription-authenticated
@@ -80,14 +84,32 @@ const (
 	// KindCodex is the ChatGPT/Codex subscription endpoint, which speaks the
 	// Responses API at chatgpt.com/backend-api/codex.
 	KindCodex = "codex"
+	// KindGemini is the Google Cloud Code Assist endpoint used by the Gemini
+	// CLI subscription OAuth flow.
+	KindGemini = "gemini"
+	// KindAntigravity is Google's Antigravity subscription endpoint, which
+	// serves Gemini and Claude models through the same Cloud Code protocol.
+	KindAntigravity = "antigravity"
 )
+
+// RequiresSubscription reports whether a provider kind only works with
+// subscription OAuth credentials. These kinds speak endpoints that do not
+// accept API keys, so construction without a TokenSource is rejected.
+func RequiresSubscription(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case KindGemini, KindAntigravity:
+		return true
+	}
+	return false
+}
 
 // NewProvider constructs a Provider for the requested kind.
 //
 // "openai" and the OpenAI-compatible aliases "openrouter", "ollama",
 // "lmstudio" and "custom" all map to the OpenAI chat-completions wire format;
 // "anthropic" (alias "claude") maps to the Anthropic Messages API;
-// "openai-responses" (alias "codex") maps to the Responses API.
+// "openai-responses" (alias "codex") maps to the Responses API; "gemini" and
+// "antigravity" map to the Google Cloud Code protocol.
 func NewProvider(cfg ProviderConfig) (Provider, error) {
 	switch strings.ToLower(strings.TrimSpace(cfg.Kind)) {
 	case KindOpenAI, KindOpenRouter, KindOllama, KindLMStudio, KindCustom:
@@ -96,6 +118,11 @@ func NewProvider(cfg ProviderConfig) (Provider, error) {
 		return NewAnthropicProvider(cfg), nil
 	case KindOpenAIResponses, KindCodex:
 		return NewOpenAIResponsesProvider(cfg), nil
+	case KindGemini, KindAntigravity:
+		if cfg.TokenSource == nil {
+			return nil, fmt.Errorf("llm: provider %q requires subscription OAuth credentials (set auth.mode: subscription and run `go-agent login`); API keys are not accepted by its endpoint", cfg.Kind)
+		}
+		return NewGeminiProvider(cfg), nil
 	case "":
 		return nil, fmt.Errorf("llm: provider kind is required")
 	default:

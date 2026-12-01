@@ -15,6 +15,10 @@ type ToolCall struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"` // JSON-encoded argument object
+	// Signature is an opaque provider token attached to the call. Gemini
+	// returns a thoughtSignature that must be replayed with the call on the
+	// next turn; other providers ignore it.
+	Signature string `json:"signature,omitempty"`
 }
 
 // ImagePart is an inline image attached to a user message.

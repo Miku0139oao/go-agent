@@ -345,7 +345,12 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req ChatRequest) (<-chan
 		return nil, fmt.Errorf("llm: anthropic: encode request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint(), bytes.NewReader(payload))
+	endpoint := p.endpoint()
+	if p.tokenSource != nil && !strings.Contains(endpoint, "?") {
+		// Subscription (Claude Code) requests carry the beta query parameter.
+		endpoint += "?beta=true"
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, fmt.Errorf("llm: anthropic: build request: %w", err)
 	}

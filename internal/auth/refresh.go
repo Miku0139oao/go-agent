@@ -64,9 +64,12 @@ func (e *tokenHTTPError) Error() string {
 }
 
 // EnsureFresh returns the provider's credential, refreshing it first when the
-// access token expires within refreshSkew. A single mutex per credential file
-// makes load-refresh-save atomic, so concurrent turns share one refresh and a
-// rotated refresh token is never lost.
+// access token expires within refreshSkew. A per-file mutex serialises
+// goroutines in this process and a sentinel lock file extends that to other
+// processes sharing the home directory, so a rotated refresh token is never
+// applied twice. If a refresh succeeds but persisting it fails, the rotated
+// credential is retained in memory and the next call retries the write rather
+// than discarding the only copy of the new refresh token.
 func (s *Store) EnsureFresh(ctx context.Context, provider string) (*Credential, error) {
 	path, err := s.path(provider)
 	if err != nil {
@@ -80,20 +83,52 @@ func (s *Store) EnsureFresh(ctx context.Context, provider string) (*Credential, 
 	if err != nil {
 		return nil, err
 	}
+	cached := s.cachedCredential(path)
+	if cached != nil && cached.ExpiresAt.After(cred.ExpiresAt) {
+		// A rotation this process could not persist is newer than the file.
+		cred = cached
+	} else if cached != nil {
+		// The file is current (another process or a new login replaced it).
+		s.refreshed.Delete(path)
+		cached = nil
+	}
 	if !cred.expiresWithin(s.nowTime(), refreshSkew) {
+		if cached != nil {
+			// Retry persisting the unpersisted rotation; the credential stays
+			// usable in memory even when this keeps failing.
+			if err := s.saveLocked(path, cached); err == nil {
+				s.refreshed.Delete(path)
+			}
+		}
 		return cred, nil
 	}
 	if strings.TrimSpace(cred.RefreshToken) == "" {
 		return nil, fmt.Errorf("%w: %s access token expired and no refresh token is stored; run `go-agent login %s`",
 			ErrReauthRequired, cred.Provider, cred.Provider)
 	}
+
+	release, err := lockCredentialFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	// Another process may have refreshed while this one waited for the lock.
+	if disk, err := s.loadLocked(provider); err == nil && disk.ExpiresAt.After(cred.ExpiresAt) {
+		s.refreshed.Delete(path)
+		if !disk.expiresWithin(s.nowTime(), refreshSkew) {
+			return disk, nil
+		}
+		cred = disk
+	}
 	refreshed, err := s.refreshLocked(ctx, cred)
 	if err != nil {
 		return nil, err
 	}
 	if err := s.saveLocked(path, refreshed); err != nil {
-		return nil, err
+		s.refreshed.Store(path, refreshed)
+		return refreshed, nil
 	}
+	s.refreshed.Delete(path)
 	return refreshed, nil
 }
 
@@ -105,6 +140,8 @@ func (s *Store) refreshLocked(ctx context.Context, cred *Credential) (*Credentia
 		return s.refreshClaude(ctx, cred)
 	case ProviderCodex:
 		return s.refreshCodex(ctx, cred)
+	case ProviderGemini, ProviderAntigravity:
+		return s.refreshGoogle(ctx, cred)
 	default:
 		return nil, fmt.Errorf("auth: token refresh is not implemented for %q", cred.Provider)
 	}

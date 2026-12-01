@@ -28,9 +28,10 @@ func newLoginCmd() *cobra.Command {
 		Long: "Run the provider's OAuth flow and store the resulting credential under\n" +
 			"<home>/auth/<provider>.json (0600). Credentials are used when config.yaml\n" +
 			"sets auth.mode: subscription and auth.provider to the same provider.\n\n" +
-			"Claude shows a URL and asks for the authorization code; Codex opens a\n" +
-			"loopback callback on http://localhost:1455.",
-		Example: "  go-agent login claude\n  go-agent login codex",
+			"Supported providers: claude, codex, gemini, antigravity. Claude and Gemini\n" +
+			"print a URL and ask for the authorization code; Codex and Antigravity use\n" +
+			"loopback callbacks on http://localhost:1455 and http://localhost:8085.",
+		Example: "  go-agent login claude\n  go-agent login codex\n  go-agent login gemini\n  go-agent login antigravity",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			provider := strings.ToLower(strings.TrimSpace(args[0]))
@@ -164,6 +165,14 @@ func subscriptionConfigHint(home, provider string) string {
 	if cfg.Auth.Mode == config.AuthModeSubscription && strings.EqualFold(cfg.Auth.Provider, provider) {
 		return ""
 	}
+	model := ""
+	if desc, ok := auth.Lookup(provider); ok {
+		model = desc.DefaultModel
+	}
+	if model != "" {
+		return fmt.Sprintf("To use it, set in config.yaml:\n  provider: %s\n  model: %s\n  auth:\n    mode: subscription\n    provider: %s",
+			provider, model, provider)
+	}
 	return fmt.Sprintf("To use it, set in config.yaml:\n  auth:\n    mode: subscription\n    provider: %s", provider)
 }
 
@@ -212,11 +221,11 @@ func formatAuthStatus(cfg *config.Config, creds []*auth.Credential, authDir stri
 		}
 	}
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "PROVIDER\tSTATUS\tACCOUNT\tPLAN\tEXPIRES")
+	fmt.Fprintln(tw, "PROVIDER\tSTATUS\tACCOUNT\tPLAN\tEXPIRES\tPROJECT")
 	for _, name := range auth.Names() {
 		cred := byProvider[name]
 		if cred == nil {
-			fmt.Fprintf(tw, "%s\tnot logged in\t-\t-\t-\n", name)
+			fmt.Fprintf(tw, "%s\tnot logged in\t-\t-\t-\t-\n", name)
 			continue
 		}
 		account := strings.TrimSpace(cred.AccountEmail)
@@ -234,7 +243,14 @@ func formatAuthStatus(cfg *config.Config, creds []*auth.Credential, authDir stri
 		if !cred.ExpiresAt.IsZero() {
 			expires = cred.ExpiresAt.Local().Format("2006-01-02 15:04 MST")
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", name, authCredentialState(cred, now), account, plan, expires)
+		project := "-"
+		if cred.Provider == "gemini" || cred.Provider == "antigravity" {
+			project = strings.TrimSpace(cred.ProjectID)
+			if project == "" {
+				project = "missing"
+			}
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", name, authCredentialState(cred, now), account, plan, expires, project)
 	}
 	_ = tw.Flush()
 	if len(creds) == 0 {

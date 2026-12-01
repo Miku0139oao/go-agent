@@ -25,14 +25,26 @@ const defaultHTTPTimeout = 60 * time.Second
 
 // Store manages credential files under one directory. It is safe for
 // concurrent use; refreshes for the same credential file are serialised with a
-// per-path mutex so parallel requests cannot race a refresh-token rotation.
+// per-path mutex so parallel requests cannot race a refresh-token rotation,
+// and a sentinel lock file extends that serialisation across processes that
+// share one home directory (the gateway service and a CLI, for example).
 type Store struct {
 	dir    string
 	client *http.Client
 	now    func() time.Time
+	// refreshed caches credentials this process rotated. When persisting a
+	// rotated token fails (a locked file on Windows, a full disk), the cache
+	// keeps the process usable and lets the next refresh reuse the rotated
+	// refresh token instead of the stale one on disk.
+	refreshed sync.Map // map[string]*Credential
 	// tokenURLOverride redirects token exchanges during tests. Production
 	// stores leave it nil and use the descriptor's endpoint.
 	tokenURLOverride map[Provider]string
+	// cloudCodeBaseOverride, userInfoURLOverride and resourceManagerURLOverride
+	// redirect Google provisioning calls during tests.
+	cloudCodeBaseOverride      string
+	userInfoURLOverride        string
+	resourceManagerURLOverride string
 }
 
 // NewStore returns a Store rooted at dir. An empty dir is allowed but all
@@ -159,7 +171,12 @@ func (s *Store) Save(cred *Credential) error {
 	lock := lockFor(path)
 	lock.Lock()
 	defer lock.Unlock()
-	return s.saveLocked(path, cred)
+	if err := s.saveLocked(path, cred); err != nil {
+		return err
+	}
+	// A fresh login supersedes any rotation this process could not persist.
+	s.refreshed.Delete(path)
+	return nil
 }
 
 // saveLocked writes the credential; the caller must hold the path lock.
@@ -191,6 +208,12 @@ func (s *Store) saveLocked(path string, cred *Credential) error {
 		_ = tmp.Close()
 		return fmt.Errorf("auth: write credential: %w", err)
 	}
+	// Flush before the rename so a crash cannot leave a renamed-but-empty
+	// credential behind.
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("auth: sync credential: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("auth: close credential: %w", err)
 	}
@@ -218,6 +241,7 @@ func (s *Store) Delete(provider string) error {
 		}
 		return fmt.Errorf("auth: remove %s: %w", path, err)
 	}
+	s.refreshed.Delete(path)
 	return nil
 }
 
@@ -264,4 +288,52 @@ func lockFor(path string) *sync.Mutex {
 	}
 	mu, _ := pathLocks.LoadOrStore(path, &sync.Mutex{})
 	return mu.(*sync.Mutex)
+}
+
+// cachedCredential returns the unpersisted rotated credential for path, if any.
+func (s *Store) cachedCredential(path string) *Credential {
+	if v, ok := s.refreshed.Load(path); ok {
+		if cred, ok := v.(*Credential); ok {
+			return cred
+		}
+	}
+	return nil
+}
+
+const (
+	// credentialLockTimeout bounds how long a refresh waits for another
+	// process holding the credential lock before reporting an error.
+	credentialLockTimeout = 15 * time.Second
+	// credentialLockStale is how old a lock file must be before a crashed
+	// process's lock is removed.
+	credentialLockStale = 2 * time.Minute
+)
+
+// lockCredentialFile extends refresh serialisation across processes that share
+// the credential directory (the gateway service and a CLI, for example) by
+// creating a sentinel file next to the credential. The returned function
+// removes the sentinel. A lock older than credentialLockStale is assumed to be
+// left behind by a crashed process and removed.
+func lockCredentialFile(path string) (func(), error) {
+	lockPath := path + ".lock"
+	deadline := time.Now().Add(credentialLockTimeout)
+	for {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err == nil {
+			fmt.Fprintf(f, "%d %d\n", os.Getpid(), time.Now().Unix())
+			_ = f.Close()
+			return func() { _ = os.Remove(lockPath) }, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, fmt.Errorf("auth: create lock %s: %w", lockPath, err)
+		}
+		if info, statErr := os.Stat(lockPath); statErr == nil && time.Since(info.ModTime()) > credentialLockStale {
+			_ = os.Remove(lockPath)
+			continue
+		}
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("auth: timed out waiting for credential lock %s", lockPath)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

@@ -21,6 +21,10 @@ import (
 	"time"
 )
 
+// loginCallbackWait bounds how long a loopback login waits for the browser
+// callback before giving up.
+const loginCallbackWait = 10 * time.Minute
+
 // LoginOptions controls terminal and browser interaction during a login.
 type LoginOptions struct {
 	In          io.Reader
@@ -64,6 +68,8 @@ func Login(ctx context.Context, store *Store, provider string, opts LoginOptions
 		return loginClaude(ctx, store, desc, opts)
 	case ProviderCodex:
 		return loginCodex(ctx, store, desc, opts)
+	case ProviderGemini, ProviderAntigravity:
+		return loginGoogle(ctx, store, desc, opts)
 	default:
 		return nil, fmt.Errorf("auth: login for %q is not implemented yet", desc.Name)
 	}
@@ -228,6 +234,13 @@ func (l *loopbackServer) wait(ctx context.Context, wantState string, timeout tim
 	mux := http.NewServeMux()
 	mux.HandleFunc(l.path, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		gotState := strings.TrimSpace(q.Get("state"))
+		// Reject unsolicited callbacks before acting on anything they carry;
+		// otherwise any local process could abort a pending login.
+		if wantState != "" && subtle.ConstantTimeCompare([]byte(gotState), []byte(wantState)) != 1 {
+			http.Error(w, "State mismatch. You can close this window.", http.StatusBadRequest)
+			return
+		}
 		if e := strings.TrimSpace(q.Get("error")); e != "" {
 			desc := strings.TrimSpace(q.Get("error_description"))
 			l.deliver(callbackResult{err: fmt.Errorf("auth: provider returned %s %s", e, desc)})
@@ -238,12 +251,6 @@ func (l *loopbackServer) wait(ctx context.Context, wantState string, timeout tim
 		if code == "" {
 			l.deliver(callbackResult{err: errors.New("auth: callback carried no authorization code")})
 			http.Error(w, "Missing authorization code. You can close this window.", http.StatusBadRequest)
-			return
-		}
-		gotState := strings.TrimSpace(q.Get("state"))
-		if wantState != "" && subtle.ConstantTimeCompare([]byte(gotState), []byte(wantState)) != 1 {
-			l.deliver(callbackResult{err: errors.New("auth: OAuth state mismatch; login aborted")})
-			http.Error(w, "State mismatch. You can close this window.", http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")

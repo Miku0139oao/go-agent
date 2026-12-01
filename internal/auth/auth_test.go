@@ -1,11 +1,14 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -436,6 +439,15 @@ func TestTokenSourceHeaders(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.Save(&Credential{
+		Provider:    "gemini",
+		AccessToken: "google-access-token-abcdef",
+		ExpiresAt:   now.Add(time.Hour),
+		ProjectID:   "proj-123",
+		PlanType:    "pro",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	claudeSource, err := NewTokenSource(store, "claude")
 	if err != nil {
@@ -471,6 +483,21 @@ func TestTokenSourceHeaders(t *testing.T) {
 		token.Headers["version"] != codexVersion ||
 		token.Headers["session_id"] != "session-123" {
 		t.Fatalf("codex headers = %+v", token.Headers)
+	}
+
+	geminiSource, err := NewTokenSource(store, "gemini")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err = geminiSource.Token(context.Background())
+	if err != nil {
+		t.Fatalf("gemini token: %v", err)
+	}
+	if token.AccessToken != "google-access-token-abcdef" {
+		t.Fatalf("gemini access token = %q", token.AccessToken)
+	}
+	if token.Attributes["project"] != "proj-123" || token.Attributes["plan"] != "pro" {
+		t.Fatalf("gemini attributes = %+v", token.Attributes)
 	}
 }
 
@@ -632,4 +659,477 @@ func testIDToken(t *testing.T, claims map[string]any) string {
 		t.Fatalf("marshal id_token claims: %v", err)
 	}
 	return "eyJhbGciOiJub25lIn0." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
+}
+
+// --- Google / Gemini / Antigravity ----------------------------------------
+
+func TestGoogleAuthorizeURL(t *testing.T) {
+	desc, ok := Lookup("antigravity")
+	if !ok {
+		t.Fatal("antigravity descriptor missing")
+	}
+	raw := googleAuthorizeURL(desc, "verifier-1", "state-1")
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse authorize URL: %v", err)
+	}
+	q := u.Query()
+	if u.Host != "accounts.google.com" || u.Path != "/o/oauth2/v2/auth" {
+		t.Fatalf("authorize endpoint = %s", u)
+	}
+	if q.Get("client_id") != desc.ClientID || q.Get("redirect_uri") != desc.RedirectURI {
+		t.Fatalf("client/redirect = %q / %q", q.Get("client_id"), q.Get("redirect_uri"))
+	}
+	if q.Get("access_type") != "offline" || q.Get("prompt") != "consent" ||
+		q.Get("include_granted_scopes") != "true" || q.Get("code_challenge_method") != "S256" {
+		t.Fatalf("authorize params = %v", q)
+	}
+	if q.Get("state") != "state-1" || !strings.Contains(q.Get("scope"), "cloud-platform") {
+		t.Fatalf("state/scope = %q / %q", q.Get("state"), q.Get("scope"))
+	}
+	if q.Get("code_challenge") != codeChallenge("verifier-1") {
+		t.Fatalf("code_challenge = %q", q.Get("code_challenge"))
+	}
+}
+
+func TestExchangeAndProvisionGoogle(t *testing.T) {
+	var mu sync.Mutex
+	var exchangeForm url.Values
+	var loadBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("ParseForm: %v", err)
+			}
+			mu.Lock()
+			exchangeForm = r.PostForm
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"google-access-token-abcdef","refresh_token":"google-refresh-token-abcdef","token_type":"Bearer","expires_in":3600,"scope":"https://www.googleapis.com/auth/cloud-platform"}`)
+		case "/userinfo":
+			if got := r.Header.Get("Authorization"); got != "Bearer google-access-token-abcdef" {
+				t.Errorf("userinfo Authorization = %q", got)
+			}
+			_, _ = io.WriteString(w, `{"email":"user@example.com"}`)
+		case "/v1internal:loadCodeAssist":
+			if got := r.Header.Get("User-Agent"); got != geminiCLIUserAgent {
+				t.Errorf("loadCodeAssist User-Agent = %q", got)
+			}
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode loadCodeAssist: %v", err)
+			}
+			mu.Lock()
+			loadBody = body
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"cloudaicompanionProject":"proj-123","currentTier":{"id":"free-tier"}}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store := NewStore(t.TempDir())
+	store.SetHTTPClient(srv.Client())
+	store.tokenURLOverride = map[Provider]string{ProviderGemini: srv.URL + "/token"}
+	store.cloudCodeBaseOverride = srv.URL
+	store.userInfoURLOverride = srv.URL + "/userinfo"
+
+	desc, ok := Lookup("gemini")
+	if !ok {
+		t.Fatal("gemini descriptor missing")
+	}
+	tr, err := exchangeGoogle(context.Background(), store, desc, "auth-code", desc.RedirectURI, "verifier-1")
+	if err != nil {
+		t.Fatalf("exchangeGoogle: %v", err)
+	}
+	if tr.AccessToken != "google-access-token-abcdef" {
+		t.Fatalf("access token = %q", tr.AccessToken)
+	}
+	mu.Lock()
+	form := exchangeForm
+	mu.Unlock()
+	if form.Get("grant_type") != "authorization_code" ||
+		form.Get("client_id") != desc.ClientID ||
+		form.Get("client_secret") != desc.ClientSecret ||
+		form.Get("code") != "auth-code" ||
+		form.Get("code_verifier") != "verifier-1" ||
+		form.Get("redirect_uri") != desc.RedirectURI {
+		t.Fatalf("exchange form = %v", form)
+	}
+
+	cred := newCredential(store.nowTime(), desc, tr)
+	if warnings := store.enrichGoogleCredential(context.Background(), desc, cred); len(warnings) != 0 {
+		t.Fatalf("enrich warnings = %v", warnings)
+	}
+	if cred.AccountEmail != "user@example.com" || cred.ProjectID != "proj-123" ||
+		cred.TierID != "free-tier" || cred.PlanType != "free" {
+		t.Fatalf("identity = %+v", cred)
+	}
+	mu.Lock()
+	metadata, _ := loadBody["metadata"].(map[string]any)
+	mu.Unlock()
+	if metadata["ideType"] != "ANTIGRAVITY" || metadata["pluginType"] != "GEMINI" {
+		t.Fatalf("loadCodeAssist metadata = %+v", metadata)
+	}
+}
+
+func TestProvisionGoogleOnboardsProject(t *testing.T) {
+	var mu sync.Mutex
+	var onboardBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1internal:loadCodeAssist":
+			if got := r.Header.Get("User-Agent"); got != antigravityUserAgent {
+				t.Errorf("loadCodeAssist User-Agent = %q", got)
+			}
+			_, _ = io.WriteString(w, `{"allowedTiers":[{"id":"free-tier","isDefault":true},{"id":"g1-pro-tier"}]}`)
+		case "/v1internal:onboardUser":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode onboardUser: %v", err)
+			}
+			mu.Lock()
+			onboardBody = body
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"done":true,"response":{"cloudaicompanionProject":{"id":"proj-onboard"}}}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store := NewStore(t.TempDir())
+	store.SetHTTPClient(srv.Client())
+	store.cloudCodeBaseOverride = srv.URL
+	desc, ok := Lookup("antigravity")
+	if !ok {
+		t.Fatal("antigravity descriptor missing")
+	}
+	project, tierID, plan, err := store.provisionGoogleProject(context.Background(), desc, "google-access-token-abcdef")
+	if err != nil {
+		t.Fatalf("provisionGoogleProject: %v", err)
+	}
+	if project != "proj-onboard" || tierID != "free-tier" || plan != "free" {
+		t.Fatalf("provisioning = (%q, %q, %q)", project, tierID, plan)
+	}
+	mu.Lock()
+	body := onboardBody
+	mu.Unlock()
+	if body["tierId"] != "free-tier" {
+		t.Fatalf("onboard tierId = %v", body["tierId"])
+	}
+	metadata, _ := body["metadata"].(map[string]any)
+	if metadata["ideType"] != "ANTIGRAVITY" || metadata["platform"] != "PLATFORM_UNSPECIFIED" {
+		t.Fatalf("onboard metadata = %+v", metadata)
+	}
+}
+
+func TestProvisionGoogleUsesResourceManagerProject(t *testing.T) {
+	var onboardCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1internal:loadCodeAssist":
+			_, _ = io.WriteString(w, `{"currentTier":{"id":"g1-pro-tier"}}`)
+		case "/projects":
+			if got := r.Header.Get("Authorization"); got != "Bearer google-access-token-abcdef" {
+				t.Errorf("projects Authorization = %q", got)
+			}
+			_, _ = io.WriteString(w, `{"projects":[
+				{"projectId":"random-proj","name":"Random","lifecycleState":"ACTIVE"},
+				{"projectId":"default-proj","name":"Default","lifecycleState":"ACTIVE"},
+				{"projectId":"companion-proj","name":"cloud-ai-companion","lifecycleState":"ACTIVE"},
+				{"projectId":"deleted-proj","name":"cloud-ai-companion old","lifecycleState":"DELETE_REQUESTED"}
+			]}`)
+		case "/v1internal:onboardUser":
+			atomic.AddInt32(&onboardCalls, 1)
+			t.Error("onboardUser must not be called when a tier already exists")
+			http.NotFound(w, r)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store := NewStore(t.TempDir())
+	store.SetHTTPClient(srv.Client())
+	store.cloudCodeBaseOverride = srv.URL
+	store.resourceManagerURLOverride = srv.URL + "/projects"
+	desc, _ := Lookup("gemini")
+	project, tierID, plan, err := store.provisionGoogleProject(context.Background(), desc, "google-access-token-abcdef")
+	if err != nil {
+		t.Fatalf("provisionGoogleProject: %v", err)
+	}
+	if project != "companion-proj" || tierID != "g1-pro-tier" || plan != "pro" {
+		t.Fatalf("provisioning = (%q, %q, %q)", project, tierID, plan)
+	}
+	if got := atomic.LoadInt32(&onboardCalls); got != 0 {
+		t.Fatalf("onboardUser called %d times", got)
+	}
+}
+
+func TestLoginGooglePasteFlow(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"google-access-token-abcdef","refresh_token":"google-refresh-token-abcdef","token_type":"Bearer","expires_in":3600}`)
+		case "/userinfo":
+			_, _ = io.WriteString(w, `{"email":"user@example.com"}`)
+		case "/v1internal:loadCodeAssist":
+			_, _ = io.WriteString(w, `{"cloudaicompanionProject":"proj-123","paidTier":{"id":"g1-pro-tier"}}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	store := NewStore(dir)
+	store.SetHTTPClient(srv.Client())
+	store.tokenURLOverride = map[Provider]string{ProviderGemini: srv.URL + "/token"}
+	store.cloudCodeBaseOverride = srv.URL
+	store.userInfoURLOverride = srv.URL + "/userinfo"
+
+	var out bytes.Buffer
+	cred, err := Login(context.Background(), store, "gemini", LoginOptions{
+		In:          strings.NewReader("auth-code\n"),
+		Out:         &out,
+		Err:         &out,
+		OpenBrowser: func(string) {},
+	})
+	if err != nil {
+		t.Fatalf("Login: %v\noutput:\n%s", err, out.String())
+	}
+	if cred.Provider != "gemini" || cred.AccountEmail != "user@example.com" ||
+		cred.ProjectID != "proj-123" || cred.PlanType != "pro" {
+		t.Fatalf("credential = %+v", cred)
+	}
+	if !strings.Contains(out.String(), "accounts.google.com") {
+		t.Fatalf("login output lacks the authorize URL:\n%s", out.String())
+	}
+	loaded, err := store.Load("gemini")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.ProjectID != "proj-123" {
+		t.Fatalf("persisted project = %q", loaded.ProjectID)
+	}
+}
+
+func TestGoogleRefreshPreservesProject(t *testing.T) {
+	store := NewStore(t.TempDir())
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return now })
+	var form url.Values
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("ParseForm: %v", err)
+		}
+		mu.Lock()
+		form = r.PostForm
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"access_token":"google-new-token-abcdef","expires_in":3600,"token_type":"Bearer"}`)
+	}))
+	defer srv.Close()
+	store.SetHTTPClient(srv.Client())
+	store.tokenURLOverride = map[Provider]string{ProviderAntigravity: srv.URL}
+	desc, _ := Lookup("antigravity")
+	if err := store.Save(&Credential{
+		Provider:     "antigravity",
+		AccessToken:  "google-old-token-abcdef",
+		RefreshToken: "google-refresh-token-abcdef",
+		ExpiresAt:    now.Add(-time.Minute),
+		ClientID:     desc.ClientID,
+		ProjectID:    "proj-123",
+		TierID:       "g1-pro-tier",
+		PlanType:     "pro",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cred, err := store.EnsureFresh(context.Background(), "antigravity")
+	if err != nil {
+		t.Fatalf("EnsureFresh: %v", err)
+	}
+	if cred.AccessToken != "google-new-token-abcdef" || cred.RefreshToken != "google-refresh-token-abcdef" {
+		t.Fatalf("tokens = %+v", cred)
+	}
+	if cred.ProjectID != "proj-123" || cred.PlanType != "pro" {
+		t.Fatalf("project/plan lost on refresh: %+v", cred)
+	}
+	mu.Lock()
+	gotForm := form
+	mu.Unlock()
+	if gotForm.Get("grant_type") != "refresh_token" ||
+		gotForm.Get("refresh_token") != "google-refresh-token-abcdef" ||
+		gotForm.Get("client_id") != desc.ClientID ||
+		gotForm.Get("client_secret") != desc.ClientSecret ||
+		gotForm.Get("scope") != "" {
+		t.Fatalf("refresh form = %v", gotForm)
+	}
+}
+
+func TestPlanFromTier(t *testing.T) {
+	cases := map[string]string{
+		"free-tier":        "free",
+		"g1-pro-tier":      "pro",
+		"g1-ultra-tier":    "ultra",
+		"g1-ultra-2x-tier": "ultra",
+		"LEGACY":           "",
+		"aistudio-paid":    "",
+		"":                 "",
+	}
+	for tier, want := range cases {
+		if got := planFromTier(tier); got != want {
+			t.Fatalf("planFromTier(%q) = %q, want %q", tier, got, want)
+		}
+	}
+}
+
+func TestEnsureFreshRetriesUnpersistedRotation(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "auth")
+	store := NewStore(dir)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	store.SetClock(func() time.Time { return now })
+	var hits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		_, _ = io.WriteString(w, `{"access_token":"from-server-abcdef","expires_in":3600}`)
+	}))
+	defer server.Close()
+	store.SetHTTPClient(server.Client())
+	store.tokenURLOverride = map[Provider]string{ProviderClaude: server.URL}
+
+	if err := store.Save(&Credential{
+		Provider:     "claude",
+		AccessToken:  "stale-access-abcdef",
+		RefreshToken: "stale-refresh-abcdef",
+		ExpiresAt:    now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an earlier refresh that rotated the credential but could not
+	// persist it: the in-memory copy is newer than the file on disk.
+	path := filepath.Join(dir, "claude.json")
+	store.refreshed.Store(path, &Credential{
+		Provider:     "claude",
+		AccessToken:  "rotated-access-abcdef",
+		RefreshToken: "rotated-refresh-abcdef",
+		ExpiresAt:    now.Add(time.Hour),
+	})
+
+	cred, err := store.EnsureFresh(context.Background(), "claude")
+	if err != nil {
+		t.Fatalf("EnsureFresh: %v", err)
+	}
+	if cred.AccessToken != "rotated-access-abcdef" {
+		t.Fatalf("access token = %q, want the cached rotation", cred.AccessToken)
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("token endpoint hit %d times, want 0 (cached rotation is still valid)", got)
+	}
+	saved, err := store.Load("claude")
+	if err != nil {
+		t.Fatalf("Load after retry: %v", err)
+	}
+	if saved.AccessToken != "rotated-access-abcdef" || saved.RefreshToken != "rotated-refresh-abcdef" {
+		t.Fatalf("persisted credential = %+v, want the rotated one", saved)
+	}
+	if _, ok := store.refreshed.Load(path); ok {
+		t.Fatal("cache entry should be cleared once the retry succeeded")
+	}
+}
+
+func TestLockCredentialFileReclaimsStaleLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "claude.json")
+	release, err := lockCredentialFile(path)
+	if err != nil {
+		t.Fatalf("lockCredentialFile: %v", err)
+	}
+	if _, err := os.Stat(path + ".lock"); err != nil {
+		t.Fatalf("lock file missing: %v", err)
+	}
+	release()
+	if _, err := os.Stat(path + ".lock"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("lock file still present after release: %v", err)
+	}
+
+	// A lock left behind by a crashed process must not block refreshes forever.
+	if err := os.WriteFile(path+".lock", []byte("1 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-credentialLockStale - time.Minute)
+	if err := os.Chtimes(path+".lock", old, old); err != nil {
+		t.Fatal(err)
+	}
+	release, err = lockCredentialFile(path)
+	if err != nil {
+		t.Fatalf("stale lock not reclaimed: %v", err)
+	}
+	release()
+}
+
+func TestLoopbackWaitRejectsMismatchedCallbackState(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &loopbackServer{
+		listener: listener,
+		path:     "/callback",
+		result:   make(chan callbackResult, 1),
+	}
+	type outcome struct {
+		res callbackResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := l.wait(context.Background(), "expected-state", 5*time.Second)
+		done <- outcome{res: res, err: err}
+	}()
+
+	base := "http://" + listener.Addr().String() + "/callback"
+	// An unsolicited error callback with a forged state must be ignored;
+	// otherwise any local process could abort a pending login.
+	resp, err := http.Get(base + "?error=access_denied&state=forged")
+	if err != nil {
+		t.Fatalf("forged callback request: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("forged callback status = %d, want 400", resp.StatusCode)
+	}
+
+	// The genuine callback then completes the login with its code.
+	resp, err = http.Get(base + "?code=auth-code-abcdef&state=expected-state")
+	if err != nil {
+		t.Fatalf("genuine callback request: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("genuine callback status = %d, want 200", resp.StatusCode)
+	}
+
+	select {
+	case out := <-done:
+		if out.err != nil {
+			t.Fatalf("wait: %v", out.err)
+		}
+		if out.res.err != nil {
+			t.Fatalf("forged callback wrongly delivered an error: %v", out.res.err)
+		}
+		if out.res.code != "auth-code-abcdef" {
+			t.Fatalf("code = %q, want the genuine authorization code", out.res.code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the loopback result")
+	}
 }

@@ -43,8 +43,8 @@ func TestFormatAuthStatus(t *testing.T) {
 			t.Fatalf("status output missing %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "not logged in") {
-		t.Fatalf("status reports a missing login despite two credentials:\n%s", out)
+	if !strings.Contains(out, "gemini") || !strings.Contains(out, "antigravity") {
+		t.Fatalf("status output omits supported providers:\n%s", out)
 	}
 
 	empty := formatAuthStatus(cfg, nil, "/auth", now)

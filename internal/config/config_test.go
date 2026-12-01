@@ -1080,3 +1080,22 @@ func TestErrorsAreWrapped(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestValidateGeminiRequiresSubscription(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Provider = "gemini"
+	cfg.Model = "gemini-2.5-pro"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "auth.mode: subscription") {
+		t.Fatalf("api_key-mode gemini error = %v", err)
+	}
+
+	cfg.Auth = AuthConfig{Mode: AuthModeSubscription, Provider: "gemini"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("subscription-mode gemini: %v", err)
+	}
+
+	cfg.Auth.Provider = "claude"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "auth.provider") {
+		t.Fatalf("mismatched auth.provider error = %v", err)
+	}
+}

@@ -261,18 +261,23 @@ func (rt *Runtime) resolveAuxiliary() {
 	rt.TitleModel = strings.TrimSpace(aux.Title.Model)
 	rt.ReviewModel = strings.TrimSpace(aux.Review.Model)
 
+	// On failure both the provider and the model role fall back to the main
+	// provider; keeping the aux model would send it to a different wire format.
 	if p, err := rt.auxProviderFor("compression", aux.Compression); err != nil {
 		rt.addWarning(err.Error())
+		rt.CompressionModel = ""
 	} else {
 		rt.CompressionProvider = p
 	}
 	if p, err := rt.auxProviderFor("title", aux.Title); err != nil {
 		rt.addWarning(err.Error())
+		rt.TitleModel = ""
 	} else {
 		rt.TitleProvider = p
 	}
 	if p, err := rt.auxProviderFor("review", aux.Review); err != nil {
 		rt.addWarning(err.Error())
+		rt.ReviewModel = ""
 	} else {
 		rt.ReviewProvider = p
 	}
@@ -310,10 +315,8 @@ func (rt *Runtime) buildProvider(providerKind string) (llm.Provider, error) {
 	if kind == "" {
 		kind = rt.Cfg.Provider
 	}
-	probe := *rt.Cfg
-	probe.Provider = kind
 	baseURL := ""
-	if kind == rt.Cfg.Provider {
+	if strings.EqualFold(kind, rt.Cfg.Provider) {
 		baseURL = rt.Cfg.BaseURL
 	}
 	if rt.Cfg.Auth.Mode == config.AuthModeSubscription {
@@ -322,8 +325,21 @@ func (rt *Runtime) buildProvider(providerKind string) (llm.Provider, error) {
 	return llm.NewProvider(llm.ProviderConfig{
 		Kind:    kind,
 		BaseURL: baseURL,
-		APIKey:  probe.ResolveAPIKey(),
+		APIKey:  providerAPIKey(rt.Cfg, kind),
 	})
+}
+
+// providerAPIKey resolves the API key for a provider kind. The configured
+// api_key_env names the primary provider's key; a different kind must resolve
+// its own conventional variable instead of sending, say, an Anthropic key to
+// OpenAI.
+func providerAPIKey(cfg *config.Config, kind string) string {
+	probe := *cfg
+	probe.Provider = kind
+	if !strings.EqualFold(kind, cfg.Provider) {
+		probe.APIKeyEnv = ""
+	}
+	return probe.ResolveAPIKey()
 }
 
 // authSubscriptionKinds maps a subscription provider to the wire kind its
@@ -340,6 +356,10 @@ func authSubscriptionKinds(provider string) (wireKind string, accepted map[strin
 		return desc.WireKind, map[string]struct{}{"anthropic": {}, "claude": {}}, true
 	case auth.ProviderCodex:
 		return desc.WireKind, map[string]struct{}{"openai": {}, "openai-responses": {}, "codex": {}}, true
+	case auth.ProviderGemini:
+		return desc.WireKind, map[string]struct{}{"gemini": {}}, true
+	case auth.ProviderAntigravity:
+		return desc.WireKind, map[string]struct{}{"antigravity": {}}, true
 	default:
 		return desc.WireKind, map[string]struct{}{string(desc.Name): {}}, true
 	}
@@ -403,11 +423,26 @@ func (rt *Runtime) wrapResilient(primary llm.Provider) llm.Provider {
 		if apiKey == "" && sameProvider && strings.TrimSpace(rt.Cfg.Fallback.APIKeyEnv) == "" {
 			apiKey = rt.Cfg.ResolveAPIKey()
 		}
-		fallback, err := llm.NewProvider(llm.ProviderConfig{
-			Kind:    kind,
-			BaseURL: baseURL,
-			APIKey:  apiKey,
-		})
+		var (
+			fallback llm.Provider
+			err      error
+		)
+		// A fallback on the subscription's own provider must reuse the OAuth
+		// token source; an API-key client would fail with 401.
+		if rt.Cfg.Auth.Mode == config.AuthModeSubscription {
+			if _, accepted, ok := authSubscriptionKinds(rt.Cfg.Auth.Provider); ok {
+				if _, match := accepted[kind]; match {
+					fallback, err = rt.buildSubscriptionProvider(kind, baseURL)
+				}
+			}
+		}
+		if fallback == nil && err == nil {
+			fallback, err = llm.NewProvider(llm.ProviderConfig{
+				Kind:    kind,
+				BaseURL: baseURL,
+				APIKey:  apiKey,
+			})
+		}
 		if err != nil {
 			rt.addWarning("fallback provider unavailable: " + err.Error())
 		} else {
@@ -755,12 +790,18 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		if sess, err := rt.Store.GetSession(ctx, resumeID); err == nil {
 			kind := firstNonEmpty(sess.Provider, rt.Cfg.Provider)
 			model = firstNonEmpty(sess.Model, model)
-			if kind != rt.Cfg.Provider {
+			if !strings.EqualFold(kind, rt.Cfg.Provider) {
 				p, perr := rt.ProviderFor(kind, model)
 				if perr != nil {
-					return nil, perr
+					// The stored provider may no longer be reachable (expired
+					// login, edited config); resume on the configured provider
+					// rather than refusing with advice that cannot help.
+					rt.addWarning(fmt.Sprintf("resumed session provider %q is unavailable; using %q: %v",
+						kind, rt.Cfg.Provider, perr))
+					model = rt.Cfg.Model
+				} else {
+					provider = p
 				}
-				provider = p
 			}
 		}
 	}

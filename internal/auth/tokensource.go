@@ -38,6 +38,17 @@ func (t *TokenSource) Token(ctx context.Context) (llm.Token, error) {
 		token.Headers = claudeOAuthHeaders()
 	case ProviderCodex:
 		token.Headers = codexOAuthHeaders(cred)
+	case ProviderGemini, ProviderAntigravity:
+		attributes := make(map[string]string, 2)
+		if cred.ProjectID != "" {
+			attributes["project"] = cred.ProjectID
+		}
+		if cred.PlanType != "" {
+			attributes["plan"] = cred.PlanType
+		}
+		if len(attributes) > 0 {
+			token.Attributes = attributes
+		}
 	}
 	return token, nil
 }

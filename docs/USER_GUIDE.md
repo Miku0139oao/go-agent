@@ -52,7 +52,7 @@
 | 密鑰遮罩 | 工具輸出中的 API Key、Token、私鑰會自動變成 `[REDACTED]` |
 | 對話控制 | `/undo` 撤銷、`/retry` 重跑、`/export` 匯出 Markdown |
 
-**你需要準備的只有一樣：** 一組可用的模型 API Key（OpenAI、Anthropic，或任何 OpenAI 相容端點，例如 OpenRouter、Ollama、LM Studio），或 Claude／ChatGPT 訂閱的 OAuth 登入（見 [8-21](#8-21-用訂閱帳號登入claudechatgpt)）。
+**你需要準備的只有一樣：** 一組可用的模型 API Key（OpenAI、Anthropic，或任何 OpenAI 相容端點，例如 OpenRouter、Ollama、LM Studio），或 Claude／ChatGPT／Gemini／Antigravity 訂閱的 OAuth 登入（見 [8-21](#8-21-用訂閱帳號登入claudechatgptgeminiantigravity)）。
 
 ### 它把資料放在哪裡？
 
@@ -533,7 +533,7 @@ deny <id>        # 拒絕
 | `go-agent config set <dot.key> <value>` | 驗證並寫入設定 |
 | `go-agent model show` | 顯示 provider／model／base_url／context_window |
 | `go-agent model set [provider:]<model>` | 切換並儲存模型 |
-| `go-agent login <provider>` | 以訂閱帳號 OAuth 登入（`claude`／`codex`，見 [8-21](#8-21-用訂閱帳號登入claudechatgpt)） |
+| `go-agent login <provider>` | 以訂閱帳號 OAuth 登入（`claude`／`codex`／`gemini`／`antigravity`，見 [8-21](#8-21-用訂閱帳號登入claudechatgptgeminiantigravity)） |
 | `go-agent auth status` | 顯示訂閱登入狀態、帳號與到期時間 |
 | `go-agent logout <provider>` | 刪除該 provider 的訂閱憑證 |
 | `go-agent service install` | 把 gateway 安裝成登入後自啟的服務（見 [8-20](#8-20-常駐服務開機自啟與優雅關機)） |
@@ -1514,7 +1514,7 @@ base_url: ""
 api_key_env: ""
 auth:
   mode: api_key                # api_key / subscription（見 8-21）
-  provider: ""                 # subscription 時必填：claude 或 codex
+  provider: ""                 # subscription 時必填：claude／codex／gemini／antigravity
 reasoning_effort: ""          # off / low / medium / high / xhigh；空 = off
 context_window: 128000
 max_tokens: 8192
@@ -1978,38 +1978,42 @@ warning: store: WAL journaling unavailable for …; using journal_mode=delete
 
 功能不受影響，只是多程序同時寫入時的等待較明顯；看到這行不需處理，除非你預期該路徑支援 WAL。
 
-### 8-21 用訂閱帳號登入（Claude／ChatGPT）
+### 8-21 用訂閱帳號登入（Claude／ChatGPT／Gemini／Antigravity）
 
-如果你有 Claude 或 ChatGPT 訂閱，可以不用 API Key，改以 OAuth 登入：
+如果你有 Claude、ChatGPT、Gemini 或 Antigravity 訂閱，可以不用 API Key，改以 OAuth 登入：
 
 ```bash
-go-agent login claude     # 開瀏覽器授權，把頁面顯示的授權碼貼回終端機
-go-agent login codex      # 自動開瀏覽器；本機 1455 埠接回呼
-go-agent auth status      # 已登入的 provider、帳號、方案、到期時間
-go-agent logout codex     # 刪除憑證
+go-agent login claude       # 開瀏覽器授權，把頁面顯示的授權碼貼回終端機
+go-agent login codex        # 自動開瀏覽器；本機 1455 埠接回呼
+go-agent login gemini       # 貼上 Google 授權頁顯示的授權碼
+go-agent login antigravity  # 自動開瀏覽器；本機 8085 埠接回呼
+go-agent auth status        # 已登入的 provider、帳號、方案、到期時間
+go-agent logout gemini      # 刪除憑證
 ```
 
 登入成功後，在 `config.yaml` 選擇訂閱模式：
 
 ```yaml
-provider: claude          # 使用 Codex 時改成 codex
-model: claude-sonnet-4-5  # Codex 例如 gpt-5.3-codex
+provider: gemini          # claude/anthropic、codex、gemini、antigravity
+model: gemini-3-flash     # 使用各 provider 目錄中的模型名稱
 auth:
   mode: subscription
-  provider: claude        # claude 或 codex
+  provider: gemini        # 與 provider 對應
 ```
 
 重點：
 
 - 憑證存在 `<home>/auth/<provider>.json`（檔案 0600、目錄 0700），**不會**寫進 `state.db`、log 或 Git。備份家目錄時請排除 `auth/` 或自行加密。
 - 權杖到期前 3 分鐘自動續期；同一個憑證檔同時只會有一次續期請求，避免 refresh token 輪替競爭。
-- 只有 HTTP 認證標頭不同：系統提示、工具定義與請求內容和 API Key 模式完全一致，因此 prompt cache 不受影響。
+- Claude／Codex 只有 HTTP 認證標頭不同：系統提示、工具定義與請求內容和 API Key 模式完全一致，因此 prompt cache 不受影響。
+- Gemini／Antigravity 走 Google Cloud Code 的 `v1internal:streamGenerateContent` 協定：go-agent 會把中立訊息改寫成 Gemini 的 contents；Antigravity 還會在最前面加上其後端要求的 identity 前言，並固定送出 `toolConfig.mode=VALIDATED`。前言在 session 內固定，API Key 模式完全不受影響。
+- 登入 Gemini／Antigravity 時會呼叫 `loadCodeAssist`／`onboardUser` 取得或建立 Cloud Code 專案並存進憑證。Gemini 沒有專案時會退回 AI Studio 端點；Antigravity 沒有專案則請求會失敗，請重新 `login antigravity`。
 - 供應商回 `invalid_grant`（refresh token 被撤銷或輪替掉）時不會重試，而是明確要求重新 `login`；原本的憑證檔不會被清掉。
-- Claude 走 Anthropic Messages 客戶端（加上 `oauth-2025-04-20` 等 beta 標頭）；Codex 走 Responses API（`chatgpt.com/backend-api/codex`，固定 `store:false`、`stream:true`）。因此 Codex 不支援 Chat Completions 端點。
-- OAuth client ID 沿用官方 CLI 的公開值；依各家條款，訂閱額度未必授權給第三方客戶端，請自行確認再使用。
-- 目前支援 `claude` 與 `codex`；`gemini`／`antigravity` 尚未實作，`auth status` 會顯示 `not logged in`。
+- Claude 走 Anthropic Messages 客戶端（加上 `oauth-2025-04-20` 等 beta 標頭）；Codex 走 Responses API（`chatgpt.com/backend-api/codex`，固定 `store:false`、`stream:true`）；Gemini／Antigravity 走 Cloud Code。Codex 因此不支援 Chat Completions 端點。
+- 模型名稱直接透傳，請填 provider 目錄中的名稱；Antigravity 同一端點同時提供 Gemini 與 Claude 模型。
+- OAuth client ID 與 Google client secret 都是官方 CLI 內建的公開值；依各家條款，訂閱額度未必授權給第三方客戶端，請自行確認再使用。
 - 每個 Profile 有自己的 `<home>/auth/`，登入不會跨 Profile 共用；`--home` 指定的家目錄亦同。
-- `login codex` 若發現 1455 埠被占用（例如另一個 Codex 正在登入），會自動改用「貼上回呼網址」的方式完成。
+- `login codex`／`login antigravity` 若發現回呼埠被占用（例如另一個 CLI 正在登入），會自動改用「貼上回呼網址」的方式完成。
 
 ## 9. 常見問題排除
 
