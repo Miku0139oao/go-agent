@@ -245,7 +245,21 @@ mcp_servers:
     transport: http          # stdio (default), http
     url: https://example.com/mcp
     headers: { Authorization: "Bearer ${DOCS_TOKEN}" }
+  remote-oauth:
+    transport: http
+    url: https://mcp.example.com/mcp
+    oauth:                   # OAuth 2.1 + PKCE; empty client_id = dynamic registration
+      client_secret_env: MCP_CLIENT_SECRET
+      scopes: ["mcp.read"]
 ```
+
+Remote servers that answer `401` are authorized through the MCP OAuth 2.1
+flow: the authorization server is discovered, a loopback callback
+(`127.0.0.1`) receives the code, and the URL is printed and opened in a
+browser. Tokens, including refresh tokens, are cached in
+`<home>/mcp_tokens.json` (0600) and refreshed automatically; delete the file to
+force re-authorization. `client_id` / `client_secret_env` select a
+pre-registered client instead of dynamic registration.
 
 Servers connect in the background and in parallel, so a slow server never
 delays startup or the first token. By default discovered tools are exposed

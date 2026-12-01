@@ -333,6 +333,14 @@ mcp_servers:
     enabled: false
     include: ["read_*"]
     exclude: ["delete_*"]
+  remote:
+    transport: http
+    url: https://mcp.example.com/mcp
+    oauth:
+      client_id: go-agent-client
+      client_secret_env: MCP_REMOTE_SECRET
+      scopes: [mcp.read]
+      redirect_url: http://127.0.0.1:9876/callback
 mcp:
   lazy_tools: false
 auxiliary:
@@ -382,6 +390,19 @@ gateway:
 	}
 	if len(srv.Include) != 1 || srv.Include[0] != "read_*" || len(srv.Exclude) != 1 || srv.Exclude[0] != "delete_*" {
 		t.Fatalf("mcp server filters = %+v", srv)
+	}
+	remote, ok := cfg.MCPServers["remote"]
+	if !ok {
+		t.Fatal("mcp server remote missing")
+	}
+	if remote.OAuth == nil {
+		t.Fatal("remote oauth config missing")
+	}
+	if remote.OAuth.ClientID != "go-agent-client" ||
+		remote.OAuth.ClientSecretEnv != "MCP_REMOTE_SECRET" ||
+		len(remote.OAuth.Scopes) != 1 || remote.OAuth.Scopes[0] != "mcp.read" ||
+		remote.OAuth.RedirectURL != "http://127.0.0.1:9876/callback" {
+		t.Fatalf("remote oauth = %+v", remote.OAuth)
 	}
 	if cfg.MCP.Lazy() {
 		t.Fatal("mcp.lazy_tools: false was not honoured")

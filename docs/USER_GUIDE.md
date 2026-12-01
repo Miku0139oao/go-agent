@@ -63,6 +63,7 @@
 ├── config.yaml       設定：provider、model、effort、審批模式、gateway…
 ├── .env              密鑰：API Key、Discord Bot Token（不要外流）
 ├── state.db          會話、訊息、FTS5 索引、Cron 任務
+├── mcp_tokens.json   OAuth MCP 權杖快取（使用後才有；0600）
 ├── whatsapp.db       WhatsApp 配對金鑰（配對後才有）
 ├── SOUL.md           Agent 的人格設定，可以自己改
 ├── memories/
@@ -1589,6 +1590,14 @@ mcp_servers:
     headers:
       Authorization: "Bearer ${DOCS_TOKEN}"
     enabled: true
+  remote-oauth:
+    transport: http
+    url: https://mcp.example.com/mcp
+    oauth:                        # OAuth 2.1（authorization code + PKCE）
+      client_id: ""               # 留空 = 使用動態用戶端註冊（DCR）
+      client_secret_env: MCP_CLIENT_SECRET   # 選填；密鑰只放 .env
+      scopes: ["mcp.read"]        # 選填；留空沿用伺服器公告的 scopes
+      redirect_url: ""            # 留空 = http://127.0.0.1:<隨機埠>/callback
 mcp:
   lazy_tools: true                  # 預設 true；false 會把每個工具直接放進工具清單
 ```
@@ -1600,6 +1609,8 @@ mcp:
 - 若設 `mcp.lazy_tools: false`，每個工具會以 `mcp_<伺服器名稱>_<工具名稱>` 直接出現在工具清單；但只在會話開始前已連線完成的伺服器才會被看見。
 - `include` / `exclude` 是 glob（`*`、`?`、`[]`），可比對原始工具名稱或 `mcp_<伺服器>_<工具>` 名稱；`exclude` 優先。
 - `env` 與 `headers` 支援 `${VAR}` 展開，來源是程序環境或 `.env`。
+- **遠端 OAuth 2.1**：在伺服器設定加 `oauth` 後，第一次連線若收到 `401`，會依 MCP 授權規格探索授權伺服器、以 PKCE 完成 authorization code 流程；終端機會印出授權網址並嘗試開啟瀏覽器，回呼走本機 loopback（`127.0.0.1`）。`client_id` 留空時使用動態用戶端註冊；也可搭配 `client_secret_env` 使用預先註冊的 confidential client。
+- OAuth 權杖（含 refresh token）保存在 `<home>/mcp_tokens.json`（權限 `0600`），存取權杖過期時會自動以 refresh token 續期並寫回；刪除該檔即可強制重新授權。請勿同時手動設定 `Authorization` header 與 `oauth`。
 - 伺服器啟動失敗只會顯示警告，Agent 其他功能照常運作。
 - 連線中斷時會在背景以指數退避自動重連。
 

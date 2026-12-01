@@ -252,6 +252,24 @@ type MCPServerConfig struct {
 	Exclude []string `yaml:"exclude"`
 	// Enabled defaults to true when omitted.
 	Enabled *bool `yaml:"enabled"`
+	// OAuth enables the OAuth 2.1 authorization-code (PKCE) flow for a remote
+	// streamable HTTP server. Tokens are cached in <home>/mcp_tokens.json.
+	OAuth *MCPOAuthConfig `yaml:"oauth,omitempty"`
+}
+
+// MCPOAuthConfig configures OAuth 2.1 for one remote MCP server.
+type MCPOAuthConfig struct {
+	// ClientID and ClientSecretEnv describe a pre-registered client. An empty
+	// ClientID uses OAuth 2.0 dynamic client registration instead.
+	ClientID string `yaml:"client_id,omitempty"`
+	// ClientSecretEnv names the environment variable holding the client
+	// secret. The secret itself never belongs in config.yaml.
+	ClientSecretEnv string `yaml:"client_secret_env,omitempty"`
+	// Scopes optionally overrides the scopes advertised by the server.
+	Scopes []string `yaml:"scopes,omitempty"`
+	// RedirectURL overrides the default loopback callback URL
+	// (http://127.0.0.1:<port>/callback).
+	RedirectURL string `yaml:"redirect_url,omitempty"`
 }
 
 // MCPConfig tunes how MCP tools are exposed.

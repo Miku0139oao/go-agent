@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -401,7 +402,7 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 		if !cfg.IsEnabled() {
 			continue
 		}
-		servers = append(servers, mcp.ServerConfig{
+		serverCfg := mcp.ServerConfig{
 			Name:      name,
 			Transport: cfg.Transport,
 			Command:   cfg.Command,
@@ -411,7 +412,17 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 			Headers:   config.ExpandEnvMap(cfg.Headers),
 			Include:   cfg.Include,
 			Exclude:   cfg.Exclude,
-		})
+			TokenFile: filepath.Join(rt.Paths.Home, "mcp_tokens.json"),
+		}
+		if cfg.OAuth != nil {
+			serverCfg.OAuth = &mcp.OAuthConfig{
+				ClientID:     strings.TrimSpace(cfg.OAuth.ClientID),
+				ClientSecret: os.Getenv(strings.TrimSpace(cfg.OAuth.ClientSecretEnv)),
+				Scopes:       cfg.OAuth.Scopes,
+				RedirectURL:  config.ExpandEnvString(cfg.OAuth.RedirectURL),
+			}
+		}
+		servers = append(servers, serverCfg)
 	}
 	if len(servers) == 0 {
 		return

@@ -41,6 +41,11 @@ type ServerConfig struct {
 	// name). Exclude wins; an empty Include list allows everything.
 	Include []string
 	Exclude []string
+	// OAuth enables the OAuth 2.1 authorization-code (PKCE) flow for HTTP.
+	OAuth *OAuthConfig
+	// TokenFile is the OAuth token cache (default <home>/.go-agent/
+	// mcp_tokens.json). Only used with OAuth.
+	TokenFile string
 }
 
 type serverConn struct {
@@ -372,10 +377,18 @@ func transportFor(cfg ServerConfig) (sdk.Transport, error) {
 				Transport: &headerTransport{base: http.DefaultTransport, headers: cfg.Headers},
 			}
 		}
-		return &sdk.StreamableClientTransport{
+		transport := &sdk.StreamableClientTransport{
 			Endpoint:   cfg.URL,
 			HTTPClient: httpClient,
-		}, nil
+		}
+		if cfg.OAuth != nil {
+			handler, err := newOAuthHandler(cfg.Name, cfg)
+			if err != nil {
+				return nil, err
+			}
+			transport.OAuthHandler = handler
+		}
+		return transport, nil
 	default:
 		return nil, fmt.Errorf("unsupported transport %q (use \"stdio\" or \"http\")", cfg.Transport)
 	}
