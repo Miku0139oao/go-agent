@@ -638,10 +638,12 @@ func (m *Model) slashMatches() []slashSpec {
 // border of the composer.
 func (m *Model) composerStatus() string {
 	model := "no session"
-	if runner := m.sess.Runner; runner != nil {
-		model = runner.ModelName()
-		if level := strings.ToLower(strings.TrimSpace(runner.ReasoningEffort())); level != "" && level != "off" {
-			model += " (" + level + ")"
+	if m.sess.Runner != nil {
+		// Never call runner methods here: View runs while a turn holds the
+		// runner mutex, and any call would freeze the UI until the turn ends.
+		model = m.modelLabel
+		if model == "" {
+			model = "…"
 		}
 	}
 	mode := composerModeLabel(guardMode(m.sess.Opts.Guard))

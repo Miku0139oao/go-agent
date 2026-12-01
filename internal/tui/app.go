@@ -276,6 +276,10 @@ type Model struct {
 	usage    llm.Usage
 	stats    agent.SessionStats
 	hasStats bool
+	// modelLabel is the composer's cached "model (effort)" text. View must
+	// never call runner methods: RunTurnWithMedia holds the runner mutex for
+	// the whole turn, so reading it from the render path freezes the UI.
+	modelLabel string
 	// contextTokens is the provider-reported prompt size of the most recent
 	// model call (live context occupancy), unlike the cumulative session
 	// totals.
@@ -1369,6 +1373,13 @@ func (m *Model) refreshStats() {
 	if runner == nil || m.busy {
 		return
 	}
+	// Cache the label View needs; runner access from View would block on the
+	// turn-held mutex.
+	model := runner.ModelName()
+	if level := strings.ToLower(strings.TrimSpace(runner.ReasoningEffort())); level != "" && level != "off" {
+		model += " (" + level + ")"
+	}
+	m.modelLabel = model
 	ctx, cancel := context.WithTimeout(m.baseCtx, 3*time.Second)
 	defer cancel()
 	if stats, err := runner.Stats(ctx); err == nil {

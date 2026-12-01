@@ -973,6 +973,9 @@ func TestModelHeaderShowsEffort(t *testing.T) {
 	if err := env.opts.Runner.SetReasoningEffort("xhigh"); err != nil {
 		t.Fatalf("SetReasoningEffort: %v", err)
 	}
+	// The composer label is cached outside the View path; slash commands
+	// refresh it after execution, so mirror that here.
+	m.refreshStats()
 	m.rerender()
 	content := viewContent(m)
 	if !strings.Contains(content, "gpt-4o (xhigh)") {
@@ -981,6 +984,7 @@ func TestModelHeaderShowsEffort(t *testing.T) {
 	if err := env.opts.Runner.SetReasoningEffort("off"); err != nil {
 		t.Fatalf("SetReasoningEffort(off): %v", err)
 	}
+	m.refreshStats()
 	m.rerender()
 	content = viewContent(m)
 	if strings.Contains(content, "(off)") {
