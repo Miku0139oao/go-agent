@@ -124,19 +124,12 @@ func (m *AsyncAgentManager) running(id string) (*asyncJob, bool) {
 }
 
 // List implements tools.AgentJobManager, returning the newest jobs first.
-// Only the owning session's jobs are visible.
+// Only the owning session's jobs are visible; an unscoped manager (nil
+// sessionID) is an explicit all-sessions read kept for non-session contexts.
 func (m *AsyncAgentManager) List(limit int) ([]tools.AgentJobInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	var (
-		jobs []*store.SubagentJob
-		err  error
-	)
-	if owner := m.owner(); owner != "" {
-		jobs, err = m.store.ListSubagentJobsBySession(ctx, owner, limit)
-	} else {
-		jobs, err = m.store.ListSubagentJobs(ctx, limit)
-	}
+	jobs, err := m.store.ListSubagentJobs(ctx, m.owner(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -152,15 +145,7 @@ func (m *AsyncAgentManager) List(limit int) ([]tools.AgentJobInfo, error) {
 func (m *AsyncAgentManager) Get(id string) (tools.AgentJobInfo, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	var (
-		job *store.SubagentJob
-		err error
-	)
-	if owner := m.owner(); owner != "" {
-		job, err = m.store.GetSubagentJobForSession(ctx, id, owner)
-	} else {
-		job, err = m.store.GetSubagentJob(ctx, id)
-	}
+	job, err := m.store.GetSubagentJob(ctx, id, m.owner())
 	if err != nil {
 		return tools.AgentJobInfo{}, false
 	}

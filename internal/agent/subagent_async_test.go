@@ -76,7 +76,7 @@ func TestAsyncCancelMarksJobCancelled(t *testing.T) {
 	}
 	sub.AgentJobs().Wait()
 
-	job, err := h.store.GetSubagentJob(context.Background(), jobID)
+	job, err := h.store.GetSubagentJob(context.Background(), jobID, "sess-cancel")
 	if err != nil {
 		t.Fatalf("GetSubagentJob: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestAsyncDelegationRunsInBackground(t *testing.T) {
 
 	sub.AgentJobs().Wait()
 
-	job, err := h.store.GetSubagentJob(context.Background(), out.JobID)
+	job, err := h.store.GetSubagentJob(context.Background(), out.JobID, "sess-async")
 	if err != nil {
 		t.Fatalf("GetSubagentJob: %v", err)
 	}

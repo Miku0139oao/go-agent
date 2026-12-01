@@ -107,15 +107,11 @@ func (s *Store) UpdateSubagentJobResult(ctx context.Context, id, status, output,
 	return nil
 }
 
-// GetSubagentJob loads one job by id. Missing rows return ErrNotFound.
-func (s *Store) GetSubagentJob(ctx context.Context, id string) (*SubagentJob, error) {
-	return s.getSubagentJob(ctx, strings.TrimSpace(id), "")
-}
-
-// GetSubagentJobForSession loads one job only when it belongs to sessionID.
-// A job owned by another session is reported as ErrNotFound, so a tool bound
-// to one chat can never read another chat's delegated work.
-func (s *Store) GetSubagentJobForSession(ctx context.Context, id, sessionID string) (*SubagentJob, error) {
+// GetSubagentJob loads one job by id, scoped to sessionID when it is non-empty:
+// a job owned by another session reads as ErrNotFound, so a tool bound to one
+// chat can never read another chat's delegated work. An empty sessionID reads
+// across sessions and must be a deliberate choice (tests, maintenance).
+func (s *Store) GetSubagentJob(ctx context.Context, id, sessionID string) (*SubagentJob, error) {
 	return s.getSubagentJob(ctx, strings.TrimSpace(id), strings.TrimSpace(sessionID))
 }
 
@@ -137,14 +133,11 @@ func (s *Store) getSubagentJob(ctx context.Context, id, sessionID string) (*Suba
 	return job, nil
 }
 
-// ListSubagentJobs returns the most recent jobs, newest first. limit <= 0
-// defaults to 20 and is capped at 200.
-func (s *Store) ListSubagentJobs(ctx context.Context, limit int) ([]*SubagentJob, error) {
-	return s.listSubagentJobs(ctx, "", limit)
-}
-
-// ListSubagentJobsBySession returns the most recent jobs owned by sessionID.
-func (s *Store) ListSubagentJobsBySession(ctx context.Context, sessionID string, limit int) ([]*SubagentJob, error) {
+// ListSubagentJobs returns the most recent jobs of sessionID, newest first. An
+// empty sessionID lists every session's jobs and must be a deliberate choice;
+// callers bound to a chat pass their session id. limit <= 0 defaults to 20 and
+// is capped at 200.
+func (s *Store) ListSubagentJobs(ctx context.Context, sessionID string, limit int) ([]*SubagentJob, error) {
 	return s.listSubagentJobs(ctx, strings.TrimSpace(sessionID), limit)
 }
 
