@@ -650,18 +650,13 @@ func (m *Model) cycleApprovalMode() tea.Cmd {
 	if guard == nil {
 		return m.setToast("no approval guard attached")
 	}
-	next := map[tools.ApprovalMode]tools.ApprovalMode{
+	next, ok := map[tools.ApprovalMode]tools.ApprovalMode{
 		tools.ApprovalAsk:           tools.ApprovalAskAll,
 		tools.ApprovalAskAll:        tools.ApprovalYOLO,
 		tools.ApprovalYOLO:          tools.ApprovalDenyDangerous,
 		tools.ApprovalDenyDangerous: tools.ApprovalAsk,
 	}[guard.Mode()]
-	if _, ok := map[tools.ApprovalMode]tools.ApprovalMode{
-		tools.ApprovalAsk:           tools.ApprovalAskAll,
-		tools.ApprovalAskAll:        tools.ApprovalYOLO,
-		tools.ApprovalYOLO:          tools.ApprovalDenyDangerous,
-		tools.ApprovalDenyDangerous: tools.ApprovalAsk,
-	}[guard.Mode()]; !ok {
+	if !ok {
 		next = tools.ApprovalAsk
 	}
 	guard.SetMode(next)

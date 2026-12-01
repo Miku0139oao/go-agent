@@ -713,7 +713,7 @@ func (m *Model) footerView() string {
 		return clipAnsi(" "+strings.Join(parts, m.pal.faint.Render("  │  ")), m.width)
 	}
 	line := render(hints)
-	for len(hints) > 1 && ansi.StringWidth(line) >= m.width {
+	for len(hints) > 1 && ansi.StringWidth(line) > m.width {
 		hints = hints[:len(hints)-1]
 		line = render(hints)
 	}
