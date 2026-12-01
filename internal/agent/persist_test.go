@@ -140,3 +140,23 @@ func TestPersistToolResultsReportsRowsBeyondTheBatchDeadline(t *testing.T) {
 		t.Fatalf("err = %v, want both rows reported past the batch deadline", err)
 	}
 }
+
+// TestPersistToolResultsClampsAttemptsToBatchDeadline pins that an in-flight
+// attempt is bounded by the remaining batch time, not a full fresh row window:
+// the batch ceiling holds even when the store hangs.
+func TestPersistToolResultsClampsAttemptsToBatchDeadline(t *testing.T) {
+	msgs := []*store.Message{{Role: "tool", Content: "one", ToolCallID: "c1", ToolName: "a"}}
+	start := time.Now()
+	err := persistToolResultsWith(context.Background(), 10*time.Second, 100*time.Millisecond, msgs,
+		func(ctx context.Context, _ *store.Message) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("hung store produced no error")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("attempt ran past the batch ceiling: %s", elapsed)
+	}
+}

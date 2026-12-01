@@ -711,8 +711,9 @@ const (
 	// instead of inheriting an already-expired batch context.
 	persistToolResultTimeout = 5 * time.Second
 	// persistToolResultsDeadline bounds the whole batch: a stopped turn must
-	// not stay blocked row after row when state.db is wedged. Rows that never
-	// get a window are reported as failed, never silently dropped.
+	// not stay blocked row after row when state.db is wedged. Every attempt is
+	// clamped to the remaining batch time, and rows that never get a window
+	// are reported as failed, never silently dropped.
 	persistToolResultsDeadline = 15 * time.Second
 )
 
@@ -732,20 +733,31 @@ func persistToolResultsWith(ctx context.Context, rowTimeout, batchTimeout time.D
 	batchDeadline := time.Now().Add(batchTimeout)
 	var errs []error
 	for _, msg := range msgs {
-		if time.Now().After(batchDeadline) {
-			errs = append(errs, fmt.Errorf("persist %s result: batch persistence deadline exceeded", msg.ToolName))
-			continue
-		}
-		var err error
+		var (
+			err       error
+			attempted bool
+		)
 		for attempt := 0; attempt < 2; attempt++ {
-			attemptCtx, cancel := context.WithTimeout(base, rowTimeout)
+			remaining := time.Until(batchDeadline)
+			if remaining <= 0 {
+				break
+			}
+			timeout := rowTimeout
+			if remaining < timeout {
+				timeout = remaining
+			}
+			attempted = true
+			attemptCtx, cancel := context.WithTimeout(base, timeout)
 			err = appendFn(attemptCtx, msg)
 			cancel()
-			if err == nil || time.Now().After(batchDeadline) {
+			if err == nil {
 				break
 			}
 		}
-		if err != nil {
+		switch {
+		case !attempted:
+			errs = append(errs, fmt.Errorf("persist %s result: batch persistence deadline exceeded", msg.ToolName))
+		case err != nil:
 			errs = append(errs, fmt.Errorf("persist %s result: %w", msg.ToolName, err))
 		}
 	}
