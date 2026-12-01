@@ -29,7 +29,10 @@ const (
 	DefaultMaxIterations = 100
 	// DefaultIdleTimeoutSeconds aborts a model stream that produces no events
 	// for this long.
-	DefaultIdleTimeoutSeconds    = 120
+	DefaultIdleTimeoutSeconds = 120
+	// DefaultProtectLastN is how many trailing messages compression keeps
+	// verbatim.
+	DefaultProtectLastN          = 12
 	DefaultMemoryCharLimit       = 2200
 	DefaultUserCharLimit         = 1375
 	DefaultNudgeTurns            = 10
@@ -112,6 +115,8 @@ type Config struct {
 	// long. Zero selects the default; a negative value disables the watchdog.
 	IdleTimeoutSeconds int `yaml:"idle_timeout_seconds"`
 
+	Compression CompressionConfig `yaml:"compression"`
+
 	Memory   MemoryConfig   `yaml:"memory"`
 	Skills   SkillsConfig   `yaml:"skills"`
 	Subagent SubagentConfig `yaml:"subagent"`
@@ -126,6 +131,14 @@ type Config struct {
 	// Fallback selects an alternate provider/model when the primary fails.
 	// It is disabled (and ignored) while Model is empty.
 	Fallback FallbackConfig `yaml:"fallback"`
+}
+
+// CompressionConfig controls safe context compression.
+type CompressionConfig struct {
+	// ProtectLastN is how many trailing messages a compression pass never
+	// rewrites. Tool-call/tool-result pairs are always kept together even when
+	// the boundary has to slide.
+	ProtectLastN int `yaml:"protect_last_n"`
 }
 
 // MemoryConfig bounds the curated memory files.
@@ -262,6 +275,9 @@ func DefaultConfig() *Config {
 		ApprovalMode:       DefaultApprovalMode,
 		MaxIterations:      DefaultMaxIterations,
 		IdleTimeoutSeconds: DefaultIdleTimeoutSeconds,
+		Compression: CompressionConfig{
+			ProtectLastN: DefaultProtectLastN,
+		},
 		Memory: MemoryConfig{
 			MemoryCharLimit: DefaultMemoryCharLimit,
 			UserCharLimit:   DefaultUserCharLimit,
@@ -378,6 +394,9 @@ func (c *Config) applyDefaults() {
 	if c.IdleTimeoutSeconds == 0 {
 		c.IdleTimeoutSeconds = d.IdleTimeoutSeconds
 	}
+	if c.Compression.ProtectLastN == 0 {
+		c.Compression.ProtectLastN = d.Compression.ProtectLastN
+	}
 	if c.Memory.MemoryCharLimit == 0 {
 		c.Memory.MemoryCharLimit = d.Memory.MemoryCharLimit
 	}
@@ -470,6 +489,9 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxIterations <= 0 {
 		return fmt.Errorf("config: max_iterations must be positive, got %d", c.MaxIterations)
+	}
+	if c.Compression.ProtectLastN < 0 {
+		return fmt.Errorf("config: compression.protect_last_n must not be negative, got %d", c.Compression.ProtectLastN)
 	}
 	if c.Memory.MemoryCharLimit <= 0 || c.Memory.UserCharLimit <= 0 {
 		return errors.New("config: memory char limits must be positive")

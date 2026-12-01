@@ -79,7 +79,10 @@ type BackgroundReviewer struct {
 	mu     sync.Mutex
 	busy   bool
 	closed bool
-	wg     sync.WaitGroup
+	// pending holds one flush snippet queued while a review is running. The
+	// newest flush wins; it runs as soon as the active pass finishes.
+	pending string
+	wg      sync.WaitGroup
 }
 
 // NewBackgroundReviewer creates a reviewer. It returns nil when no provider or
@@ -149,24 +152,59 @@ func (r *BackgroundReviewer) Schedule(ctx context.Context, snippet string) {
 		return
 	}
 	r.busy = true
-	r.wg.Add(1)
 	r.mu.Unlock()
+	r.start(snippet)
+}
 
+// ScheduleFlush queues a pre-compression memory flush. Unlike Schedule, a
+// trigger that arrives while a review is already running is kept (one slot,
+// latest wins) and reviewed as soon as the active pass finishes, so durable
+// facts in a history span about to be summarized are still extracted.
+func (r *BackgroundReviewer) ScheduleFlush(snippet string) {
+	if r == nil || strings.TrimSpace(snippet) == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	if r.busy {
+		r.pending = snippet
+		r.mu.Unlock()
+		return
+	}
+	r.busy = true
+	r.mu.Unlock()
+	r.start(snippet)
+}
+
+// start runs review passes back to back until no flush is pending, then
+// clears busy. Callers must have set busy under the mutex.
+func (r *BackgroundReviewer) start(snippet string) {
+	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
-		defer func() {
-			r.mu.Lock()
-			r.busy = false
-			r.mu.Unlock()
-		}()
+		for {
+			parent := r.baseCtx
+			if parent == nil {
+				parent = context.Background()
+			}
+			runCtx, cancel := context.WithTimeout(parent, backgroundReviewTimeout)
+			r.review(runCtx, snippet)
+			cancel()
 
-		parent := r.baseCtx
-		if parent == nil {
-			parent = context.Background()
+			r.mu.Lock()
+			next := r.pending
+			r.pending = ""
+			if next == "" || r.closed {
+				r.busy = false
+				r.mu.Unlock()
+				return
+			}
+			snippet = next
+			r.mu.Unlock()
 		}
-		runCtx, cancel := context.WithTimeout(parent, backgroundReviewTimeout)
-		defer cancel()
-		r.review(runCtx, snippet)
 	}()
 }
 

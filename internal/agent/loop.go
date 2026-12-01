@@ -1220,7 +1220,7 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 	if err != nil {
 		return fmt.Errorf("agent: compress check: %w", err)
 	}
-	if len(msgs) < DefaultHeadKeep+DefaultTailKeep+2 {
+	if len(msgs) < DefaultHeadKeep+r.compressionTailKeep()+2 {
 		return nil
 	}
 
@@ -1265,9 +1265,11 @@ func (r *SessionRunner) compress(ctx context.Context, sink EventSink) (*Compress
 		model = r.cfg.Config.SummaryModel
 	}
 
+	r.flushMemoryBeforeCompression(ctx)
+
 	res, err := CompressSession(ctx, r.cfg.Store, provider, model, r.session.ID, CompressionConfig{
 		HeadKeep: DefaultHeadKeep,
-		TailKeep: DefaultTailKeep,
+		TailKeep: r.compressionTailKeep(),
 	})
 	if err != nil {
 		return nil, err
@@ -1281,6 +1283,36 @@ func (r *SessionRunner) compress(ctx context.Context, sink EventSink) (*Compress
 		emit(sink, Event{Type: EventUsage, Usage: &usage})
 	}
 	return res, nil
+}
+
+// compressionTailKeep resolves how many trailing messages compression
+// protects: the configured compression.protect_last_n, else the default.
+func (r *SessionRunner) compressionTailKeep() int {
+	if r.cfg.Config != nil {
+		if n := r.cfg.Config.Compression.ProtectLastN; n > 0 {
+			return n
+		}
+	}
+	return DefaultTailKeep
+}
+
+// flushMemoryBeforeCompression hands the span that is about to be summarized
+// to the background reviewer, so durable facts in it are extracted while the
+// messages still exist as distinct history (spec 1.2). It never blocks the
+// compression pass; when the reviewer is busy the snippet is queued.
+func (r *SessionRunner) flushMemoryBeforeCompression(ctx context.Context) {
+	if r.reviewer == nil || r.cfg.Store == nil {
+		return
+	}
+	msgs, err := r.cfg.Store.GetActiveMessages(ctx, r.session.ID)
+	if err != nil {
+		return
+	}
+	_, middle, _ := SelectCompressionSpan(msgs, DefaultHeadKeep, r.compressionTailKeep())
+	if len(middle) == 0 {
+		return
+	}
+	r.reviewer.ScheduleFlush("History about to be compressed into a summary:\n\n" + renderCompressionTranscript(middle))
 }
 
 // makeTitle derives a session title from the first user message.

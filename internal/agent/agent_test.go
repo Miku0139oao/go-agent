@@ -520,6 +520,12 @@ func TestPromptCacheFreezeInvariant(t *testing.T) {
 	if strings.Contains(frozenPrompt, "Uses Windows 11") {
 		t.Fatal("frozen prompt mutated by memory tool")
 	}
+
+	// A session created after the write loads the fact from disk.
+	fresh := h.newRunner(&mockProvider{}, nil)
+	if !strings.Contains(fresh.SystemPrompt(), "Uses Windows 11") {
+		t.Fatal("new session did not load the memory update")
+	}
 }
 
 func toolDefsEqual(a, b []llm.ToolDef) bool {
@@ -562,11 +568,17 @@ func TestCompressionSummarizesMiddleAndPreservesToolPairs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	callsJSON := `[{"id":"c1","name":"read_file","arguments":"{}"}]`
+	// Each assistant turn issues three parallel tool calls; the span logic must
+	// keep every call/result group whole no matter where a boundary lands.
+	callsJSON := `[{"id":"c1","name":"read_file","arguments":"{}"},` +
+		`{"id":"c2","name":"read_file","arguments":"{}"},` +
+		`{"id":"c3","name":"read_file","arguments":"{}"}]`
 	appendMsg("user", "start the long migration task with distinctive needle-zeta", "", "", "")
 	for i := 0; i < 8; i++ {
 		appendMsg("assistant", fmt.Sprintf("step %d reading", i), callsJSON, "", "")
-		appendMsg("tool", fmt.Sprintf("file contents %d needle-zeta", i), "", "c1", "read_file")
+		for j := 1; j <= 3; j++ {
+			appendMsg("tool", fmt.Sprintf("file %d-%d contents needle-zeta", i, j), "", fmt.Sprintf("c%d", j), "read_file")
+		}
 		appendMsg("user", fmt.Sprintf("continue %d", i), "", "", "")
 	}
 	appendMsg("assistant", "final summary.", "", "", "")
@@ -766,6 +778,75 @@ func TestAutoCompressionTriggeredByThreshold(t *testing.T) {
 	}
 	if !foundSummary {
 		t.Fatal("summary not converted to a user message")
+	}
+}
+
+// TestCompressionFlushesSpanToReviewer verifies spec 1.2's pre-compression
+// memory flush: the span about to be summarized is handed to the background
+// reviewer while its messages still exist as distinct history.
+func TestCompressionFlushesSpanToReviewer(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	reply := func(llm.ChatRequest) *llm.CompletionResponse {
+		return &llm.CompletionResponse{Content: "## Decisions\n- x", Usage: llm.Usage{InputTokens: 5, OutputTokens: 5}}
+	}
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{reply, reply, reply, reply}}
+	cfg := h.cfg(provider, nil)
+	cfg.Config.Memory.BackgroundReview = true
+	runner, err := NewSessionRunner(ctx, cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = runner.ShutdownBackground(shutdownCtx)
+	}()
+
+	for i := 0; i < 20; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		content := fmt.Sprintf("filler %d", i)
+		if i == 5 {
+			content = "durable fact needle-omega"
+		}
+		if err := h.store.AppendMessage(ctx, &store.Message{SessionID: runner.SessionID(), Role: role, Content: content}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := runner.Compress(ctx, nil)
+	if err != nil {
+		t.Fatalf("Compress: %v", err)
+	}
+	if res == nil || res.CompressedCount == 0 {
+		t.Fatalf("compression did not run: %+v", res)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = runner.ShutdownBackground(shutdownCtx)
+	cancel()
+
+	provider.mu.Lock()
+	reqs := append([]llm.ChatRequest(nil), provider.requests...)
+	provider.mu.Unlock()
+	var sawFlush, sawSummary bool
+	for _, req := range reqs {
+		if req.SystemPrompt == backgroundReviewPrompt && len(req.Messages) > 0 &&
+			strings.Contains(req.Messages[0].Content, "needle-omega") {
+			sawFlush = true
+		}
+		if req.SystemPrompt == compressionSystemPrompt {
+			sawSummary = true
+		}
+	}
+	if !sawFlush {
+		t.Fatalf("compressible span was not handed to the background reviewer (%d requests)", len(reqs))
+	}
+	if !sawSummary {
+		t.Fatal("compression summary was not requested")
 	}
 }
 

@@ -60,6 +60,11 @@ func (t *MemoryTool) ParametersSchema() map[string]any {
 	}
 }
 
+// memoryWriteNotice tells the model that a write is durable but does not
+// change the frozen prompt of the running session (spec 1.2).
+const memoryWriteNotice = "\nNote: written to disk immediately; it loads at the start of the next session. " +
+	"This session's system prompt stays frozen."
+
 type memoryArgs struct {
 	Target  string `json:"target"`
 	Action  string `json:"action"`
@@ -102,7 +107,7 @@ func (t *MemoryTool) Execute(_ context.Context, raw json.RawMessage) (string, er
 		if readErr != nil {
 			content = ""
 		}
-		return "Added to " + string(target) + " memory.\n" + formatMemoryResult(target, content, stats), nil
+		return "Added to " + string(target) + " memory.\n" + formatMemoryResult(target, content, stats) + memoryWriteNotice, nil
 
 	case "replace":
 		if strings.TrimSpace(args.OldText) == "" {
@@ -119,7 +124,7 @@ func (t *MemoryTool) Execute(_ context.Context, raw json.RawMessage) (string, er
 		if readErr != nil {
 			content = ""
 		}
-		return "Replaced matching entry in " + string(target) + " memory.\n" + formatMemoryResult(target, content, stats), nil
+		return "Replaced matching entry in " + string(target) + " memory.\n" + formatMemoryResult(target, content, stats) + memoryWriteNotice, nil
 
 	case "remove":
 		if strings.TrimSpace(args.OldText) == "" {
@@ -133,7 +138,7 @@ func (t *MemoryTool) Execute(_ context.Context, raw json.RawMessage) (string, er
 		if readErr != nil {
 			content = ""
 		}
-		return "Removed matching entry from " + string(target) + " memory.\n" + formatMemoryResult(target, content, stats), nil
+		return "Removed matching entry from " + string(target) + " memory.\n" + formatMemoryResult(target, content, stats) + memoryWriteNotice, nil
 
 	case "":
 		return "", errors.New("memory: action is required (read, add, replace or remove)")

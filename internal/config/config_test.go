@@ -235,6 +235,9 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.IdleTimeoutSeconds != 120 {
 		t.Fatalf("idle timeout = %d, want 120", cfg.IdleTimeoutSeconds)
 	}
+	if cfg.Compression.ProtectLastN != 12 {
+		t.Fatalf("protect_last_n = %d, want 12", cfg.Compression.ProtectLastN)
+	}
 	if cfg.Memory.MemoryCharLimit != 2200 || cfg.Memory.UserCharLimit != 1375 || cfg.Memory.NudgeTurns != 10 {
 		t.Fatalf("memory defaults = %+v", cfg.Memory)
 	}
