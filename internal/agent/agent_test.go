@@ -548,8 +548,8 @@ func TestCompressionSummarizesMiddleAndPreservesToolPairs(t *testing.T) {
 	ctx := context.Background()
 
 	// Build history: user, then repeated (assistant w/ tool call, tool result)
-	// groups, then a final assistant — long enough that the 2/6 window forces
-	// the middle span to straddle a tool group.
+	// groups, then a final assistant — long enough that the head/tail window
+	// forces the middle span to straddle a tool group.
 	sess := &store.Session{Source: "test", Provider: "mock", Model: "mock-1"}
 	if err := h.store.CreateSession(ctx, sess); err != nil {
 		t.Fatal(err)
@@ -564,7 +564,7 @@ func TestCompressionSummarizesMiddleAndPreservesToolPairs(t *testing.T) {
 	}
 	callsJSON := `[{"id":"c1","name":"read_file","arguments":"{}"}]`
 	appendMsg("user", "start the long migration task with distinctive needle-zeta", "", "", "")
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 8; i++ {
 		appendMsg("assistant", fmt.Sprintf("step %d reading", i), callsJSON, "", "")
 		appendMsg("tool", fmt.Sprintf("file contents %d needle-zeta", i), "", "c1", "read_file")
 		appendMsg("user", fmt.Sprintf("continue %d", i), "", "", "")
@@ -713,7 +713,9 @@ func TestAutoCompressionTriggeredByThreshold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 12; i++ {
+	// The default tail guard protects the last 12 messages, so seed well past
+	// head+tail before expecting a compressible middle.
+	for i := 0; i < 24; i++ {
 		role := "user"
 		if i%2 == 1 {
 			role = "assistant"
@@ -1470,6 +1472,9 @@ func TestCancelDuringToolStillPersistsToolResultRow(t *testing.T) {
 	for _, m := range msgs {
 		if m.Role == "tool" && m.ToolCallID == "call-cancel-1" {
 			foundTool = true
+			if m.Content != "interrupted by user" {
+				t.Fatalf("interrupted tool result = %q, want %q", m.Content, "interrupted by user")
+			}
 		}
 	}
 	if !foundTool {

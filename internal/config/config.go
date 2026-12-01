@@ -21,18 +21,21 @@ const (
 	DefaultModel             = "gpt-4o"
 	DefaultContextWindow     = 128000
 	DefaultMaxTokens         = 8192
-	DefaultCompressThreshold = 0.7
+	DefaultCompressThreshold = 0.65
 	DefaultApprovalMode      = "ask"
 	// DefaultMaxIterations bounds one turn's ReAct iterations. It is deliberately
 	// generous: stalling is detected separately (see agent.defaultStallRepeats),
 	// so a low cap would truncate legitimate multi-file work mid-way.
-	DefaultMaxIterations         = 100
+	DefaultMaxIterations = 100
+	// DefaultIdleTimeoutSeconds aborts a model stream that produces no events
+	// for this long.
+	DefaultIdleTimeoutSeconds    = 120
 	DefaultMemoryCharLimit       = 2200
 	DefaultUserCharLimit         = 1375
 	DefaultNudgeTurns            = 10
 	DefaultMaxConcurrentSubagent = 3
 	DefaultMaxSubagentDepth      = 1
-	DefaultSubagentMaxIterations = 15
+	DefaultSubagentMaxIterations = 40
 	DefaultSearchProvider        = "auto"
 	DefaultMaxExtractChars       = 16000
 	DefaultDiscordTokenEnv       = "DISCORD_BOT_TOKEN"
@@ -105,6 +108,9 @@ type Config struct {
 	ReasoningEffort string `yaml:"reasoning_effort,omitempty"`
 	// MaxIterations caps tool-calling iterations per user turn.
 	MaxIterations int `yaml:"max_iterations"`
+	// IdleTimeoutSeconds aborts a model stream that emits no events for this
+	// long. Zero selects the default; a negative value disables the watchdog.
+	IdleTimeoutSeconds int `yaml:"idle_timeout_seconds"`
 
 	Memory   MemoryConfig   `yaml:"memory"`
 	Skills   SkillsConfig   `yaml:"skills"`
@@ -248,13 +254,14 @@ type DiscordConfig struct {
 // DefaultConfig returns a fully populated configuration.
 func DefaultConfig() *Config {
 	return &Config{
-		Provider:          DefaultProvider,
-		Model:             DefaultModel,
-		ContextWindow:     DefaultContextWindow,
-		MaxTokens:         DefaultMaxTokens,
-		CompressThreshold: DefaultCompressThreshold,
-		ApprovalMode:      DefaultApprovalMode,
-		MaxIterations:     DefaultMaxIterations,
+		Provider:           DefaultProvider,
+		Model:              DefaultModel,
+		ContextWindow:      DefaultContextWindow,
+		MaxTokens:          DefaultMaxTokens,
+		CompressThreshold:  DefaultCompressThreshold,
+		ApprovalMode:       DefaultApprovalMode,
+		MaxIterations:      DefaultMaxIterations,
+		IdleTimeoutSeconds: DefaultIdleTimeoutSeconds,
 		Memory: MemoryConfig{
 			MemoryCharLimit: DefaultMemoryCharLimit,
 			UserCharLimit:   DefaultUserCharLimit,
@@ -367,6 +374,9 @@ func (c *Config) applyDefaults() {
 	c.ApprovalMode = strings.ToLower(strings.TrimSpace(c.ApprovalMode))
 	if c.MaxIterations == 0 {
 		c.MaxIterations = d.MaxIterations
+	}
+	if c.IdleTimeoutSeconds == 0 {
+		c.IdleTimeoutSeconds = d.IdleTimeoutSeconds
 	}
 	if c.Memory.MemoryCharLimit == 0 {
 		c.Memory.MemoryCharLimit = d.Memory.MemoryCharLimit

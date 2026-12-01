@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -23,7 +24,7 @@ import (
 const (
 	defaultMaxIterations = 100
 	defaultContextWindow = 128000
-	defaultCompressAt    = 0.7
+	defaultCompressAt    = 0.65
 	// maxTitleRunes bounds the auto-generated session title.
 	maxTitleRunes = 60
 	// summarizeToolOutputCap bounds tool output stored in the transcript.
@@ -33,6 +34,9 @@ const (
 	// arguments is looping, not making progress; aborting is cheaper than
 	// running out the iteration budget.
 	defaultStallRepeats = 5
+	// defaultFailedStallRepeats aborts sooner when every call in the repeated
+	// batch is failing: retrying a broken command three times teaches nothing.
+	defaultFailedStallRepeats = 3
 )
 
 // steerMessagePrefix marks a mid-turn steering message in the persisted
@@ -69,6 +73,8 @@ type RunnerConfig struct {
 
 	// NudgeTurns overrides config.Memory.NudgeTurns when > 0.
 	NudgeTurns int
+	// IdleTimeout overrides the config-derived stream idle timeout when > 0.
+	IdleTimeout time.Duration
 	// Now overrides the clock (tests).
 	Now func() time.Time
 }
@@ -92,6 +98,8 @@ type SessionRunner struct {
 	providerName  string
 	modelName     string
 	maxIterations int
+	// idleTimeout aborts a model stream with no events; zero disables it.
+	idleTimeout time.Duration
 
 	// reasoningEffort is forwarded to every chat request.
 	reasoningEffort string
@@ -142,6 +150,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 	if r.maxIterations <= 0 {
 		r.maxIterations = defaultMaxIterations
 	}
+	r.idleTimeout = idleTimeoutFrom(cfg)
 	r.nudgeTurns = cfg.NudgeTurns
 	if r.nudgeTurns <= 0 {
 		r.nudgeTurns = cfg.Config.Memory.NudgeTurns
@@ -493,7 +502,13 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 			tc := resp.ToolCalls[i]
 			content := out.text
 			if out.err != nil && content == "" {
-				content = "error: " + redact.Redact(out.err.Error())
+				if errors.Is(out.err, context.Canceled) {
+					// The turn was interrupted while this tool ran; the row still
+					// exists so the assistant's tool_calls never dangle.
+					content = "interrupted by user"
+				} else {
+					content = "error: " + redact.Redact(out.err.Error())
+				}
 			}
 			msg := &store.Message{
 				SessionID:  r.session.ID,
@@ -509,6 +524,15 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 		}
 		cancelPersist()
 		if err := ctx.Err(); err != nil {
+			return result, err
+		}
+
+		// A repeated batch whose calls all failed is a stall after fewer rounds:
+		// retrying the same broken command cannot make progress.
+		if repeatedBatches >= defaultFailedStallRepeats && allToolCallsFailed(outs) {
+			r.finishTurn(usedTools)
+			err := fmt.Errorf("agent: aborted after %d consecutive identical failing tool-call rounds (possible stall)", repeatedBatches)
+			emit(sink, Event{Type: EventError, Err: err})
 			return result, err
 		}
 
@@ -627,6 +651,20 @@ func (r *SessionRunner) flushLeftoverSteer() {
 	}
 }
 
+// allToolCallsFailed reports whether every outcome in a batch failed. A batch
+// with no calls is not considered failed.
+func allToolCallsFailed(outs []toolOutcome) bool {
+	if len(outs) == 0 {
+		return false
+	}
+	for _, out := range outs {
+		if out.err == nil {
+			return false
+		}
+	}
+	return true
+}
+
 // toolBatchSignature renders the identity of one tool-call batch for stall
 // detection. Arguments are canonicalized so formatting differences do not hide
 // an otherwise identical repeat.
@@ -651,6 +689,74 @@ func toolBatchSignature(calls []llm.ToolCall) string {
 	return b.String()
 }
 
+// idleWatchdog cancels a stream when no events arrive for d. Call Kick for
+// every stream event; Stop when the stream ends.
+type idleWatchdog struct {
+	kickCh   chan struct{}
+	done     chan struct{}
+	cancel   context.CancelFunc
+	timedOut atomic.Bool
+}
+
+func newIdleWatchdog(ctx context.Context, d time.Duration, cancel context.CancelFunc) *idleWatchdog {
+	w := &idleWatchdog{
+		kickCh: make(chan struct{}, 1),
+		done:   make(chan struct{}),
+		cancel: cancel,
+	}
+	go func() {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		for {
+			select {
+			case <-w.done:
+				return
+			case <-w.kickCh:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(d)
+			case <-timer.C:
+				w.timedOut.Store(true)
+				w.cancel()
+				return
+			}
+		}
+	}()
+	return w
+}
+
+// Kick resets the idle deadline. Safe on a nil watchdog.
+func (w *idleWatchdog) Kick() {
+	if w == nil {
+		return
+	}
+	select {
+	case w.kickCh <- struct{}{}:
+	default:
+	}
+}
+
+// Stop releases the watchdog. Safe on a nil watchdog.
+func (w *idleWatchdog) Stop() {
+	if w == nil {
+		return
+	}
+	select {
+	case <-w.done:
+		return
+	default:
+	}
+	close(w.done)
+	w.cancel()
+}
+
+// TimedOut reports whether the watchdog fired. Safe on a nil watchdog.
+func (w *idleWatchdog) TimedOut() bool { return w != nil && w.timedOut.Load() }
+
 // finishTurn advances the nudge bookkeeping after a turn.
 //
 // turnsSinceNudge counts tool-using turns since the last nudge (a pure chat turn
@@ -666,6 +772,23 @@ func (r *SessionRunner) finishTurn(usedTools bool) {
 	}
 }
 
+// idleTimeoutFrom resolves the stream idle timeout: an explicit runner
+// override wins, then config seconds, then the default. A negative config value
+// disables the watchdog.
+func idleTimeoutFrom(cfg RunnerConfig) time.Duration {
+	if cfg.IdleTimeout > 0 {
+		return cfg.IdleTimeout
+	}
+	seconds := cfg.Config.IdleTimeoutSeconds
+	if seconds < 0 {
+		return 0
+	}
+	if seconds == 0 {
+		seconds = config.DefaultIdleTimeoutSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 // callModel streams one completion and records usage.
 func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink EventSink, result *TurnResult) (*llm.CompletionResponse, error) {
 	req := llm.ChatRequest{
@@ -676,7 +799,16 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink 
 		MaxTokens:       r.cfg.Config.MaxTokens,
 		ReasoningEffort: r.reasoningEffort,
 	}
-	resp, err := llm.Collect(ctx, r.provider, req, func(ev llm.StreamEvent) {
+	streamCtx := ctx
+	var watchdog *idleWatchdog
+	if r.idleTimeout > 0 {
+		var cancel context.CancelFunc
+		streamCtx, cancel = context.WithCancel(ctx)
+		watchdog = newIdleWatchdog(streamCtx, r.idleTimeout, cancel)
+		defer watchdog.Stop()
+	}
+	resp, err := llm.Collect(streamCtx, r.provider, req, func(ev llm.StreamEvent) {
+		watchdog.Kick()
 		switch ev.Type {
 		case llm.EventTextDelta:
 			emit(sink, Event{Type: EventTextDelta, Text: ev.Text})
@@ -685,6 +817,9 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink 
 		}
 	})
 	if err != nil {
+		if watchdog != nil && watchdog.TimedOut() {
+			return nil, fmt.Errorf("agent: model stream idle for %s (no output); aborted", r.idleTimeout)
+		}
 		return nil, err
 	}
 

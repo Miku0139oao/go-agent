@@ -17,7 +17,7 @@ const (
 	// DefaultHeadKeep is how many leading active messages are never compressed.
 	DefaultHeadKeep = 2
 	// DefaultTailKeep is how many trailing active messages are never compressed.
-	DefaultTailKeep = 6
+	DefaultTailKeep = 12
 	// defaultSummaryMaxTokens caps the summarization completion.
 	defaultSummaryMaxTokens = 1500
 	// compressionTranscriptMaxRunes caps one message's contribution to the

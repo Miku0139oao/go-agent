@@ -3,9 +3,11 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go-agent/internal/llm"
 	"go-agent/internal/tools"
@@ -146,6 +148,78 @@ func TestSteerQueuedWhileIdleAppliesToNextTurn(t *testing.T) {
 	}
 	if runner.PendingSteer() != 0 {
 		t.Fatalf("PendingSteer after turn = %d, want 0", runner.PendingSteer())
+	}
+}
+
+// failingTool always errors, so repeated identical calls are a real stall.
+type failingTool struct{ saw atomic.Int32 }
+
+func (f *failingTool) Name() string                     { return "fail_tool" }
+func (f *failingTool) Description() string              { return "always fails" }
+func (f *failingTool) ParametersSchema() map[string]any { return map[string]any{"type": "object"} }
+func (f *failingTool) Execute(context.Context, json.RawMessage) (string, error) {
+	f.saw.Add(1)
+	return "", errors.New("tool failed")
+}
+
+func TestFailedStallDetectionAbortsAfterThree(t *testing.T) {
+	h := newHarness(t)
+	tool := &failingTool{}
+	reg := tools.NewRegistry()
+	reg.Register(tool)
+
+	replies := make([]func(llm.ChatRequest) *llm.CompletionResponse, 10)
+	for i := range replies {
+		replies[i] = toolReply("", toolCall("call-fail", "fail_tool", `{}`))
+	}
+	provider := &mockProvider{replies: replies}
+	cfg := h.cfg(provider, reg)
+	cfg.Config.MaxIterations = 10
+	runner, err := NewSessionRunner(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+
+	result, err := runner.RunTurn(context.Background(), "repeat the failure", nil)
+	if err == nil || !strings.Contains(err.Error(), "identical failing tool-call rounds") {
+		t.Fatalf("err = %v, want the failing-stall error", err)
+	}
+	if result == nil || result.Iterations != defaultFailedStallRepeats {
+		t.Fatalf("iterations = %+v, want %d", result, defaultFailedStallRepeats)
+	}
+	if got := tool.saw.Load(); got != defaultFailedStallRepeats {
+		t.Fatalf("tool ran %d times, want %d", got, defaultFailedStallRepeats)
+	}
+}
+
+// idleProvider never emits a stream event; only cancellation ends it.
+type idleProvider struct{}
+
+func (idleProvider) Name() string { return "idle" }
+func (idleProvider) Stream(ctx context.Context, _ llm.ChatRequest) (<-chan llm.StreamEvent, error) {
+	ch := make(chan llm.StreamEvent)
+	go func() {
+		defer close(ch)
+		<-ctx.Done()
+	}()
+	return ch, nil
+}
+
+func TestIdleTimeoutAbortsStalledStream(t *testing.T) {
+	h := newHarness(t)
+	cfg := h.cfg(idleProvider{}, nil)
+	cfg.IdleTimeout = 40 * time.Millisecond
+	runner, err := NewSessionRunner(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+	start := time.Now()
+	_, err = runner.RunTurn(context.Background(), "hang", nil)
+	if err == nil || !strings.Contains(err.Error(), "stream idle") {
+		t.Fatalf("err = %v, want the idle-timeout error", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("idle timeout took %s, watchdog did not fire promptly", elapsed)
 	}
 }
 

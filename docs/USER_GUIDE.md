@@ -1385,10 +1385,11 @@ Effort 控制模型「想多深」。等級越高，越適合難題，但也更�
 | `reasoning_effort` | 空（off） | `off`／`low`／`medium`／`high`／`xhigh` |
 | `context_window` | `128000` | 模型上下文大小（tokens），用於判斷何時壓縮 |
 | `max_tokens` | `8192` | 單次回覆上限 |
-| `compress_threshold` | `0.75` | 上下文使用率超過此比例就自動壓縮（0–1） |
+| `compress_threshold` | `0.65` | 上下文使用率超過此比例就自動壓縮（0–1） |
 | `summary_model` | 空 | 壓縮摘要用的模型；空表示與主模型相同 |
 | `approval_mode` | `ask` | 見 [第 7 節](#7-安全機制白話解說) |
-| `max_iterations` | `25` | 每個使用者回合最多幾輪工具呼叫 |
+| `max_iterations` | `100` | 每個使用者回合最多幾輪工具呼叫；可用 `--max-iterations` 單次覆寫 |
+| `idle_timeout_seconds` | `120` | 模型串流連續多久沒有輸出就中止本回合；負數停用 |
 | `memory.memory_char_limit` | `2200` | `MEMORY.md` 字數上限 |
 | `memory.user_char_limit` | `1375` | `USER.md` 字數上限 |
 | `memory.nudge_turns` | `10` | 使用工具幾輪後，提醒 Agent 更新記憶 |
@@ -1397,7 +1398,7 @@ Effort 控制模型「想多深」。等級越高，越適合難題，但也更�
 | `skills.disabled` | 空 | 要隱藏的技能名稱 |
 | `subagent.max_concurrent` | `3` | 子代理並行上限 |
 | `subagent.max_depth` | `1` | 子代理層數；設 `0` 可停用 `delegate_task` |
-| `subagent.max_iterations` | `15` | 子代理每回合的工具輪數上限 |
+| `subagent.max_iterations` | `40` | 子代理每回合的工具輪數上限 |
 | `sandbox.backend` | `local` | `local` 或 `docker` |
 | `sandbox.image` | `alpine:3.20` | Docker 沙盒映像 |
 | `sandbox.network` | `none` | Docker 沙盒網路 |
@@ -1428,10 +1429,11 @@ api_key_env: ""
 reasoning_effort: ""          # off / low / medium / high / xhigh；空 = off
 context_window: 128000
 max_tokens: 8192
-compress_threshold: 0.75
+compress_threshold: 0.65
 summary_model: ""
 approval_mode: ask
-max_iterations: 25
+max_iterations: 100
+idle_timeout_seconds: 120
 
 memory:
   memory_char_limit: 2200
@@ -1446,7 +1448,7 @@ skills:
 subagent:
   max_concurrent: 3
   max_depth: 1
-  max_iterations: 15
+  max_iterations: 40
 
 web:
   max_extract_chars: 16000
@@ -1583,8 +1585,9 @@ Agent 自己也能透過 `cronjob_manage` 工具管理任務，例如「每天�
 ### 8-12 子代理與上下文壓縮
 
 - **子代理**：當工作可以拆成多個獨立子任務時，Agent 會用 `delegate_task` 分給隔離的子 Agent 並行處理。子 Agent 有獨立的上下文與工具，但**不能寫入記憶、不能管理 Cron**，也不會回頭問你問題。相關上限見 `subagent.*`。
-- **自動壓縮**：當估計上下文超過 `context_window × compress_threshold`（預設 `128000 × 0.75`），舊訊息會被摘要成一段，保留近期訊息。被壓縮的訊息仍留在 `state.db`，可用 `session_search` 搜尋，`/export` 也會包含。
+- **自動壓縮**：當估計上下文超過 `context_window × compress_threshold`（預設 `128000 × 0.65`），舊訊息會被摘要成一段，保留開頭 2 則與最近 12 則訊息；工具呼叫與其結果永遠成對保留，不會被切開。被壓縮的訊息仍留在 `state.db`，可用 `session_search` 搜尋，`/export` 也會包含。
 - **手動壓縮**：`/compress`（終端機與聊天軟體都支援）。
+- **防卡死**：同一批完全相同的工具呼叫連續重複且全部失敗 3 輪、成功重複 5 輪，或模型串流超過 `idle_timeout_seconds`（預設 120 秒）沒有任何輸出，本回合會自動中止並說明原因；已完成的訊息與工具結果都會保留。
 
 ### 8-13 網路搜尋與抓取
 

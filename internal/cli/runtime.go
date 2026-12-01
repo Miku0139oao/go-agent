@@ -492,6 +492,8 @@ type RunnerOptions struct {
 	// ExtraTools are added to this session's registry only (for example MCP
 	// servers supplied by an ACP client).
 	ExtraTools []tools.Tool
+	// MaxIterations overrides config.MaxIterations for this session when > 0.
+	MaxIterations int
 }
 
 // NewSessionRunner opens a new (or resumed) session wired with the full tool
@@ -549,7 +551,7 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 	}
 
 	runner, err := agent.NewSessionRunner(ctx, agent.RunnerConfig{
-		Config:          rt.Cfg,
+		Config:          cfgForRunner(rt.Cfg, opts.MaxIterations),
 		Paths:           rt.Paths,
 		Store:           rt.Store,
 		Memory:          rt.Memory,
@@ -576,6 +578,17 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 	rt.runners = append(rt.runners, runner)
 	rt.runnerMu.Unlock()
 	return runner, nil
+}
+
+// cfgForRunner returns cfg, optionally with this session's iteration cap
+// overridden. The shared runtime config is never mutated.
+func cfgForRunner(cfg *config.Config, maxIterations int) *config.Config {
+	if cfg == nil || maxIterations <= 0 {
+		return cfg
+	}
+	clone := *cfg
+	clone.MaxIterations = maxIterations
+	return &clone
 }
 
 // firstNonEmpty returns the first non-blank string.

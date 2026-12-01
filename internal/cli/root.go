@@ -24,15 +24,16 @@ import (
 
 // rootFlags holds the root command's flag values.
 type rootFlags struct {
-	query    string
-	querySet bool
-	plain    bool
-	resume   string
-	yolo     bool
-	provider string
-	model    string
-	effort   string
-	images   []string
+	query         string
+	querySet      bool
+	plain         bool
+	resume        string
+	yolo          bool
+	provider      string
+	model         string
+	effort        string
+	images        []string
+	maxIterations int
 }
 
 // NewRootCmd builds the `go-agent` command tree.
@@ -84,6 +85,8 @@ skills, scheduled jobs, MCP tool servers, and WhatsApp/Discord gateways.`,
 		"override reasoning effort for this execution (off, low, medium, high, xhigh)")
 	cmd.Flags().StringArrayVar(&f.images, "image", nil,
 		"attach an image file (PNG, JPEG, WebP or GIF, <= 5 MiB) to the -q prompt; repeatable")
+	cmd.Flags().IntVar(&f.maxIterations, "max-iterations", 0,
+		"override the maximum tool-calling iterations for this run (0 uses config)")
 
 	cmd.AddCommand(
 		newConfigCmd(),
@@ -148,8 +151,9 @@ func runRoot(cmd *cobra.Command, f rootFlags) error {
 
 	guard := rt.ApprovalGuard("")
 	runner, err := rt.NewSessionRunner(ctx, RunnerOptions{
-		Guard:    guard,
-		ResumeID: f.resume,
+		Guard:         guard,
+		ResumeID:      f.resume,
+		MaxIterations: f.maxIterations,
 	})
 	if err != nil {
 		return err
@@ -165,8 +169,9 @@ func runRoot(cmd *cobra.Command, f rootFlags) error {
 		Guard:  guard,
 		NewSessionFn: func(ctx context.Context, resumeID string) (*agent.SessionRunner, error) {
 			next, err := rt.NewSessionRunner(ctx, RunnerOptions{
-				Guard:    guard,
-				ResumeID: resumeID,
+				Guard:         guard,
+				ResumeID:      resumeID,
+				MaxIterations: f.maxIterations,
 			})
 			if err != nil {
 				return nil, err
