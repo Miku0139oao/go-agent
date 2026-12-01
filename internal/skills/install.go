@@ -923,6 +923,10 @@ func looksLikeText(data []byte) bool {
 }
 
 func commitPlans(primaryAbs string, opts InstallOptions, plans []*installPlan) ([]InstalledSkill, error) {
+	// Canonicalize the root before scanning so the loader's SkillMeta.Dir
+	// values and the targets built below share one spelling. On Windows this
+	// expands 8.3 short names (RUNNER~1) that os.MkdirTemp/TempDir can yield.
+	primaryAbs = resolvePath(primaryAbs)
 	loader := NewLoader(primaryAbs, nil, nil)
 	existingList, err := loader.List()
 	if err != nil {
@@ -935,15 +939,12 @@ func commitPlans(primaryAbs string, opts InstallOptions, plans []*installPlan) (
 
 	targets := make([]string, len(plans))
 	superseded := make([]string, len(plans))
-	if primaryReal, err := filepath.EvalSymlinks(primaryAbs); err == nil {
-		primaryAbs = primaryReal
-	}
 	for i, plan := range plans {
 		target := filepath.Join(primaryAbs, filepath.FromSlash(opts.Category), plan.name)
 		if opts.Category == "" {
 			target = filepath.Join(primaryAbs, plan.name)
 		}
-		if target == primaryAbs || !isWithin(primaryAbs, target) {
+		if sameDir(target, primaryAbs) || !isWithin(primaryAbs, target) {
 			return nil, fmt.Errorf("%w: refusing to install %q to %q", ErrOutsideRoot, plan.name, target)
 		}
 		if err := ensureAncestorsWithin(primaryAbs, target); err != nil {
@@ -955,8 +956,8 @@ func commitPlans(primaryAbs string, opts InstallOptions, plans []*installPlan) (
 			if !opts.Overwrite {
 				return nil, fmt.Errorf("%w: %q already exists in %s", ErrSkillExists, plan.name, meta.Dir)
 			}
-			if meta.Dir != target {
-				if meta.Dir == primaryAbs || !isWithin(primaryAbs, meta.Dir) {
+			if !sameDir(meta.Dir, target) {
+				if sameDir(meta.Dir, primaryAbs) || !isWithin(primaryAbs, meta.Dir) {
 					return nil, fmt.Errorf("%w: existing skill directory %q", ErrOutsideRoot, meta.Dir)
 				}
 				superseded[i] = meta.Dir
@@ -1067,10 +1068,11 @@ func commitPlans(primaryAbs string, opts InstallOptions, plans []*installPlan) (
 // target (plus target itself, if it exists) resolves within root after symlink
 // evaluation, preventing symlinked category directories from escaping root.
 func ensureAncestorsWithin(root, target string) error {
+	root = resolvePath(root)
 	cur := target
 	for {
 		if real, err := filepath.EvalSymlinks(cur); err == nil {
-			if real != root && !isWithin(root, real) {
+			if !isWithin(root, real) {
 				return fmt.Errorf("%w: symlinked ancestor %q resolves outside %q", ErrOutsideRoot, cur, root)
 			}
 			return nil
@@ -1078,7 +1080,7 @@ func ensureAncestorsWithin(root, target string) error {
 			return fmt.Errorf("skills: inspect %q: %w", cur, err)
 		}
 		parent := filepath.Dir(cur)
-		if parent == cur || parent == root {
+		if sameDir(parent, cur) || sameDir(parent, root) {
 			return nil
 		}
 		cur = parent

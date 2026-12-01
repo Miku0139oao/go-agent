@@ -145,7 +145,7 @@ func (m *Manager) Create(name, category, description, body string, tags []string
 		skillDir = filepath.Join(primaryAbs, filepath.FromSlash(category))
 	}
 	skillDir = filepath.Join(skillDir, name)
-	if !isWithin(primaryAbs, skillDir) || skillDir == primaryAbs {
+	if !isWithin(primaryAbs, skillDir) || sameDir(skillDir, primaryAbs) {
 		return nil, nil, fmt.Errorf("%w: %q", ErrOutsideRoot, skillDir)
 	}
 
@@ -265,7 +265,7 @@ func (m *Manager) Delete(name string) error {
 	if err != nil {
 		return fmt.Errorf("skills: resolve %q: %w", m.primaryDir, err)
 	}
-	if skillDir == primaryAbs || !isWithin(primaryAbs, skillDir) {
+	if sameDir(skillDir, primaryAbs) || !isWithin(primaryAbs, skillDir) {
 		return fmt.Errorf("%w: refusing to delete %q", ErrOutsideRoot, skillDir)
 	}
 	if err := os.RemoveAll(skillDir); err != nil {
@@ -417,7 +417,65 @@ func renderSkillFile(name, description string, tags []string, body string) (stri
 	return b.String(), nil
 }
 
+// resolvePath canonicalizes p to an absolute, symlink-free path. On Windows
+// this also expands 8.3 short names (C:\Users\RUNNER~1\...) to their long
+// form, so two spellings of the same directory compare equal. A path that does
+// not exist yet is resolved through its deepest existing ancestor and the
+// missing tail is re-appended verbatim.
+func resolvePath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = p
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	tail := ""
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		tail = filepath.Join(filepath.Base(cur), tail)
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			if tail == "" {
+				return real
+			}
+			return filepath.Join(real, tail)
+		}
+	}
+}
+
+// sameDir reports whether a and b name the same directory. Both sides are
+// canonicalized so 8.3 short names and symlinked roots compare equal;
+// filepath.Rel compares path elements case-insensitively on Windows.
+func sameDir(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if a == "" || b == "" {
+		return false
+	}
+	rel, err := filepath.Rel(resolvePath(a), resolvePath(b))
+	return err == nil && rel == "."
+}
+
+// isWithin reports whether target is base or lives beneath it.
 func isWithin(base, target string) bool {
+	if base == "" || target == "" {
+		return false
+	}
+	if withinResolved(base, target) {
+		return true
+	}
+	// Mismatched spellings (8.3 short names, symlinked roots) can make the
+	// plain relative check fail; retry with canonical paths.
+	return withinResolved(resolvePath(base), resolvePath(target))
+}
+
+func withinResolved(base, target string) bool {
 	rel, err := filepath.Rel(base, target)
 	if err != nil {
 		return false

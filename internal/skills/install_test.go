@@ -179,8 +179,8 @@ func TestInstallSingleSkillFromGitHub(t *testing.T) {
 	if got.Files != 3 {
 		t.Fatalf("files = %d, want 3", got.Files)
 	}
-	if got.Dir != filepath.Join(primary, "docker-deploy") {
-		t.Fatalf("dir = %q", got.Dir)
+	if want := filepath.Join(primary, "docker-deploy"); !sameDir(got.Dir, want) {
+		t.Fatalf("dir = %q, want %q", got.Dir, want)
 	}
 	if len(got.Warnings) != 0 {
 		t.Fatalf("unexpected warnings: %v", got.Warnings)
@@ -491,7 +491,7 @@ func TestInstallCategoryOverride(t *testing.T) {
 		t.Fatalf("results = %+v", results)
 	}
 	wantDir := filepath.Join(primary, "devops", "containers", "docker")
-	if results[0].Dir != wantDir {
+	if !sameDir(results[0].Dir, wantDir) {
 		t.Fatalf("dir = %q, want %q", results[0].Dir, wantDir)
 	}
 	loader := NewLoader(primary, nil, nil)
