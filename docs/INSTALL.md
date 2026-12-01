@@ -96,6 +96,13 @@ linux/arm64. It is a distroless static image running as the non-root user
 entrypoint is `/go-agent`, and the default command is
 `gateway start --cron-only` (a resident scheduler that needs no adapters).
 
+A package pushed by the Release workflow's `GITHUB_TOKEN` starts out
+**private**, even though the repository is public. After the first release,
+make it public once: GitHub → your profile → **Packages** → `go-agent` →
+**Package settings** → **Change visibility** → **Public**. Until then,
+`docker login ghcr.io` with a personal access token that has `read:packages`
+makes `docker pull` work.
+
 ```sh
 docker pull ghcr.io/miku0139oao/go-agent:latest
 ```
@@ -186,7 +193,7 @@ Verify:
 
 ```sh
 gh release view v0.1.0
-docker pull ghcr.io/miku0139oao/go-agent:v0.1.0
+docker pull ghcr.io/miku0139oao/go-agent:v0.1.0   # if unauthorized: see the package-visibility note above
 curl -fsSL https://raw.githubusercontent.com/Miku0139oao/go-agent/master/install.sh \
   | sh -s -- --version v0.1.0
 ```
