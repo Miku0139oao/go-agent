@@ -822,6 +822,10 @@ func execToolErr(t *testing.T, tool *ManageTool, args map[string]any) error {
 func TestManageToolCRUD(t *testing.T) {
 	st := newTestStore(t)
 	tool := NewManageTool(st)
+	// Exercise the human-enabled configuration: allow_dangerous is only
+	// model-facing when the operator turns it on (the default fail-closed
+	// behavior is covered by tool_allow_dangerous_test.go).
+	tool.AllowDangerousParam = true
 	tool.NowFunc = func() time.Time { return time.Date(2026, 1, 2, 8, 0, 0, 0, time.UTC) }
 
 	// Interface conformance.

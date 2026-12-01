@@ -171,6 +171,11 @@ type Config struct {
 	Web      WebConfig      `yaml:"web"`
 	// Security configures the network policy (policy, not a sandbox).
 	Security SecurityConfig `yaml:"security"`
+	// Tools selects which tools sessions expose. The zero value means the
+	// default set with all booleans' historical defaults.
+	Tools ToolsConfig `yaml:"tools"`
+	// Cron configures what agent-created scheduled jobs may do.
+	Cron CronConfig `yaml:"cron"`
 	// Sandbox configures optional container isolation for terminal commands.
 	Sandbox SandboxConfig `yaml:"sandbox"`
 	// MCPServers declares external MCP servers keyed by name.
@@ -270,6 +275,92 @@ func (c Config) ContextWindowFor(provider, model string) int {
 		return c.ContextWindow
 	}
 	return DefaultContextWindow
+}
+
+// ToolsConfig selects the tool surface sessions expose. The zero value is the
+// default: every standard tool, subject to the pre-existing switches
+// (web.enabled, security.network, subagent.max_depth, availability).
+type ToolsConfig struct {
+	// Enabled, when non-empty, restricts every session to exactly these tool
+	// names. Unknown names are rejected by Validate (fail closed).
+	Enabled []string `yaml:"enabled,omitempty"`
+	// Disabled removes these tool names from whatever set would otherwise be
+	// exposed. Unknown names are rejected by Validate.
+	Disabled []string `yaml:"disabled,omitempty"`
+	// Webhook restricts inbound webhook sessions to this tool set. nil means
+	// the webhook-safe preset: web_search, web_extract, vision_analyze and
+	// session_search (read-only tools; webhook payloads are untrusted).
+	Webhook []string `yaml:"webhook,omitempty"`
+	// Cron restricts cron-job sessions to this tool set. nil means the cron
+	// preset: like standard minus cronjob_manage (see cron.allow_agent_scheduling
+	// for re-enabling it).
+	Cron []string `yaml:"cron,omitempty"`
+}
+
+// CronConfig configures agent-created scheduled jobs.
+type CronConfig struct {
+	// AgentScheduling, when true, keeps cronjob_manage in cron-job sessions so
+	// a scheduled run can create further jobs. Default false: a job cannot
+	// spawn more jobs behind the user's back.
+	AgentScheduling bool `yaml:"allow_agent_scheduling"`
+	// AllowDangerousFromAgent, when true, lets the model create jobs with
+	// allow_dangerous=true (a model-facing schema field by default). It is off
+	// by default: otherwise a single tool call silently schedules unattended
+	// YOLO runs. Humans enable dangerous jobs by editing config, not the model.
+	AllowDangerousFromAgent bool `yaml:"allow_dangerous_from_agent"`
+}
+
+// BuiltinToolNames is the set of standard tool names the registry may expose.
+// The list is used to validate tools.enabled/disabled/webhook/cron fail-closed.
+var BuiltinToolNames = []string{
+	"terminal", "run_go", "process_manage", "read_file", "write_file",
+	"patch_file", "search_files", "web_search", "web_extract", "memory",
+	"skills_list", "skill_view", "skill_manage", "session_search",
+	"mcp_search", "mcp_describe", "mcp_call",
+	"vision_analyze", "delegate_task", "agent_manage", "cronjob_manage",
+}
+
+// KnownToolName reports whether name is a standard tool or an MCP tool name
+// (per-server MCP tools are dynamic, so any mcp_ prefixed name is accepted).
+func KnownToolName(name string) bool {
+	name = strings.TrimSpace(name)
+	for _, known := range BuiltinToolNames {
+		if name == known {
+			return true
+		}
+	}
+	return strings.HasPrefix(name, "mcp_")
+}
+
+// webhookSafeTools is the default tool set for inbound webhook sessions. The
+// payload is untrusted third-party content, so only read-only lookup tools
+// are exposed; state-changing tools are omitted.
+var webhookSafeTools = []string{"web_search", "web_extract", "vision_analyze", "session_search"}
+
+// WebhookToolNames returns the resolved webhook session tool allow-list.
+func (c Config) WebhookToolNames() []string {
+	if len(c.Tools.Webhook) > 0 {
+		return c.Tools.Webhook
+	}
+	return webhookSafeTools
+}
+
+// CronToolNames returns the resolved cron session tool allow-list. When
+// AgentScheduling is on, cronjob_manage stays available to the job.
+func (c Config) CronToolNames() []string {
+	if len(c.Tools.Cron) > 0 {
+		out := make([]string, len(c.Tools.Cron))
+		copy(out, c.Tools.Cron)
+		return out
+	}
+	out := make([]string, 0, len(BuiltinToolNames))
+	for _, name := range BuiltinToolNames {
+		if name == "cronjob_manage" && !c.Cron.AgentScheduling {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 // MemoryConfig bounds the curated memory files.
@@ -884,6 +975,10 @@ func (c *Config) applyDefaults() {
 	if c.Retry.MaxBackoffMs == 0 {
 		c.Retry.MaxBackoffMs = d.Retry.MaxBackoffMs
 	}
+	c.Tools.Enabled = trimList(c.Tools.Enabled)
+	c.Tools.Disabled = trimList(c.Tools.Disabled)
+	c.Tools.Webhook = trimList(c.Tools.Webhook)
+	c.Tools.Cron = trimList(c.Tools.Cron)
 	c.ReasoningEffort = strings.ToLower(strings.TrimSpace(c.ReasoningEffort))
 	if strings.TrimSpace(c.Sandbox.Backend) == "" {
 		c.Sandbox.Backend = d.Sandbox.Backend
@@ -991,6 +1086,23 @@ func (c *Config) Validate() error {
 	case "", NetworkAllowed, NetworkOff:
 	default:
 		return fmt.Errorf("config: invalid security.network %q (want allowed or off)", c.Security.Network)
+	}
+	known := KnownToolName
+	for _, list := range []struct {
+		key   string
+		names []string
+	}{
+		{"tools.enabled", c.Tools.Enabled},
+		{"tools.disabled", c.Tools.Disabled},
+		{"tools.webhook", c.Tools.Webhook},
+		{"tools.cron", c.Tools.Cron},
+	} {
+		for _, name := range list.names {
+			if !known(name) {
+				return fmt.Errorf("config: %s names unknown tool %q (fail closed; known tools: %s)",
+					list.key, name, strings.Join(BuiltinToolNames, ", "))
+			}
+		}
 	}
 	if c.Retry.MaxRetries < 0 {
 		return fmt.Errorf("config: retry.max_retries must not be negative, got %d", c.Retry.MaxRetries)
@@ -1366,6 +1478,23 @@ func SetField(cfg *Config, dotPath, value string) error {
 		}
 		value = normalized
 	}
+	// leaf above is only the last path segment; these keys need the full path
+	// to disambiguate (several sub-configs have an "enabled" leaf).
+	full := strings.ToLower(strings.Join(parts, "."))
+	switch full {
+	case "tools.enabled":
+		cfg.Tools.Enabled = splitList(value)
+		return cfg.Validate()
+	case "tools.disabled":
+		cfg.Tools.Disabled = splitList(value)
+		return cfg.Validate()
+	case "tools.webhook":
+		cfg.Tools.Webhook = splitList(value)
+		return cfg.Validate()
+	case "tools.cron":
+		cfg.Tools.Cron = splitList(value)
+		return cfg.Validate()
+	}
 	if err := setPath(reflect.ValueOf(cfg).Elem(), parts, value); err != nil {
 		return fmt.Errorf("config: set %q: %w", dotPath, err)
 	}
@@ -1608,6 +1737,21 @@ func splitList(raw string) []string {
 		part = strings.TrimSpace(part)
 		if part != "" {
 			out = append(out, part)
+		}
+	}
+	return out
+}
+
+// trimList returns names with whitespace trimmed and empty entries dropped,
+// preserving order; nil stays nil so nil keeps its "unset" meaning.
+func trimList(names []string) []string {
+	if names == nil {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name != "" {
+			out = append(out, name)
 		}
 	}
 	return out

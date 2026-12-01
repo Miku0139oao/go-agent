@@ -645,8 +645,10 @@ func toolsApprovalMode(mode string) tools.ApprovalMode {
 
 // ExtraTools returns the non-standard tools every session registry receives:
 // the MCP tools (lazily exposed meta tools by default) and the cron
-// management tool.
-func (rt *Runtime) ExtraTools() []tools.Tool {
+// management tool. allowDangerous controls whether the cron tool's schema
+// offers allow_dangerous at all; it defaults to off so a model cannot
+// schedule unattended YOLO runs by itself.
+func (rt *Runtime) ExtraTools(allowDangerous bool) []tools.Tool {
 	lazyMCP := rt.Cfg == nil || rt.Cfg.MCP.Lazy()
 	var extras []tools.Tool
 	if lazyMCP {
@@ -659,9 +661,99 @@ func (rt *Runtime) ExtraTools() []tools.Tool {
 		if rt.Cfg != nil && strings.EqualFold(strings.TrimSpace(rt.Cfg.ApprovalMode), config.ApprovalDenyDangerous) {
 			mt.DenyDangerous = true
 		}
+		mt.AllowDangerousParam = allowDangerous
 		extras = append(extras, mt)
 	}
 	return extras
+}
+
+// extraToolsFor is ExtraTools restricted to the session's tool allow-list
+// (nil means unrestricted). Tools outside the list are dropped before the
+// registry filter runs, so restricted sessions (webhook, cron) are not left
+// with a registry whose extras happen to be allowed anyway.
+func (rt *Runtime) extraToolsFor(allowDangerous bool, allowedTools []string) []tools.Tool {
+	extras := rt.ExtraTools(allowDangerous)
+	if allowedTools == nil {
+		return extras
+	}
+	allowed := make(map[string]bool, len(allowedTools))
+	for _, name := range allowedTools {
+		allowed[name] = true
+	}
+	kept := extras[:0]
+	for _, t := range extras {
+		if allowed[t.Name()] {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}
+
+// sessionToolPolicy resolves the tool allow-list and cron allow_dangerous
+// flag for a session. An explicit per-session list always wins; otherwise
+// source-based defaults apply: cron sessions get the cron preset (standard
+// minus cronjob_manage unless cron.allow_agent_scheduling) with the cron
+// tool's allow_dangerous field following cron.allow_dangerous_from_agent,
+// and webhook sessions get the webhook-safe read-only preset because their
+// payloads are untrusted third-party content.
+func sessionToolPolicy(cfg *config.Config, source string, allowedTools []string, allowDangerous bool) ([]string, bool) {
+	if allowedTools != nil {
+		return allowedTools, allowDangerous
+	}
+	switch {
+	case source == "cron" && cfg != nil:
+		return cfg.CronToolNames(), cfg.Cron.AllowDangerousFromAgent
+	case strings.HasPrefix(source, "webhook:"):
+		if cfg != nil {
+			return cfg.WebhookToolNames(), allowDangerous
+		}
+		return config.DefaultConfig().WebhookToolNames(), allowDangerous
+	default:
+		return nil, allowDangerous
+	}
+}
+
+// resolvedAllowedTools merges the global tools.enabled/disabled switches with
+// an optional per-session allow-list (webhook/cron). It returns nil when no
+// restriction applies; a non-nil (even empty) session list restricts the
+// session to exactly that set.
+func resolvedAllowedTools(cfg *config.Config, sessionAllowed []string) []string {
+	var base map[string]bool
+	if sessionAllowed != nil {
+		base = make(map[string]bool, len(sessionAllowed))
+		for _, name := range sessionAllowed {
+			base[name] = true
+		}
+	}
+	if cfg != nil && len(cfg.Tools.Enabled) > 0 {
+		enabled := make(map[string]bool, len(cfg.Tools.Enabled))
+		for _, name := range cfg.Tools.Enabled {
+			enabled[name] = true
+		}
+		if base == nil {
+			base = enabled
+		} else {
+			for name := range base {
+				if !enabled[name] {
+					delete(base, name)
+				}
+			}
+		}
+	}
+	if base == nil {
+		return nil
+	}
+	if cfg != nil {
+		for _, name := range cfg.Tools.Disabled {
+			delete(base, name)
+		}
+	}
+	out := make([]string, 0, len(base))
+	for name := range base {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ReviewMemoryWriter returns the backend for background-reviewer memory writes:
@@ -696,7 +788,7 @@ func (rt *Runtime) recordSkillUse(name string) {
 // for this session (defaulting to rt.WorkDir when empty). The extra tools are
 // added to the runtime-wide extras (MCP, cron); a session may pass additional
 // tools such as per-connection MCP servers from an ACP client.
-func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model string, guard *tools.CommandGuard, excludeSessionID func() string, extra []tools.Tool) (*tools.Registry, *tools.ProcessManager, *agent.AsyncAgentManager, error) {
+func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model string, guard *tools.CommandGuard, excludeSessionID func() string, extra []tools.Tool, allowedTools []string, allowDangerous bool) (*tools.Registry, *tools.ProcessManager, *agent.AsyncAgentManager, error) {
 	cfg := rt.Cfg
 	workDir = strings.TrimSpace(workDir)
 	if workDir == "" {
@@ -710,10 +802,11 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		rt.procMu.Unlock()
 	}
 
-	extras := rt.ExtraTools()
+	extras := rt.extraToolsFor(allowDangerous, allowedTools)
 	if len(extra) > 0 {
 		extras = append(extras, extra...)
 	}
+	allowed := resolvedAllowedTools(cfg, allowedTools)
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
 		WorkDir:            workDir,
 		Guard:              guard,
@@ -734,12 +827,25 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		Backend:            rt.ExecBackend,
 		Extra:              extras,
 		MaxConcurrent:      cfg.Subagent.MaxConcurrent,
+		AllowedTools:       allowed,
 	})
 	// vision_analyze: analyze image files or URLs with the session's model.
 	// Registered here rather than in BuildStandardRegistry so the tool gets a
 	// one-shot call bound to this session's provider and model; subagents
-	// inherit it through BaseRegistry below.
-	if provider != nil {
+	// inherit it through BaseRegistry below. A session tool allow-list
+	// (webhook/cron) also applies here, since this registration happens after
+	// the registry filter.
+	visionAllowed := true
+	if allowed != nil {
+		visionAllowed = false
+		for _, name := range allowed {
+			if name == "vision_analyze" {
+				visionAllowed = true
+				break
+			}
+		}
+	}
+	if provider != nil && visionAllowed {
 		registry.Register(tools.NewVisionTool(workDir, func(ctx context.Context, req tools.VisionRequest) (string, error) {
 			// Vision is a model call outside the main loop; enforce the same
 			// budget gate so pause mode stops it too.
@@ -853,6 +959,12 @@ type RunnerOptions struct {
 	// ExtraTools are added to this session's registry only (for example MCP
 	// servers supplied by an ACP client).
 	ExtraTools []tools.Tool
+	// AllowedTools, when non-nil, restricts this session's registry to the
+	// named tools (fail closed). Webhook and cron sessions use it.
+	AllowedTools []string
+	// AllowDangerous lets this session's cronjob_manage accept
+	// allow_dangerous=true; false removes the field from the model's schema.
+	AllowDangerous bool
 	// MaxIterations overrides config.MaxIterations for this session when > 0.
 	MaxIterations int
 }
@@ -872,6 +984,12 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 	if source == "" {
 		source = "cli"
 	}
+	// Inbound webhook sessions run untrusted payloads: the tool surface
+	// defaults to the webhook-safe preset (read-only lookup tools) unless the
+	// operator configured a tools.webhook allow-list. Cron sessions default
+	// to the standard set minus cronjob_manage; allow_dangerous in the cron
+	// tool schema follows cron.allow_dangerous_from_agent.
+	allowedTools, allowDangerous := sessionToolPolicy(rt.Cfg, source, opts.AllowedTools, opts.AllowDangerous)
 
 	// A resumed session may have run on a different provider/model; use the
 	// stored values so the right endpoint and model are used.
@@ -912,7 +1030,7 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		return holder.SessionID()
 	}
 
-	registry, pm, agentJobs, err := rt.BuildRegistry(workDir, provider, model, guard, excludeSessionID, opts.ExtraTools)
+	registry, pm, agentJobs, err := rt.BuildRegistry(workDir, provider, model, guard, excludeSessionID, opts.ExtraTools, allowedTools, allowDangerous)
 	if err != nil {
 		return nil, err
 	}

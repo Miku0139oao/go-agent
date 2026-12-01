@@ -168,7 +168,7 @@ func runWebhookServe(cmd *cobra.Command, _ []string) error {
 		SkillsManager:   rt.SkillsManager,
 		ReviewSkills:    rt.ReviewSkillsManager(),
 		WorkingDir:      rt.WorkDir,
-		ExtraTools:      rt.ExtraTools(),
+		ExtraTools:      rt.ExtraTools(rt.Cfg.Cron.AllowDangerousFromAgent),
 		Hooks:           rt.Hooks,
 		ProviderFactory: rt.ProviderFor,
 		Backend:         rt.ExecBackend,

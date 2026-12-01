@@ -151,6 +151,10 @@ type StandardRegistryOpts struct {
 	// SubagentCallDepth, when > 0, reports that this registry belongs to a
 	// subagent at that depth; delegate_task is not registered.
 	SubagentCallDepth int
+	// AllowedTools, when non-nil, is the complete tool allow-list for this
+	// registry: tools not named here are omitted (fail closed). An empty,
+	// non-nil slice means no tools. nil disables filtering.
+	AllowedTools []string
 }
 
 // BuildStandardRegistry wires the core tool set plus the learning tools and any
@@ -228,6 +232,17 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 	}
 	if opts.Delegate != nil && opts.SubagentCallDepth == 0 {
 		r.Register(tools.NewDelegateTool(opts.Delegate, opts.MaxConcurrent))
+	}
+	if opts.AllowedTools != nil {
+		allowed := make(map[string]bool, len(opts.AllowedTools))
+		for _, name := range opts.AllowedTools {
+			allowed[name] = true
+		}
+		for _, name := range r.Names() {
+			if !allowed[name] {
+				r.Unregister(name)
+			}
+		}
 	}
 	return r
 }

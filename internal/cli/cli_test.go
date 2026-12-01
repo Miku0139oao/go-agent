@@ -1263,7 +1263,7 @@ func TestVisionAnalyzeToolWiredToProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reg, _, _, err := rt.BuildRegistry(workDir, rt.Provider, rt.Cfg.Model, rt.ApprovalGuard(""), func() string { return "" }, nil)
+	reg, _, _, err := rt.BuildRegistry(workDir, rt.Provider, rt.Cfg.Model, rt.ApprovalGuard(""), func() string { return "" }, nil, nil, false)
 	if err != nil {
 		t.Fatalf("BuildRegistry: %v", err)
 	}

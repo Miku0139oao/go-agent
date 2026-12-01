@@ -19,6 +19,11 @@ type ManageTool struct {
 	// DenyDangerous, when true, prevents the model from creating scheduled jobs
 	// with allow_dangerous=true (enforcing deny-dangerous profile ceilings).
 	DenyDangerous bool
+	// AllowDangerousParam, when true, exposes allow_dangerous in the schema
+	// the model sees. Off by default: allow_dangerous is a human decision
+	// (config: cron.allow_dangerous_from_agent), never a model-facing field.
+	// Humans create dangerous jobs with `cron add --allow-dangerous`.
+	AllowDangerousParam bool
 	// NowFunc supplies the current time for schedule validation. Defaults to
 	// time.Now.
 	NowFunc func() time.Time
@@ -50,7 +55,7 @@ func (t *ManageTool) Description() string {
 
 // ParametersSchema implements tools.Tool.
 func (t *ManageTool) ParametersSchema() map[string]any {
-	return map[string]any{
+	schema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"action": map[string]any{
@@ -121,6 +126,12 @@ func (t *ManageTool) ParametersSchema() map[string]any {
 		"required":             []string{"action"},
 		"additionalProperties": false,
 	}
+	if !t.AllowDangerousParam || t.DenyDangerous {
+		// Not offered to the model: either the operator never enabled
+		// agent-created dangerous jobs, or the profile forbids them outright.
+		delete(schema["properties"].(map[string]any), "allow_dangerous")
+	}
+	return schema
 }
 
 type manageArgs struct {
@@ -255,6 +266,11 @@ func (t *ManageTool) create(ctx context.Context, args *manageArgs) (string, erro
 
 	if args.AllowDangerous && t.DenyDangerous {
 		return "", errors.New("cronjob_manage: allow_dangerous is prohibited under deny-dangerous approval mode")
+	}
+	if args.AllowDangerous && !t.AllowDangerousParam {
+		// The field is not offered to the model; a client that injects it
+		// anyway must not get an unattended YOLO job.
+		return "", errors.New("cronjob_manage: allow_dangerous is not permitted from agent-created jobs (cron.allow_dangerous_from_agent is off); a human can create it with `cron add --allow-dangerous`")
 	}
 	nextRunAt, err := ParseAndNextRunIn(scheduleType, scheduleExpr, t.now(), loc)
 	if err != nil {
