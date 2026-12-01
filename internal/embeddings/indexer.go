@@ -108,7 +108,11 @@ func (ix *Indexer) Start() {
 				return
 			case <-ticker.C:
 				if _, err := ix.RunOnce(ctx, 15*time.Second, 256); err != nil && ctx.Err() == nil {
-					ix.warn("embeddings: indexer: " + err.Error())
+					// RunOnce already warns once for embedding failures; route
+					// every other error through the same warn-once so a
+					// persistently failing endpoint cannot append a warning
+					// (and grow rt.Warnings) on every tick.
+					ix.warnedOnce.Do(func() { ix.warn("embeddings: indexer: " + err.Error()) })
 				}
 			}
 		}

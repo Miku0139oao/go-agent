@@ -2,6 +2,7 @@ package embeddings
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -322,5 +323,55 @@ func TestIndexerStartAndClose(t *testing.T) {
 	// Close is repeatable.
 	if err := ix.Close(ctx); err != nil {
 		t.Fatalf("second Close: %v", err)
+	}
+}
+
+// A persistently failing endpoint must produce exactly one warning even though
+// the ticker keeps retrying: the background loop and RunOnce share the
+// warn-once, so a long-running process never appends a warning per tick.
+func TestIndexerStartWarnsOnceAcrossTicks(t *testing.T) {
+	st, sessID := newIndexTestStore(t)
+	// Several messages so poison skips keep revealing new candidates and the
+	// ticker keeps retrying.
+	for i := 0; i < 6; i++ {
+		appendRole(t, st, sessID, "user", "a cat sat")
+	}
+	fake := seedEmbedder()
+	fake.err = errors.New("endpoint down")
+
+	var mu sync.Mutex
+	warns := 0
+	ix := NewIndexer(st, fake, "m1", 32, 2*time.Millisecond, 0, 0, nil, func(string) {
+		mu.Lock()
+		warns++
+		mu.Unlock()
+	})
+	ix.Start()
+
+	// Several retry ticks: wait until at least five embed attempts failed.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		fake.mu.Lock()
+		calls := fake.calls
+		fake.mu.Unlock()
+		if calls >= 5 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("indexer retried only %d times", calls)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := ix.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	mu.Lock()
+	got := warns
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("warnings = %d after repeated failures, want 1", got)
 	}
 }
