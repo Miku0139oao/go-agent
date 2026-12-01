@@ -796,6 +796,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		Store:            rt.Store,
 		SessionID:        excludeSessionID,
 		Budget:           cfg.Budget,
+		Hooks:            rt.Hooks,
 		OnUsage: func(providerName, usedModel string, usage llm.Usage) {
 			rt.recordUsage("subagent", providerName, usedModel, usage)
 		},

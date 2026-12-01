@@ -139,3 +139,44 @@ func TestInvokeToolAfterHookReceivesResult(t *testing.T) {
 		t.Fatalf("result = %q, want the tool output", ev.Result)
 	}
 }
+
+// Delegated children inherit the parent's lifecycle hooks: an
+// on_tool_before veto must stop a child tool call too.
+func TestSubagentHooksVetoChildTool(t *testing.T) {
+	h := newHarness(t)
+	t.Setenv("GO_AGENT_HOOK_HELPER", "1")
+	t.Setenv("GO_AGENT_HOOK_OUT", filepath.Join(t.TempDir(), "event.json"))
+	t.Setenv("GO_AGENT_HOOK_EXIT", "1")
+	t.Setenv("GO_AGENT_HOOK_STDERR", "denied by policy")
+
+	executed := false
+	registry := tools.NewRegistry()
+	registry.Register(&hookProbeTool{name: "probe", result: "tool output", executed: &executed})
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", toolCall("call-1", "probe", `{}`)),
+		textReply("finished"),
+	}}
+	sub := NewSubagentRunner(SubagentConfig{
+		Provider:       provider,
+		Model:          "mock-model",
+		MaxTokens:      1024,
+		MaxDepth:       1,
+		MaxIterations:  4,
+		BaseRegistry:   registry,
+		DefaultWorkDir: h.workDir,
+		Store:          h.store,
+		SessionID:      func() string { return "sess-sub-hook" },
+		Hooks:          hooks.New(hooks.Config{OnToolBefore: hooks.HookConfig{Command: os.Args[0]}}),
+	}, 0)
+
+	outputs, err := sub.RunTasks(context.Background(), []tools.DelegateTaskInput{{Goal: "use probe"}})
+	if err != nil {
+		t.Fatalf("RunTasks: %v", err)
+	}
+	if len(outputs) != 1 || outputs[0].Err != "" {
+		t.Fatalf("outputs = %+v", outputs)
+	}
+	if executed {
+		t.Fatal("child tool ran despite the on_tool_before veto")
+	}
+}
