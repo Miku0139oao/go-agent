@@ -426,6 +426,12 @@ func (s *Scheduler) launch(ctx context.Context, job *store.CronJob) {
 		if ctx.Err() != nil {
 			return
 		}
+		// Claim this occurrence in state.db before running it: another
+		// scheduler process sharing the database lists the same due job, and
+		// the atomic claim is what keeps each occurrence to a single run.
+		if !s.claimDueRun(ctx, job) {
+			return
+		}
 
 		run, err := s.RunJobNow(ctx, job.ID)
 		if err != nil {
@@ -436,6 +442,27 @@ func (s *Scheduler) launch(ctx context.Context, job *store.CronJob) {
 			s.logf("cron: job %s finished with status %s: %s", job.ID, run.Status, run.Error)
 		}
 	}()
+}
+
+// claimDueRun reserves the job's current occurrence in state.db so other
+// schedulers sharing the database skip it. The claimed next run is the next
+// scheduled occurrence; RunJobNow rewrites it (or a retry time) when the run
+// finishes. A schedule that no longer parses still claims without a next run:
+// RunJobNow records the error and disables the job once.
+func (s *Scheduler) claimDueRun(ctx context.Context, job *store.CronJob) bool {
+	next, err := NextRunAfterFireIn(job.ScheduleType, job.ScheduleExpr, job.Timezone, s.now())
+	if err != nil {
+		next = nil
+	}
+	ok, err := s.Store.ClaimCronJobRun(ctx, job.ID, s.now(), next)
+	if err != nil {
+		// Fail closed: without the claim another process may be about to run
+		// the same occurrence, and a duplicate run is worse than a skipped
+		// poll (the next poll retries).
+		s.logf("cron: claim job %s: %v", job.ID, err)
+		return false
+	}
+	return ok
 }
 
 // Wait blocks until every launched job has finished. Call it after the context

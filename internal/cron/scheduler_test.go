@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"path/filepath"
 	"log"
 	"strings"
 	"sync"
@@ -1077,5 +1078,107 @@ func TestManageToolNilStore(t *testing.T) {
 	tool2 := &ManageTool{}
 	if _, err := tool2.Execute(context.Background(), json.RawMessage(`{"action":"list"}`)); err == nil {
 		t.Error("nil receiver store: expected error")
+	}
+}
+
+// TestClaimCronJobRunOnce pins the atomic claim: the first claim wins and
+// moves next_run_at off the due value, the second one loses.
+func TestClaimCronJobRunOnce(t *testing.T) {
+	st := newTestStore(t)
+	ctx := context.Background()
+	due := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
+	job := &store.CronJob{
+		Name:         "claim",
+		ScheduleType: ScheduleTypeCron,
+		ScheduleExpr: "0 9 * * *",
+		Prompt:       "p",
+		Enabled:      true,
+		NextRunAt:    &due,
+	}
+	if err := st.CreateCronJob(ctx, job); err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	next := due.Add(24 * time.Hour)
+	ok, err := st.ClaimCronJobRun(ctx, job.ID, due, &next)
+	if err != nil || !ok {
+		t.Fatalf("first claim = (%v, %v), want (true, nil)", ok, err)
+	}
+	ok, err = st.ClaimCronJobRun(ctx, job.ID, due, &next)
+	if err != nil {
+		t.Fatalf("second claim: %v", err)
+	}
+	if ok {
+		t.Fatal("second claim won; the occurrence was claimed twice")
+	}
+	got, err := st.GetCronJob(ctx, job.ID)
+	if err != nil {
+		t.Fatalf("get job: %v", err)
+	}
+	if got.NextRunAt == nil || !got.NextRunAt.Equal(next) {
+		t.Fatalf("NextRunAt = %v, want the claimed next run %s", got.NextRunAt, next)
+	}
+}
+
+// TestSchedulerCrossProcessClaimRunsJobOnce runs two schedulers with their own
+// store handles on one state.db, as two gateway processes would. The database
+// claim must keep the shared job to a single execution and a single run row.
+func TestSchedulerCrossProcessClaimRunsJobOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	stA, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store A: %v", err)
+	}
+	t.Cleanup(func() { _ = stA.Close() })
+	stB, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("open store B: %v", err)
+	}
+	t.Cleanup(func() { _ = stB.Close() })
+
+	clock := newTestClock(time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC))
+	due := clock.Now()
+	job := &store.CronJob{
+		Name:         "shared",
+		ScheduleType: ScheduleTypeCron,
+		ScheduleExpr: "0 9 * * *",
+		Prompt:       "p",
+		Enabled:      true,
+		NextRunAt:    &due,
+	}
+	if err := stA.CreateCronJob(context.Background(), job); err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+
+	var calls int32
+	exec := func(context.Context, *store.CronJob) (string, error) {
+		atomic.AddInt32(&calls, 1)
+		time.Sleep(25 * time.Millisecond) // widen the overlap window
+		return "ok", nil
+	}
+	sA := NewScheduler(stA, exec, nil, time.Hour)
+	sB := NewScheduler(stB, exec, nil, time.Hour)
+	for _, s := range []*Scheduler{sA, sB} {
+		s.NowFunc = clock.Now
+		s.Logger = quietLogger()
+		s.initWorkers()
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); sA.pollDue(context.Background()) }()
+	go func() { defer wg.Done(); sB.pollDue(context.Background()) }()
+	wg.Wait()
+	sA.Wait()
+	sB.Wait()
+
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("executor ran %d times, want exactly 1 across both schedulers", got)
+	}
+	runs, err := stA.ListCronRuns(context.Background(), job.ID, 10)
+	if err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(runs) != 1 {
+		t.Fatalf("got %d run rows, want 1", len(runs))
 	}
 }

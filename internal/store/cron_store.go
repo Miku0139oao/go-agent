@@ -269,6 +269,32 @@ func (s *Store) DeleteCronJob(ctx context.Context, id string) error {
 	return nil
 }
 
+// ClaimCronJobRun atomically claims a due job for one scheduler by moving
+// next_run_at from its due value (anything <= dueBefore) to next; next is nil
+// for a job that will not run again (a one-shot). Two schedulers sharing one
+// state.db both list the same due job, but only the update that still sees the
+// due value matches, so each occurrence runs exactly once across processes.
+// A claim that loses skips the row; a process that crashes after claiming
+// loses that one occurrence (at-most-once), never duplicates it.
+func (s *Store) ClaimCronJobRun(ctx context.Context, id string, dueBefore time.Time, next *time.Time) (bool, error) {
+	if strings.TrimSpace(id) == "" {
+		return false, ErrNotFound
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE cron_jobs SET next_run_at = ?
+		 WHERE id = ? AND COALESCE(enabled, 1) = 1
+		   AND next_run_at IS NOT NULL AND next_run_at <= ?`,
+		formatDBTimePtr(next), id, formatDBTime(dueBefore))
+	if err != nil {
+		return false, fmt.Errorf("store: claim cron job: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("store: claim cron job: %w", err)
+	}
+	return n == 1, nil
+}
+
 // ListDueCronJobs returns enabled jobs whose next_run_at is set and no later
 // than now, soonest first.
 func (s *Store) ListDueCronJobs(ctx context.Context, now time.Time) ([]*CronJob, error) {
