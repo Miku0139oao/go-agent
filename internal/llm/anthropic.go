@@ -3,6 +3,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,14 +70,24 @@ func ephemeralCache() *anthropicCacheControl {
 	return &anthropicCacheControl{Type: "ephemeral"}
 }
 
+type anthropicImageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
 type anthropicContentBlock struct {
 	Type         string                 `json:"type"`
 	Text         string                 `json:"text,omitempty"`
+	Thinking     string                 `json:"thinking,omitempty"`
+	Signature    string                 `json:"signature,omitempty"`
+	Data         string                 `json:"data,omitempty"`
 	ID           string                 `json:"id,omitempty"`
 	Name         string                 `json:"name,omitempty"`
 	Input        *map[string]any        `json:"input,omitempty"`
 	ToolUseID    string                 `json:"tool_use_id,omitempty"`
 	Content      *string                `json:"content,omitempty"`
+	Source       *anthropicImageSource  `json:"source,omitempty"`
 	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
@@ -92,6 +103,11 @@ type anthropicTool struct {
 	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
+type anthropicThinking struct {
+	Type         string `json:"type"`
+	BudgetTokens int    `json:"budget_tokens"`
+}
+
 type anthropicRequestBody struct {
 	Model       string                  `json:"model"`
 	MaxTokens   int                     `json:"max_tokens"`
@@ -99,7 +115,23 @@ type anthropicRequestBody struct {
 	Messages    []anthropicMessage      `json:"messages"`
 	Tools       []anthropicTool         `json:"tools,omitempty"`
 	Temperature *float64                `json:"temperature,omitempty"`
+	Thinking    *anthropicThinking      `json:"thinking,omitempty"`
 	Stream      bool                    `json:"stream"`
+}
+
+func anthropicThinkingBudget(effort string) int {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low":
+		return 2048
+	case "medium":
+		return 8192
+	case "high":
+		return 16384
+	case "xhigh":
+		return 32768
+	default:
+		return 0
+	}
 }
 
 // parseToolInput decodes a JSON argument string into an object, falling back
@@ -136,6 +168,21 @@ func buildAnthropicMessages(msgs []Message) []anthropicMessage {
 		switch m.Role {
 		case RoleAssistant:
 			var blocks []anthropicContentBlock
+			for _, tb := range m.ThinkingBlocks {
+				switch tb.Type {
+				case "redacted_thinking":
+					blocks = append(blocks, anthropicContentBlock{
+						Type: "redacted_thinking",
+						Data: tb.Data,
+					})
+				case "thinking":
+					blocks = append(blocks, anthropicContentBlock{
+						Type:      "thinking",
+						Thinking:  tb.Thinking,
+						Signature: tb.Signature,
+					})
+				}
+			}
 			if m.Content != "" {
 				blocks = append(blocks, anthropicContentBlock{Type: "text", Text: m.Content})
 			}
@@ -163,9 +210,24 @@ func buildAnthropicMessages(msgs []Message) []anthropicMessage {
 				appendTurn("user", []anthropicContentBlock{{Type: "text", Text: m.Content}})
 			}
 		default: // user
+			var blocks []anthropicContentBlock
 			if m.Content != "" {
-				appendTurn("user", []anthropicContentBlock{{Type: "text", Text: m.Content}})
+				blocks = append(blocks, anthropicContentBlock{Type: "text", Text: m.Content})
 			}
+			for _, img := range m.Images {
+				if len(img.Data) == 0 {
+					continue
+				}
+				blocks = append(blocks, anthropicContentBlock{
+					Type: "image",
+					Source: &anthropicImageSource{
+						Type:      "base64",
+						MediaType: imageMIMEType(img),
+						Data:      base64.StdEncoding.EncodeToString(img.Data),
+					},
+				})
+			}
+			appendTurn("user", blocks)
 		}
 	}
 	return out
@@ -196,6 +258,27 @@ func applyAnthropicMessageCacheBreakpoint(msgs []anthropicMessage) {
 	blocks[len(blocks)-1].CacheControl = ephemeralCache()
 }
 
+// anthropicCurrentTurnMissingThinking reports whether any assistant tool-call
+// message in the current tool loop (after the latest user prompt) lacks the
+// signed thinking/redacted_thinking block Anthropic requires when extended
+// thinking is enabled.
+func anthropicCurrentTurnMissingThinking(msgs []Message) bool {
+	lastUser := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == RoleUser {
+			lastUser = i
+			break
+		}
+	}
+	for i := lastUser + 1; i < len(msgs); i++ {
+		m := msgs[i]
+		if m.Role == RoleAssistant && len(m.ToolCalls) > 0 && len(m.ThinkingBlocks) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // buildAnthropicRequest assembles the full wire payload, including the three
 // prompt-caching breakpoints: system prompt, last tool definition, and a
 // sliding message breakpoint.
@@ -205,12 +288,25 @@ func buildAnthropicRequest(req ChatRequest) anthropicRequestBody {
 		maxTokens = anthropicDefaultMaxTokens
 	}
 
+	var thinking *anthropicThinking
+	if budget := anthropicThinkingBudget(req.ReasoningEffort); budget > 0 && !anthropicCurrentTurnMissingThinking(req.Messages) {
+		thinking = &anthropicThinking{Type: "enabled", BudgetTokens: budget}
+		if maxTokens <= budget {
+			maxTokens = budget + 2048
+		}
+	}
+
 	body := anthropicRequestBody{
 		Model:       req.Model,
 		MaxTokens:   maxTokens,
 		Messages:    buildAnthropicMessages(req.Messages),
 		Temperature: req.Temperature,
+		Thinking:    thinking,
 		Stream:      true,
+	}
+	if thinking != nil {
+		// Anthropic requires temperature to be omitted (or 1) when extended thinking is enabled.
+		body.Temperature = nil
 	}
 
 	if req.SystemPrompt != "" {
@@ -310,15 +406,19 @@ type anthropicStreamEvent struct {
 		Usage *anthropicStreamUsage `json:"usage"`
 	} `json:"message"`
 	ContentBlock *struct {
-		Type  string         `json:"type"`
-		ID    string         `json:"id"`
-		Name  string         `json:"name"`
-		Input map[string]any `json:"input"`
+		Type      string         `json:"type"`
+		ID        string         `json:"id"`
+		Name      string         `json:"name"`
+		Input     map[string]any `json:"input"`
+		Thinking  string         `json:"thinking"`
+		Signature string         `json:"signature"`
+		Data      string         `json:"data"`
 	} `json:"content_block"`
 	Delta *struct {
 		Type        string `json:"type"`
 		Text        string `json:"text"`
 		Thinking    string `json:"thinking"`
+		Signature   string `json:"signature"`
 		PartialJSON string `json:"partial_json"`
 		StopReason  string `json:"stop_reason"`
 	} `json:"delta"`
@@ -338,9 +438,10 @@ type anthropicToolBlock struct {
 
 func (p *AnthropicProvider) parseStream(ctx context.Context, r io.Reader, ch chan<- StreamEvent) error {
 	var (
-		usage        anthropicStreamUsage
-		finishReason string
-		toolBlocks   = make(map[int]*anthropicToolBlock)
+		usage          anthropicStreamUsage
+		finishReason   string
+		toolBlocks     = make(map[int]*anthropicToolBlock)
+		thinkingBlocks = make(map[int]*ThinkingBlock)
 	)
 
 	err := ReadSSE(ctx, r, func(ev SSEEvent) error {
@@ -367,10 +468,24 @@ func (p *AnthropicProvider) parseStream(ctx context.Context, r io.Reader, ch cha
 				usage.merge(se.Message.Usage)
 			}
 		case "content_block_start":
-			if se.ContentBlock != nil && se.ContentBlock.Type == "tool_use" {
-				toolBlocks[se.Index] = &anthropicToolBlock{
-					id:   se.ContentBlock.ID,
-					name: se.ContentBlock.Name,
+			if se.ContentBlock != nil {
+				switch se.ContentBlock.Type {
+				case "tool_use":
+					toolBlocks[se.Index] = &anthropicToolBlock{
+						id:   se.ContentBlock.ID,
+						name: se.ContentBlock.Name,
+					}
+				case "thinking":
+					thinkingBlocks[se.Index] = &ThinkingBlock{
+						Type:      "thinking",
+						Thinking:  se.ContentBlock.Thinking,
+						Signature: se.ContentBlock.Signature,
+					}
+				case "redacted_thinking":
+					thinkingBlocks[se.Index] = &ThinkingBlock{
+						Type: "redacted_thinking",
+						Data: se.ContentBlock.Data,
+					}
 				}
 			}
 		case "content_block_delta":
@@ -383,8 +498,15 @@ func (p *AnthropicProvider) parseStream(ctx context.Context, r io.Reader, ch cha
 					return ctx.Err()
 				}
 			case "thinking_delta":
+				if tb, ok := thinkingBlocks[se.Index]; ok {
+					tb.Thinking += se.Delta.Thinking
+				}
 				if se.Delta.Thinking != "" && !sendEvent(ctx, ch, StreamEvent{Type: EventThinkingDelta, Text: se.Delta.Thinking}) {
 					return ctx.Err()
+				}
+			case "signature_delta":
+				if tb, ok := thinkingBlocks[se.Index]; ok {
+					tb.Signature += se.Delta.Signature
 				}
 			case "input_json_delta":
 				if tb, ok := toolBlocks[se.Index]; ok {
@@ -398,6 +520,16 @@ func (p *AnthropicProvider) parseStream(ctx context.Context, r io.Reader, ch cha
 				}
 			}
 		case "content_block_stop":
+			if tb, ok := thinkingBlocks[se.Index]; ok {
+				delete(thinkingBlocks, se.Index)
+				copied := *tb
+				if !sendEvent(ctx, ch, StreamEvent{
+					Type:          EventThinkingBlock,
+					ThinkingBlock: &copied,
+				}) {
+					return ctx.Err()
+				}
+			}
 			if tb, ok := toolBlocks[se.Index]; ok {
 				delete(toolBlocks, se.Index)
 				args := strings.TrimSpace(tb.args.String())
@@ -433,6 +565,23 @@ func (p *AnthropicProvider) parseStream(ctx context.Context, r io.Reader, ch cha
 	}
 	if err != nil {
 		return err
+	}
+
+	if len(thinkingBlocks) > 0 {
+		idxs := make([]int, 0, len(thinkingBlocks))
+		for idx := range thinkingBlocks {
+			idxs = append(idxs, idx)
+		}
+		sort.Ints(idxs)
+		for _, idx := range idxs {
+			copied := *thinkingBlocks[idx]
+			if !sendEvent(ctx, ch, StreamEvent{
+				Type:          EventThinkingBlock,
+				ThinkingBlock: &copied,
+			}) {
+				return ctx.Err()
+			}
+		}
 	}
 
 	// Emit any tool blocks whose content_block_stop never arrived (truncated

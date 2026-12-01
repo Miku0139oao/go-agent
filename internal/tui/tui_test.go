@@ -645,3 +645,299 @@ func TestModelToolCardKeepsArgsOneLine(t *testing.T) {
 		t.Errorf("tool name missing:\n%s", content)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// undo / retry / export / effort
+// ---------------------------------------------------------------------------
+
+func TestSlashUndoRemovesLastTurn(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("first answer")}})
+	ctx := context.Background()
+	session := NewSession(env.opts)
+
+	if _, err := env.opts.Runner.RunTurn(ctx, "hello undo", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	handled, output, quit, err := HandleSlashCommand(ctx, session, "/undo")
+	if !handled || err != nil || quit {
+		t.Fatalf("/undo: handled=%v quit=%v err=%v", handled, quit, err)
+	}
+	if !strings.Contains(output, "removed the last turn") || !strings.Contains(output, "hello undo") {
+		t.Fatalf("/undo output = %q", output)
+	}
+	msgs, err := env.store.GetAllMessages(ctx, env.opts.Runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetAllMessages: %v", err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("after /undo %d message(s) remain, want 0", len(msgs))
+	}
+
+	_, output, _, err = HandleSlashCommand(ctx, session, "/undo")
+	if err != nil || !strings.Contains(output, "nothing to undo") {
+		t.Fatalf("second /undo output = %q err=%v", output, err)
+	}
+	if !containsString(SlashCommands(), "undo") || !containsString(SlashCommands(), "retry") {
+		t.Fatalf("slash command list missing undo/retry: %v", SlashCommands())
+	}
+
+	// Direct dispatch recognizes /retry (the front ends intercept it first).
+	handled, retryOut, quit, err := HandleSlashCommand(ctx, session, "/retry")
+	if !handled || quit || err != nil || !strings.Contains(retryOut, "retry") {
+		t.Fatalf("/retry dispatch: handled=%v quit=%v err=%v output=%q", handled, quit, err, retryOut)
+	}
+}
+
+func TestPlainREPLRetryRerunsPrompt(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply("first answer"),
+		textReply("second answer"),
+	}})
+
+	var out, errOut bytes.Buffer
+	script := "hello retry\n/retry\n/quit\n"
+	if err := RunPlainREPL(context.Background(), env.opts, strings.NewReader(script), &out, &errOut); err != nil {
+		t.Fatalf("RunPlainREPL: %v", err)
+	}
+	text := out.String()
+	for _, want := range []string{"first answer", "second answer"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("REPL output missing %q:\n%s", want, text)
+		}
+	}
+	if !strings.Contains(errOut.String(), "retrying") {
+		t.Errorf("stderr missing retry notice: %q", errOut.String())
+	}
+
+	msgs, err := env.store.GetAllMessages(context.Background(), env.opts.Runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetAllMessages: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("history has %d messages after retry, want 2", len(msgs))
+	}
+	if msgs[0].Role != "user" || !strings.Contains(msgs[0].Content, "hello retry") {
+		t.Fatalf("first message = %+v", msgs[0])
+	}
+	if msgs[1].Role != "assistant" || !strings.Contains(msgs[1].Content, "second answer") {
+		t.Fatalf("second message = %+v", msgs[1])
+	}
+
+	// /retry with an empty history reports cleanly instead of erroring.
+	fresh := newTestEnv(t, &mockProvider{})
+	var out2, errOut2 bytes.Buffer
+	if err := RunPlainREPL(context.Background(), fresh.opts, strings.NewReader("/retry\n/quit\n"), &out2, &errOut2); err != nil {
+		t.Fatalf("RunPlainREPL retry-empty: %v", err)
+	}
+	if !strings.Contains(out2.String(), "nothing to retry") {
+		t.Errorf("empty retry output:\n%s", out2.String())
+	}
+}
+
+func TestSlashExportInlineAndToFile(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("exported reply")}})
+	ctx := context.Background()
+	session := NewSession(env.opts)
+	if _, err := env.opts.Runner.RunTurn(ctx, "summarize me", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	_, inline, _, err := HandleSlashCommand(ctx, session, "/export")
+	if err != nil {
+		t.Fatalf("/export: %v", err)
+	}
+	for _, want := range []string{"## User", "summarize me", "## Assistant", "exported reply"} {
+		if !strings.Contains(inline, want) {
+			t.Errorf("/export output missing %q:\n%s", want, inline)
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "transcript.md")
+	_, output, _, err := HandleSlashCommand(ctx, session, "/export "+path)
+	if err != nil {
+		t.Fatalf("/export file: %v", err)
+	}
+	if !strings.Contains(output, "exported") || !strings.Contains(output, path) {
+		t.Fatalf("/export file output = %q", output)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read exported file: %v", err)
+	}
+	if !strings.Contains(string(data), "exported reply") {
+		t.Fatalf("exported file missing assistant text:\n%s", data)
+	}
+}
+
+func TestSlashEffort(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("hi")}})
+	ctx := context.Background()
+	session := NewSession(env.opts)
+
+	_, output, _, err := HandleSlashCommand(ctx, session, "/effort")
+	if err != nil || !strings.Contains(output, "default") {
+		t.Fatalf("/effort output = %q err=%v", output, err)
+	}
+
+	_, output, _, err = HandleSlashCommand(ctx, session, "/effort HIGH")
+	if err != nil || !strings.Contains(output, "high") {
+		t.Fatalf("/effort high output = %q err=%v", output, err)
+	}
+	if got := env.opts.Runner.ReasoningEffort(); got != "high" {
+		t.Fatalf("runner effort = %q, want high", got)
+	}
+
+	if _, _, _, err := HandleSlashCommand(ctx, session, "/effort insane"); err == nil {
+		t.Fatal("/effort insane succeeded, want error")
+	}
+	_, output, _, err = HandleSlashCommand(ctx, session, "/effort default")
+	if err != nil || !strings.Contains(output, "default") {
+		t.Fatalf("/effort default output = %q err=%v", output, err)
+	}
+	if got := env.opts.Runner.ReasoningEffort(); got != "" {
+		t.Fatalf("runner effort after default = %q, want empty", got)
+	}
+}
+
+func TestModelUndoAndRetry(t *testing.T) {
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply("first answer"),
+		textReply("second answer"),
+	}}
+	env := newTestEnv(t, provider)
+	m := NewModel(context.Background(), env.opts)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	m.input.SetValue("hello model")
+	if _, cmd := m.Update(keyPress("enter")); cmd == nil {
+		t.Fatal("submit did not return a command")
+	}
+	drainTurn(t, m)
+	if content := stripANSI(m.viewport.GetContent()); !strings.Contains(content, "first answer") {
+		t.Fatalf("transcript missing first answer:\n%s", content)
+	}
+
+	// /retry prunes the previous turn and starts the re-run immediately.
+	m.input.SetValue("/retry")
+	_, cmd := m.Update(keyPress("enter"))
+	if cmd == nil {
+		t.Fatal("/retry did not start a new turn")
+	}
+	drainTurn(t, m)
+	content := stripANSI(m.viewport.GetContent())
+	if !strings.Contains(content, "second answer") {
+		t.Fatalf("transcript missing retried answer:\n%s", content)
+	}
+	if !strings.Contains(content, "retrying") {
+		t.Fatalf("transcript missing retry notice:\n%s", content)
+	}
+
+	msgs, err := env.store.GetAllMessages(context.Background(), env.opts.Runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetAllMessages: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("history has %d messages after TUI retry, want 2", len(msgs))
+	}
+
+	// /undo prunes the rendered turn and the stored rows.
+	m.input.SetValue("/undo")
+	if _, cmd := m.Update(keyPress("enter")); cmd != nil {
+		t.Fatal("/undo should not launch a turn")
+	}
+	content = stripANSI(m.viewport.GetContent())
+	if strings.Contains(content, "second answer") {
+		t.Fatalf("transcript still shows the undone answer:\n%s", content)
+	}
+	if !strings.Contains(content, "removed the last turn") {
+		t.Fatalf("transcript missing /undo notice:\n%s", content)
+	}
+	msgs, err = env.store.GetAllMessages(context.Background(), env.opts.Runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetAllMessages after undo: %v", err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("after TUI /undo %d message(s) remain, want 0", len(msgs))
+	}
+}
+
+func TestModelHeaderShowsEffort(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("hi")}})
+	m := NewModel(context.Background(), env.opts)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+
+	if content := viewContent(m); strings.Contains(content, "effort") {
+		t.Fatalf("header shows effort while it is unset:\n%s", content)
+	}
+	if err := env.opts.Runner.SetReasoningEffort("xhigh"); err != nil {
+		t.Fatalf("SetReasoningEffort: %v", err)
+	}
+	m.rerender()
+	if content := viewContent(m); !strings.Contains(content, "effort xhigh") {
+		t.Fatalf("header missing effort badge:\n%s", content)
+	}
+	if err := env.opts.Runner.SetReasoningEffort("off"); err != nil {
+		t.Fatalf("SetReasoningEffort(off): %v", err)
+	}
+	m.rerender()
+	if content := viewContent(m); strings.Contains(content, "effort off") {
+		t.Fatalf("header shows effort off:\n%s", content)
+	}
+}
+
+func TestRunSingleQueryWithMediaAttachesImages(t *testing.T) {
+	var captured llm.ChatRequest
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		func(req llm.ChatRequest) *llm.CompletionResponse {
+			captured = req
+			return &llm.CompletionResponse{Content: "image seen", Usage: llm.Usage{InputTokens: 2, OutputTokens: 1}}
+		},
+		textReply("image only"),
+	}}
+	env := newTestEnv(t, provider)
+
+	images := []llm.ImagePart{{
+		MIMEType: "image/png",
+		Data:     []byte("\x89PNG\r\n\x1a\nfake"),
+		Filename: "shot.png",
+	}}
+	var stdout, stderr bytes.Buffer
+	if err := RunSingleQueryWithMedia(context.Background(), env.opts, "describe this", images, &stdout, &stderr); err != nil {
+		t.Fatalf("RunSingleQueryWithMedia: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "image seen") {
+		t.Fatalf("stdout missing reply: %q", stdout.String())
+	}
+
+	var userMsg *llm.Message
+	for i := range captured.Messages {
+		if captured.Messages[i].Role == llm.RoleUser {
+			userMsg = &captured.Messages[i]
+		}
+	}
+	if userMsg == nil || len(userMsg.Images) != 1 {
+		t.Fatalf("request user message images = %+v", userMsg)
+	}
+	if userMsg.Images[0].MIMEType != "image/png" || userMsg.Images[0].Filename != "shot.png" {
+		t.Fatalf("attached image = %+v", userMsg.Images[0])
+	}
+	if !strings.Contains(userMsg.Content, "describe this") {
+		t.Fatalf("user content = %q", userMsg.Content)
+	}
+
+	// An image-only prompt (no text) is accepted.
+	var stdout2, stderr2 bytes.Buffer
+	if err := RunSingleQueryWithMedia(context.Background(), env.opts, "", images, &stdout2, &stderr2); err != nil {
+		t.Fatalf("image-only prompt: %v", err)
+	}
+}
+
+func containsString(values []string, want string) bool {
+	for _, v := range values {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}

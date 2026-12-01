@@ -46,8 +46,15 @@ func WhatsAppDSN(dbPath string) string {
 	if dbPath == "" {
 		dbPath = "whatsapp.db"
 	}
+	const pragmas = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+	if strings.HasPrefix(dbPath, "file:") {
+		if strings.Contains(dbPath, "?") {
+			return dbPath + "&" + pragmas
+		}
+		return dbPath + "?" + pragmas
+	}
 	dbPath = filepath.ToSlash(dbPath)
-	return "file:" + dbPath + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+	return "file:" + dbPath + "?" + pragmas
 }
 
 // openWhatsAppStore opens the SQLite session store and upgrades it. A path
@@ -158,6 +165,7 @@ type WhatsAppAdapter struct {
 	ownJID    types.JID
 	onMessage func(context.Context, IncomingMessage)
 	stop      *stopSignal
+	stopRun   context.CancelFunc
 	started   bool
 
 	sentMu  sync.Mutex
@@ -230,9 +238,11 @@ func (a *WhatsAppAdapter) Start(ctx context.Context, onMessage func(context.Cont
 		return errors.New("whatsapp: not paired; run LoginWhatsAppQR first")
 	}
 
+	runCtx, cancelRun := context.WithCancel(ctx)
 	a.mu.Lock()
 	if a.started {
 		a.mu.Unlock()
+		cancelRun()
 		return errors.New("whatsapp: already started")
 	}
 	client := whatsmeow.NewClient(device, a.logger)
@@ -242,6 +252,7 @@ func (a *WhatsAppAdapter) Start(ctx context.Context, onMessage func(context.Cont
 	a.client = client
 	a.ownJID = *device.ID
 	a.stop = stop
+	a.stopRun = cancelRun
 	a.started = true
 	a.onMessage = onMessage
 	a.mu.Unlock()
@@ -252,21 +263,25 @@ func (a *WhatsAppAdapter) Start(ctx context.Context, onMessage func(context.Cont
 		a.client = nil
 		a.onMessage = nil
 		a.stop = nil
+		a.stopRun = nil
 		a.mu.Unlock()
+		cancelRun()
 		client.Disconnect()
 	}()
 
-	client.AddEventHandler(func(evt any) { a.handleEvent(ctx, evt) })
+	client.AddEventHandler(func(evt any) { a.handleEvent(runCtx, evt) })
 
 	if err := client.Connect(); err != nil {
 		return fmt.Errorf("whatsapp: connect: %w", err)
 	}
 	// Announce availability so contacts see the configured pushname.
-	_ = client.SendPresence(ctx, types.PresenceAvailable)
+	_ = client.SendPresence(runCtx, types.PresenceAvailable)
 
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-runCtx.Done():
+		return nil
 	case <-stop.done():
 		return nil
 	}
@@ -277,8 +292,12 @@ func (a *WhatsAppAdapter) Stop(ctx context.Context) error {
 	a.mu.Lock()
 	client := a.client
 	stop := a.stop
+	cancelRun := a.stopRun
 	a.mu.Unlock()
 
+	if cancelRun != nil {
+		cancelRun()
+	}
 	if client != nil {
 		client.Disconnect()
 	}
@@ -322,7 +341,14 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 		return
 	}
 	text := extractWhatsAppText(evt.Message)
-	if strings.TrimSpace(text) == "" {
+	var images []ImageAttachment
+	if caption, mimeType, ok := eligibleWhatsAppImage(evt.Message); ok {
+		if strings.TrimSpace(text) == "" {
+			text = caption
+		}
+		images = a.downloadWhatsAppImage(ctx, evt.Message.GetImageMessage(), mimeType)
+	}
+	if strings.TrimSpace(text) == "" && len(images) == 0 {
 		return
 	}
 	if cb == nil {
@@ -353,6 +379,7 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 		IsSelfChat:  isSelfChat,
 		IsMentioned: whatsAppMentioned(evt.Message, text, ownJID),
 		Timestamp:   timestamp,
+		Images:      images,
 	})
 }
 
@@ -406,8 +433,12 @@ func (a *WhatsAppAdapter) IsAllowed(senderJID, chatJID, ownJID types.JID, isFrom
 	if sender.User == "" {
 		return false
 	}
-	// Never react to status broadcasts or newsletters.
+	// Never react to status broadcasts or newsletters (either by sender or chat).
 	switch sender.Server {
+	case types.BroadcastServer, types.NewsletterServer:
+		return false
+	}
+	switch chatJID.Server {
 	case types.BroadcastServer, types.NewsletterServer:
 		return false
 	}
@@ -471,11 +502,17 @@ func (a *WhatsAppAdapter) SendText(ctx context.Context, target Target, text stri
 		if strings.TrimSpace(chunk) == "" {
 			continue
 		}
-		resp, err := client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(chunk)})
+		// Pre-generate and record the message ID before sending so a fast
+		// self-chat echo arriving concurrently cannot race ahead of recordSentID.
+		msgID := client.GenerateMessageID()
+		a.recordSentID(string(msgID))
+		resp, err := client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(chunk)}, whatsmeow.SendRequestExtra{ID: msgID})
 		if err != nil {
 			return fmt.Errorf("whatsapp: send to %s: %w", jid.String(), err)
 		}
-		a.recordSentID(string(resp.ID))
+		if resp.ID != "" && resp.ID != msgID {
+			a.recordSentID(string(resp.ID))
+		}
 	}
 	return nil
 }
@@ -544,6 +581,59 @@ func extractWhatsAppText(msg *waE2E.Message) string {
 		return ext.GetText()
 	}
 	return ""
+}
+
+// eligibleWhatsAppImage reports whether msg carries an image worth downloading:
+// a supported MIME type no larger than MaxImageBytesPerFile. The caption is
+// returned so it can serve as the message text.
+func eligibleWhatsAppImage(msg *waE2E.Message) (caption, mimeType string, ok bool) {
+	img := msg.GetImageMessage()
+	if img == nil {
+		return "", "", false
+	}
+	caption = img.GetCaption()
+	mimeType = NormalizeImageMIME(img.GetMimetype())
+	if !IsSupportedImageMIME(mimeType) {
+		return caption, "", false
+	}
+	if img.GetFileLength() > MaxImageBytesPerFile {
+		return caption, "", false
+	}
+	return caption, mimeType, true
+}
+
+// downloadWhatsAppImage fetches one image message. Failures are non-fatal: the
+// message still flows with whatever caption it carries.
+func (a *WhatsAppAdapter) downloadWhatsAppImage(ctx context.Context, img *waE2E.ImageMessage, mimeType string) []ImageAttachment {
+	if img == nil {
+		return nil
+	}
+	a.mu.Lock()
+	client := a.client
+	a.mu.Unlock()
+	if client == nil {
+		return nil
+	}
+	data, err := client.Download(ctx, img)
+	if err != nil {
+		a.warnf("whatsapp: download image: %v", err)
+		return nil
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	if len(data) > MaxImageBytesPerFile {
+		a.warnf("whatsapp: image exceeds %d bytes; skipped", MaxImageBytesPerFile)
+		return nil
+	}
+	return []ImageAttachment{{MIMEType: mimeType, Data: data}}
+}
+
+// warnf logs a non-fatal diagnostic when a logger is configured.
+func (a *WhatsAppAdapter) warnf(format string, args ...any) {
+	if a.logger != nil {
+		a.logger.Warnf(format, args...)
+	}
 }
 
 // parseAllowedJIDs parses config entries like "1234567890@s.whatsapp.net" or

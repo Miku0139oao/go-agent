@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go-agent/internal/redact"
 )
 
 const (
@@ -28,13 +30,14 @@ type TerminalTool struct {
 	guard          *CommandGuard
 	shell          string
 	defaultTimeout time.Duration
+	backend        ExecBackend
 }
 
 // NewTerminalTool creates a terminal tool rooted at workDir. If guard is nil
-// an ApprovalYOLO guard is used.
+// it fails closed to ApprovalDenyDangerous.
 func NewTerminalTool(workDir string, guard *CommandGuard) *TerminalTool {
 	if guard == nil {
-		guard = NewCommandGuard(ApprovalYOLO, nil)
+		guard = NewCommandGuard(ApprovalDenyDangerous, nil)
 	}
 	return &TerminalTool{
 		workDir:        workDir,
@@ -78,6 +81,11 @@ func (t *TerminalTool) ParametersSchema() map[string]any {
 
 // SetShell overrides the shell binary (e.g. "pwsh" on Windows).
 func (t *TerminalTool) SetShell(path string) { t.shell = path }
+
+// SetBackend routes command execution through b (for example a Docker sandbox)
+// after the approval guard has allowed the command. A nil backend restores
+// direct host execution.
+func (t *TerminalTool) SetBackend(b ExecBackend) { t.backend = b }
 
 // SetDefaultTimeout overrides the default timeout.
 func (t *TerminalTool) SetDefaultTimeout(d time.Duration) { t.defaultTimeout = d }
@@ -126,6 +134,11 @@ func (t *TerminalTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	if dir != "" {
 		dir = filepath.Clean(dir)
 	}
+	if t.backend != nil && t.workDir != "" && dir != "" {
+		if err := ensureDirWithinWorkspace(t.workDir, dir); err != nil {
+			return "", fmt.Errorf("terminal: %w", err)
+		}
+	}
 
 	if err := t.guard.Check(ctx, args.Command, dir); err != nil {
 		return "", err
@@ -136,19 +149,28 @@ func (t *TerminalTool) Execute(ctx context.Context, raw json.RawMessage) (string
 		timeout = defaultTerminalTimeout
 	}
 	if args.TimeoutSeconds > 0 {
-		timeout = time.Duration(args.TimeoutSeconds) * time.Second
+		maxSecs := int(maxTerminalTimeout / time.Second)
+		if args.TimeoutSeconds >= maxSecs {
+			timeout = maxTerminalTimeout
+		} else {
+			timeout = time.Duration(args.TimeoutSeconds) * time.Second
+		}
 	}
 	if timeout > maxTerminalTimeout {
 		timeout = maxTerminalTimeout
+	}
+
+	if t.backend != nil {
+		return t.executeBackend(ctx, args.Command, dir, timeout)
 	}
 
 	command, shellArgs := t.shellCommand(args.Command)
 	cmd := exec.Command(command, shellArgs...)
 	cmd.Dir = dir
 	cmd.Stdin = nil
-	var out lockedBuffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	out := newBoundedBuffer(maxTerminalOutput)
+	cmd.Stdout = out
+	cmd.Stderr = out
 	setProcAttr(cmd)
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -187,6 +209,7 @@ func (t *TerminalTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	}
 
 	output := out.String()
+	output = redact.Redact(output)
 	truncatedNote := ""
 	output, truncatedNote = truncateMiddle(output, maxTerminalOutput)
 
@@ -226,6 +249,54 @@ func (t *TerminalTool) Execute(ctx context.Context, raw json.RawMessage) (string
 
 func (t *TerminalTool) shellCommand(command string) (string, []string) {
 	return shellCommand(t.shell, command)
+}
+
+// executeBackend runs command through the configured ExecBackend and renders
+// the result in the same shape as a local run. Secrets are redacted before the
+// output can reach the transcript.
+func (t *TerminalTool) executeBackend(ctx context.Context, command, dir string, timeout time.Duration) (string, error) {
+	res, err := t.backend.Execute(ctx, ExecRequest{
+		Command:    command,
+		WorkingDir: dir,
+		Timeout:    timeout,
+	})
+	canceled := err != nil && !res.TimedOut && ctx.Err() != nil
+
+	output := redact.Redact(res.Output)
+	truncatedNote := ""
+	output, truncatedNote = truncateMiddle(output, maxTerminalOutput)
+
+	var b strings.Builder
+	switch {
+	case res.TimedOut:
+		fmt.Fprintf(&b, "status: timed out after %s (sandbox killed)\n", timeout)
+	case canceled:
+		b.WriteString("status: canceled (sandbox killed)\n")
+	case err != nil && res.ExitCode == -1:
+		fmt.Fprintf(&b, "status: failed: %v\n", err)
+	default:
+		fmt.Fprintf(&b, "status: exited with code %d\n", res.ExitCode)
+	}
+	fmt.Fprintf(&b, "duration: %s\n", res.Duration.Round(time.Millisecond))
+	if truncatedNote != "" {
+		fmt.Fprintf(&b, "output: %s\n", truncatedNote)
+	}
+	b.WriteString("output:\n")
+	b.WriteString(output)
+	if !strings.HasSuffix(output, "\n") {
+		b.WriteString("\n")
+	}
+	result := b.String()
+
+	switch {
+	case res.TimedOut:
+		return result, fmt.Errorf("terminal: command timed out after %s", timeout)
+	case canceled:
+		return result, fmt.Errorf("terminal: command canceled: %w", ctx.Err())
+	case err != nil:
+		return result, fmt.Errorf("terminal: %w", err)
+	}
+	return result, nil
 }
 
 // truncateMiddle shortens s to at most max bytes by keeping the head and tail.

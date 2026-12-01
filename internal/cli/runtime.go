@@ -44,12 +44,29 @@ type Runtime struct {
 	Provider        llm.Provider
 	SummaryProvider llm.Provider
 
+	// ExecBackend routes terminal/run_go execution. It is nil in local mode and
+	// a Docker backend when sandbox.backend is "docker".
+	ExecBackend tools.ExecBackend
+
 	// Warnings holds non-fatal startup problems (MCP servers that failed,
 	// ...) for the caller to print.
+	warnMu   sync.Mutex
 	Warnings []string
 
 	procMu       sync.Mutex
 	procManagers []*tools.ProcessManager
+
+	runnerMu sync.Mutex
+	runners  []*agent.SessionRunner
+}
+
+func (rt *Runtime) addWarning(msg string) {
+	if strings.TrimSpace(msg) == "" {
+		return
+	}
+	rt.warnMu.Lock()
+	rt.Warnings = append(rt.Warnings, msg)
+	rt.warnMu.Unlock()
 }
 
 // RuntimeOptions tunes Runtime construction.
@@ -66,6 +83,9 @@ type RuntimeOptions struct {
 	ModelOverride    string
 	// ApprovalModeOverride replaces the configured approval mode (--yolo).
 	ApprovalModeOverride string
+	// ReasoningEffortOverride replaces the configured reasoning effort
+	// (--effort) before validation.
+	ReasoningEffortOverride string
 	// SkipMCP disables MCP server connections (status/list commands that only
 	// need the store).
 	SkipMCP bool
@@ -104,7 +124,15 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	if v := strings.TrimSpace(opts.ApprovalModeOverride); v != "" {
 		cfg.ApprovalMode = strings.ToLower(v)
 	}
+	if v := strings.TrimSpace(opts.ReasoningEffortOverride); v != "" {
+		cfg.ReasoningEffort = strings.ToLower(v)
+	}
 	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+
+	execBackend, err := buildExecBackend(cfg)
+	if err != nil {
 		return nil, err
 	}
 
@@ -114,11 +142,12 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	}
 
 	rt := &Runtime{
-		HomeDir: home,
-		WorkDir: workDir,
-		Cfg:     cfg,
-		Paths:   paths,
-		Store:   st,
+		HomeDir:     home,
+		WorkDir:     workDir,
+		Cfg:         cfg,
+		Paths:       paths,
+		Store:       st,
+		ExecBackend: execBackend,
 		Memory: memory.New(paths.MemoriesDir,
 			cfg.Memory.MemoryCharLimit, cfg.Memory.UserCharLimit),
 		SkillsLoader: newSkillsLoader(cfg, paths),
@@ -134,7 +163,7 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	if strings.TrimSpace(cfg.SummaryModel) != "" {
 		rt.SummaryProvider, err = rt.newProvider(cfg.Provider)
 		if err != nil {
-			rt.Warnings = append(rt.Warnings, "summary model provider unavailable: "+err.Error())
+			rt.addWarning("summary model provider unavailable: " + err.Error())
 			rt.SummaryProvider = nil
 		}
 	}
@@ -145,10 +174,20 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	return rt, nil
 }
 
-// newProvider builds a provider for providerKind. BaseURL is applied only for
-// the configured provider, so switching to a different provider kind does not
-// inherit an unrelated endpoint override.
+// newProvider builds a provider for providerKind and wraps it with the
+// configured retry policy and optional fallback provider.
 func (rt *Runtime) newProvider(providerKind string) (llm.Provider, error) {
+	primary, err := rt.buildProvider(providerKind)
+	if err != nil {
+		return nil, err
+	}
+	return rt.wrapResilient(primary), nil
+}
+
+// buildProvider constructs the bare provider for providerKind. BaseURL is
+// applied only for the configured provider, so switching to a different
+// provider kind does not inherit an unrelated endpoint override.
+func (rt *Runtime) buildProvider(providerKind string) (llm.Provider, error) {
 	kind := strings.ToLower(strings.TrimSpace(providerKind))
 	if kind == "" {
 		kind = rt.Cfg.Provider
@@ -164,6 +203,70 @@ func (rt *Runtime) newProvider(providerKind string) (llm.Provider, error) {
 		BaseURL: baseURL,
 		APIKey:  probe.ResolveAPIKey(),
 	})
+}
+
+// wrapResilient applies cfg.Retry to primary and, when configured, routes
+// failed requests to cfg.Fallback. A zero retry count disables retries.
+func (rt *Runtime) wrapResilient(primary llm.Provider) llm.Provider {
+	if primary == nil || rt.Cfg == nil {
+		return primary
+	}
+	rc := llm.ResilientConfig{
+		Primary: primary,
+		Policy: llm.RetryPolicy{
+			MaxRetries:     rt.Cfg.Retry.MaxRetries,
+			InitialBackoff: time.Duration(rt.Cfg.Retry.InitialBackoffMs) * time.Millisecond,
+			MaxBackoff:     time.Duration(rt.Cfg.Retry.MaxBackoffMs) * time.Millisecond,
+		},
+	}
+	if rt.Cfg.Fallback.Enabled() {
+		kind := strings.ToLower(strings.TrimSpace(firstNonEmpty(rt.Cfg.Fallback.Provider, rt.Cfg.Provider)))
+		sameProvider := strings.EqualFold(kind, strings.TrimSpace(rt.Cfg.Provider))
+		baseURL := strings.TrimSpace(rt.Cfg.Fallback.BaseURL)
+		if baseURL == "" && sameProvider {
+			baseURL = rt.Cfg.BaseURL
+		}
+		apiKey := rt.Cfg.Fallback.ResolveAPIKey(rt.Cfg.Provider)
+		if apiKey == "" && sameProvider && strings.TrimSpace(rt.Cfg.Fallback.APIKeyEnv) == "" {
+			apiKey = rt.Cfg.ResolveAPIKey()
+		}
+		fallback, err := llm.NewProvider(llm.ProviderConfig{
+			Kind:    kind,
+			BaseURL: baseURL,
+			APIKey:  apiKey,
+		})
+		if err != nil {
+			rt.addWarning("fallback provider unavailable: " + err.Error())
+		} else {
+			rc.Fallback = fallback
+			rc.FallbackModel = rt.Cfg.Fallback.Model
+		}
+	}
+	return llm.NewResilientProvider(rc)
+}
+
+// buildExecBackend returns a Docker backend when sandbox.backend is "docker"
+// and validates its configuration up front. Local mode returns nil.
+func buildExecBackend(cfg *config.Config) (tools.ExecBackend, error) {
+	if cfg == nil || !strings.EqualFold(strings.TrimSpace(cfg.Sandbox.Backend), tools.BackendDocker) {
+		return nil, nil
+	}
+	backend := tools.NewDockerBackend(tools.DockerSandboxConfig{
+		Image:        cfg.Sandbox.Image,
+		Network:      cfg.Sandbox.Network,
+		MountWorkDir: cfg.Sandbox.MountWorkDir,
+		ReadOnlyRoot: cfg.Sandbox.ReadOnlyRoot,
+		MemoryLimit:  cfg.Sandbox.MemoryLimit,
+		CPULimit:     cfg.Sandbox.CPULimit,
+		PIDsLimit:    cfg.Sandbox.PIDsLimit,
+		Shell:        cfg.Sandbox.Shell,
+		ExtraArgs:    cfg.Sandbox.ExtraArgs,
+		DockerBinary: cfg.Sandbox.DockerBinary,
+	})
+	if err := backend.Config().Validate(); err != nil {
+		return nil, fmt.Errorf("sandbox: docker backend: %w", err)
+	}
+	return backend, nil
 }
 
 // ProviderFor builds a provider suitable for model switching. This is the
@@ -202,7 +305,7 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 	connectCtx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
 	defer cancel()
 	for _, err := range rt.MCP.ConnectAll(connectCtx, servers) {
-		rt.Warnings = append(rt.Warnings, err.Error())
+		rt.addWarning(err.Error())
 	}
 }
 
@@ -217,6 +320,19 @@ func (rt *Runtime) Close() error {
 	rt.procMu.Unlock()
 	for _, pm := range pms {
 		pm.CloseAll()
+	}
+
+	// Cancel and bound-wait any in-flight background reviews before closing SQLite.
+	rt.runnerMu.Lock()
+	runners := append([]*agent.SessionRunner(nil), rt.runners...)
+	rt.runners = nil
+	rt.runnerMu.Unlock()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancelShutdown()
+	for _, runner := range runners {
+		if runner != nil {
+			_ = runner.ShutdownBackground(shutdownCtx)
+		}
 	}
 
 	var errs []error
@@ -258,47 +374,69 @@ func (rt *Runtime) ExtraTools() []tools.Tool {
 	extras := make([]tools.Tool, 0, len(rt.MCP.Tools())+1)
 	extras = append(extras, rt.MCP.Tools()...)
 	if rt.Store != nil {
-		extras = append(extras, cron.NewManageTool(rt.Store))
+		mt := cron.NewManageTool(rt.Store)
+		if rt.Cfg != nil && strings.EqualFold(strings.TrimSpace(rt.Cfg.ApprovalMode), config.ApprovalDenyDangerous) {
+			mt.DenyDangerous = true
+		}
+		extras = append(extras, mt)
 	}
 	return extras
 }
 
 // BuildRegistry assembles the standard registry plus extra tools and, when
-// subagents are enabled, delegate_task. provider/model are the session's
-// effective values (they differ from the config when resuming a session that
-// used another model).
-func (rt *Runtime) BuildRegistry(provider llm.Provider, model string, guard *tools.CommandGuard, excludeSessionID func() string) (*tools.Registry, error) {
+// subagents are enabled, delegate_task. workDir roots filesystem/terminal tools
+// for this session (defaulting to rt.WorkDir when empty). The extra tools are
+// added to the runtime-wide extras (MCP, cron); a session may pass additional
+// tools such as per-connection MCP servers from an ACP client.
+func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model string, guard *tools.CommandGuard, excludeSessionID func() string, extra []tools.Tool) (*tools.Registry, *tools.ProcessManager, error) {
 	cfg := rt.Cfg
-	pm := tools.NewProcessManager(rt.WorkDir, guard)
-	rt.procMu.Lock()
-	rt.procManagers = append(rt.procManagers, pm)
-	rt.procMu.Unlock()
+	workDir = strings.TrimSpace(workDir)
+	if workDir == "" {
+		workDir = rt.WorkDir
+	}
+	var pm *tools.ProcessManager
+	if rt.ExecBackend == nil {
+		pm = tools.NewProcessManager(workDir, guard)
+		rt.procMu.Lock()
+		rt.procManagers = append(rt.procManagers, pm)
+		rt.procMu.Unlock()
+	}
 
+	extras := rt.ExtraTools()
+	if len(extra) > 0 {
+		extras = append(extras, extra...)
+	}
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
-		WorkDir:          rt.WorkDir,
-		Guard:            guard,
-		ProcessManager:   pm,
-		Memory:           rt.Memory,
-		SkillsLoader:     rt.SkillsLoader,
-		SkillsManager:    rt.SkillsManager,
-		Store:            rt.Store,
-		ExcludeSessionID: excludeSessionID,
-		EnableWeb:        true,
-		Extra:            rt.ExtraTools(),
-		MaxConcurrent:    cfg.Subagent.MaxConcurrent,
+		WorkDir:            workDir,
+		Guard:              guard,
+		ProcessManager:     pm,
+		Memory:             rt.Memory,
+		SkillsLoader:       rt.SkillsLoader,
+		SkillsManager:      rt.SkillsManager,
+		Store:              rt.Store,
+		ExcludeSessionID:   excludeSessionID,
+		EnableWeb:          true,
+		WebMaxExtractChars: cfg.Web.MaxExtractChars,
+		EnableRunGo:        true,
+		Backend:            rt.ExecBackend,
+		Extra:              extras,
+		MaxConcurrent:      cfg.Subagent.MaxConcurrent,
 	})
 	if cfg.Subagent.MaxDepth <= 0 {
-		return registry, nil
+		return registry, pm, nil
 	}
 
 	prompt, err := agent.BuildSystemPrompt(agent.PromptInputs{
 		SoulPath:   rt.Paths.SoulFile,
-		WorkingDir: rt.WorkDir,
+		WorkingDir: workDir,
 		Memory:     rt.Memory,
 		Skills:     rt.SkillsLoader,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("build system prompt: %w", err)
+		if pm != nil {
+			rt.releaseProcessManager(pm)
+		}
+		return nil, nil, fmt.Errorf("build system prompt: %w", err)
 	}
 	sub := agent.NewSubagentRunner(agent.SubagentConfig{
 		Provider:         provider,
@@ -309,10 +447,39 @@ func (rt *Runtime) BuildRegistry(provider llm.Provider, model string, guard *too
 		MaxIterations:    cfg.Subagent.MaxIterations,
 		BaseSystemPrompt: prompt,
 		BaseRegistry:     registry,
-		DefaultWorkDir:   rt.WorkDir,
+		DefaultWorkDir:   workDir,
 	}, 0)
 	registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
-	return registry, nil
+	return registry, pm, nil
+}
+
+func (rt *Runtime) releaseProcessManager(pm *tools.ProcessManager) {
+	if pm == nil {
+		return
+	}
+	pm.CloseAll()
+	rt.procMu.Lock()
+	for i, existing := range rt.procManagers {
+		if existing == pm {
+			rt.procManagers = append(rt.procManagers[:i], rt.procManagers[i+1:]...)
+			break
+		}
+	}
+	rt.procMu.Unlock()
+}
+
+func (rt *Runtime) releaseRunner(runner *agent.SessionRunner) {
+	if runner == nil {
+		return
+	}
+	rt.runnerMu.Lock()
+	for i, existing := range rt.runners {
+		if existing == runner {
+			rt.runners = append(rt.runners[:i], rt.runners[i+1:]...)
+			break
+		}
+	}
+	rt.runnerMu.Unlock()
 }
 
 // RunnerOptions describes one session to open.
@@ -322,6 +489,9 @@ type RunnerOptions struct {
 	ResumeID       string
 	WorkDir        string
 	Guard          *tools.CommandGuard
+	// ExtraTools are added to this session's registry only (for example MCP
+	// servers supplied by an ACP client).
+	ExtraTools []tools.Tool
 }
 
 // NewSessionRunner opens a new (or resumed) session wired with the full tool
@@ -373,7 +543,7 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		return holder.SessionID()
 	}
 
-	registry, err := rt.BuildRegistry(provider, model, guard, excludeSessionID)
+	registry, pm, err := rt.BuildRegistry(workDir, provider, model, guard, excludeSessionID, opts.ExtraTools)
 	if err != nil {
 		return nil, err
 	}
@@ -392,13 +562,19 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		Source:          source,
 		ExternalChatID:  opts.ExternalChatID,
 		Guard:           guard,
+		Backend:         rt.ExecBackend,
 	}, opts.ResumeID)
 	if err != nil {
+		rt.releaseProcessManager(pm)
 		return nil, err
 	}
 	holderMu.Lock()
 	holder = runner
 	holderMu.Unlock()
+
+	rt.runnerMu.Lock()
+	rt.runners = append(rt.runners, runner)
+	rt.runnerMu.Unlock()
 	return runner, nil
 }
 
@@ -414,14 +590,15 @@ func firstNonEmpty(values ...string) string {
 
 // MakeCronJobExecutor adapts the runtime to cron.JobExecutor. Each run gets an
 // isolated session (source "cron"). Dangerous commands are refused unless the
-// job opted in with allow_dangerous, in which case the guard runs in yolo mode.
+// job opted in with allow_dangerous AND the profile is not locked to deny-dangerous.
 func MakeCronJobExecutor(rt *Runtime) cron.JobExecutor {
 	return func(ctx context.Context, job *store.CronJob) (string, error) {
 		if job == nil {
 			return "", errors.New("cron: nil job")
 		}
 		mode := config.ApprovalDenyDangerous
-		if job.AllowDangerous {
+		profileDeny := rt.Cfg != nil && strings.EqualFold(strings.TrimSpace(rt.Cfg.ApprovalMode), config.ApprovalDenyDangerous)
+		if job.AllowDangerous && !profileDeny {
 			mode = config.ApprovalYOLO
 		}
 		guard := rt.ApprovalGuard(mode)
@@ -432,6 +609,12 @@ func MakeCronJobExecutor(rt *Runtime) cron.JobExecutor {
 		if err != nil {
 			return "", fmt.Errorf("cron: start session: %w", err)
 		}
+		defer func() {
+			drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = runner.ShutdownBackground(drainCtx)
+			cancel()
+			rt.releaseRunner(runner)
+		}()
 
 		result, runErr := runner.RunTurn(ctx, job.Prompt, nil)
 		if result != nil {

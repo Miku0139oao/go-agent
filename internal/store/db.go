@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -34,8 +35,10 @@ const (
 // connection pool is limited to one connection so writers serialize and the
 // `:memory:` database keeps its state alive.
 type Store struct {
-	db   *sql.DB
-	path string
+	db        *sql.DB
+	path      string
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Open opens (or creates) the SQLite database at dbPath and runs the idempotent
@@ -70,14 +73,15 @@ func Open(dbPath string) (*Store, error) {
 	return s, nil
 }
 
-// Close releases the underlying database handle.
+// Close releases the underlying database handle. Safe for concurrent and repeated calls.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	err := s.db.Close()
-	s.db = nil
-	return err
+	s.closeOnce.Do(func() {
+		s.closeErr = s.db.Close()
+	})
+	return s.closeErr
 }
 
 // DB exposes the underlying handle for callers that need raw SQL. Prefer the

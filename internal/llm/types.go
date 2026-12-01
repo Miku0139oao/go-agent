@@ -17,13 +17,32 @@ type ToolCall struct {
 	Arguments string `json:"arguments"` // JSON-encoded argument object
 }
 
+// ImagePart is an inline image attached to a user message.
+type ImagePart struct {
+	MIMEType string `json:"mime_type,omitempty"` // e.g. "image/png", "image/jpeg", "image/webp", "image/gif"
+	Data     []byte `json:"data,omitempty"`
+	Filename string `json:"filename,omitempty"`
+}
+
+// ThinkingBlock carries an opaque provider reasoning block (such as
+// Anthropic's signed `thinking` or `redacted_thinking` blocks) that must be
+// replayed verbatim before `tool_use` blocks on subsequent tool iterations.
+type ThinkingBlock struct {
+	Type      string `json:"type"`
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Data      string `json:"data,omitempty"`
+}
+
 // Message is a single chat message in provider-neutral form.
 type Message struct {
-	Role       string     `json:"role"`
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolName   string     `json:"tool_name,omitempty"`
+	Role           string          `json:"role"`
+	Content        string          `json:"content"`
+	ThinkingBlocks []ThinkingBlock `json:"thinking_blocks,omitempty"`
+	ToolCalls      []ToolCall      `json:"tool_calls,omitempty"`
+	ToolCallID     string          `json:"tool_call_id,omitempty"`
+	ToolName       string          `json:"tool_name,omitempty"`
+	Images         []ImagePart     `json:"images,omitempty"`
 }
 
 // ToolDef declares a tool the model may call.
@@ -43,12 +62,13 @@ type Usage struct {
 
 // ChatRequest is a provider-neutral streaming chat request.
 type ChatRequest struct {
-	Model        string
-	SystemPrompt string
-	Messages     []Message
-	Tools        []ToolDef
-	MaxTokens    int
-	Temperature  *float64
+	Model           string
+	SystemPrompt    string
+	Messages        []Message
+	Tools           []ToolDef
+	MaxTokens       int
+	Temperature     *float64
+	ReasoningEffort string // "", "off", "low", "medium", "high", "xhigh"
 }
 
 // StreamEventType discriminates StreamEvent payloads.
@@ -57,6 +77,7 @@ type StreamEventType string
 const (
 	EventTextDelta     StreamEventType = "text_delta"
 	EventThinkingDelta StreamEventType = "thinking_delta"
+	EventThinkingBlock StreamEventType = "thinking_block"
 	EventToolCallDelta StreamEventType = "tool_call_delta"
 	EventToolCallDone  StreamEventType = "tool_call_done"
 	EventUsage         StreamEventType = "usage"
@@ -66,19 +87,21 @@ const (
 
 // StreamEvent is one incremental event emitted while streaming a completion.
 type StreamEvent struct {
-	Type         StreamEventType
-	Text         string
-	ToolCall     *ToolCall
-	Usage        *Usage
-	FinishReason string
-	Err          error
+	Type          StreamEventType
+	Text          string
+	ThinkingBlock *ThinkingBlock
+	ToolCall      *ToolCall
+	Usage         *Usage
+	FinishReason  string
+	Err           error
 }
 
 // CompletionResponse is the aggregated result of a streamed completion.
 type CompletionResponse struct {
-	Content      string
-	Thinking     string
-	ToolCalls    []ToolCall
-	Usage        Usage
-	FinishReason string
+	Content        string
+	Thinking       string
+	ThinkingBlocks []ThinkingBlock
+	ToolCalls      []ToolCall
+	Usage          Usage
+	FinishReason   string
 }

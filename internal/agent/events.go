@@ -113,6 +113,13 @@ type StandardRegistryOpts struct {
 	ExcludeSessionID func() string
 	// EnableWeb adds web_search and web_extract (network access).
 	EnableWeb bool
+	// WebMaxExtractChars overrides the default/max character limit for web_extract when > 0.
+	WebMaxExtractChars int
+	// EnableRunGo adds the run_go script tool when a Go toolchain is present.
+	EnableRunGo bool
+	// Backend, when non-nil, routes terminal (and run_go backend) execution
+	// through a sandbox such as Docker.
+	Backend tools.ExecBackend
 	// Extra are additional tools (MCP servers, cron management, ...).
 	Extra []tools.Tool
 	// Delegate, when non-nil, enables delegate_task.
@@ -133,18 +140,33 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 	if guard == nil {
 		guard = tools.NewCommandGuard(tools.ApprovalDenyDangerous, nil)
 	}
-	r.Register(tools.NewTerminalTool(opts.WorkDir, guard))
-	if opts.ProcessManager != nil {
+	terminal := tools.NewTerminalTool(opts.WorkDir, guard)
+	if opts.Backend != nil {
+		terminal.SetBackend(opts.Backend)
+	}
+	r.Register(terminal)
+	// process_manage always executes directly on the host; omit it whenever a
+	// sandbox backend is configured so host execution cannot bypass the sandbox.
+	if opts.ProcessManager != nil && opts.Backend == nil {
 		r.Register(tools.NewProcessManageTool(opts.ProcessManager))
 	}
 	r.Register(tools.NewReadFileTool(opts.WorkDir))
 	r.Register(tools.NewWriteFileTool(opts.WorkDir))
 	r.Register(tools.NewPatchFileTool(opts.WorkDir))
 	r.Register(tools.NewSearchFilesTool(opts.WorkDir))
+	if opts.EnableRunGo && tools.HasGoToolchain() {
+		runGo := tools.NewRunGoTool(opts.WorkDir, guard)
+		if opts.Backend != nil {
+			runGo.SetBackend(opts.Backend)
+		}
+		r.Register(runGo)
+	}
 
 	if opts.EnableWeb {
 		r.Register(tools.NewWebSearchTool())
-		r.Register(tools.NewWebExtractTool())
+		extract := tools.NewWebExtractTool()
+		extract.DefaultMaxChars = opts.WebMaxExtractChars
+		r.Register(extract)
 	}
 	if opts.Memory != nil {
 		r.Register(tools.NewMemoryTool(opts.Memory))

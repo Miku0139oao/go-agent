@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go-agent/internal/redact"
 )
 
 const (
@@ -226,7 +228,7 @@ func (pm *ProcessManager) Logs(id string, tailLines int) (string, ProcessInfo, e
 	if err != nil {
 		return "", ProcessInfo{}, err
 	}
-	return mp.buf.TailLines(tailLines), info, nil
+	return redact.Redact(mp.buf.TailLines(tailLines)), info, nil
 }
 
 // Stop kills the process tree of id and waits briefly for it to exit. Stopping
@@ -286,12 +288,12 @@ func (pm *ProcessManager) Wait(ctx context.Context, id string, timeout time.Dura
 
 	select {
 	case <-mp.done:
-		return mp.buf.TailLines(defaultProcessTailLines), pm.snapshot(mp), nil
+		return redact.Redact(mp.buf.TailLines(defaultProcessTailLines)), pm.snapshot(mp), nil
 	case <-expired:
-		return mp.buf.TailLines(defaultProcessTailLines), pm.snapshot(mp),
+		return redact.Redact(mp.buf.TailLines(defaultProcessTailLines)), pm.snapshot(mp),
 			fmt.Errorf("process_manage: process %q still running after %s: %w", id, timeout, ErrProcessTimeout)
 	case <-ctx.Done():
-		return mp.buf.TailLines(defaultProcessTailLines), pm.snapshot(mp),
+		return redact.Redact(mp.buf.TailLines(defaultProcessTailLines)), pm.snapshot(mp),
 			fmt.Errorf("process_manage: wait for %q canceled: %w", id, ctx.Err())
 	}
 }

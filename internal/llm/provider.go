@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // errStreamDone is a sentinel returned by an SSE handler to stop reading the
@@ -79,6 +81,9 @@ type HTTPStatusError struct {
 	StatusCode int
 	Status     string
 	Body       string // truncated response body
+	// RetryAfter carries the delay requested by the server's Retry-After
+	// header, if present and valid. Zero means the server gave no usable hint.
+	RetryAfter time.Duration
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -107,6 +112,49 @@ func newHTTPStatusError(statusCode int, status string, body []byte) *HTTPStatusE
 
 // utf8RuneStart reports whether b begins a UTF-8 encoding sequence.
 func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
+
+// parseRetryAfter extracts a positive delay from a Retry-After response
+// header, accepting both the delay-seconds ("2") and HTTP-date
+// ("Wed, 21 Oct 2015 07:28:00 GMT") forms. Missing, malformed, zero,
+// negative or already-past values yield zero.
+func parseRetryAfter(h http.Header) time.Duration {
+	raw := strings.TrimSpace(h.Get("Retry-After"))
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// defaultImageMIMEType is assumed for image parts that omit a MIME type.
+const defaultImageMIMEType = "image/png"
+
+// imageMIMEType returns img's normalized MIME type (lowercased, parameters
+// stripped, image/jpg mapped to image/jpeg), defaulting when unset.
+func imageMIMEType(img ImagePart) string {
+	mime := strings.TrimSpace(img.MIMEType)
+	if idx := strings.IndexByte(mime, ';'); idx >= 0 {
+		mime = strings.TrimSpace(mime[:idx])
+	}
+	mime = strings.ToLower(mime)
+	if mime == "image/jpg" {
+		return "image/jpeg"
+	}
+	if mime != "" {
+		return mime
+	}
+	return defaultImageMIMEType
+}
 
 // sendEvent delivers ev on ch unless ctx is already done.
 func sendEvent(ctx context.Context, ch chan<- StreamEvent, ev StreamEvent) bool {
@@ -147,7 +195,9 @@ func streamHTTP(ctx context.Context, client *http.Client, req *http.Request, par
 
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, int64(maxErrorBodyBytes)+1))
-			sendError(ctx, ch, newHTTPStatusError(resp.StatusCode, resp.Status, body))
+			httpErr := newHTTPStatusError(resp.StatusCode, resp.Status, body)
+			httpErr.RetryAfter = parseRetryAfter(resp.Header)
+			sendError(ctx, ch, httpErr)
 			return
 		}
 
@@ -183,6 +233,10 @@ func Collect(ctx context.Context, p Provider, req ChatRequest, onEvent func(Stre
 			resp.Content += ev.Text
 		case EventThinkingDelta:
 			resp.Thinking += ev.Text
+		case EventThinkingBlock:
+			if ev.ThinkingBlock != nil {
+				resp.ThinkingBlocks = append(resp.ThinkingBlocks, *ev.ThinkingBlock)
+			}
 		case EventToolCallDelta:
 			if ev.ToolCall != nil {
 				acc.delta(*ev.ToolCall)

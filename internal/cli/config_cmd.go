@@ -84,7 +84,11 @@ func newConfigCmd() *cobra.Command {
 
 // runConfigInit creates the home layout and starter files.
 func runConfigInit(cmd *cobra.Command, force bool) error {
-	paths := config.NewPaths(homeFromCmd(cmd))
+	home, err := effectiveHomeFromCmd(cmd)
+	if err != nil {
+		return err
+	}
+	paths := config.NewPaths(home)
 	if err := paths.EnsureDirs(); err != nil {
 		return err
 	}
@@ -94,13 +98,14 @@ func runConfigInit(cmd *cobra.Command, force bool) error {
 		path    string
 		content string
 		label   string
+		mode    fs.FileMode
 	}{
-		{paths.ConfigFile, config.DefaultYAML(), "config.yaml"},
-		{paths.SoulFile, strings.TrimRight(agent.DefaultSoulPrompt, "\n") + "\n", "SOUL.md"},
-		{paths.EnvFile, defaultEnvTemplate, ".env"},
+		{paths.ConfigFile, config.DefaultYAML(), "config.yaml", 0o644},
+		{paths.SoulFile, strings.TrimRight(agent.DefaultSoulPrompt, "\n") + "\n", "SOUL.md", 0o644},
+		{paths.EnvFile, defaultEnvTemplate, ".env", 0o600},
 	}
 	for _, f := range files {
-		wrote, err := writeFileIfAllowed(f.path, f.content, force)
+		wrote, err := writeFileIfAllowedMode(f.path, f.content, force, f.mode)
 		if err != nil {
 			return err
 		}
@@ -119,6 +124,10 @@ func runConfigInit(cmd *cobra.Command, force bool) error {
 // writeFileIfAllowed writes content unless the file exists and force is false.
 // It reports whether it wrote.
 func writeFileIfAllowed(path, content string, force bool) (bool, error) {
+	return writeFileIfAllowedMode(path, content, force, 0o644)
+}
+
+func writeFileIfAllowedMode(path, content string, force bool, mode fs.FileMode) (bool, error) {
 	if !force {
 		switch _, err := os.Stat(path); {
 		case err == nil:
@@ -130,8 +139,11 @@ func writeFileIfAllowed(path, content string, force bool) (bool, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return false, fmt.Errorf("create %s: %w", filepath.Dir(path), err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
 		return false, fmt.Errorf("write %s: %w", path, err)
+	}
+	if mode == 0o600 {
+		_ = os.Chmod(path, 0o600)
 	}
 	return true, nil
 }
@@ -139,7 +151,11 @@ func writeFileIfAllowed(path, content string, force bool) (bool, error) {
 // runConfigShow prints the effective configuration with secret-looking map
 // values redacted.
 func runConfigShow(cmd *cobra.Command) error {
-	cfg, _, err := config.Load(homeFromCmd(cmd))
+	home, err := effectiveHomeFromCmd(cmd)
+	if err != nil {
+		return err
+	}
+	cfg, _, err := config.Load(home)
 	if err != nil {
 		return err
 	}
@@ -196,13 +212,17 @@ func redactSecret(key, value string) string {
 	return value
 }
 
-// runConfigGet prints one effective configuration value.
+// runConfigGet prints one effective configuration value (with secrets redacted).
 func runConfigGet(cmd *cobra.Command, dotPath string) error {
-	cfg, _, err := config.Load(homeFromCmd(cmd))
+	home, err := effectiveHomeFromCmd(cmd)
 	if err != nil {
 		return err
 	}
-	value, err := config.GetField(cfg, dotPath)
+	cfg, _, err := config.Load(home)
+	if err != nil {
+		return err
+	}
+	value, err := config.GetField(sanitizedConfig(cfg), dotPath)
 	if err != nil {
 		return err
 	}
@@ -212,7 +232,11 @@ func runConfigGet(cmd *cobra.Command, dotPath string) error {
 
 // runConfigSet validates and atomically saves one configuration value.
 func runConfigSet(cmd *cobra.Command, dotPath, value string) error {
-	paths := config.NewPaths(homeFromCmd(cmd))
+	home, err := effectiveHomeFromCmd(cmd)
+	if err != nil {
+		return err
+	}
+	paths := config.NewPaths(home)
 	if err := paths.EnsureDirs(); err != nil {
 		return err
 	}

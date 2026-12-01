@@ -289,6 +289,99 @@ func (s *Store) DeleteSession(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteLastTurn removes the newest active turn from a session: the latest
+// uncompressed "user" message and every active message that follows it, which
+// covers the assistant's tool calls, the tool results and the final answer.
+// Compressed messages (and the summaries they were folded into) are left
+// alone, as are all earlier turns. The FTS index follows via its delete
+// trigger.
+//
+// It returns the deleted user prompt and the exact number of message rows
+// removed, or ErrNotFound when the session has no active user turn.
+func (s *Store) DeleteLastTurn(ctx context.Context, sessionID string) (removedPrompt string, removedCount int, err error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return "", 0, ErrNotFound
+	}
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		// Never undo across an active compression summary boundary: find the
+		// newest active summary (if any) and only consider user messages after it.
+		var (
+			hasSummary bool
+			sumSeq     int
+			sumID      int64
+		)
+		sumErr := tx.QueryRowContext(ctx,
+			`SELECT seq, id
+			 FROM messages
+			 WHERE session_id = ? AND role = 'summary' AND COALESCE(is_compressed, 0) = 0
+			 ORDER BY seq DESC, id DESC
+			 LIMIT 1`,
+			sessionID).Scan(&sumSeq, &sumID)
+		if sumErr == nil {
+			hasSummary = true
+		} else if !errors.Is(sumErr, sql.ErrNoRows) {
+			return sumErr
+		}
+
+		var (
+			lastSeq int
+			lastID  int64
+			prompt  string
+		)
+		var scanErr error
+		if hasSummary {
+			scanErr = tx.QueryRowContext(ctx,
+				`SELECT seq, id, COALESCE(content, '')
+				 FROM messages
+				 WHERE session_id = ?
+				   AND role = 'user'
+				   AND COALESCE(is_compressed, 0) = 0
+				   AND (seq > ? OR (seq = ? AND id > ?))
+				 ORDER BY seq DESC, id DESC
+				 LIMIT 1`,
+				sessionID, sumSeq, sumSeq, sumID).Scan(&lastSeq, &lastID, &prompt)
+		} else {
+			scanErr = tx.QueryRowContext(ctx,
+				`SELECT seq, id, COALESCE(content, '')
+				 FROM messages
+				 WHERE session_id = ? AND role = 'user' AND COALESCE(is_compressed, 0) = 0
+				 ORDER BY seq DESC, id DESC
+				 LIMIT 1`,
+				sessionID).Scan(&lastSeq, &lastID, &prompt)
+		}
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		if scanErr != nil {
+			return scanErr
+		}
+
+		// Delete the anchor message itself (id >= lastID at the anchor seq)
+		// plus every active message ordered after it.
+		n, err := execRowsAffected(ctx, tx,
+			`DELETE FROM messages
+			 WHERE session_id = ?
+			   AND COALESCE(is_compressed, 0) = 0
+			   AND (seq > ? OR (seq = ? AND id >= ?))`,
+			sessionID, lastSeq, lastSeq, lastID)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE sessions SET updated_at = ? WHERE id = ?`,
+			formatDBTime(nowUTC()), sessionID); err != nil {
+			return err
+		}
+		removedPrompt = prompt
+		removedCount = int(n)
+		return nil
+	})
+	if err != nil {
+		return "", 0, fmt.Errorf("store: delete last turn: %w", err)
+	}
+	return removedPrompt, removedCount, nil
+}
+
 // AppendMessage inserts msg, assigning the next session-local seq when
 // msg.Seq is zero or negative, filling msg.ID and msg.CreatedAt, and bumping
 // the session's updated_at. It returns an error when the session does not

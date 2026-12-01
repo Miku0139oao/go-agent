@@ -3,6 +3,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -96,18 +97,78 @@ type openAIMessagePayload struct {
 	Name       string                  `json:"name,omitempty"`
 }
 
+// openAIContentPart is one element of the multimodal content array.
+type openAIContentPart struct {
+	Type     string          `json:"type"`
+	Text     string          `json:"text,omitempty"`
+	ImageURL *openAIImageURL `json:"image_url,omitempty"`
+}
+
+type openAIImageURL struct {
+	URL string `json:"url"`
+}
+
 type openAIStreamOptions struct {
 	IncludeUsage bool `json:"include_usage"`
 }
 
 type openAIRequestBody struct {
-	Model         string                 `json:"model"`
-	Messages      []openAIMessagePayload `json:"messages"`
-	Tools         []openAIToolPayload    `json:"tools,omitempty"`
-	MaxTokens     int                    `json:"max_tokens,omitempty"`
-	Temperature   *float64               `json:"temperature,omitempty"`
-	Stream        bool                   `json:"stream"`
-	StreamOptions *openAIStreamOptions   `json:"stream_options,omitempty"`
+	Model               string                 `json:"model"`
+	Messages            []openAIMessagePayload `json:"messages"`
+	Tools               []openAIToolPayload    `json:"tools,omitempty"`
+	MaxTokens           int                    `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int                    `json:"max_completion_tokens,omitempty"`
+	Temperature         *float64               `json:"temperature,omitempty"`
+	ReasoningEffort     string                 `json:"reasoning_effort,omitempty"`
+	Stream              bool                   `json:"stream"`
+	StreamOptions       *openAIStreamOptions   `json:"stream_options,omitempty"`
+}
+
+// isOpenAIReasoningModel reports whether model belongs to OpenAI's reasoning
+// families (o1/o3/o4/gpt-5), which require max_completion_tokens and reject
+// temperature.
+func isOpenAIReasoningModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.LastIndexByte(m, '/'); i >= 0 {
+		m = m[i+1:]
+	}
+	for _, prefix := range []string{"o1", "o3", "o4", "gpt-5"} {
+		if m == prefix || strings.HasPrefix(m, prefix+"-") || strings.HasPrefix(m, prefix+".") {
+			return true
+		}
+	}
+	return false
+}
+
+// openAIUserContent renders user-message content. Text-only turns keep the
+// historical plain-string form; turns carrying images use an array of content
+// parts with each image inlined as a base64 data URL.
+func openAIUserContent(m Message) any {
+	if len(m.Images) == 0 {
+		return m.Content
+	}
+	parts := make([]openAIContentPart, 0, len(m.Images)+1)
+	if m.Content != "" {
+		parts = append(parts, openAIContentPart{Type: "text", Text: m.Content})
+	}
+	for _, img := range m.Images {
+		if len(img.Data) == 0 {
+			continue
+		}
+		parts = append(parts, openAIContentPart{
+			Type:     "image_url",
+			ImageURL: &openAIImageURL{URL: imageDataURL(img)},
+		})
+	}
+	if len(parts) == 0 {
+		return m.Content
+	}
+	return parts
+}
+
+// imageDataURL encodes an image part as an RFC 2397 base64 data URL.
+func imageDataURL(img ImagePart) string {
+	return "data:" + imageMIMEType(img) + ";base64," + base64.StdEncoding.EncodeToString(img.Data)
 }
 
 // buildOpenAIMessages converts neutral messages to the OpenAI wire shape.
@@ -149,7 +210,7 @@ func buildOpenAIMessages(system string, msgs []Message) []openAIMessagePayload {
 			// servers generally do too.
 			out = append(out, openAIMessagePayload{Role: RoleSystem, Content: m.Content})
 		default:
-			out = append(out, openAIMessagePayload{Role: RoleUser, Content: m.Content})
+			out = append(out, openAIMessagePayload{Role: RoleUser, Content: openAIUserContent(m)})
 		}
 	}
 	return out
@@ -157,13 +218,23 @@ func buildOpenAIMessages(system string, msgs []Message) []openAIMessagePayload {
 
 // Stream implements Provider.
 func (p *OpenAIProvider) Stream(ctx context.Context, req ChatRequest) (<-chan StreamEvent, error) {
+	effort := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
+	if effort == "off" {
+		effort = ""
+	}
+	useReasoningShape := isOpenAIReasoningModel(req.Model) || (p.kind == KindOpenAI && effort != "")
 	body := openAIRequestBody{
-		Model:         req.Model,
-		Messages:      buildOpenAIMessages(req.SystemPrompt, req.Messages),
-		MaxTokens:     req.MaxTokens,
-		Temperature:   req.Temperature,
-		Stream:        true,
-		StreamOptions: &openAIStreamOptions{IncludeUsage: true},
+		Model:           req.Model,
+		Messages:        buildOpenAIMessages(req.SystemPrompt, req.Messages),
+		ReasoningEffort: effort,
+		Stream:          true,
+		StreamOptions:   &openAIStreamOptions{IncludeUsage: true},
+	}
+	if useReasoningShape {
+		body.MaxCompletionTokens = req.MaxTokens
+	} else {
+		body.MaxTokens = req.MaxTokens
+		body.Temperature = req.Temperature
 	}
 	for _, t := range req.Tools {
 		body.Tools = append(body.Tools, openAIToolPayload{

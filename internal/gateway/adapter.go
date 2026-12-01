@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"go-agent/internal/redact"
 	"go-agent/internal/tools"
 )
 
@@ -27,6 +28,23 @@ type Target struct {
 	DisplayName string
 }
 
+// Image limits shared by every adapter. They bound what a single platform
+// message may pull into memory before the agent sees it.
+const (
+	// MaxImageBytesPerFile rejects one image bigger than 5 MiB.
+	MaxImageBytesPerFile = 5 * 1024 * 1024
+	// MaxImagesPerMessage caps how many images one message may carry.
+	MaxImagesPerMessage = 4
+)
+
+// ImageAttachment is one downloaded image from an incoming message.
+// MIMEType is always normalized by NormalizeImageMIME.
+type ImageAttachment struct {
+	MIMEType string
+	Data     []byte
+	Filename string
+}
+
 // IncomingMessage is one message that passed the adapter's allowlist.
 type IncomingMessage struct {
 	ID          string
@@ -36,6 +54,41 @@ type IncomingMessage struct {
 	IsSelfChat  bool
 	IsMentioned bool
 	Timestamp   time.Time
+	// Images holds the downloaded image attachments of the message, at most
+	// MaxImagesPerMessage, each at most MaxImageBytesPerFile.
+	Images []ImageAttachment
+}
+
+// EditableAdapter is an optional adapter capability: sending a message that can
+// later be edited in place. The router uses a type assertion on Adapter to
+// stream live progress into platforms that support it (Discord does).
+type EditableAdapter interface {
+	// SendTextReturningID sends a single message and returns its platform ID.
+	SendTextReturningID(ctx context.Context, target Target, text string) (messageID string, err error)
+	// EditText replaces the body of a previously sent message.
+	EditText(ctx context.Context, target Target, messageID, text string) error
+}
+
+// NormalizeImageMIME lowercases a MIME type, strips parameters such as
+// "; charset=binary", and maps the legacy image/jpg spelling to image/jpeg.
+func NormalizeImageMIME(mime string) string {
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if i := strings.IndexByte(mime, ';'); i >= 0 {
+		mime = strings.TrimSpace(mime[:i])
+	}
+	if mime == "image/jpg" {
+		mime = "image/jpeg"
+	}
+	return mime
+}
+
+// IsSupportedImageMIME reports whether mime is an image type the model accepts.
+func IsSupportedImageMIME(mime string) bool {
+	switch NormalizeImageMIME(mime) {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return true
+	}
+	return false
 }
 
 // Adapter is one messaging platform integration.
@@ -326,22 +379,32 @@ func approvalDecisionReply(d tools.ApprovalDecision) string {
 }
 
 // formatApprovalPrompt renders the text shown next to a pending approval.
+// Command/reason/dir values are redacted and bounded so the shortID footer is
+// never truncated away on platforms with message-length caps (such as Discord).
 func formatApprovalPrompt(req tools.ApprovalRequest, shortID string) string {
+	clip := func(s string, maxRunes int) string {
+		s = redact.Redact(strings.TrimSpace(s))
+		r := []rune(s)
+		if len(r) > maxRunes {
+			return string(r[:maxRunes]) + "…"
+		}
+		return s
+	}
 	var b strings.Builder
 	b.WriteString("Approval required [")
 	b.WriteString(shortID)
 	b.WriteString("]\n")
-	if cmd := strings.TrimSpace(req.Command); cmd != "" {
+	if cmd := clip(req.Command, 1200); cmd != "" {
 		b.WriteString("Command: ")
 		b.WriteString(cmd)
 		b.WriteString("\n")
 	}
-	if reason := strings.TrimSpace(req.Reason); reason != "" {
+	if reason := clip(req.Reason, 250); reason != "" {
 		b.WriteString("Reason: ")
 		b.WriteString(reason)
 		b.WriteString("\n")
 	}
-	if dir := strings.TrimSpace(req.WorkingDir); dir != "" {
+	if dir := clip(req.WorkingDir, 200); dir != "" {
 		b.WriteString("Dir: ")
 		b.WriteString(dir)
 		b.WriteString("\n")

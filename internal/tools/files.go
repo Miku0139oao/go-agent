@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"go-agent/internal/redact"
 )
 
 const (
@@ -122,7 +124,8 @@ func (t *ReadFileTool) Execute(_ context.Context, raw json.RawMessage) (string, 
 	if truncated {
 		fmt.Fprintf(&b, "... [truncated: output exceeds %d bytes; use start_line/end_line to read more]\n", maxReadOutputBytes)
 	}
-	return b.String(), nil
+	// Defence in depth: credentials in a file never reach the model verbatim.
+	return redact.Redact(b.String()), nil
 }
 
 // ---------------------------------------------------------------------------

@@ -236,11 +236,15 @@ func (m *Model) toolLines(tc *toolCard) []string {
 
 func (m *Model) headerView() string {
 	provider, modelName, sid := "—", "—", "—"
+	effort := ""
 	if runner := m.sess.Runner; runner != nil {
 		provider = runner.ProviderName()
 		modelName = runner.ModelName()
 		if id := runner.SessionID(); id != "" {
 			sid = shortID(id)
+		}
+		if level := strings.ToLower(strings.TrimSpace(runner.ReasoningEffort())); level != "" && level != "off" {
+			effort = level
 		}
 	}
 	tokens := m.totalTokens()
@@ -253,8 +257,11 @@ func (m *Model) headerView() string {
 		m.pal.faint.Render("sess " + sid),
 		m.pal.faint.Render(formatCount(tokens) + " tok"),
 		m.pal.faint.Render("cache " + cache),
-		m.modeBadge(),
 	}
+	if effort != "" {
+		parts = append(parts, m.pal.faint.Render("effort "+effort))
+	}
+	parts = append(parts, m.modeBadge())
 	if m.busy {
 		parts = append(parts, m.spin.View())
 	}

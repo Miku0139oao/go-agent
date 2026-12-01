@@ -60,8 +60,12 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 	ctx, stop := commandSignalContext(cmd)
 	defer stop()
 
+	home, err := effectiveHomeFromCmd(cmd)
+	if err != nil {
+		return err
+	}
 	rt, err := LoadRuntime(ctx, RuntimeOptions{
-		HomeDir: homeFromCmd(cmd),
+		HomeDir: home,
 		WorkDir: workdirFromCmd(cmd),
 	})
 	if err != nil {
@@ -93,6 +97,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 		WorkingDir:      rt.WorkDir,
 		ExtraTools:      rt.ExtraTools(),
 		ProviderFactory: rt.ProviderFor,
+		Backend:         rt.ExecBackend,
 	})
 
 	if waEnabled {
@@ -170,7 +175,11 @@ func runWhatsAppLogin(cmd *cobra.Command) error {
 	ctx, stop := commandSignalContext(cmd)
 	defer stop()
 
-	paths := config.NewPaths(homeFromCmd(cmd))
+	home, err := effectiveHomeFromCmd(cmd)
+	if err != nil {
+		return err
+	}
+	paths := config.NewPaths(home)
 	if err := paths.EnsureDirs(); err != nil {
 		return err
 	}

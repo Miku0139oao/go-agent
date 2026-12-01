@@ -298,8 +298,12 @@ func runCronRunNow(cmd *cobra.Command, id string) error {
 	ctx, stop := commandSignalContext(cmd)
 	defer stop()
 
+	home, err := effectiveHomeFromCmd(cmd)
+	if err != nil {
+		return err
+	}
 	rt, err := LoadRuntime(ctx, RuntimeOptions{
-		HomeDir: homeFromCmd(cmd),
+		HomeDir: home,
 		WorkDir: workdirFromCmd(cmd),
 	})
 	if err != nil {

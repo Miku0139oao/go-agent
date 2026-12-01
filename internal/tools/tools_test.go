@@ -1210,3 +1210,116 @@ func TestExtractReadableHTML(t *testing.T) {
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// execution backend + secret redaction
+// ---------------------------------------------------------------------------
+
+type fakeExecBackend struct {
+	req    ExecRequest
+	result ExecResult
+	err    error
+}
+
+func (f *fakeExecBackend) Name() string { return "fake" }
+
+func (f *fakeExecBackend) Execute(_ context.Context, req ExecRequest) (ExecResult, error) {
+	f.req = req
+	return f.result, f.err
+}
+
+func TestTerminalDelegatesToBackend(t *testing.T) {
+	dir := t.TempDir()
+	backend := &fakeExecBackend{result: ExecResult{
+		Output:   "backend-output\n",
+		ExitCode: 0,
+		Duration: 3 * time.Millisecond,
+	}}
+	tool := NewTerminalTool(dir, NewCommandGuard(ApprovalDenyDangerous, nil))
+	tool.SetBackend(backend)
+
+	out, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{
+		"command":         "echo hi",
+		"working_dir":     "nested",
+		"timeout_seconds": 5,
+	}))
+	if err != nil {
+		t.Fatalf("Execute: %v\n%s", err, out)
+	}
+	if backend.req.Command != "echo hi" {
+		t.Fatalf("backend command = %q", backend.req.Command)
+	}
+	if backend.req.WorkingDir != filepath.Join(dir, "nested") {
+		t.Fatalf("backend working dir = %q", backend.req.WorkingDir)
+	}
+	if backend.req.Timeout != 5*time.Second {
+		t.Fatalf("backend timeout = %s", backend.req.Timeout)
+	}
+	for _, want := range []string{"backend-output", "exited with code 0"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestTerminalBackendOutputIsRedacted(t *testing.T) {
+	backend := &fakeExecBackend{result: ExecResult{
+		Output:   "API_KEY=abcdef1234567890\n",
+		ExitCode: 0,
+		Duration: time.Millisecond,
+	}}
+	tool := NewTerminalTool(t.TempDir(), NewCommandGuard(ApprovalYOLO, nil))
+	tool.SetBackend(backend)
+
+	out, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{"command": "printenv"}))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	if strings.Contains(out, "abcdef1234567890") {
+		t.Fatalf("secret leaked:\n%s", out)
+	}
+	if !strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("missing redaction marker:\n%s", out)
+	}
+}
+
+func TestReadFileRedactsSecrets(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "env.txt")
+	if err := os.WriteFile(path, []byte("OPENAI_API_KEY=abcdef1234567890\nnormal line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tool := NewReadFileTool(dir)
+	out, err := tool.Execute(context.Background(), mustJSON(t, map[string]any{"path": "env.txt"}))
+	if err != nil {
+		t.Fatalf("read_file: %v", err)
+	}
+	if strings.Contains(out, "abcdef1234567890") {
+		t.Fatalf("secret leaked from read_file:\n%s", out)
+	}
+	if !strings.Contains(out, "[REDACTED]") || !strings.Contains(out, "normal line") {
+		t.Fatalf("unexpected redacted output:\n%s", out)
+	}
+}
+
+func TestProcessLogsAreRedacted(t *testing.T) {
+	pm := NewProcessManager(t.TempDir(), NewCommandGuard(ApprovalYOLO, nil))
+	defer pm.CloseAll()
+
+	info, err := pm.Start(context.Background(), "echo SECRET_TOKEN=abcdef1234567890", "")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	_, _, _ = pm.Wait(context.Background(), info.ID, 10*time.Second)
+
+	logs, _, err := pm.Logs(info.ID, 50)
+	if err != nil {
+		t.Fatalf("Logs: %v", err)
+	}
+	if strings.Contains(logs, "abcdef1234567890") {
+		t.Fatalf("secret leaked from process logs:\n%s", logs)
+	}
+	if !strings.Contains(logs, "[REDACTED]") {
+		t.Fatalf("missing redaction marker:\n%s", logs)
+	}
+}

@@ -16,6 +16,9 @@ import (
 // store; execution stays with the Scheduler.
 type ManageTool struct {
 	store *store.Store
+	// DenyDangerous, when true, prevents the model from creating scheduled jobs
+	// with allow_dangerous=true (enforcing deny-dangerous profile ceilings).
+	DenyDangerous bool
 	// NowFunc supplies the current time for schedule validation. Defaults to
 	// time.Now.
 	NowFunc func() time.Time
@@ -202,6 +205,9 @@ func (t *ManageTool) create(ctx context.Context, args *manageArgs) (string, erro
 		return "", errors.New("cronjob_manage: delivery_platform and delivery_target must be provided together")
 	}
 
+	if args.AllowDangerous && t.DenyDangerous {
+		return "", errors.New("cronjob_manage: allow_dangerous is prohibited under deny-dangerous approval mode")
+	}
 	nextRunAt, err := ParseAndNextRun(scheduleType, scheduleExpr, t.now())
 	if err != nil {
 		return "", fmt.Errorf("cronjob_manage: %w", err)

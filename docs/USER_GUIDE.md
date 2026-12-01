@@ -1,0 +1,1961 @@
+# go-agent 使用者指南
+
+> 一份給第一次接觸 `go-agent` 的完整說明。照著做，5 分鐘內就能開始對話；之後再慢慢開啟記憶、技能、多 Profile、編輯器整合、Discord、WhatsApp 與定時任務。
+
+**本指南以目前儲存庫中的實際指令為準。** 如果你看到的畫面與文件不同，先執行 `go-agent --help` 或 `go-agent <子指令> --help` 確認。所有功能（包含 `setup`、`acp`、`profile`、`/undo`、`/retry`、`/export`、`--image`、`--effort`）都已經內建，不需要額外安裝。
+
+---
+
+## 目錄
+
+1. [這是什麼？](#1-這是什麼)
+2. [5 分鐘快速上手](#2-5-分鐘快速上手)
+3. [日常操作速查表](#3-日常操作速查表)
+4. [Discord Bot 從零開始](#4-discord-bot-從零開始)
+5. [WhatsApp 設定指南](#5-whatsapp-設定指南)
+6. [讓 Agent 越用越聰明](#6-讓-agent-越用越聰明)
+7. [安全機制白話解說](#7-安全機制白話解說)
+8. [進階功能](#8-進階功能)
+9. [常見問題排除](#9-常見問題排除)
+10. [指令一頁速查](#10-指令一頁速查)
+
+---
+
+## 1. 這是什麼？
+
+**`go-agent` 是一個「單一執行檔」的個人 AI Agent。** 它不需要安裝 Python、Node.js，也不需要 C 編譯器；下載、設定 API Key、執行，就這樣。
+
+它以精簡的純 Go 實作，重現 Hermes Agent 風格的核心體驗：
+
+| 能力 | 你可以做什麼 |
+|---|---|
+| 互動式設定精靈 | `go-agent setup` 一步步問完 Provider、模型、API Key、Discord、WhatsApp，兩分鐘就能開始聊天 |
+| 全螢幕終端機 TUI | 在終端機裡直接聊天，支援 Markdown、工具輸出展開、Slash 指令 |
+| 串流 Plain REPL | 不適合全螢幕的環境（SSH、IDE 終端機、管線）自動改用逐行模式 |
+| 單次提問 `-q` | 寫進腳本、CI、別的工具裡，一次問完就結束；可搭配 `--image` 看圖 |
+| ACP 編輯器整合 | 用 `go-agent acp` 把 Agent 接進 Zed、JetBrains、T3 Code 等支援 ACP 的編輯器 |
+| 多 Profile 隔離 | 工作、個人、訪客各自擁有完全獨立的設定、記憶、歷史與金鑰；內建 `guest` 鎖定預設 |
+| 跨會話記憶 | `MEMORY.md`（Agent 自己的筆記）與 `USER.md`（你的偏好），下次開新會話仍記得 |
+| 背景自動學習 | 開啟後，Agent 會在回合結束後於背景整理記憶，不必每次提醒它「記下來」 |
+| 自建與安裝技能 | 把重複流程存成 `SKILL.md`；也能用 `skills install` 從 GitHub 一鍵安裝整包技能 |
+| 歷史搜尋 | SQLite FTS5 全文搜尋所有會話，包含已被壓縮的舊訊息 |
+| 自動壓縮 | 對話太長時自動摘要舊訊息，讓上下文不會爆掉 |
+| 圖片輸入（Vision） | 終端機用 `--image`，Discord／WhatsApp 直接貼截圖（PNG／JPEG／WebP／GIF） |
+| 推理強度（Effort） | `off` 到 `xhigh` 五段可調，兼顧速度、成本與難題的推理深度 |
+| 原生 Go 腳本 `run_go` | 需要小程式時直接編譯執行 Go，比零散 Python 腳本更快、更不容易壞 |
+| 子代理 | `delegate_task` 把獨立子任務分給多個隔離的 Agent 並行處理 |
+| MCP 外部工具 | 接上 Model Context Protocol 伺服器，把外部工具變成 Agent 的能力 |
+| 定時任務 | 用 Cron 表達式排程 Agent 提示詞，結果可推播到 Discord／WhatsApp |
+| Discord／WhatsApp | 直接把 Agent 帶進聊天軟體，白名單制、可遠端審批危險指令 |
+| 重試與備援模型 | 暫時性錯誤自動退避重試；主模型掛掉時自動切到備援模型 |
+| 容器沙盒 | `sandbox.backend: docker` 讓指令在受限容器內執行，保護主機 |
+| 密鑰遮罩 | 工具輸出中的 API Key、Token、私鑰會自動變成 `[REDACTED]` |
+| 對話控制 | `/undo` 撤銷、`/retry` 重跑、`/export` 匯出 Markdown |
+
+**你需要準備的只有一樣：** 一組可用的模型 API Key（OpenAI、Anthropic，或任何 OpenAI 相容端點，例如 OpenRouter、Ollama、LM Studio）。
+
+### 它把資料放在哪裡？
+
+所有狀態都在同一個「家目錄」裡，預設是 `~/.go-agent`（Windows 是 `C:\Users\<你的帳號>\.go-agent`）：
+
+```text
+~/.go-agent/
+├── config.yaml       設定：provider、model、effort、審批模式、gateway…
+├── .env              密鑰：API Key、Discord Bot Token（不要外流）
+├── state.db          會話、訊息、FTS5 索引、Cron 任務
+├── whatsapp.db       WhatsApp 配對金鑰（配對後才有）
+├── SOUL.md           Agent 的人格設定，可以自己改
+├── memories/
+│   ├── MEMORY.md     Agent 的長期筆記
+│   └── USER.md       關於你的長期偏好
+├── skills/           你自己、Agent 或 `skills install` 安裝的技能
+├── active_profile    目前預設的 Profile（切換過才有）
+└── profiles/
+    └── work/         另一個完全隔離的 go-agent 家目錄
+        ├── config.yaml
+        ├── .env
+        ├── state.db
+        ├── SOUL.md
+        ├── memories/
+        └── skills/
+```
+
+> 💡 想同時擁有多個環境，現在有兩種方式：輕量的 `--home`（不同資料夾），或功能完整的 **Profile**（`go-agent profile create work`）。Profile 會自動幫你管理路徑與切換，詳見 [8-1](#8-1-多-profile-隔離與-guest-profile)。
+
+---
+
+## 2. 5 分鐘快速上手
+
+### Step 1：取得執行檔
+
+#### 方法 A：從 GitHub Releases 下載（推薦）
+
+到 [Releases 頁面](https://github.com/Miku0139oao/go-agent/releases) 下載符合你系統的壓縮檔：
+
+| 系統 | 檔名格式 | 解壓後執行檔 |
+|---|---|---|
+| Windows x64 | `go-agent_<版本>_windows_amd64.zip` | `agent.exe` |
+| Linux x64 | `go-agent_<版本>_linux_amd64.tar.gz` | `agent` |
+| Linux ARM64 | `go-agent_<版本>_linux_arm64.tar.gz` | `agent` |
+| macOS Apple Silicon | `go-agent_<版本>_darwin_arm64.tar.gz` | `agent` |
+
+Windows PowerShell：
+
+```powershell
+# 解壓（把檔名換成你下載的版本）
+Expand-Archive .\go-agent_v1.0.0_windows_amd64.zip -DestinationPath .\go-agent
+cd .\go-agent
+
+# 方便起見改名成 go-agent.exe（可選）
+Rename-Item .\agent.exe go-agent.exe
+
+# 確認能執行
+.\go-agent.exe --help
+```
+
+Linux / macOS：
+
+```bash
+tar -xzf go-agent_v1.0.0_linux_amd64.tar.gz -C go-agent
+cd go-agent
+chmod +x agent
+./agent --help
+```
+
+> Releases 頁面另附 `checksums.txt`，下載後可驗證壓縮檔是否完整：
+>
+> ```powershell
+> Get-FileHash .\go-agent_v1.0.0_windows_amd64.zip -Algorithm SHA256
+> ```
+>
+> ```bash
+> sha256sum -c checksums.txt
+> ```
+
+#### 方法 B：從原始碼建置
+
+需要 Go 1.26.3 以上（版本以 `go.mod` 為準）：
+
+```powershell
+go build -trimpath -ldflags "-s -w" -o go-agent.exe ./cmd/agent
+```
+
+```bash
+go build -trimpath -ldflags "-s -w" -o go-agent ./cmd/agent
+```
+
+> 本專案是零 CGO 的純 Go 程式，`CGO_ENABLED=0` 也能建置。
+
+> 以下範例假設執行檔已改名為 `go-agent`（Windows 為 `go-agent.exe`）。若你保留 Releases 內的 `agent`／`agent.exe`，把指令中的名稱換掉即可。
+
+---
+
+### Step 2：執行互動式設定精靈（推薦）
+
+**這是最快、也最不容易出錯的方式。** 執行：
+
+```powershell
+.\go-agent.exe setup
+```
+
+```bash
+./go-agent setup
+```
+
+精靈會用大約兩分鐘帶你完成六個步驟；**每一步都可以直接按 `Enter` 接受 `[預設值]`**。它會沿用既有設定當預設，所以之後想改模型、加 Discord，再跑一次 `setup` 也很安全。
+
+| 步驟 | 它會問你 | 它會幫你做的事 |
+|---|---|---|
+| 1/6 家目錄 | （不用回答） | 印出家目錄；若沒有 `SOUL.md` 就建立一份 |
+| 2/6 Provider 與模型 | Provider、Base URL、Model、推理強度、API Key | 驗證並寫入 `config.yaml`；金鑰寫進 `.env` |
+| 3/6 安全與學習 | 審批模式、是否開啟背景自動學習 | 寫入 `approval_mode`、`memory.background_review` |
+| 4/6 Discord（可跳過） | Bot Token、允許的 User ID | 自動偵測 Bot 擁有者、檢查 Intent、印出邀請連結 |
+| 5/6 WhatsApp（可跳過） | 是否啟用、自聊、允許號碼、是否現在配對 | 寫入 gateway 設定，必要時直接顯示 QR Code |
+| 6/6 儲存 | （不用回答） | 驗證設定、儲存、印出摘要與下一步 |
+
+#### 2-1 Provider 與模型
+
+精靈提供四個選項：
+
+1. **OpenAI**（預設模型 `gpt-4o`）
+2. **Anthropic Claude**（預設模型 `claude-sonnet-4-5`）
+3. **OpenRouter**（自動填入 `https://openrouter.ai/api/v1`）
+4. **自訂 OpenAI 相容端點**（Ollama、vLLM、自架 relay…）
+
+接著會問：
+
+- **Base URL**：OpenAI／Anthropic 可留空；OpenRouter 已自動填好；Ollama 預設 `http://localhost:11434/v1`。
+- **Model**：直接按 `Enter` 用預設值，或輸入你要的模型名稱。
+- **Reasoning effort**：`off`（預設）／`low`／`medium`／`high`；想用 `xhigh` 也可以直接輸入。
+- **API Key**：輸入時不會顯示在畫面上。留空代表保留現有金鑰（若沒有現有金鑰，之後再補到 `.env`）；精靈會把 Key 寫進 `.env`（權限 `0600`），不會寫進 `config.yaml`。
+
+#### 2-2 Discord（可跳過）
+
+選「是」之後，精靈會請你貼上 Bot Token，然後**自動幫你做四件事**：
+
+1. 呼叫 Discord API 驗證 Token，印出 Bot 名稱與 Application ID。
+2. **檢查 Message Content Intent 是否已開啟**；沒開會直接警告你。
+3. 印出**可直接點擊的邀請連結**（已附基本文字權限）。
+4. 用 Bot 的擁有者 User ID **自動填入建議白名單**——如果你不是 Bot 擁有者，記得把它改成你自己的 User ID。
+
+> 不確定怎麼建 Bot？先看 [第 4 節](#4-discord-bot-從零開始)；你也可以現在跳過 Discord，之後再跑一次 `setup`。
+
+#### 2-3 WhatsApp（可跳過）
+
+選「是」之後，精靈會問：
+
+- 是否允許「傳訊息給自己」的自我聊天（首次啟用預設 **是**，最安全）。
+- 允許哪些電話號碼（選填，含國碼，逗號分隔）。
+- 是否**現在就配對**（顯示 QR Code 讓你用手機掃）。
+
+#### 2-4 完成後
+
+精靈最後會印出摘要，例如：
+
+```text
+Setup complete.
+  home:      C:\Users\you\.go-agent
+  provider:  anthropic
+  model:     claude-sonnet-4-5
+  reasoning: off
+  approval:  ask
+  learning:  background review on
+  discord:   enabled (1 allowed user id(s))
+  whatsapp:  disabled
+
+Next steps:
+  go-agent                 # start the full-screen chat
+  go-agent -q "hello"      # ask one question headlessly
+  go-agent gateway start   # run WhatsApp/Discord + scheduled jobs
+```
+
+看到這裡就可以直接跳到 [Step 4](#step-4第一次啟動) 開始聊天。
+
+> 想指定其他家目錄：`go-agent --home D:\agent-home setup`。`setup` 會寫入指定的家目錄；若要使用 Profile，建議先完成 `default` 的設定，再執行 `go-agent profile create ...`。
+
+---
+
+### Step 3：手動設定（進階參考）
+
+不想用精靈、或想放進自動化腳本時，用以下等效指令。
+
+#### 3-1 初始化家目錄
+
+```powershell
+.\go-agent.exe config init
+```
+
+```bash
+./go-agent config init
+```
+
+它會建立 `config.yaml`、`SOUL.md` 與 `.env` 範本；已存在的檔案會保留，只有 `--force` 才會覆寫（**`--force` 會連 `.env` 一起覆寫，請先備份**）。
+
+#### 3-2 選 Provider 並填 API Key
+
+| Provider | `provider` 值 | API Key 環境變數 | `base_url` | 常用模型範例 |
+|---|---|---|---|---|
+| OpenAI | `openai` | `OPENAI_API_KEY` | 不用填（預設） | `gpt-4o` |
+| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | 不用填（預設） | `claude-sonnet-4-5` |
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | `https://openrouter.ai/api/v1` | `openai/gpt-4o` |
+| Ollama（本機） | `ollama` | 可留空 | `http://localhost:11434/v1` | `llama3.2` |
+| LM Studio（本機） | `lmstudio` | 可留空 | `http://localhost:1234/v1` | 你載入的模型名稱 |
+| 其他相容端點 | `custom` | 依端點而定 | 你的端點 URL | 依端點而定 |
+
+> ⚠️ **OpenRouter／Ollama／LM Studio／自訂端點一定要設定 `base_url`。**
+> 沒有填 `base_url` 時，OpenAI 相容 provider 會預設打到 `https://api.openai.com/v1`。
+
+把 Key 寫進 `.env`（不要放 `config.yaml`）：
+
+```dotenv
+OPENAI_API_KEY=sk-...
+# 或
+ANTHROPIC_API_KEY=sk-ant-...
+```
+
+```powershell
+notepad "$HOME\.go-agent\.env"
+```
+
+```bash
+nano ~/.go-agent/.env
+```
+
+> 💡 **真正的程序環境變數優先於 `.env`。** 改了 `.env` 卻沒生效時，先檢查 shell 是否已有同名變數（PowerShell：`$env:ANTHROPIC_API_KEY`）。
+
+#### 3-3 設定 provider、model 與 effort
+
+```powershell
+.\go-agent.exe config set provider anthropic
+.\go-agent.exe config set model claude-sonnet-4-5
+.\go-agent.exe config set reasoning_effort medium
+```
+
+```bash
+./go-agent config set provider anthropic
+./go-agent config set model claude-sonnet-4-5
+./go-agent config set reasoning_effort medium
+```
+
+也可以一行切換模型：
+
+```bash
+./go-agent model set anthropic:claude-sonnet-4-5
+```
+
+OpenRouter 範例：
+
+```bash
+./go-agent config set provider openrouter
+./go-agent config set base_url "https://openrouter.ai/api/v1"
+./go-agent config set model "openai/gpt-4o"
+```
+
+確認目前設定：
+
+```bash
+./go-agent model show
+./go-agent config show
+```
+
+`config show` 不會印出 API Key；MCP 設定中的 token／secret／password／api_key／authorization 類欄位會以 `***` 遮蔽。
+
+---
+
+### Step 4：第一次啟動
+
+#### 全螢幕 TUI
+
+```powershell
+.\go-agent.exe
+```
+
+```bash
+./go-agent
+```
+
+看到 `go-agent  provider/model  sess xxxx  …` 的標頭就成功了。直接輸入問題，按 `Enter` 送出。
+
+#### 單次提問（適合腳本）
+
+```powershell
+.\go-agent.exe -q "用一句話解釋什麼是 FTS5"
+```
+
+```bash
+./go-agent -q "用一句話解釋什麼是 FTS5"
+```
+
+從 stdin 讀取提示詞（適合管線）：
+
+```powershell
+"幫我摘要這段文字：..." | .\go-agent.exe -q -
+```
+
+```bash
+echo "幫我摘要這段文字：..." | ./go-agent -q -
+```
+
+也可以把問題直接放在參數裡（等同 `-q`）：
+
+```bash
+./go-agent "今天適合做什麼？"
+```
+
+#### 看圖片（Vision）
+
+```powershell
+.\go-agent.exe -q "這張截圖的錯誤在哪裡？" --image err.png
+```
+
+```bash
+./go-agent -q "這張截圖的錯誤在哪裡？" --image err.png
+```
+
+支援 PNG／JPEG／WebP／GIF。圖片只會在當次請求中送給模型；歷史紀錄只會留下 `[attached image: 檔名]` 標記，不會把圖片二進位存進資料庫。
+
+#### 調整推理強度
+
+```bash
+./go-agent --effort high -q "幫我找出這個 race condition"
+```
+
+`--effort` 只影響這次執行；永久設定用 `config set reasoning_effort`，會話中則用 `/effort`。
+
+#### 純文字 REPL
+
+```powershell
+.\go-agent.exe --plain
+```
+
+```bash
+./go-agent --plain
+```
+
+> 當 stdin 或 stdout 不是終端機（例如被其他程式接管、CI、某些 IDE 輸出視窗），`go-agent` 會**自動**退回 `--plain` 模式，不需要你手動加旗標。
+
+#### 其他一次性的實用旗標
+
+| 旗標 | 作用 |
+|---|---|
+| `--resume <session-id>` | 接續某個已存在的會話 |
+| `--provider <名稱>` | 這次執行改用指定 provider（不改設定檔） |
+| `--model <名稱>` | 這次執行改用指定模型（不改設定檔） |
+| `--effort <等級>` | 這次執行的推理強度：`off`／`low`／`medium`／`high`／`xhigh` |
+| `--image <檔案>` | 附加本機圖片給這次 `-q` 提問（可重複，每張 ≤ 5 MiB） |
+| `--yolo` | 這次執行完全放行終端機指令（**請確定你在做什麼**） |
+| `--workdir <路徑>` | 指定工具的工作目錄（預設是目前目錄） |
+| `--home <路徑>` | 指定家目錄（預設 `$GO_AGENT_HOME` 或 `~/.go-agent`） |
+| `--profile <名稱>` | 這次執行改用指定 Profile（見 [8-1](#8-1-多-profile-隔離與-guest-profile)） |
+
+#### 成功的判斷
+
+依序確認這三件事，就代表基礎環境完成：
+
+1. `go-agent model show` 顯示正確的 provider 與 model。
+2. `go-agent -q "你好"` 有串流回覆，且沒有 API Key 錯誤。
+3. `go-agent` 能進入 TUI，輸入訊息後有回覆。
+
+---
+
+## 3. 日常操作速查表
+
+### 3-1 TUI 快捷鍵
+
+| 按鍵 | 功能 |
+|---|---|
+| `Enter` | 送出訊息 |
+| `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | 換行（不要送出） |
+| `Tab` | 自動補全 `/` 開頭的 Slash 指令 |
+| `Ctrl+O` | 展開／收合工具呼叫的詳細輸出 |
+| `Esc` | 中斷目前正在生成的回合 |
+| `Ctrl+C`（生成中） | 中斷目前回合 |
+| `Ctrl+C` 連按兩次（1.5 秒內） | 離開 TUI |
+| `↑` / `↓` | 瀏覽輸入歷史 |
+| `PgUp` / `PgDn`、滑鼠滾輪 | 捲動對話 |
+
+**危險指令審批視窗：**
+
+| 按鍵 | 決定 |
+|---|---|
+| `y` | 允許這一次 |
+| `a` | 本次會話都允許同一條指令 |
+| `n` 或 `Esc` | 拒絕 |
+
+### 3-2 Slash 指令（終端機 TUI／Plain REPL）
+
+在 TUI 或 `--plain` REPL 中，以 `/` 開頭的輸入會被當成指令，不會送給模型：
+
+| 指令 | 用法 | 說明 |
+|---|---|---|
+| `/help` | `/help` | 列出所有指令 |
+| `/status` | `/status` | 顯示 provider、model、會話、token 用量、快取命中率、審批模式 |
+| `/new` | `/new` | 開一個全新會話 |
+| `/model` | `/model [provider:]<model>` | 切換模型；不給參數時顯示用法 |
+| `/effort` | `/effort [off\|low\|medium\|high\|xhigh]` | 切換本次會話的推理強度 |
+| `/undo` | `/undo` | 撤銷最近一個回合（包含它的回覆與工具訊息） |
+| `/retry` | `/retry` | 重新送出上一個回合的提示詞 |
+| `/export` | `/export [檔名.md]` | 把目前會話匯出成 Markdown；給檔名會寫入檔案，不給則直接印出 |
+| `/compress` | `/compress` | 立刻把舊對話壓縮成摘要 |
+| `/skills` | `/skills` | 列出已安裝技能 |
+| `/memory` | `/memory` | 顯示 `MEMORY.md`／`USER.md` 的字數使用率 |
+| `/yolo` | `/yolo [ask\|ask-all\|yolo\|deny]` | 切換本次會話的審批模式；不給參數則在 `ask`／`yolo` 間切換 |
+| `/sessions` | `/sessions` | 列出最近 10 個會話 |
+| `/resume` | `/resume <session-id>` | 接續指定會話 |
+| `/quit` | `/quit` | 離開 |
+
+範例：
+
+```text
+/model anthropic:claude-sonnet-4-5
+/effort high
+/undo
+/export debug-notes.md
+/resume 3f9a1c2e
+/yolo deny
+```
+
+> `/undo` 會真的刪除資料庫中該回合的訊息，適合「剛才那個回答不對，重來」。想保留內容又想換方向，用 `/new` 或直接補充說明。
+>
+> `/export` 不給檔名時會把 Markdown 直接印在畫面上；給檔名（例如 `/export debug.md`）才會寫入檔案。被壓縮的舊訊息也會一併匯出，且內容會先經過密鑰遮罩。
+>
+> `/effort` 不給參數會顯示目前等級；`/effort default` 則還原成 provider／模型預設。
+
+### 3-3 聊天軟體裡的 Slash 指令（Discord／WhatsApp）
+
+透過 gateway 聊天時，指令由 gateway 處理，清單與終端機略有不同：
+
+| 指令 | 說明 |
+|---|---|
+| `/help` 或 `/?` | 顯示聊天指令說明 |
+| `/stop` | 取消目前正在跑的回合 |
+| `/new` 或 `/reset` | 開新會話（同一個聊天室） |
+| `/status` | 會話、provider／model、effort、token、審批模式 |
+| `/compress` | 立刻壓縮歷史 |
+| `/model [provider:]<model>` | 不給參數時顯示目前模型；給參數則切換 |
+| `/undo` | 刪除最近一個回合 |
+| `/retry` | 撤銷最近一個回合，並重新執行同一個提示詞 |
+| `/export` | 把目前會話以 Markdown 傳回聊天室（密鑰已遮罩） |
+| `/effort [off\|low\|medium\|high\|xhigh]` | 顯示或切換這個聊天室的推理強度 |
+| `/skills` | 列出技能 |
+| `/memory` | 顯示兩份記憶檔的內容與使用率 |
+| `/yolo [on\|off\|ask\|ask-all\|deny]` | 設定這個聊天室的審批模式 |
+
+另外，審批提示可直接用文字回覆：
+
+```text
+approve <id>     # 允許一次
+always <id>      # 這個會話都允許
+deny <id>        # 拒絕
+```
+
+> 聊天軟體的 `/export` 會直接把 Markdown 貼回聊天室；想存成檔案請在終端機使用 `/export 檔名.md`。`/undo`、`/retry` 在兩邊行為一致。
+
+### 3-4 常用 CLI 子指令
+
+| 指令 | 用途 |
+|---|---|
+| `go-agent setup` | 互動式新手引導精靈（推薦） |
+| `go-agent config init [--force]` | 建立家目錄與初始檔案 |
+| `go-agent config show` | 印出有效設定（密鑰遮蔽） |
+| `go-agent config get <dot.key>` | 讀取單一設定，例如 `model` |
+| `go-agent config set <dot.key> <value>` | 驗證並寫入設定 |
+| `go-agent model show` | 顯示 provider／model／base_url／context_window |
+| `go-agent model set [provider:]<model>` | 切換並儲存模型 |
+| `go-agent profile …` | 管理隔離 Profile（list／current／create／use／delete） |
+| `go-agent acp` | 以 ACP（stdio）模式啟動，供編輯器整合 |
+| `go-agent sessions list [--limit 20]` | 列出會話 |
+| `go-agent sessions search "<關鍵字>" [--limit 10]` | 全文搜尋所有歷史訊息 |
+| `go-agent sessions delete <id>` | 刪除會話與其訊息 |
+| `go-agent skills list` | 列出技能 |
+| `go-agent skills view <name> [support-file]` | 查看技能內容或附屬檔案 |
+| `go-agent skills install <owner/repo-or-url>` | 從 GitHub 安裝技能 |
+| `go-agent cron …` | 管理定時任務（見 [8-11](#8-11-cron-定時任務)） |
+| `go-agent gateway …` | 啟動聊天 gateway 與排程器（見第 4、5 節） |
+
+設定值是「點號路徑」，字串陣列用逗號分隔：
+
+```bash
+./go-agent config set gateway.discord.allowed_user_ids "123456789012345678,987654321098765432"
+./go-agent config set gateway.whatsapp.allowed_phones "+886912345678,+14155550123"
+```
+
+---
+
+## 4. Discord Bot 從零開始
+
+這一節假設你完全沒做過 Discord Bot。照順序做即可。
+
+### 最快路徑：交給 `go-agent setup`
+
+執行 `go-agent setup`，在 Step 4/6 選「是」，貼上 Bot Token。精靈會自動驗證 Token、檢查 Message Content Intent、印出邀請連結，並用 Bot 擁有者的 User ID 當白名單建議。你只要在 Discord 點邀請連結把 Bot 拉進伺服器即可。
+
+以下是手動流程，適合想自己掌控每一步的人。
+
+### Step 1：建立 Application 與 Bot
+
+1. 開啟 [Discord Developer Portal](https://discord.com/developers/applications)。
+2. 右上角 **New Application** → 取個名字 → 同意條款 → **Create**。
+3. 左側選 **Bot** → **Reset Token**（或 Add Bot）→ **Copy** 複製 Bot Token。
+   - Token 只會完整顯示一次，先貼到安全的地方。
+   - **不要把 Token 貼進聊天、截圖或 Git。**
+
+### Step 2：兩個新手最常踩的地雷（一定要做）
+
+> ⚠️ **地雷 1：必須開啟 `Message Content Intent`**
+>
+> 路徑：**Bot** 頁面 → **Privileged Gateway Intents** → 打開 **Message Content Intent** → **Save Changes**。
+>
+> 沒有開啟時，`setup` 精靈會直接警告你；手動設定的話，Bot 可能上線卻完全看不到頻道訊息。
+
+> ⚠️ **地雷 2：必須關閉 `Requires OAuth2 Code Grant`**
+>
+> 路徑：**Bot** 頁面 → **Authorization Flow** → 把 **Requires OAuth2 Code Grant** 關掉。
+>
+> 如果它是開啟的，你點邀請連結時會看到：
+>
+> ```text
+> Integration requires code grant.
+> ```
+>
+> 關掉後重新整理邀請頁即可。
+
+順便建議：
+
+- **Public Bot** 若只有你自己要用，可以關閉，避免別人也能邀請。
+- 不需要在 Portal 設定 Slash Commands；`go-agent` 的聊天指令是文字比對，不是 Discord Application Commands。
+
+### Step 3：把 Token 放進 `.env`
+
+```dotenv
+DISCORD_BOT_TOKEN=你的BotToken
+```
+
+```powershell
+notepad "$HOME\.go-agent\.env"
+```
+
+```bash
+nano ~/.go-agent/.env
+```
+
+> 想用別的變數名稱，設定 `gateway.discord.token_env`，例如 `DISCORD_BOT_TOKEN_WORK`，並在 `.env` 使用同名變數。
+
+### Step 4：取得你的 User ID 並加入白名單
+
+Discord 的權限是 **deny by default**：`allowed_user_ids` 是空的，就沒有人能和 Bot 對話。
+
+1. 打開 Discord 使用者設定 → **Advanced**（進階）→ 開啟 **Developer Mode**（開發者模式）。
+2. 在成員列表或訊息上對自己按右鍵 → **Copy User ID**。
+3. 寫進設定：
+
+```powershell
+.\go-agent.exe config set gateway.discord.allowed_user_ids "你的UserID"
+.\go-agent.exe config set gateway.discord.enabled true
+```
+
+```bash
+./go-agent config set gateway.discord.allowed_user_ids "你的UserID"
+./go-agent config set gateway.discord.enabled true
+```
+
+> 注意：這裡要填 **User ID（純數字）**，不是使用者名稱、不是 `@handle`、也不是 Bot 自己的 ID。
+>
+> `setup` 會自動建議 **Bot 擁有者**的 User ID。如果你不是擁有者（例如幫朋友架 Bot），務必改成自己的 ID。
+
+多位授權使用者（逗號分隔）：
+
+```bash
+./go-agent config set gateway.discord.allowed_user_ids "111111111111111111,222222222222222222"
+```
+
+想限制 Bot 只能在某些頻道被 @ 時才回應，可額外加白名單頻道（右鍵頻道 → Copy Channel ID）：
+
+```bash
+./go-agent config set gateway.discord.allowed_channel_ids "333333333333333333"
+```
+
+規則如下：
+
+- **私訊（DM）**：只要你的 User ID 在白名單就會回應。
+- **伺服器頻道**：你的 User ID 必須在白名單，而且訊息必須 **@Bot**，或該頻道在 `allowed_channel_ids` 裡。
+- Bot 訊息、其他機器人、Bot 自己一律忽略。
+
+### Step 5：邀請 Bot 進入你的私人伺服器
+
+把下面的 `<APP_ID>` 換成 **General Information** 頁面上的 **Application ID**：
+
+```text
+https://discord.com/oauth2/authorize?client_id=<APP_ID>&permissions=68608&scope=bot
+```
+
+`permissions=68608` 是最小文字權限組合：
+
+- View Channels（看得到頻道）
+- Send Messages（能說話）
+- Read Message History（讀得到歷史訊息）
+
+你必須在目標伺服器有 **Manage Server** 權限才能邀請。選好伺服器 → **Authorize**。
+
+> 如果出現 `Integration requires code grant.`，回到 Step 2 的地雷 2。用 `setup` 產生的邀請連結則已包含所需權限。
+
+### Step 6：啟動 Gateway 並測試
+
+```powershell
+.\go-agent.exe gateway status
+.\go-agent.exe gateway start
+```
+
+```bash
+./go-agent gateway status
+./go-agent gateway start
+```
+
+`gateway start` 會同時啟動：
+
+- 已啟用的 Discord adapter
+- 已啟用的 WhatsApp adapter（如果有）
+- Cron 排程器（永遠啟動）
+
+啟動時會印出白名單數量、Cron 任務數與審批模式。按 `Ctrl+C` 關閉。
+
+測試方式：
+
+1. **私訊 Bot**：直接打「你好」。
+2. **伺服器頻道**：`@你的Bot 你好`。
+3. 送一個需要跑指令的要求，觀察是否跳出 **Approve Once / Allow Session / Deny** 按鈕。
+
+### Discord 上的實際體驗
+
+Discord adapter 採用現代化的 [`disgoorg/disgo`](https://github.com/disgoorg/disgo) 實作，體驗比舊版更即時：
+
+| 行為 | 實際情況 |
+|---|---|
+| 輸入中提示 | 有，回合進行中會持續顯示 typing |
+| 工具執行進度 | 同一則訊息會**即時更新**工具進度與串流文字（Live Edit），不用等全部跑完 |
+| 回覆長度 | 超過 Discord 上限會自動分段（約 1950 字元一段） |
+| 危險指令審批 | 原生按鈕：Approve Once／Allow Session／Deny；只有提出請求的人能按 |
+| 文字審批 | 也可回覆 `approve <id>`／`always <id>`／`deny <id>`；60 秒未回覆視同拒絕 |
+| 圖片 | 支援 PNG／JPEG／WebP／GIF；每則訊息最多 4 張、每張上限 5 MiB，只從 Discord CDN 下載 |
+| 其他附件 | 文件、壓縮檔、語音等非圖片附件不會送給模型 |
+| Slash 指令 | 見 [3-3](#3-3-聊天軟體裡的-slash-指令discordwhatsapp) |
+
+> 同一個聊天室的訊息會排隊依序處理；不同聊天室可以並行。
+
+---
+
+## 5. WhatsApp 設定指南
+
+`go-agent` 內建 WhatsApp Multi-Device 支援，**不需要 Node.js**，直接在終端機掃 QR Code 配對。`go-agent setup` 的 Step 5/6 也能幫你完成以下設定。
+
+### Step 1：決定誰可以和 Bot 說話
+
+WhatsApp 一樣是 **deny by default**。你有兩種安全用法：
+
+#### 用法 A：只在自己的「傳訊息給自己」聊天室使用（最安全，推薦先試）
+
+```bash
+./go-agent config set gateway.whatsapp.enabled true
+./go-agent config set gateway.whatsapp.allow_self_chat true
+```
+
+這樣 Bot 只會處理「你自己傳給自己」的訊息，不會回應你傳給別人的內容。
+
+#### 用法 B：允許特定電話號碼
+
+```bash
+./go-agent config set gateway.whatsapp.allowed_phones "+886912345678,+14155550123"
+```
+
+- 號碼請包含國碼。
+- 比對時只比數字，`+886-912-345-678`、`+886912345678` 視為相同。
+- 進階用法：`allowed_jids` 可填完整 JID，例如 `886912345678@s.whatsapp.net`。
+- 狀態廣播（Status）與電子報（Newsletter）永遠不會被處理。
+
+### Step 2：用終端機掃 QR Code 配對
+
+```bash
+./go-agent gateway whatsapp-login
+```
+
+終端機會顯示 QR Code。用手機：
+
+1. 打開 WhatsApp。
+2. 進入 **設定** → **已連結的裝置**（Linked devices）。
+3. 點 **連結裝置**（Link a device）。
+4. 掃描終端機上的 QR Code。
+
+成功後會顯示 `WhatsApp pairing complete.`。QR Code 有時間限制（畫面會顯示剩餘秒數），整個流程最多等 3 分鐘；逾時就重新執行一次。
+
+> 如果顯示 `WhatsApp already paired as …`，代表這個家目錄已經配對過，不需要再掃。
+> 終端機視窗太小會讓 QR Code 擠壓變形；請放大視窗或字型後再試。
+
+### Step 3：啟動 Gateway
+
+```bash
+./go-agent gateway start
+```
+
+這一個程序會同時跑 WhatsApp、Discord（如果啟用）與 Cron。只想跑排程器、不開任何聊天 adapter：
+
+```bash
+./go-agent gateway start --cron-only
+```
+
+### Step 4：開始聊天
+
+- 用「用法 A」：在 WhatsApp 搜尋自己（或「傳訊息給自己」），直接傳訊息，Bot 會在同一對話回覆。
+- 用「用法 B」：白名單號碼傳訊息給 Bot 的門號即可。
+- 群組：只處理白名單成員送出的訊息，回覆會回到該群組；建議先從私訊或自己聊天測試。
+
+### WhatsApp 上的實際體驗
+
+| 行為 | 實際情況 |
+|---|---|
+| 文字訊息 | 支援 |
+| 圖片 | 支援 PNG／JPEG／WebP／GIF（單張上限 5 MiB）；圖片說明文字（caption）會一起送給模型 |
+| 語音／貼圖／文件 | 不會解析內容；沒有文字也沒有可用圖片就忽略 |
+| 已讀／輸入中 | 會顯示 composing 狀態 |
+| 危險指令審批 | 以文字回覆：`approve <id>`／`always <id>`／`deny <id>`；60 秒未回覆視同拒絕 |
+| Slash 指令 | 見 [3-3](#3-3-聊天軟體裡的-slash-指令discordwhatsapp) |
+
+### 重新配對或換帳號
+
+`gateway whatsapp-login` 發現已有配對裝置時會直接結束。若要改綁其他帳號：
+
+1. 先停止 `gateway start`（`Ctrl+C`）。
+2. 備份 `~/.go-agent/whatsapp.db`。
+3. 刪除 `~/.go-agent/whatsapp.db`。
+4. 重新執行 `gateway whatsapp-login`。
+
+> 刪除 `whatsapp.db` 只會清除配對金鑰，不會刪除 `state.db` 裡的會話、記憶或技能。但仍建議先備份整個家目錄。
+
+---
+
+## 6. 讓 Agent 越用越聰明
+
+`go-agent` 的「學習」不是重新訓練模型，而是把重要資訊寫進**可讀、可編輯的 Markdown 檔案**，下次開新會話時自動載入；開啟背景學習後，這件事還會自己發生。
+
+### 6-1 記憶：`MEMORY.md` 與 `USER.md`
+
+| 檔案 | 內容 | 預設上限 |
+|---|---|---|
+| `~/.go-agent/memories/MEMORY.md` | Agent 自己的長期筆記：專案背景、常用指令、踩過的坑 | 2200 字元 |
+| `~/.go-agent/memories/USER.md` | 關於你的偏好：語言、作業系統、回覆風格、工作習慣 | 1375 字元 |
+
+#### 怎麼自然地叫它記住？
+
+不需要背工具名稱，直接說：
+
+```text
+記住：我主要用 Windows 11 + PowerShell 7，回覆請用繁體中文。
+```
+
+```text
+把「這個專案用 pnpm，不要用 npm」記到你的長期記憶。
+```
+
+```text
+更新你的記憶：舊的部署指令已經改成 make deploy。
+```
+
+Agent 會透過 `memory` 工具執行 `read`／`add`／`replace`／`remove`。你可以隨時用 `/memory` 查看使用量；聊天軟體會直接顯示內容。
+
+#### 背景自動學習
+
+開啟後（`memory.background_review: true`，`setup` 也會問），Agent 會在**使用過工具的回合結束後**，另外啟動一個隔離的背景審查：判斷這一輪有哪些值得長期保留的資訊，直接更新 `MEMORY.md`／`USER.md`。
+
+```bash
+./go-agent config set memory.background_review true
+```
+
+- 不會阻塞你的對話，也不需要你批准。
+- 只有實際用到工具的回合才會觸發，避免閒聊也亂寫記憶。
+- `guest` Profile 預設關閉背景學習。
+- 想完全手動控制，就保持 `false`，需要時再叫它記住。
+
+#### 為什麼有字數上限？
+
+記憶會整份放進每次的系統提示詞。上限存在的目的：
+
+- 控制 token 成本。
+- 讓提示詞保持穩定，保護供應商的 prompt cache，省錢也更快。
+- 逼 Agent 篩選真正長期有用的資訊。
+
+記憶滿了怎麼辦？請它「先移除過時的項目，再新增」，或直接編輯那兩個 Markdown 檔。
+
+> ⚠️ 記憶快照是在**會話開始時**凍結的。你在這次對話中請它記住的內容，通常要**下一個新會話**才會完整反映在系統提示詞裡；當前會話仍可透過工具讀寫檔案。背景學習的更新也遵循同樣規則。
+
+### 6-2 技能：`SKILL.md`
+
+技能是「可重複使用的操作手冊」。和記憶不同，技能只在需要時載入，不會佔用每次對話的上下文。
+
+#### 怎麼叫它建立技能？
+
+```text
+把我們剛才部署到 staging 的步驟整理成一個技能，名稱叫 deploy-staging。
+```
+
+```text
+建立一個技能叫 release-check：先跑測試、再檢查 CHANGELOG、最後打 tag。
+```
+
+Agent 會使用 `skill_manage` 工具，動作包含：
+
+| 動作 | 作用 |
+|---|---|
+| `create` | 建立 `SKILL.md`（名稱需符合 `^[a-z0-9][a-z0-9_-]{0,63}$`） |
+| `patch` | 精確替換技能內容中的一段文字（必須只匹配一次） |
+| `write_file` | 在 `references/`、`scripts/`、`templates/`、`assets/` 下寫附屬檔案 |
+| `delete` | 刪除技能 |
+
+#### 從 GitHub 一鍵安裝技能
+
+```bash
+# owner/repo
+./go-agent skills install owner/repo
+
+# 完整 GitHub URL（也支援 /tree/<ref>/<subpath>）
+./go-agent skills install https://github.com/owner/repo
+
+# 只安裝 repo 裡某個子目錄，並放進分類資料夾
+./go-agent skills install owner/repo/sub/path --category devops/containers
+
+# 覆蓋同名技能
+./go-agent skills install owner/repo --overwrite
+
+# 安裝時略過安全警告（只對你信任的來源使用）
+./go-agent skills install owner/repo --allow-warnings
+```
+
+精靈會下載 repo 的 tarball，找出其中所有 `SKILL.md`（連同 `references/`、`scripts/`、`templates/`、`assets/`）並安裝到 `~/.go-agent/skills/`（或指定 Profile 的 skills 目錄）。
+
+安裝前會做兩層防護：
+
+1. **壓縮檔驗證**：拒絕符號連結、絕對路徑、`..` 路徑穿越、超過大小或檔案數上限的內容。
+2. **內容安全掃描**：偵測提示詞注入（要求忽略系統指令、洩漏系統提示）、`curl | sh`、讀取 `.ssh`／`.env`／憑證檔、把環境變數送到網路等可疑模式。
+
+**只要有任何警告，預設會拒絕安裝**；確認來源可信後才加 `--allow-warnings`。
+
+#### 技能資料夾長什麼樣子？
+
+```text
+~/.go-agent/skills/
+└── devops/                    # 可選的分類資料夾
+    └── deploy-staging/
+        ├── SKILL.md           # 必要：frontmatter + 操作說明
+        ├── references/
+        │   └── rollback.md
+        ├── scripts/
+        │   └── smoke-test.sh
+        └── templates/
+            └── release-notes.md
+```
+
+`SKILL.md` 範例：
+
+```markdown
+---
+name: deploy-staging
+description: 將目前分支部署到 staging，並執行 smoke test
+tags: [deploy, staging]
+platforms: [windows, linux, darwin]   # 可省略；省略表示全平台
+---
+
+# Deploy to staging
+
+1. 確認目前分支與工作區乾淨。
+2. 執行 `make test`。
+3. 執行 `make deploy-staging`。
+4. 執行 `scripts/smoke-test.sh`，失敗就回報並停止。
+```
+
+重點：
+
+- **漸進式揭露**：系統提示詞只放技能名稱與一句描述；完整內容要等 Agent 呼叫 `skill_view` 才載入。
+- 支援 `references/`、`scripts/`、`templates/`、`assets/` 四種附屬資料夾。
+- 同名技能以 `~/.go-agent/skills/` 為主；`skills.extra_dirs` 可以掛載其他技能資料夾。
+- `skills.disabled` 可以隱藏指定技能。
+- 新安裝的技能在**新會話**會出現在索引中；當前會話仍可用 `/skills` 或請它列出。
+
+#### 用 CLI 檢查
+
+```bash
+./go-agent skills list
+./go-agent skills view deploy-staging
+./go-agent skills view deploy-staging references/rollback.md
+```
+
+### 6-3 跨會話搜尋：`session_search`
+
+所有訊息都存在 `state.db`，並建立 FTS5 全文索引；**即使訊息已被壓縮出上下文，仍然搜得到**。
+
+直接對 Agent 說：
+
+```text
+搜尋我們以前討論過的 postgres migration，找出當時用的指令。
+```
+
+Agent 會使用 `session_search`（預設回傳 8 筆，最多 25 筆；預設不包含當前會話）。
+
+用 CLI：
+
+```bash
+./go-agent sessions search "postgres migration" --limit 10
+./go-agent sessions list --limit 20
+./go-agent sessions delete <session-id>
+```
+
+搜尋範圍包含終端機、Discord、WhatsApp、Cron 產生的所有會話。
+
+---
+
+## 7. 安全機制白話解說
+
+### 7-1 四種終端機審批模式
+
+Agent 可以執行終端機指令。為了避免它亂跑危險命令，`go-agent` 有一層審批守門員：
+
+| 模式 | 一般指令 | 危險指令 | 適合誰 |
+|---|---|---|---|
+| `ask`（預設） | 直接執行 | 詢問你 | 大多數人；平衡安全與順暢 |
+| `ask-all` | 詢問你 | 詢問你 | 想逐條檢查每條指令的人 |
+| `deny-dangerous` | 直接執行 | 直接拒絕 | 無人值守、Cron、背景執行、訪客 |
+| `yolo` | 直接執行 | 直接執行 | 只在你完全信任的環境短暫使用 |
+
+切換方式：
+
+```bash
+# 永久寫入設定檔
+./go-agent config set approval_mode ask
+
+# 只影響這次執行
+./go-agent --yolo
+
+# 只影響目前會話／聊天室
+/yolo deny
+/yolo ask-all
+/yolo yolo
+```
+
+TUI 的審批視窗按鍵：`y` 允許一次、`a` 本次會話允許、`n`／`Esc` 拒絕。
+Plain REPL 會問 `[y] allow once  [a] allow session  [N] deny`。
+`-q` 且 stdin 不是終端機時（管線、CI），危險指令會**自動拒絕**，不會卡住等你輸入。
+
+> `guest` Profile 會強制使用 `deny-dangerous`，而且沒有 gateway、MCP 與子代理，適合把 Agent 借給別人試玩。
+
+#### 哪些算「危險」？
+
+分類器同時涵蓋 POSIX shell 與 Windows cmd／PowerShell，例如：
+
+- `rm -rf`、`Remove-Item -Recurse -Force`、`del /s`、`rd /s`
+- `sudo`、`su`、`runas`、`Start-Process -Verb RunAs`
+- `curl ... | sh`、`Invoke-Expression`、`iex`
+- `git push --force`、`git reset --hard`、`git clean -fd`
+- `mkfs`、`dd if=`、`format`、`diskpart`
+- `shutdown`、`reboot`、`Stop-Computer`
+- `reg delete`、`chmod -R 777 /`
+
+### 7-2 Gateway 的白名單（Deny by Default）
+
+| 平台 | 預設行為 | 要設定什麼 |
+|---|---|---|
+| Discord | 空白名單 = 所有人被忽略 | `gateway.discord.allowed_user_ids`（必填）；`allowed_channel_ids`（選填） |
+| WhatsApp | 空白名單 = 所有人被忽略 | `allowed_phones`／`allowed_jids`，或 `allow_self_chat: true` |
+
+Discord 的規則再強調一次：**User ID 必須在白名單**；伺服器頻道還需要 **@Bot** 或頻道在白名單；私訊只需要 User ID。其他 Bot 一律忽略。
+
+WhatsApp 的規則：只處理白名單號碼，或（開啟 `allow_self_chat` 時）你自己的「傳訊息給自己」聊天室。
+
+### 7-3 密鑰處理與自動遮罩
+
+| 項目 | 行為 |
+|---|---|
+| API Key／Bot Token | 只放在 `~/.go-agent/.env`，不要放 `config.yaml` |
+| `.env` 載入 | 啟動時讀入程序環境；**已存在的環境變數優先**，不會被檔案覆蓋 |
+| `config show` | 不印 API Key；MCP 的 `env`／`headers` 中名稱像 token、secret、password、api_key、authorization 的值會顯示 `***` |
+| Agent 工具輸出 | 內建密鑰遮罩層：從 `.env` 載入的值與常見密鑰格式會替換成 `[REDACTED]` |
+| `/export` | 匯出的 Markdown 同樣會先遮罩 |
+
+遮罩涵蓋的常見格式包括：
+
+- OpenAI／Anthropic／OpenRouter 的 `sk-…` Key
+- GitHub Token（`ghp_`、`github_pat_`）
+- Slack Token（`xox…`）
+- AWS Access Key（`AKIA…`）
+- Discord Bot Token
+- PEM 私鑰
+- `Authorization: Bearer/Basic/Bot …` 標頭
+- 連線字串中的密碼（`scheme://user:password@host`）
+- 形似 `SOMETHING_TOKEN=…`／`API_KEY=…` 的環境變數指派
+
+> ⚠️ **遮罩是防禦縱深，不是許可證。**
+> 不要故意叫 Agent 讀 `.env` 或把密鑰貼進對話；非標準格式的密鑰仍可能漏掉。
+> 如果你懷疑 Key 外洩：立刻到供應商後台撤銷／輪替，並更新 `.env`。
+> 不要把家目錄提交到 Git；`.env`、`whatsapp.db`、`state.db` 都屬於私人資料。
+
+### 7-4 Docker 容器沙盒
+
+想再隔離一層，可以讓指令在 Docker 容器裡跑：
+
+```bash
+./go-agent config set sandbox.backend docker
+```
+
+啟用後，**終端機工具與 `run_go`** 都會透過 Docker 執行，預設防護如下：
+
+| 設定 | 預設 | 說明 |
+|---|---|---|
+| `sandbox.image` | `alpine:3.20` | 容器映像 |
+| `sandbox.network` | `none` | 容器沒有網路 |
+| `sandbox.mount_work_dir` | `true` | 把工作目錄掛到 `/workspace` 並在裡面執行 |
+| `sandbox.read_only_root` | `true` | 根檔案系統唯讀，只有 `/tmp` 是可寫的 tmpfs |
+| `sandbox.memory_limit` | `512m` | 記憶體上限 |
+| `sandbox.cpu_limit` | `1.0` | CPU 上限 |
+| `sandbox.pids_limit` | `128` | 行程數上限 |
+| `sandbox.shell` | `sh` | 容器內使用的 shell |
+| `sandbox.docker_binary` | `docker` | Docker 執行檔路徑 |
+
+注意事項：
+
+- 主機必須安裝 Docker，而且 `docker` 指令可用。
+- 容器裡只有映像自帶的工具（`alpine` 很精簡）；需要 `git`、`node`，或在沙盒內使用 `run_go` 時，請換成含對應工具鏈的映像（例如 `golang:alpine`）。
+- 啟用 Docker 沙盒時，背景行程工具 `process_manage` 會自動停用（避免在主機端繞過容器隔離）。
+- 網路預設關閉；需要套件下載時再改 `sandbox.network`，並自行評估風險。
+- 沙盒不取代審批：危險指令仍會依 `approval_mode` 詢問或拒絕。
+
+### 7-5 審批與沙盒的關係
+
+- 審批守門員決定「這條指令准不准跑」。
+- 沙盒決定「准跑的指令在哪裡跑」。
+- 兩者可以同時開：`approval_mode: ask` + `sandbox.backend: docker` 是最平衡的組合。
+
+---
+
+## 8. 進階功能
+
+### 8-1 多 Profile 隔離與 Guest Profile
+
+**Profile 就是一座完全獨立的島嶼。** 每個 Profile 擁有自己的：
+
+- `config.yaml`（provider、model、審批模式、sandbox…）
+- `.env`（自己的 API Key、Bot Token）
+- `state.db`（會話、歷史、Cron）
+- `SOUL.md`（人格）
+- `memories/`（記憶）
+- `skills/`（技能）
+
+兩個 Profile 之間**不會共用會話、記憶、技能、金鑰或 gateway 憑證**。適合「工作／個人分開」、「借人試玩」、「測試新模型不想污染主環境」。
+
+#### 基本操作
+
+```bash
+# 列出所有 Profile；* 代表目前預設
+./go-agent profile list
+
+# 看目前使用哪個 Profile、它的家目錄在哪
+./go-agent profile current
+
+# 建立 work，並複製主 Profile 的 LLM API Key（不會複製 Discord／WhatsApp Token）
+./go-agent profile create work --copy-env
+
+# 這次執行使用 work
+./go-agent --profile work
+
+# 把 work 設為今後的預設
+./go-agent profile use work
+
+# 之後直接執行就是 work
+./go-agent
+
+# 刪除 Profile（預設 Profile 不能刪；使用中的要加 --force）
+./go-agent profile delete work --force
+```
+
+新 Profile 會沿用主 Profile 的 `provider`、`model`、`base_url`、`api_key_env` 與 `retry`／`fallback` 設定，開箱就能用同一個模型；但審批模式、記憶、gateway 與 MCP 都從預設值開始。
+
+`profile list` 會顯示名稱、模型、審批模式、沙盒後端與家目錄：
+
+```text
+  NAME             MODEL                APPROVAL         SANDBOX  HOME
+* default          claude-sonnet-4-5    ask              local    C:\Users\you\.go-agent
+  work             gpt-4o              ask              local    C:\Users\you\.go-agent\profiles\work
+  guest            gpt-4o              deny-dangerous   local    C:\Users\you\.go-agent\profiles\guest
+```
+
+選擇優先順序：
+
+1. `--profile <名稱>`（只影響這次執行）
+2. 環境變數 `GO_AGENT_PROFILE`
+3. `go-agent profile use` 記下的預設
+4. `default`（也就是家目錄本身）
+
+```bash
+GO_AGENT_PROFILE=work ./go-agent
+GO_AGENT_PROFILE=work ./go-agent gateway start
+```
+
+> Profile 實際位置是 `<家目錄>/profiles/<名稱>/`。`default` 比較特別：它就是家目錄本身，不是 `profiles/default`。
+>
+> `--copy-env` 只會複製 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`OPENROUTER_API_KEY`（以及你自訂的 `api_key_env`）。**Discord／WhatsApp Token 永遠不會被複製。**
+
+#### Guest Profile：安全借人試玩
+
+建立一個名為 `guest` 的 Profile，會自動套用「訪客鎖定」預設：
+
+```bash
+./go-agent profile create guest --copy-env
+./go-agent --profile guest
+```
+
+也可以幫其他名字套用訪客預設：
+
+```bash
+./go-agent profile create visitor --preset guest
+```
+
+訪客 Profile 的限制：
+
+| 限制 | 效果 |
+|---|---|
+| `approval_mode: deny-dangerous` | 危險指令一律拒絕，不會跳出審批 |
+| 背景學習關閉 | 不會自動寫記憶 |
+| 子代理關閉（`max_depth: 0`） | 不能再用 `delegate_task` 擴散 |
+| Gateway 全部關閉 | 沒有 Discord／WhatsApp，不能對外發訊息 |
+| MCP 清空 | 不會載入任何外部工具伺服器 |
+| 專屬 `SOUL.md` | 明確告訴模型：你是訪客、看不到主人的記憶與資料 |
+
+它不會載入主人的記憶、歷史、技能與設定；這不是「同一顆大腦換個稱呼」，而是**另一個完全獨立的 go-agent 家目錄**。
+
+> ⚠️ **安全邊界提醒：** Profile 隔離的是 `go-agent` 的設定、記憶、歷史與憑證目錄，並非作業系統層級的容器隔離。訪客 Profile 仍可使用檔案工具與安全終端機指令存取目前 `--workdir` 下的檔案；若要讓不信任的使用者試用，請務必同時搭配 `sandbox.backend: docker` 並指定獨立的 `--workdir`（例如空資料夾）。
+
+### 8-2 ACP 編輯器整合（Zed／JetBrains／T3 Code）
+
+`go-agent` 內建 ACP（Agent Client Protocol）伺服器。支援 ACP 的編輯器可以把 `go-agent` 當成**IDE 內建的 AI Coding Agent**：在同一個編輯器裡對話、看檔案、跑工具、審批指令。
+
+啟動方式：
+
+```bash
+./go-agent acp
+```
+
+它會在 stdin／stdout 上跑 ACP v1（JSON-RPC），由編輯器負責啟動與關閉，**不要直接在一般終端機互動使用**（看起來會像卡住）。
+
+#### Zed
+
+在 Zed 的 `settings.json` 加入：
+
+```json
+{
+  "agent_servers": {
+    "go-agent": {
+      "type": "custom",
+      "command": "C:/Users/you/bin/go-agent.exe",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+要指定 Profile：
+
+```json
+"args": ["acp", "--profile", "work"]
+```
+
+Linux／macOS 把 `command` 換成 `go-agent` 的絕對路徑（或已在 `PATH` 中就直接寫 `go-agent`）。
+
+#### JetBrains IDE
+
+在 IDE 的 **ACP／External Agent** 設定中新增一個 Agent：
+
+- Command：`go-agent`（或完整路徑）
+- Arguments：`acp`
+- 需要工作 Profile 時：`acp --profile work`
+
+不同 IDE 版本的選單位置略有差異，關鍵就是「讓 IDE 用 stdio 啟動這個指令」。
+
+#### T3 Code 或其他 ACP 客戶端
+
+同樣填：
+
+```text
+command: go-agent
+args:    ["acp"]
+```
+
+或加上 `--profile <名稱>`。
+
+#### 使用提示
+
+- ACP 的「專案根目錄」會成為工具的工作目錄；在 IDE 開啟哪個專案，Agent 就在哪裡工作。
+- 危險指令會以 ACP 的權限請求顯示在編輯器裡；你的選擇和終端機審批一樣有效。
+- Agent 使用的記憶、技能、設定就是該 Profile 的家目錄；想讓工作與個人分開，建立不同 Profile 即可。
+- 如果編輯器顯示「連線失敗」，先在終端機執行一次 `go-agent acp` 確認二進位檔可執行，並確認路徑沒有被引號或空白搞錯。
+
+### 8-3 推理強度（Effort）
+
+Effort 控制模型「想多深」。等級越高，越適合難題，但也更慢、更花 token。
+
+| 等級 | 適用情境 | OpenAI 相容（供應商支援時） | Anthropic |
+|---|---|---|---|
+| `off` | 一般聊天、翻譯、摘要（預設） | 不送 `reasoning_effort` | 不啟用 thinking |
+| `low` | 簡單程式修改、短問答 | `reasoning_effort: low` | `thinking.budget_tokens: 2048` |
+| `medium` | 多步驟任務、一般除錯 | `reasoning_effort: medium` | `thinking.budget_tokens: 8192` |
+| `high` | 複雜重構、難找的 bug | `reasoning_effort: high` | `thinking.budget_tokens: 16384` |
+| `xhigh` | 最難的推理題、架構取捨 | `reasoning_effort: xhigh` | `thinking.budget_tokens: 32768` |
+
+部分 OpenAI 相容供應商只接受 `low`／`medium`／`high`；`xhigh` 可能被忽略或拒絕，遇到錯誤就降一級。
+
+三種設定方式：
+
+```bash
+# 1. 這次執行
+./go-agent --effort high -q "為什麼這個測試偶爾會失敗？"
+
+# 2. 永久寫入 config.yaml
+./go-agent config set reasoning_effort medium
+
+# 3. 會話中切換
+/effort high
+/effort off
+```
+
+`setup` 精靈也會問這一項。若供應商或模型不支援推理參數，設 `off` 最安全。
+
+### 8-4 多模態圖片輸入（Vision）
+
+#### 終端機
+
+```powershell
+.\go-agent.exe -q "這張截圖錯在哪？" --image err.png
+```
+
+```bash
+./go-agent -q "這張截圖錯在哪？" --image err.png
+```
+
+只想看圖時，給一句簡短提示即可（例如「描述這張圖」）。`--image` 可以重複，且只能搭配 `-q`：
+
+```bash
+./go-agent -q "比較這兩張截圖的差異" --image before.png --image after.png
+```
+
+支援 PNG／JPEG／WebP／GIF，每張上限 5 MiB。圖片會佔用大量上下文，看到回覆變慢或觸發壓縮是正常的。
+
+#### Discord／WhatsApp
+
+直接把截圖貼進聊天室即可：
+
+- 每則訊息最多 4 張（WhatsApp 單一圖片訊息目前 1 張）。
+- 每張上限 5 MiB。
+- 圖片說明文字（caption）會一起當成訊息內容。
+- 非圖片附件（文件、壓縮檔、語音）不會送給模型。
+- Discord 只從 Discord CDN 下載附件，降低 SSRF 風險。
+
+#### 隱私
+
+圖片二進位不會存進 `state.db`；歷史紀錄只保留 `[attached image: 檔名]` 這類標記。換句話說，**下一個會話看不到上一張圖的內容**，需要重新附上。
+
+### 8-5 對話控制：`/undo`、`/retry`、`/export`
+
+| 指令 | 做什麼 | 什麼時候用 |
+|---|---|---|
+| `/undo` | 刪除最近一個回合（你的提示詞、它的回覆、中間的工具訊息） | 剛才那個回答完全走偏，想從乾淨狀態重問 |
+| `/retry` | 重新送出上一個回合的提示詞 | 換了模型或 effort，想再試一次同一個問題 |
+| `/export [檔名.md]` | 把整個會話（含被壓縮的舊訊息）匯出成 Markdown；不給檔名則印在畫面上 | 想存檔、貼進 issue、或交給別人看 |
+
+範例：
+
+```text
+/undo
+/model anthropic:claude-sonnet-4-5
+/retry
+/export docs/debug-session.md
+```
+
+- `/undo` 是**真的刪除**資料庫中的訊息，不是只從畫面隱藏。
+- `/retry` 只會重送文字提示詞；原回合若附有圖片，圖片不會自動重送，請重新附上。
+- `/export` 的內容會先經過密鑰遮罩；仍建議匯出前自己快速掃一眼。
+- 這三個指令在終端機與聊天軟體都可用；聊天軟體的 `/export` 會把 Markdown 直接貼回聊天室。
+
+### 8-6 原生 Go 腳本工具 `run_go`
+
+`go-agent` 內建一個 `run_go` 工具：需要小程式處理資料時，**直接寫 Go、編譯、執行**，而不是東拼西湊 Python 腳本。
+
+前提與行為：
+
+- 系統 `PATH` 找得到 `go` 工具鏈時，`run_go` 才會自動啟用。
+- Agent 可以傳入 `code`（完整程式或片段，片段會自動包進 `func main()`）、`args`、`working_dir`、`timeout_seconds`。
+- 逾時預設 30 秒、上限 120 秒；輸出上限約 32 KiB。
+- 程式會在暫存目錄編譯執行，不污染你的專案。
+- 若程式碼含 `os/exec`、`exec.Command`、`os.Remove`、`os.RemoveAll`、`syscall` 等高風險操作，會先經過和終端機一樣的審批守門員。
+
+你可以這樣使喚它：
+
+```text
+把 data.csv 依月份加總，並印出前三名；用 run_go 寫一個 Go 程式來做。
+```
+
+```text
+用 run_go 解析這個 JSON，找出所有 status 是 error 的請求，輸出成表格。
+```
+
+```text
+寫一個 Go 小程式把這批圖片轉成 WebP，結果放到 output/。
+```
+
+為什麼不用 Python？
+
+- 不需要額外安裝套件管理器或虛擬環境。
+- 編譯期就能抓到型別與語法錯誤，不會跑到一半才爆炸。
+- 啟動快、輸出穩定，適合放進 Agent 的反覆迭代流程。
+- 系統提示詞也會要求 Agent：除非你明確指定 Python，否則優先用 `run_go`。
+
+> 如果 `go-agent` 是用 Releases 下載的執行檔，但你電腦沒裝 Go，`run_go` 不會出現；終端機與其他工具仍正常運作。
+
+### 8-7 常用設定鍵
+
+| 設定鍵 | 預設值 | 說明 |
+|---|---|---|
+| `provider` | `openai` | `openai`／`anthropic`／`openrouter`／`ollama`／`lmstudio`／`custom` |
+| `model` | `gpt-4o` | 主模型 |
+| `base_url` | 空 | 覆寫端點；OpenRouter／本機模型必填 |
+| `api_key_env` | 空 | 指定要用哪個環境變數當 API Key |
+| `reasoning_effort` | 空（off） | `off`／`low`／`medium`／`high`／`xhigh` |
+| `context_window` | `128000` | 模型上下文大小（tokens），用於判斷何時壓縮 |
+| `max_tokens` | `8192` | 單次回覆上限 |
+| `compress_threshold` | `0.75` | 上下文使用率超過此比例就自動壓縮（0–1） |
+| `summary_model` | 空 | 壓縮摘要用的模型；空表示與主模型相同 |
+| `approval_mode` | `ask` | 見 [第 7 節](#7-安全機制白話解說) |
+| `max_iterations` | `25` | 每個使用者回合最多幾輪工具呼叫 |
+| `memory.memory_char_limit` | `2200` | `MEMORY.md` 字數上限 |
+| `memory.user_char_limit` | `1375` | `USER.md` 字數上限 |
+| `memory.nudge_turns` | `10` | 使用工具幾輪後，提醒 Agent 更新記憶 |
+| `memory.background_review` | `false` | 回合結束後在背景自動整理記憶 |
+| `skills.extra_dirs` | 空 | 額外的技能資料夾 |
+| `skills.disabled` | 空 | 要隱藏的技能名稱 |
+| `subagent.max_concurrent` | `3` | 子代理並行上限 |
+| `subagent.max_depth` | `1` | 子代理層數；設 `0` 可停用 `delegate_task` |
+| `subagent.max_iterations` | `15` | 子代理每回合的工具輪數上限 |
+| `sandbox.backend` | `local` | `local` 或 `docker` |
+| `sandbox.image` | `alpine:3.20` | Docker 沙盒映像 |
+| `sandbox.network` | `none` | Docker 沙盒網路 |
+| `sandbox.mount_work_dir` | `true` | 把工作目錄掛到 `/workspace` |
+| `sandbox.read_only_root` | `true` | 根檔案系統唯讀，`/tmp` 為可寫 tmpfs |
+| `sandbox.memory_limit` | `512m` | 容器記憶體上限 |
+| `sandbox.cpu_limit` | `1.0` | 容器 CPU 上限 |
+| `sandbox.pids_limit` | `128` | 容器行程數上限 |
+| `web.search_provider` | `auto` | 保留欄位；目前 `web_search` 依金鑰自動選後端 |
+| `web.max_extract_chars` | `16000` | `web_extract` 單次最多回傳字元數 |
+| `retry.max_retries` | `3` | 初次嘗試後的重新次數；`0` 可完全關閉重試 |
+| `retry.initial_backoff_ms` | `500` | 第一次重試前等待的毫秒數（之後指數成長） |
+| `retry.max_backoff_ms` | `15000` | 退避時間上限（毫秒） |
+| `fallback.provider` | 空 | 備援 provider；必須是已知 provider 名稱 |
+| `fallback.model` | 空 | 備援模型；**留空即停用備援** |
+| `fallback.base_url` | 空 | 備援端點（選填） |
+| `fallback.api_key_env` | 空 | 備援金鑰所在的環境變數（選填） |
+
+### 8-8 `config.yaml` 完整範例
+
+以下片段可直接貼上（依需求刪減）：
+
+```yaml
+provider: openai
+model: gpt-4o
+base_url: ""
+api_key_env: ""
+reasoning_effort: ""          # off / low / medium / high / xhigh；空 = off
+context_window: 128000
+max_tokens: 8192
+compress_threshold: 0.75
+summary_model: ""
+approval_mode: ask
+max_iterations: 25
+
+memory:
+  memory_char_limit: 2200
+  user_char_limit: 1375
+  nudge_turns: 10
+  background_review: false
+
+skills:
+  extra_dirs: []
+  disabled: []
+
+subagent:
+  max_concurrent: 3
+  max_depth: 1
+  max_iterations: 15
+
+web:
+  max_extract_chars: 16000
+
+retry:
+  max_retries: 3
+  initial_backoff_ms: 500
+  max_backoff_ms: 15000
+
+# model 留空 = 停用備援
+fallback:
+  provider: anthropic
+  model: ""
+  base_url: ""
+  api_key_env: ""
+
+sandbox:
+  backend: local              # local 或 docker
+  image: alpine:3.20
+  network: none
+  mount_work_dir: true
+  read_only_root: true
+  memory_limit: 512m
+  cpu_limit: "1.0"
+  pids_limit: 128
+  shell: sh
+  docker_binary: docker
+
+mcp_servers: {}
+
+gateway:
+  whatsapp:
+    enabled: false
+    allowed_phones: []
+    allowed_jids: []
+    allow_self_chat: false
+  discord:
+    enabled: false
+    token_env: DISCORD_BOT_TOKEN
+    allowed_user_ids: []
+    allowed_channel_ids: []
+```
+
+> 修改 `config.yaml` 後直接重新啟動即可；用 `config set` 修改則會先驗證再原子寫入。
+
+### 8-9 MCP 外部工具
+
+MCP（Model Context Protocol）讓你接上外部工具伺服器。支援兩種傳輸：
+
+- `stdio`：啟動本機子程序，透過 stdin/stdout 通訊。
+- `http`（含 `streamable-http`）：連到遠端 HTTP 端點。
+
+```yaml
+mcp_servers:
+  filesystem:
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "C:/Users/you/project"]
+    enabled: true
+  docs:
+    transport: http
+    url: https://example.com/mcp
+    headers:
+      Authorization: "Bearer ${DOCS_TOKEN}"
+    enabled: true
+```
+
+重點：
+
+- 每個 MCP 工具會以 `mcp_<伺服器名稱>_<工具名稱>` 出現在 Agent 的工具清單中。
+- `env` 與 `headers` 支援 `${VAR}` 展開，來源是程序環境或 `.env`。
+- 伺服器啟動失敗只會顯示警告，Agent 其他功能照常運作。
+- 啟動時最多等 30 秒連線；太慢的伺服器會變成警告。
+
+### 8-10 背景行程：`process_manage`
+
+Agent 可以啟動長時間執行的背景指令（例如開發伺服器、監看程式），並在稍後查看輸出或停止：
+
+| 動作 | 說明 |
+|---|---|
+| `start` | 在背景啟動指令，回傳 process ID |
+| `list` | 列出所有背景行程 |
+| `logs` | 取得合併輸出的最後 N 行 |
+| `stop` | 終止行程與其子行程 |
+| `wait` | 等待行程結束或逾時 |
+
+直接說「幫我在背景跑 `npm run dev`，然後看看有沒有編譯錯誤」即可。所有指令都會先經過審批守門員；若啟用 `sandbox.backend: docker`，`process_manage` 會自動停用，以確保所有指令都嚴格留在容器沙盒內。
+
+### 8-11 Cron 定時任務
+
+Cron 讓 Agent 在指定時間自動執行提示詞，並可把結果推播到 Discord／WhatsApp。
+
+```bash
+./go-agent cron add \
+  --name "morning brief" \
+  --schedule "0 9 * * *" \
+  --prompt "摘要這個 repo 昨晚的變更，列出需要我注意的三件事" \
+  --deliver-platform discord \
+  --deliver-target 123456789012345678
+```
+
+| 旗標 | 說明 |
+|---|---|
+| `--name` | 任務名稱（必填） |
+| `--schedule` | 5 欄位 Cron 表達式、`@hourly`／`@daily`／`@every 5m`，或 `--once` 時的 RFC3339 時間 |
+| `--once` | 只執行一次 |
+| `--prompt` | 時間到時要跑的提示詞（必填） |
+| `--deliver-platform` | `whatsapp` 或 `discord`（需與 target 一起給） |
+| `--deliver-target` | 目標聊天室／頻道 ID |
+| `--allow-dangerous` | 這個任務執行時放行危險指令（等同該任務使用 yolo，請謹慎） |
+
+管理指令：
+
+```bash
+./go-agent cron list
+./go-agent cron run <id>                 # 立刻執行一次並印出結果
+./go-agent cron history <id> --limit 10
+./go-agent cron pause <id>
+./go-agent cron resume <id>
+./go-agent cron remove <id>
+```
+
+重要行為：
+
+- **排程器只在 `go-agent gateway start` 執行期間運作**。只想要排程器就加 `--cron-only`。
+- 任務預設使用 `deny-dangerous` 審批模式；加上 `--allow-dangerous` 才會全放行。
+- 時間以執行排程器的本機時區為準。
+- 推播目標：
+  - Discord：填頻道 ID（右鍵頻道 → Copy Channel ID）。
+  - WhatsApp：填聊天 JID，例如 `886912345678@s.whatsapp.net`。
+- 推播時對應平台的 adapter 必須已啟用並成功啟動，否則任務會執行但投遞失敗。
+
+Agent 自己也能透過 `cronjob_manage` 工具管理任務，例如「每天早上九點幫我摘要郵件並丟到 Discord 的 #daily 頻道」。
+
+### 8-12 子代理與上下文壓縮
+
+- **子代理**：當工作可以拆成多個獨立子任務時，Agent 會用 `delegate_task` 分給隔離的子 Agent 並行處理。子 Agent 有獨立的上下文與工具，但**不能寫入記憶、不能管理 Cron**，也不會回頭問你問題。相關上限見 `subagent.*`。
+- **自動壓縮**：當估計上下文超過 `context_window × compress_threshold`（預設 `128000 × 0.75`），舊訊息會被摘要成一段，保留近期訊息。被壓縮的訊息仍留在 `state.db`，可用 `session_search` 搜尋，`/export` 也會包含。
+- **手動壓縮**：`/compress`（終端機與聊天軟體都支援）。
+
+### 8-13 網路搜尋與抓取
+
+- `web_search`：依環境變數自動選後端——
+  1. 有 `TAVILY_API_KEY` 就用 Tavily。
+  2. 否則有 `BRAVE_API_KEY` 就用 Brave。
+  3. 都沒有就用 DuckDuckGo（免金鑰）。
+- `web_extract`：抓取 URL 並轉成可讀文字；會阻擋 localhost、私有網段、link-local 與雲端 metadata 位址，預設最多 16000 字元。
+
+把金鑰放進 `.env`：
+
+```dotenv
+TAVILY_API_KEY=tvly-...
+BRAVE_API_KEY=BSA...
+```
+
+### 8-14 自動重試與備援模型
+
+`retry` 與 `fallback` 讓常見的暫時性失敗自動恢復，不需要你手動重送。
+
+#### 自動重試（`retry`）
+
+| 設定鍵 | 預設 | 說明 |
+|---|---|---|
+| `retry.max_retries` | `3` | 初次嘗試失敗後最多再試幾次；`0` 關閉 |
+| `retry.initial_backoff_ms` | `500` | 第一次重試前等 0.5 秒，之後每次加倍 |
+| `retry.max_backoff_ms` | `15000` | 退避上限 15 秒；伺服器回 `Retry-After` 時會尊重（仍受此上限約束） |
+
+會重試的錯誤：
+
+- HTTP `408`、`429`、`500`、`502`、`503`、`504`
+- 網路連線錯誤、連線中斷、`EOF`／`unexpected EOF`
+
+不會重試的錯誤：
+
+- 其他 4xx（例如 401 金鑰錯誤、400 請求格式錯誤）
+- 你主動取消（`Esc`／`Ctrl+C`）或逾時
+
+> 重試只會在**尚未串流任何輸出**時發生，所以你不會看到重複的片段回覆。
+
+#### 備援模型（`fallback`）
+
+主要 provider 重試用完仍失敗時，可以自動切到另一組 provider／模型：
+
+```yaml
+retry:
+  max_retries: 3
+  initial_backoff_ms: 500
+  max_backoff_ms: 15000
+
+fallback:
+  provider: anthropic
+  model: claude-sonnet-4-5
+  base_url: ""
+  api_key_env: ANTHROPIC_API_KEY
+```
+
+規則：
+
+- **`fallback.model` 是開關**：留空就完全停用備援，其他欄位有填也沒用。
+- `fallback.provider` 必須是 `openai`、`anthropic`、`openrouter`、`ollama`、`lmstudio` 或 `custom`。
+- `fallback.base_url` 留空時使用該 provider 的預設端點；OpenRouter 等相容端點請記得填。
+- `fallback.api_key_env` 留空時，會依 provider 的慣例變數找金鑰（例如 Anthropic 用 `ANTHROPIC_API_KEY`）。
+- 備援同樣只在「還沒串流輸出」時接手；如果 primary 已經吐出部分內容才失敗，不會重跑，避免重複輸出。
+
+用 CLI 設定：
+
+```bash
+./go-agent config set retry.max_retries 5
+./go-agent config set fallback.provider anthropic
+./go-agent config set fallback.model claude-sonnet-4-5
+./go-agent config set fallback.api_key_env ANTHROPIC_API_KEY
+```
+
+#### 仍然失敗時的手動策略
+
+1. 用 `/model` 或 `go-agent model set` 換到較寬鬆的模型／供應商。
+2. 用 OpenRouter 之類的多供應商端點，手動切換模型。
+3. 用 `/compress` 降低上下文，或開新會話減少 token。
+4. 檢查供應商後台的額度與帳單狀態。
+
+---
+
+## 9. 常見問題排除
+
+### Q1：點 Discord 邀請連結出現 `Integration requires code grant.`
+
+到 Developer Portal → 你的 Application → **Bot** → **Authorization Flow** → 關閉 **Requires OAuth2 Code Grant**，儲存後重新開啟邀請連結。
+
+### Q2：Bot 上線了，但在 Discord 裡完全不回話
+
+依序檢查：
+
+1. **你的 User ID 是否在白名單？**
+   ```bash
+   ./go-agent gateway status
+   ```
+   看 `allowlist users:` 是否大於 0。ID 必須是純數字 User ID，不是使用者名稱。
+2. **是不是只用了 `setup` 自動填入的 Bot 擁有者 ID？** 如果你不是擁有者，改成自己的 User ID。
+3. **在伺服器頻道是否有 @Bot？** 沒有的話，訊息會被忽略；或把該頻道加進 `allowed_channel_ids`。
+4. **Message Content Intent 是否已開啟？** `setup` 會檢查並警告；手動設定的話回 Portal 確認。
+5. **Token 是否放在正確的環境變數？** 預設 `DISCORD_BOT_TOKEN`；`gateway status` 會顯示 `token env: … (set/not set)`。
+6. **Gateway 程序是否還在跑？** 改了設定要重啟 `gateway start`。
+7. **你是不是用另一個 Bot 帳號在說話？** 其他 Bot 的訊息一律忽略。
+
+### Q3：遇到 `429 Rate Limit`
+
+先確認你用的是哪一種 429：
+
+**模型供應商 429**（最常見）：代表請求太快或額度用完。
+
+- 預設會自動重試 3 次（指數退避，第一次 0.5 秒，上限 15 秒），並尊重伺服器的 `Retry-After`。
+- 如果重試後仍失敗，可以設定備援模型：
+  ```bash
+  ./go-agent config set fallback.provider anthropic
+  ./go-agent config set fallback.model claude-sonnet-4-5
+  ./go-agent config set fallback.api_key_env ANTHROPIC_API_KEY
+  ```
+- 也可以手動切換：`/model openai:gpt-4o-mini`、`./go-agent model set anthropic:claude-sonnet-4-5`，或這次執行臨時指定：
+  ```bash
+  ./go-agent --provider openrouter --model "openai/gpt-4o" -q "..."
+  ```
+- 用 `/compress` 或開新會話降低上下文。
+- 到供應商後台確認額度、付款狀態與速率方案。
+- 想關閉重試：`./go-agent config set retry.max_retries 0`。
+
+**Discord 429**：通常是 Bot 短時間送太多分段訊息。稍等即可；Discord 客戶端會依 `Retry-After` 排隊。
+
+### Q4：設定檔到底在哪裡？工作與個人怎麼分開？
+
+預設位置：
+
+- Windows：`C:\Users\<你的帳號>\.go-agent\`
+- Linux／macOS：`~/.go-agent/`
+
+家目錄優先順序：
+
+1. `--home <路徑>` 旗標
+2. 環境變數 `GO_AGENT_HOME`
+3. `~/.go-agent`
+
+查詢目前家目錄：
+
+```bash
+./go-agent config init      # 會印出 home: 路徑（已存在時只會 kept）
+```
+
+多環境推薦用 **Profile**：
+
+```bash
+./go-agent profile create work --copy-env
+./go-agent --profile work
+./go-agent profile use work      # 設為預設
+./go-agent profile current
+```
+
+Profile 會把設定、歷史、記憶、技能與金鑰全部隔離，比手動切換 `--home` 更不容易搞混。詳見 [8-1](#8-1-多-profile-隔離與-guest-profile)。
+
+備份：停止 `gateway start` 後，複製整個家目錄（包含 `config.yaml`、`.env`、`state.db`、`memories/`、`skills/`、`profiles/`）。
+
+### Q5：`.env` 的密鑰安全要注意什麼？
+
+- 只放在 `~/.go-agent/.env`，不要寫進 `config.yaml`、程式碼或 Git。
+- 真正的程序環境變數優先於 `.env`；如果改了沒生效，先檢查 shell 裡的同名變數。
+- `config show` 不會印 API Key；**Agent 的工具輸出與 `/export` 會自動把常見密鑰替換成 `[REDACTED]`**。
+- 遮罩是防禦縱深：非標準格式的密鑰仍可能漏掉，不要故意叫 Agent 讀 `.env`。
+- 懷疑外洩就立刻輪替 Key，並更新 `.env`。
+- 備份檔若含 `.env`、`state.db`、`whatsapp.db`，請當成敏感資料保管。
+
+### Q6：可以丟圖片給它看嗎？
+
+**可以，終端機與聊天軟體都支援。**
+
+- 終端機：`./go-agent -q "這張截圖錯在哪？" --image err.png`
+- Discord／WhatsApp：直接貼圖。
+- 格式：PNG／JPEG／WebP／GIF。
+- 每則聊天訊息最多 4 張（WhatsApp 單一圖片訊息 1 張），每張上限 5 MiB。
+- 圖片二進位不會存進歷史資料庫，只留檔名標記。
+
+> 圖片會佔用大量上下文；看到回覆變慢或觸發壓縮是正常的。歷史裡的舊圖片內容不會重送，需要時請重新附上。
+
+### Q7：`gateway whatsapp-login` 說已經配對，但我想換帳號
+
+停止 gateway，備份後刪除 `~/.go-agent/whatsapp.db`，再重新執行 `gateway whatsapp-login`。詳見 [第 5 節](#5-whatsapp-設定指南)。
+
+### Q8：Cron 任務沒有按時執行
+
+1. `go-agent gateway start`（或 `--cron-only`）是否正在執行？排程器只在 gateway 程序裡跑。
+2. `go-agent cron list` 看 `ENABLED` 與 `NEXT RUN`。
+3. 任務是否被 `pause`？用 `cron resume <id>`。
+4. 一次性任務的時間是否已過？過去的 `--once` 任務無法 resume，請重新建立。
+5. 時區是否正確？排程使用執行機器的本機時區。
+6. 手動測試：`go-agent cron run <id>`，看 `history` 的錯誤訊息。
+7. 推播失敗：確認對應平台 adapter 已啟用、Token 正確、目標 ID 正確。
+
+### Q9：在 `-q` 或 CI 裡指令被拒絕（`command denied` / `command refused`）
+
+非互動 stdin（管線、CI）下，無法跳出互動審批視窗，因此 `ask` 模式會自動拒絕危險指令、`ask-all` 模式會拒絕所有指令，避免行程無限期卡住。解法：
+
+- 在互動終端機執行；或
+- 只讓 Agent 做唯讀操作；或
+- 確定環境可信任時加 `--yolo`（風險自負）；或
+- 改用 `sandbox.backend: docker` 限制影響範圍。
+
+### Q10：Windows 終端機中文亂碼或 TUI 顯示不正常
+
+- 使用 **Windows Terminal** + PowerShell 7。
+- 設定 UTF-8：
+  ```powershell
+  chcp 65001
+  [Console]::OutputEncoding = [Text.Encoding]::UTF8
+  ```
+- 視窗太小會讓 Markdown 與 QR Code 排版變形；放大視窗或字型。
+- 如果在 IDE 的輸出視窗、CI 或管線中執行，程式會自動退回 `--plain`；也可以手動加 `--plain`。
+- 不要在 PowerShell ISE 這類不支援全螢幕終端機的環境跑 TUI。
+
+### Q11：會話、記憶、技能、Profile 可以刪除嗎？
+
+| 資料 | 刪除方式 |
+|---|---|
+| 單一會話 | `go-agent sessions delete <id>` |
+| 最近一個回合 | `/undo`（終端機） |
+| 記憶項目 | 請 Agent `memory` 工具移除，或直接編輯 `memories/*.md` |
+| 技能 | 請 Agent `skill_manage delete`，或刪除 `skills/` 下的資料夾 |
+| 整個 Profile | `go-agent profile delete <name>`（使用中要加 `--force`） |
+| 全部資料 | 停止 gateway 後刪除整個 `~/.go-agent`（**不可復原，先備份**） |
+
+> `default` Profile 不能刪除；它就是你原本的家目錄。
+
+### Q12：ACP 編輯器連不上 `go-agent`
+
+1. 先在終端機執行 `./go-agent acp`：它應該安靜等待（stdin 模式），按 `Ctrl+C` 可結束。若直接報錯，就是執行檔路徑或權限問題。
+2. 設定裡的 `command` 建議用**絕對路徑**；Windows 路徑用 `/` 或雙反斜線。
+3. `args` 必須包含 `"acp"`；要指定 Profile 就加 `"--profile", "work"`。
+4. 確認你使用的編輯器版本支援 ACP（Zed、JetBrains 的 ACP／外部 Agent、T3 Code 等）。
+5. 看編輯器的 Agent 日誌；`go-agent` 的診斷訊息會寫到 stderr，不會污染 stdio 協定。
+
+### Q13：`skills install` 被拒絕，說有 lint warnings
+
+這是安全預設：掃到提示詞注入、`curl | sh`、讀取憑證檔等模式時會拒絕安裝。處理方式：
+
+1. 先看警告內容，確認你信任這個 repo。
+2. 確定可信後再加 `--allow-warnings`。
+3. 若只是同名技能存在，用 `--overwrite`（或 `-f`）。
+4. 路徑錯誤時確認格式：`owner/repo`、`owner/repo/sub/path`、`https://github.com/owner/repo/tree/<ref>`。
+
+### Q14：啟用 Docker 沙盒後指令失敗
+
+- 確認 Docker 已安裝且 `docker` 在 `PATH`：`docker version`。
+- 預設映像 `alpine:3.20` 很精簡，沒有 `git`、`go`、`node`；請換成需要的映像：
+  ```bash
+  ./go-agent config set sandbox.image golang:alpine
+  ```
+- 預設 `network: none`，容器內無法下載套件；必要時調整 `sandbox.network`。
+- 工作目錄會掛到 `/workspace`；如果專案不在目前目錄，確認 `--workdir`。
+- 想看完整錯誤，先用一般模式（`sandbox.backend local`）重現一次。
+
+### Q15：設定了 effort，但回覆感覺沒變
+
+- 不是所有模型都支援推理參數；OpenAI 相容端點可能忽略 `reasoning_effort`。
+- Anthropic 會轉成 `thinking.budget_tokens`；若模型不支援 extended thinking，效果有限。
+- `xhigh` 只在支援的模型上有明顯差異。
+- 確認設定生效：`./go-agent config get reasoning_effort`，或在會話中輸入 `/effort` 查看目前等級。
+- 臨時測試：`./go-agent --effort high -q "..."`。
+
+### Q16：要怎麼完全移除 `go-agent`？
+
+1. 停止 `gateway start`。
+2. 刪除執行檔。
+3. 若不再需要資料，備份後刪除 `~/.go-agent`（或你的 `GO_AGENT_HOME`）。
+4. 如果建立過 Profile，它們在 `~/.go-agent/profiles/` 底下，會隨著家目錄一起刪除。
+
+---
+
+## 10. 指令一頁速查
+
+```text
+# 新手引導
+go-agent setup
+go-agent setup --home D:\agent-home
+
+# 初始化與設定
+go-agent config init [--force]
+go-agent config show
+go-agent config get model
+go-agent config set provider anthropic
+go-agent config set model claude-sonnet-4-5
+go-agent config set reasoning_effort medium
+go-agent config set approval_mode ask
+go-agent config set memory.background_review true
+go-agent config set sandbox.backend docker
+go-agent config set retry.max_retries 3
+go-agent config set fallback.provider anthropic
+go-agent config set fallback.model claude-sonnet-4-5
+go-agent model show
+go-agent model set anthropic:claude-sonnet-4-5
+
+# Profile
+go-agent profile list
+go-agent profile current
+go-agent profile create work --copy-env
+go-agent profile create guest
+go-agent profile create visitor --preset guest
+go-agent profile use work
+go-agent profile delete work --force
+go-agent --profile work
+
+# 對話
+go-agent                          # 全螢幕 TUI
+go-agent --plain                  # 逐行 REPL
+go-agent -q "你好"                # 單次提問
+go-agent -q -                     # 從 stdin 讀提示詞
+go-agent -q "這張圖錯在哪？" --image err.png
+go-agent --effort high -q "..."
+go-agent --resume <session-id>
+go-agent --provider openai --model gpt-4o-mini -q "..."
+go-agent --yolo                   # 本次執行全放行
+go-agent --workdir D:\project
+
+# ACP（由編輯器啟動）
+go-agent acp
+go-agent acp --profile work
+
+# 會話與技能
+go-agent sessions list --limit 20
+go-agent sessions search "關鍵字" --limit 10
+go-agent sessions delete <id>
+go-agent skills list
+go-agent skills view <name> [support-file]
+go-agent skills install owner/repo
+go-agent skills install owner/repo/sub/path --category devops
+go-agent skills install owner/repo --overwrite
+go-agent skills install owner/repo --allow-warnings
+
+# Cron
+go-agent cron list
+go-agent cron add --name "..." --schedule "0 9 * * *" --prompt "..." \
+  --deliver-platform discord --deliver-target <channel-id>
+go-agent cron run <id>
+go-agent cron history <id> --limit 10
+go-agent cron pause|resume|remove <id>
+
+# Gateway
+go-agent gateway whatsapp-login
+go-agent gateway start
+go-agent gateway start --cron-only
+go-agent gateway status
+
+# 多環境
+go-agent --home D:\agent-home ...
+GO_AGENT_HOME=~/agent-home go-agent
+GO_AGENT_PROFILE=work go-agent
+```
+
+---
+
+## 附錄：從零到第一個 Discord 回覆的檢查清單
+
+- [ ] 已下載或建置 `go-agent`
+- [ ] 已執行 `go-agent setup`（或手動 `config init` + 設定）
+- [ ] `.env` 已填入模型 API Key
+- [ ] `go-agent model show` 顯示正確 provider／model
+- [ ] `go-agent -q "你好"` 有回覆
+- [ ] Discord Application 已建立，Bot Token 已複製
+- [ ] **Message Content Intent 已開啟**
+- [ ] **Requires OAuth2 Code Grant 已關閉**
+- [ ] `.env` 已填入 `DISCORD_BOT_TOKEN`
+- [ ] `gateway.discord.enabled = true`
+- [ ] `gateway.discord.allowed_user_ids` 已填入**你自己的** User ID
+- [ ] 已用邀請連結把 Bot 拉進伺服器
+- [ ] `go-agent gateway start` 正在執行
+- [ ] 私訊 Bot 或在頻道 `@Bot` 有回覆
+
+全部打勾，你就完成了。

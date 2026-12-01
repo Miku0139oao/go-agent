@@ -4,10 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
 	"strings"
 	"sync"
+	"time"
 
-	"github.com/bwmarrin/discordgo"
+	"github.com/disgoorg/disgo"
+	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/gateway"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
 
 	"go-agent/internal/config"
 	"go-agent/internal/tools"
@@ -17,6 +28,14 @@ import (
 // 2000; 1950 leaves room for fence-closing overhead).
 const discordChunkRunes = 1950
 
+// discordMaxRunes is the cap for live-edited messages. Edits replace the whole
+// body, so they use the same budget as plain chunked sends.
+const discordMaxRunes = discordChunkRunes
+
+// discordImageTimeout bounds one attachment download performed while handling
+// an incoming message.
+const discordImageTimeout = 15 * time.Second
+
 // Approval button custom IDs look like "approval:<shortID>:once".
 const (
 	approvalCustomIDPrefix = "approval:"
@@ -25,34 +44,58 @@ const (
 	approvalActionDeny     = "deny"
 )
 
-// discordIntents are the gateway bits the adapter needs.
-const discordIntents = discordgo.IntentsGuildMessages |
-	discordgo.IntentsDirectMessages |
-	discordgo.IntentsMessageContent
-
-// DiscordAdapter is the Discord gateway adapter. It requires an explicit user
-// allowlist; empty means nobody may talk to the bot.
+// DiscordAdapter is the Discord gateway adapter built on disgo. It requires an
+// explicit user allowlist; empty means nobody may talk to the bot.
 type DiscordAdapter struct {
 	cfg   config.DiscordConfig
 	token string
 
 	broker *ApprovalBroker
 
+	// httpClient fetches message attachments. Tests may replace it.
+	httpClient *http.Client
+	// allowAnyImageHostForTest disables the Discord CDN host allowlist so
+	// httptest servers can serve attachments. Tests only; never set in
+	// production.
+	allowAnyImageHostForTest bool
+
 	mu        sync.Mutex
-	session   *discordgo.Session
+	dc        *bot.Client
 	botUserID string
 	onMessage func(context.Context, IncomingMessage)
+	runCtx    context.Context
+	stopRun   context.CancelFunc
 	stop      *stopSignal
 	started   bool
+	wg        sync.WaitGroup
 }
 
 // NewDiscordAdapter creates the adapter. It does not connect; Start does. The
 // token is usually resolved from cfg.TokenEnv by the caller.
 func NewDiscordAdapter(cfg config.DiscordConfig, token string) *DiscordAdapter {
-	return &DiscordAdapter{
+	a := &DiscordAdapter{
 		cfg:    cfg,
 		token:  strings.TrimSpace(token),
 		broker: NewApprovalBroker(DefaultApprovalTimeout),
+	}
+	a.httpClient = a.newImageHTTPClient()
+	return a
+}
+
+// newImageHTTPClient creates an HTTP client that re-validates every redirect
+// target against the Discord CDN host allowlist.
+func (a *DiscordAdapter) newImageHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: discordImageTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("discord: too many image redirects")
+			}
+			if !a.imageURLAllowed(req.URL.String()) {
+				return errors.New("discord: redirected to untrusted image URL")
+			}
+			return nil
+		},
 	}
 }
 
@@ -94,15 +137,48 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 		a.mu.Unlock()
 		return errors.New("discord: already started")
 	}
-	session, err := discordgo.New("Bot " + a.token)
+	a.mu.Unlock()
+
+	fatalErrCh := make(chan error, 1)
+	client, err := disgo.New(a.token,
+		bot.WithDefaultGateway(),
+		bot.WithGatewayConfigOpts(
+			gateway.WithIntents(
+				gateway.IntentGuildMessages,
+				gateway.IntentDirectMessages,
+				gateway.IntentMessageContent,
+			),
+			gateway.WithCloseHandler(func(_ gateway.Gateway, closeErr error, reconnect bool) {
+				if !reconnect && closeErr != nil {
+					select {
+					case fatalErrCh <- closeErr:
+					default:
+					}
+				}
+			}),
+		),
+		bot.WithEventListenerFunc(a.onReady),
+		bot.WithEventListenerFunc(a.onMessageCreate),
+		bot.WithEventListenerFunc(a.onComponentInteractionCreate),
+	)
 	if err != nil {
-		a.mu.Unlock()
-		return fmt.Errorf("discord: create session: %w", err)
+		return fmt.Errorf("discord: create client: %w", err)
 	}
-	session.Identify.Intents = discordIntents
+
+	runCtx, cancelRun := context.WithCancel(ctx)
 	stop := newStopSignal()
-	a.session = session
+
+	a.mu.Lock()
+	if a.started {
+		a.mu.Unlock()
+		cancelRun()
+		client.Close(context.Background())
+		return errors.New("discord: already started")
+	}
+	a.dc = client
 	a.stop = stop
+	a.stopRun = cancelRun
+	a.runCtx = runCtx
 	a.started = true
 	a.onMessage = onMessage
 	a.mu.Unlock()
@@ -110,76 +186,128 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 	defer func() {
 		a.mu.Lock()
 		a.started = false
-		a.session = nil
+		dc := a.dc
+		a.dc = nil
 		a.onMessage = nil
 		a.botUserID = ""
 		a.stop = nil
+		a.stopRun = nil
+		a.runCtx = nil
 		a.mu.Unlock()
-		_ = session.Close()
+
+		cancelRun()
+		if dc != nil {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			dc.Close(closeCtx)
+			closeCancel()
+		}
+		a.wg.Wait()
 	}()
 
-	session.AddHandler(func(_ *discordgo.Session, r *discordgo.Ready) {
-		if r == nil || r.User == nil {
-			return
+	if err := client.OpenGateway(runCtx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		a.mu.Lock()
-		if a.session == session {
-			a.botUserID = r.User.ID
+		if errors.Is(err, context.Canceled) {
+			return nil
 		}
-		a.mu.Unlock()
-	})
-	session.AddHandler(func(s *discordgo.Session, m *discordgo.MessageCreate) {
-		a.handleMessage(ctx, s, m)
-	})
-	session.AddHandler(func(s *discordgo.Session, i *discordgo.InteractionCreate) {
-		a.handleInteraction(ctx, s, i)
-	})
-
-	if err := session.Open(); err != nil {
 		return fmt.Errorf("discord: open gateway: %w", err)
 	}
 
 	select {
+	case err := <-fatalErrCh:
+		return fmt.Errorf("discord: gateway closed: %w", err)
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-runCtx.Done():
+		return nil
 	case <-stop.done():
 		return nil
 	}
 }
 
 // Stop closes the gateway connection and releases Start. It is safe to call
-// more than once.
+// more than once; atomic ownership transfer of a.dc ensures client.Close is
+// called at most once (disgo's rate limiter does not allow double Close).
 func (a *DiscordAdapter) Stop(ctx context.Context) error {
 	a.mu.Lock()
-	session := a.session
+	client := a.dc
+	a.dc = nil
 	stop := a.stop
+	cancelRun := a.stopRun
 	a.mu.Unlock()
 
-	if session != nil {
-		_ = session.Close()
-	}
 	stop.close()
+	if cancelRun != nil {
+		cancelRun()
+	}
+	if client != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		client.Close(ctx)
+	}
 	return nil
 }
 
+// onReady records the bot's own user ID once the gateway session is up.
+func (a *DiscordAdapter) onReady(e *events.Ready) {
+	if e == nil {
+		return
+	}
+	a.mu.Lock()
+	a.botUserID = e.User.ID.String()
+	a.mu.Unlock()
+}
+
+// onMessageCreate dispatches one authorized Discord message without blocking
+// disgo's single gateway read loop (so heartbeats, approval clicks and /stop
+// keep flowing while attachments download or turns execute).
+func (a *DiscordAdapter) onMessageCreate(e *events.MessageCreate) {
+	a.mu.Lock()
+	ctx := a.runCtx
+	started := a.started
+	if started {
+		a.wg.Add(1)
+	}
+	a.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !started {
+		a.handleMessage(ctx, e)
+		return
+	}
+	go func() {
+		defer a.wg.Done()
+		a.handleMessage(ctx, e)
+	}()
+}
+
 // handleMessage applies the allowlist and dispatches one message.
-func (a *DiscordAdapter) handleMessage(ctx context.Context, s *discordgo.Session, m *discordgo.MessageCreate) {
-	if m == nil || m.Message == nil {
+func (a *DiscordAdapter) handleMessage(ctx context.Context, e *events.MessageCreate) {
+	if e == nil {
 		return
 	}
-	author := m.Author
-	if author == nil {
+	msg := e.Message
+	author := msg.Author
+	if author.ID == 0 && author.Username == "" {
 		return
 	}
-	isDM := m.GuildID == "" || (s.State != nil && isDirectChannel(s, m.ChannelID))
-	isMentioned := a.isBotMentioned(m.Message)
-	if !a.IsAllowed(author, m.ChannelID, isDM, isMentioned) {
+
+	channelID := e.ChannelID
+	if channelID == 0 {
+		channelID = msg.ChannelID
+	}
+	channel := channelID.String()
+
+	// DMs and group DMs carry no guild ID; guild messages do.
+	isDM := e.GuildID == nil
+	isMentioned := a.isBotMentioned(msg.Content)
+	if !a.IsAllowed(author, channel, isDM, isMentioned) {
 		return
 	}
-	text := a.stripMention(m.Content)
-	if strings.TrimSpace(text) == "" {
-		return
-	}
+	text := a.stripMention(msg.Content)
 
 	a.mu.Lock()
 	cb := a.onMessage
@@ -188,10 +316,18 @@ func (a *DiscordAdapter) handleMessage(ctx context.Context, s *discordgo.Session
 		return
 	}
 
-	userID := author.ID
-	target := Target{Platform: "discord", ChatID: m.ChannelID, UserID: userID, DisplayName: displayName(author)}
+	// Attachments are fetched before dispatch so the agent sees the image data
+	// with the message. A message carrying only an image (or only a bare
+	// mention) is still delivered.
+	images := a.extractImages(ctx, msg.Attachments)
+	if strings.TrimSpace(text) == "" && len(images) == 0 {
+		return
+	}
 
-	if broker := a.broker; broker != nil {
+	userID := author.ID.String()
+	target := Target{Platform: "discord", ChatID: channel, UserID: userID, DisplayName: displayName(author)}
+
+	if broker := a.broker; broker != nil && strings.TrimSpace(text) != "" {
 		if handled, reply := broker.TryParseTextReply(text, userID); handled {
 			if strings.TrimSpace(reply) != "" {
 				_ = a.SendText(ctx, target, reply)
@@ -200,27 +336,51 @@ func (a *DiscordAdapter) handleMessage(ctx context.Context, s *discordgo.Session
 		}
 	}
 
+	timestamp := msg.CreatedAt
+	if timestamp.IsZero() {
+		timestamp = time.Now()
+	}
+
 	cb(ctx, IncomingMessage{
-		ID:          m.ID,
+		ID:          msg.ID.String(),
 		Target:      target,
 		Text:        text,
 		IsDM:        isDM,
 		IsSelfChat:  false,
 		IsMentioned: isMentioned,
-		Timestamp:   m.Timestamp,
+		Timestamp:   timestamp,
+		Images:      images,
 	})
 }
 
-// handleInteraction answers approval button clicks.
-func (a *DiscordAdapter) handleInteraction(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate) {
-	if i == nil || i.Interaction == nil || i.Type != discordgo.InteractionMessageComponent {
+// onComponentInteractionCreate answers approval button clicks without blocking
+// disgo's gateway event loop.
+func (a *DiscordAdapter) onComponentInteractionCreate(e *events.ComponentInteractionCreate) {
+	if e == nil {
 		return
 	}
-	data := i.MessageComponentData()
-	if !strings.HasPrefix(data.CustomID, approvalCustomIDPrefix) {
+	a.mu.Lock()
+	started := a.started
+	if started {
+		a.wg.Add(1)
+	}
+	a.mu.Unlock()
+	if !started {
+		a.handleComponentInteraction(e)
 		return
 	}
-	shortID, action, ok := parseApprovalCustomID(data.CustomID)
+	go func() {
+		defer a.wg.Done()
+		a.handleComponentInteraction(e)
+	}()
+}
+
+func (a *DiscordAdapter) handleComponentInteraction(e *events.ComponentInteractionCreate) {
+	customID := e.Data.CustomID()
+	if !strings.HasPrefix(customID, approvalCustomIDPrefix) {
+		return
+	}
+	shortID, action, ok := parseApprovalCustomID(customID)
 	if !ok {
 		return
 	}
@@ -229,30 +389,33 @@ func (a *DiscordAdapter) handleInteraction(ctx context.Context, s *discordgo.Ses
 		return
 	}
 
-	actor := interactionUserID(i.Interaction)
+	actor := e.User().ID.String()
+	if !containsString(a.cfg.AllowedUserIDs, actor) {
+		_ = e.CreateMessage(discord.NewMessageCreate().
+			WithContent("Only authorized users can respond to this approval.").
+			WithEphemeral(true))
+		return
+	}
+
 	var matched bool
 	if broker := a.broker; broker != nil {
 		resolved, err := broker.Resolve(shortID, actor, decision)
 		if err != nil {
 			// Wrong user: refuse without touching the pending request.
-			respondEphemeral(s, i.Interaction, "Only the requester can respond to this approval.")
+			_ = e.CreateMessage(discord.NewMessageCreate().
+				WithContent("Only the requester can respond to this approval.").
+				WithEphemeral(true))
 			return
 		}
 		matched = resolved
 	}
 
-	// Acknowledge immediately, then update the original message: drop the
-	// buttons and show the outcome.
-	_ = s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseDeferredMessageUpdate,
-	})
+	// Respond directly with UpdateMessage (type 7); calling DeferUpdateMessage
+	// beforehand would acknowledge the interaction twice and trigger HTTP 400.
 	content := fmt.Sprintf("Approval `%s`: %s", shortID, approvalOutcomeText(decision, matched))
-	if i.Message != nil {
-		edit := discordgo.NewMessageEdit(i.ChannelID, i.Message.ID)
-		edit.SetContent(content)
-		edit.Components = &[]discordgo.MessageComponent{}
-		_, _ = s.ChannelMessageEditComplex(edit)
-	}
+	_ = e.UpdateMessage(discord.NewMessageUpdate().
+		WithContent(content).
+		ClearComponents())
 }
 
 // IsAllowed applies the deny-by-default allowlist:
@@ -261,17 +424,18 @@ func (a *DiscordAdapter) handleInteraction(ctx context.Context, s *discordgo.Ses
 //   - userID must be listed in AllowedUserIDs (empty rejects everyone);
 //   - DMs from allowed users are accepted;
 //   - guild messages need an allowed channel or an @mention of the bot.
-func (a *DiscordAdapter) IsAllowed(author *discordgo.User, channelID string, isDM, isMentioned bool) bool {
-	if a == nil || author == nil {
+func (a *DiscordAdapter) IsAllowed(author discord.User, channelID string, isDM, isMentioned bool) bool {
+	if a == nil {
 		return false
 	}
 	if author.Bot {
 		return false
 	}
-	if botID := a.BotUserID(); botID != "" && author.ID == botID {
+	userID := author.ID.String()
+	if botID := a.BotUserID(); botID != "" && userID == botID {
 		return false
 	}
-	if !containsString(a.cfg.AllowedUserIDs, author.ID) {
+	if !containsString(a.cfg.AllowedUserIDs, userID) {
 		return false
 	}
 	if isDM {
@@ -283,19 +447,16 @@ func (a *DiscordAdapter) IsAllowed(author *discordgo.User, channelID string, isD
 	return isMentioned
 }
 
-// isBotMentioned reports whether msg mentions the bot. Until the bot's own
+// isBotMentioned reports whether content mentions the bot. Until the bot's own
 // user ID is known it reports false: accepting any leading mention would make
 // the guild-channel rule too permissive.
-func (a *DiscordAdapter) isBotMentioned(msg *discordgo.Message) bool {
-	if msg == nil {
-		return false
-	}
+func (a *DiscordAdapter) isBotMentioned(content string) bool {
 	botID := a.BotUserID()
 	if botID == "" {
 		return false
 	}
-	return strings.Contains(msg.Content, "<@"+botID+">") ||
-		strings.Contains(msg.Content, "<@!"+botID+">")
+	return strings.Contains(content, "<@"+botID+">") ||
+		strings.Contains(content, "<@!"+botID+">")
 }
 
 // stripMention removes a leading mention of the bot, keeping the rest intact.
@@ -313,22 +474,31 @@ func (a *DiscordAdapter) stripMention(content string) string {
 	return strings.TrimSpace(content)
 }
 
+// nonNilCtx returns ctx or context.Background when ctx is nil.
+func nonNilCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
 // SendText chunks text and sends each part.
 func (a *DiscordAdapter) SendText(ctx context.Context, target Target, text string) error {
-	s := a.client()
-	if s == nil {
+	client := a.client()
+	if client == nil {
 		return errors.New("discord: not started")
 	}
-	channelID := strings.TrimSpace(target.ChatID)
-	if channelID == "" {
-		return errors.New("discord: empty channel id")
+	channelID, err := parseChannelID(target.ChatID)
+	if err != nil {
+		return err
 	}
+	ctxOpt := rest.WithCtx(nonNilCtx(ctx))
 	for _, chunk := range ChunkText(text, discordChunkRunes) {
 		if strings.TrimSpace(chunk) == "" {
 			continue
 		}
-		if _, err := s.ChannelMessageSend(channelID, chunk); err != nil {
-			return fmt.Errorf("discord: send to %s: %w", channelID, err)
+		if _, err := client.Rest.CreateMessage(channelID, discord.NewMessageCreate().WithContent(chunk), ctxOpt); err != nil {
+			return fmt.Errorf("discord: send to %s: %w", target.ChatID, err)
 		}
 	}
 	return nil
@@ -336,11 +506,210 @@ func (a *DiscordAdapter) SendText(ctx context.Context, target Target, text strin
 
 // SendTyping reports the typing indicator, best effort.
 func (a *DiscordAdapter) SendTyping(ctx context.Context, target Target) error {
-	s := a.client()
-	if s == nil {
+	client := a.client()
+	if client == nil {
 		return errors.New("discord: not started")
 	}
-	return s.ChannelTyping(strings.TrimSpace(target.ChatID))
+	channelID, err := parseChannelID(target.ChatID)
+	if err != nil {
+		return err
+	}
+	return client.Rest.SendTyping(channelID, rest.WithCtx(nonNilCtx(ctx)))
+}
+
+// EditableAdapter is implemented by DiscordAdapter for live progress edits.
+var _ EditableAdapter = (*DiscordAdapter)(nil)
+
+// truncateDiscordText clips text to one editable Discord message. ChunkText
+// closes any code fence the cut leaves open, so the result renders correctly.
+func truncateDiscordText(text string) string {
+	chunks := ChunkText(text, discordMaxRunes)
+	if len(chunks) == 0 {
+		return ""
+	}
+	return chunks[0]
+}
+
+// SendTextReturningID implements EditableAdapter: it sends one (clipped)
+// message and returns its ID so callers can edit it later.
+func (a *DiscordAdapter) SendTextReturningID(ctx context.Context, target Target, text string) (string, error) {
+	client := a.client()
+	if client == nil {
+		return "", errors.New("discord: not started")
+	}
+	channelID, err := parseChannelID(target.ChatID)
+	if err != nil {
+		return "", err
+	}
+	content := truncateDiscordText(text)
+	if strings.TrimSpace(content) == "" {
+		return "", errors.New("discord: empty message")
+	}
+	msg, err := client.Rest.CreateMessage(channelID, discord.NewMessageCreate().WithContent(content), rest.WithCtx(nonNilCtx(ctx)))
+	if err != nil {
+		return "", fmt.Errorf("discord: send to %s: %w", target.ChatID, err)
+	}
+	if msg == nil {
+		return "", errors.New("discord: send returned no message")
+	}
+	return msg.ID.String(), nil
+}
+
+// EditText implements EditableAdapter: it replaces a previously sent message.
+func (a *DiscordAdapter) EditText(ctx context.Context, target Target, messageID, text string) error {
+	client := a.client()
+	if client == nil {
+		return errors.New("discord: not started")
+	}
+	channelID, err := parseChannelID(target.ChatID)
+	if err != nil {
+		return err
+	}
+	msgID, err := snowflake.Parse(strings.TrimSpace(messageID))
+	if err != nil {
+		return fmt.Errorf("discord: invalid message id %q: %w", messageID, err)
+	}
+	content := truncateDiscordText(text)
+	if strings.TrimSpace(content) == "" {
+		return errors.New("discord: empty message")
+	}
+	if _, err := client.Rest.UpdateMessage(channelID, msgID, discord.NewMessageUpdate().WithContent(content), rest.WithCtx(nonNilCtx(ctx))); err != nil {
+		return fmt.Errorf("discord: edit %s in %s: %w", messageID, target.ChatID, err)
+	}
+	return nil
+}
+
+// parseChannelID converts a Target.ChatID into a Discord snowflake.
+func parseChannelID(raw string) (snowflake.ID, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, errors.New("discord: empty channel id")
+	}
+	id, err := snowflake.Parse(raw)
+	if err != nil {
+		return 0, fmt.Errorf("discord: invalid channel id %q: %w", raw, err)
+	}
+	return id, nil
+}
+
+// imageAttachmentMIME returns the normalized MIME type of att when it is a
+// supported image, falling back to the filename extension. Empty means the
+// attachment must be skipped.
+func imageAttachmentMIME(att *discord.Attachment) string {
+	if att == nil {
+		return ""
+	}
+	contentType := ""
+	if att.ContentType != nil {
+		contentType = *att.ContentType
+	}
+	if mime := NormalizeImageMIME(contentType); IsSupportedImageMIME(mime) {
+		return mime
+	}
+	switch strings.ToLower(path.Ext(att.Filename)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	}
+	return ""
+}
+
+// imageURLAllowed reports whether raw may be fetched. Production trusts only
+// the two Discord CDN hosts over HTTPS; tests may opt out through
+// allowAnyImageHostForTest so httptest servers can serve attachments.
+func (a *DiscordAdapter) imageURLAllowed(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if a.allowAnyImageHostForTest {
+		return u.Scheme == "http" || u.Scheme == "https"
+	}
+	if u.Scheme != "https" {
+		return false
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "cdn.discordapp.com", "media.discordapp.net":
+		return true
+	}
+	return false
+}
+
+// downloadImage fetches one attachment. The size cap is enforced on the
+// declared size before the request and on the bytes actually read, so a lying
+// Content-Length cannot exceed it.
+func (a *DiscordAdapter) downloadImage(ctx context.Context, att *discord.Attachment) (*ImageAttachment, error) {
+	mimeType := imageAttachmentMIME(att)
+	if mimeType == "" {
+		return nil, errors.New("discord: not a supported image")
+	}
+	if att.Size > MaxImageBytesPerFile {
+		return nil, errors.New("discord: image too large")
+	}
+	if !a.imageURLAllowed(att.URL) {
+		return nil, errors.New("discord: untrusted image URL")
+	}
+
+	client := a.httpClient
+	if client == nil {
+		client = a.newImageHTTPClient()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(att.URL), nil)
+	if err != nil {
+		return nil, fmt.Errorf("discord: build image request: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("discord: fetch image: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("discord: fetch image: status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxImageBytesPerFile+1))
+	if err != nil {
+		return nil, fmt.Errorf("discord: read image: %w", err)
+	}
+	if len(data) > MaxImageBytesPerFile {
+		return nil, errors.New("discord: image too large")
+	}
+	if len(data) == 0 {
+		return nil, errors.New("discord: empty image")
+	}
+	return &ImageAttachment{
+		MIMEType: mimeType,
+		Data:     data,
+		Filename: strings.TrimSpace(att.Filename),
+	}, nil
+}
+
+// extractImages downloads up to MaxImagesPerMessage supported image
+// attachments. Failures are skipped so one broken attachment never blocks the
+// message.
+func (a *DiscordAdapter) extractImages(ctx context.Context, atts []discord.Attachment) []ImageAttachment {
+	if len(atts) == 0 {
+		return nil
+	}
+	images := make([]ImageAttachment, 0, MaxImagesPerMessage)
+	for i := range atts {
+		if len(images) >= MaxImagesPerMessage {
+			break
+		}
+		img, err := a.downloadImage(ctx, &atts[i])
+		if err != nil {
+			continue
+		}
+		images = append(images, *img)
+	}
+	if len(images) == 0 {
+		return nil
+	}
+	return images
 }
 
 // RequestApproval sends an approval prompt with native buttons and waits for a
@@ -350,44 +719,47 @@ func (a *DiscordAdapter) RequestApproval(ctx context.Context, target Target, req
 	if broker == nil {
 		return tools.DecisionDeny, errors.New("discord: no approval broker")
 	}
-	s := a.client()
-	if s == nil {
+	client := a.client()
+	if client == nil {
 		return tools.DecisionDeny, errors.New("discord: not started")
+	}
+	channelID, err := parseChannelID(target.ChatID)
+	if err != nil {
+		return tools.DecisionDeny, err
 	}
 	shortID, ch, cancel := broker.Register(target.UserID)
 	defer cancel()
 
-	msg := &discordgo.MessageSend{
-		Content:    formatApprovalPrompt(req, shortID),
-		Components: []discordgo.MessageComponent{approvalButtons(shortID)},
-	}
-	if _, err := s.ChannelMessageSendComplex(target.ChatID, msg); err != nil {
+	if _, err := client.Rest.CreateMessage(channelID, approvalMessage(req, shortID), rest.WithCtx(nonNilCtx(ctx))); err != nil {
 		return tools.DecisionDeny, fmt.Errorf("discord: send approval prompt: %w", err)
 	}
 	return broker.Wait(ctx, shortID, ch)
 }
 
-// client returns the live session, if any.
-func (a *DiscordAdapter) client() *discordgo.Session {
+// client returns the live disgo client, if any.
+func (a *DiscordAdapter) client() *bot.Client {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.session
+	return a.dc
+}
+
+// approvalMessage builds the approval prompt with its interactive button row.
+func approvalMessage(req tools.ApprovalRequest, shortID string) discord.MessageCreate {
+	return discord.NewMessageCreate().
+		WithContent(formatApprovalPrompt(req, shortID)).
+		AddActionRow(approvalButtons(shortID)...)
 }
 
 // approvalButtons builds the interactive approval row.
-func approvalButtons(shortID string) discordgo.MessageComponent {
-	button := func(label string, style discordgo.ButtonStyle, action string) discordgo.MessageComponent {
-		return discordgo.Button{
-			Label:    label,
-			Style:    style,
-			CustomID: approvalCustomIDPrefix + shortID + ":" + action,
-		}
+func approvalButtons(shortID string) []discord.InteractiveComponent {
+	customID := func(action string) string {
+		return approvalCustomIDPrefix + shortID + ":" + action
 	}
-	return discordgo.ActionsRow{Components: []discordgo.MessageComponent{
-		button("Approve Once", discordgo.SuccessButton, approvalActionOnce),
-		button("Allow Session", discordgo.PrimaryButton, approvalActionSession),
-		button("Deny", discordgo.DangerButton, approvalActionDeny),
-	}}
+	return []discord.InteractiveComponent{
+		discord.NewSuccessButton("Approve Once", customID(approvalActionOnce)),
+		discord.NewPrimaryButton("Allow Session", customID(approvalActionSession)),
+		discord.NewDangerButton("Deny", customID(approvalActionDeny)),
+	}
 }
 
 // parseApprovalCustomID splits "approval:<shortID>:<action>".
@@ -431,48 +803,9 @@ func approvalOutcomeText(d tools.ApprovalDecision, matched bool) string {
 	}
 }
 
-// interactionUserID extracts the member or user ID of an interaction.
-func interactionUserID(i *discordgo.Interaction) string {
-	if i == nil {
-		return ""
-	}
-	if i.Member != nil && i.Member.User != nil {
-		return i.Member.User.ID
-	}
-	if i.User != nil {
-		return i.User.ID
-	}
-	return ""
-}
-
-// respondEphemeral answers an interaction so Discord dismisses the spinner.
-func respondEphemeral(s *discordgo.Session, i *discordgo.Interaction, content string) {
-	_ = s.InteractionRespond(i, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseChannelMessageWithSource,
-		Data: &discordgo.InteractionResponseData{
-			Content: content,
-			Flags:   discordgo.MessageFlagsEphemeral,
-		},
-	})
-}
-
-// isDirectChannel reports whether channelID is a DM channel in session state.
-func isDirectChannel(s *discordgo.Session, channelID string) bool {
-	if s.State == nil || channelID == "" {
-		return false
-	}
-	if ch, err := s.State.Channel(channelID); err == nil && ch != nil {
-		return ch.Type == discordgo.ChannelTypeDM || ch.Type == discordgo.ChannelTypeGroupDM
-	}
-	return false
-}
-
 // displayName renders a user's name for prompts.
-func displayName(u *discordgo.User) string {
-	if u == nil {
-		return ""
-	}
-	if name := strings.TrimSpace(u.GlobalName); name != "" {
+func displayName(u discord.User) string {
+	if name := strings.TrimSpace(u.EffectiveName()); name != "" {
 		return name
 	}
 	return strings.TrimSpace(u.Username)

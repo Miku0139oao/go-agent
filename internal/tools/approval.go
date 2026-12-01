@@ -69,27 +69,28 @@ type dangerRule struct {
 // Both POSIX shell and Windows cmd/PowerShell syntax are covered.
 var dangerRules = []dangerRule{
 	{regexp.MustCompile(`\brm\s+(-[a-z]+\s+)*-[a-z]*(r[a-z]*f|f[a-z]*r)\b|\brm\s+--recursive\b[^|;&]*--force\b|\brm\s+--force\b[^|;&]*--recursive\b`), "recursive forced delete (rm -rf)"},
-	{regexp.MustCompile(`\brm\b[^|;&]*\s-[a-z]*r[a-z]*\b[^|;&]*\s-[a-z]*f[a-z]*\b|\brm\b[^|;&]*\s-[a-z]*f[a-z]*\b[^|;&]*\s-[a-z]*r[a-z]*\b`), "recursive forced delete (rm -r -f)"},
-	{regexp.MustCompile(`\bremove-item\b[^|;&]*\s-(recurse|r)\b[^|;&]*\s-(force|fo)\b|\bremove-item\b[^|;&]*\s-(force|fo)\b[^|;&]*\s-(recurse|r)\b`), "recursive forced delete (Remove-Item -Recurse -Force)"},
+	{regexp.MustCompile(`\brm\b[^|;&]*\s-[a-z]*r[a-z]*\b|\brm\b[^|;&]*\s--recursive\b`), "recursive delete (rm -r)"},
+	{regexp.MustCompile(`\b(remove-item|del|rd|rmdir|ri|erase)\b[^|;&]*\s-(recurse|r)\b`), "recursive delete (PowerShell -Recurse)"},
 	{regexp.MustCompile(`\b(del|erase)\b[^|;&]*\s/(s|f|q)\b`), "recursive/forced delete (del /s)"},
 	{regexp.MustCompile(`\b(rd|rmdir)\b[^|;&]*\s/s\b`), "recursive directory delete (rd /s)"},
 	{regexp.MustCompile(`\bsudo\b`), "privilege escalation (sudo)"},
 	{regexp.MustCompile(`\bsu\s+-|\bsu\s+[a-z]`), "privilege escalation (su)"},
 	{regexp.MustCompile(`\brunas\b`), "privilege escalation (runas)"},
 	{regexp.MustCompile(`\bstart-process\b[^|;&]*\s-verb\s+runas\b`), "privilege escalation (Start-Process -Verb RunAs)"},
-	{regexp.MustCompile(`\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b[^|;&]*\|\s*(sh|bash|zsh|dash|iex|invoke-expression|powershell|pwsh|cmd)\b`), "remote content piped to a shell"},
+	{regexp.MustCompile(`\b(curl|wget|iwr|invoke-webrequest|irm|invoke-restmethod)\b[^|;&]*\|\s*(?:\S*/)?(sh|bash|zsh|dash|iex|invoke-expression|powershell|pwsh|cmd)\b`), "remote content piped to a shell"},
 	{regexp.MustCompile(`\binvoke-expression\b|\biex\b`), "dynamic code execution (Invoke-Expression)"},
+	{regexp.MustCompile(`\b(powershell|pwsh)(\.exe)?\b[^|;&]*\s-(encodedcommand|enc|e)\b`), "encoded PowerShell command"},
 	{regexp.MustCompile(`\bgit\s+push\b[^|;&]*--force\b|\bgit\s+push\b[^|;&]*\s-f\b`), "destructive git (force push)"},
 	{regexp.MustCompile(`\bgit\s+reset\s+--hard\b`), "destructive git (reset --hard)"},
 	{regexp.MustCompile(`\bgit\s+clean\b[^|;&]*\s-[a-z]*f`), "destructive git (clean -fd)"},
 	{regexp.MustCompile(`\bmkfs(\.|\b)`), "disk formatting (mkfs)"},
-	{regexp.MustCompile(`\bdd\s+if=`), "raw disk write (dd)"},
+	{regexp.MustCompile(`\bdd\b[^|;&]*\b(if|of)=`), "raw disk write (dd)"},
 	{regexp.MustCompile(`\bformat\s+(/[a-z]|[a-z]:)`), "disk formatting (format)"},
 	{regexp.MustCompile(`\bdiskpart\b`), "disk partitioning (diskpart)"},
 	{regexp.MustCompile(`\bshutdown\b|\breboot\b|\bpoweroff\b`), "system shutdown/reboot"},
 	{regexp.MustCompile(`\bstop-computer\b|\brestart-computer\b`), "system shutdown/reboot (PowerShell)"},
 	{regexp.MustCompile(`\breg\s+delete\b`), "registry deletion (reg delete)"},
-	{regexp.MustCompile(`\bchmod\s+-r\s+777\s+/(\s|$)`), "insecure permission change (chmod -R 777 /)"},
+	{regexp.MustCompile(`\bchmod\s+-r\s+777\s+/\S*`), "insecure permission change (chmod -R 777 /...)"},
 }
 
 var whitespaceRun = regexp.MustCompile(`\s+`)
@@ -166,6 +167,32 @@ func (g *CommandGuard) ResetSessionAllowlist() {
 	g.allowed = make(map[string]struct{})
 }
 
+type toolCallIDCtxKey struct{}
+
+// WithToolCallID attaches the active LLM tool-call ID to ctx so downstream
+// approval bridges (such as ACP) can correlate permission prompts with the
+// active tool card.
+func WithToolCallID(ctx context.Context, id string) context.Context {
+	if strings.TrimSpace(id) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, toolCallIDCtxKey{}, id)
+}
+
+// ToolCallIDFromContext returns the active LLM tool-call ID attached by
+// WithToolCallID, or empty when absent.
+func ToolCallIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	id, _ := ctx.Value(toolCallIDCtxKey{}).(string)
+	return id
+}
+
+func approvalCacheKey(workingDir, key string) string {
+	return workingDir + "\x00" + key
+}
+
 // Check decides whether cmd may run. It returns a descriptive error when the
 // command is refused.
 func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error {
@@ -173,12 +200,16 @@ func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error 
 		return errors.New("refusing to run an empty command")
 	}
 
+	cacheKey := approvalCacheKey(workingDir, cmd)
 	g.mu.Lock()
 	mode := g.mode
 	if mode == "" {
 		mode = ApprovalAsk
 	}
-	_, preApproved := g.allowed[cmd]
+	_, preApproved := g.allowed[cacheKey]
+	if !preApproved {
+		_, preApproved = g.allowed[cmd]
+	}
 	handler := g.handler
 	var id string
 	if !preApproved {
@@ -210,12 +241,76 @@ func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error 
 		if handler == nil {
 			return fmt.Errorf("command refused: %s is classified as dangerous (%s) and no approval handler is configured", cmd, reason)
 		}
-		return g.prompt(ctx, handler, id, cmd, workingDir, dangerous, reason)
+		return g.prompt(ctx, handler, id, cacheKey, cmd, workingDir, dangerous, reason)
 	case ApprovalAskAll:
 		if handler == nil {
 			return fmt.Errorf("command refused: approval mode %q requires an approval handler for every command, but none is configured", mode)
 		}
-		return g.prompt(ctx, handler, id, cmd, workingDir, dangerous, reason)
+		return g.prompt(ctx, handler, id, cacheKey, cmd, workingDir, dangerous, reason)
+	default:
+		return fmt.Errorf("command refused: unknown approval mode %q", mode)
+	}
+}
+
+// CheckClassified applies the guard's approval mode to an action the caller
+// has already classified on its own terms.
+func (g *CommandGuard) CheckClassified(ctx context.Context, cmd, workingDir string, dangerous bool, reason string) error {
+	return g.CheckClassifiedKeyed(ctx, approvalCacheKey(workingDir, cmd), cmd, workingDir, dangerous, reason)
+}
+
+// CheckClassifiedKeyed behaves like CheckClassified while using cacheKey
+// (for example a SHA-256 of full script source + workingDir) for session
+// allowlist lookups/inserts, keeping displayCmd concise for user prompts.
+func (g *CommandGuard) CheckClassifiedKeyed(ctx context.Context, cacheKey, displayCmd, workingDir string, dangerous bool, reason string) error {
+	if strings.TrimSpace(displayCmd) == "" {
+		return errors.New("refusing to run an empty command")
+	}
+	if strings.TrimSpace(cacheKey) == "" {
+		cacheKey = approvalCacheKey(workingDir, displayCmd)
+	}
+
+	g.mu.Lock()
+	mode := g.mode
+	if mode == "" {
+		mode = ApprovalAsk
+	}
+	_, preApproved := g.allowed[cacheKey]
+	if !preApproved && cacheKey == approvalCacheKey(workingDir, displayCmd) {
+		_, preApproved = g.allowed[displayCmd]
+	}
+	handler := g.handler
+	var id string
+	if !preApproved {
+		g.nextID++
+		id = fmt.Sprintf("approval-%d", g.nextID)
+	}
+	g.mu.Unlock()
+
+	if preApproved {
+		return nil
+	}
+
+	switch mode {
+	case ApprovalYOLO:
+		return nil
+	case ApprovalDenyDangerous:
+		if dangerous {
+			return fmt.Errorf("command refused: %s is classified as dangerous (%s) and approval mode is %q", displayCmd, reason, mode)
+		}
+		return nil
+	case ApprovalAsk:
+		if !dangerous {
+			return nil
+		}
+		if handler == nil {
+			return fmt.Errorf("command refused: %s is classified as dangerous (%s) and no approval handler is configured", displayCmd, reason)
+		}
+		return g.prompt(ctx, handler, id, cacheKey, displayCmd, workingDir, dangerous, reason)
+	case ApprovalAskAll:
+		if handler == nil {
+			return fmt.Errorf("command refused: approval mode %q requires an approval handler for every command, but none is configured", mode)
+		}
+		return g.prompt(ctx, handler, id, cacheKey, displayCmd, workingDir, dangerous, reason)
 	default:
 		return fmt.Errorf("command refused: unknown approval mode %q", mode)
 	}
@@ -223,7 +318,7 @@ func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error 
 
 // prompt asks handler about cmd and applies the returned decision. A return of
 // nil means the command may run.
-func (g *CommandGuard) prompt(ctx context.Context, handler ApprovalHandler, id, cmd, workingDir string, dangerous bool, reason string) error {
+func (g *CommandGuard) prompt(ctx context.Context, handler ApprovalHandler, id, cacheKey, cmd, workingDir string, dangerous bool, reason string) error {
 	decision, err := handler.RequestApproval(ctx, ApprovalRequest{
 		ID:         id,
 		Command:    cmd,
@@ -237,7 +332,7 @@ func (g *CommandGuard) prompt(ctx context.Context, handler ApprovalHandler, id, 
 	case DecisionAllowOnce:
 		return nil
 	case DecisionAllowSession:
-		g.AllowSession(cmd)
+		g.AllowSession(cacheKey)
 		return nil
 	case DecisionDeny:
 		if dangerous {

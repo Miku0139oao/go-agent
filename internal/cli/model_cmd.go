@@ -28,7 +28,11 @@ func newModelCmd() *cobra.Command {
 		Short: "Print the active provider, model and related settings",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, _, err := config.Load(homeFromCmd(cmd))
+			home, err := effectiveHomeFromCmd(cmd)
+			if err != nil {
+				return err
+			}
+			cfg, _, err := config.Load(home)
 			if err != nil {
 				return err
 			}
@@ -83,7 +87,11 @@ func runModelSet(cmd *cobra.Command, arg string) error {
 		return fmt.Errorf("usage: go-agent model set [provider:]<model>")
 	}
 
-	paths := config.NewPaths(homeFromCmd(cmd))
+	home, err := effectiveHomeFromCmd(cmd)
+	if err != nil {
+		return err
+	}
+	paths := config.NewPaths(home)
 	if err := paths.EnsureDirs(); err != nil {
 		return err
 	}

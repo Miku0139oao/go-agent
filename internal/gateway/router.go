@@ -14,6 +14,7 @@ import (
 	"go-agent/internal/config"
 	"go-agent/internal/llm"
 	"go-agent/internal/memory"
+	"go-agent/internal/redact"
 	"go-agent/internal/skills"
 	"go-agent/internal/store"
 	"go-agent/internal/tools"
@@ -23,6 +24,18 @@ const (
 	// DefaultTypingInterval is how often the typing indicator is refreshed
 	// while a gateway turn is running.
 	DefaultTypingInterval = 5 * time.Second
+
+	// DefaultStreamEditInterval is the minimum spacing between edits of one
+	// live progress message, so a fast stream cannot exhaust Discord's edit
+	// rate limit.
+	DefaultStreamEditInterval = 800 * time.Millisecond
+
+	// liveEditMaxRunes bounds one live-edited message. Edits replace the whole
+	// body, so it matches the Discord chunk budget.
+	liveEditMaxRunes = 1950
+
+	// liveToolLines caps how many tool status lines the live view keeps.
+	liveToolLines = 8
 
 	// stopTimeout bounds the graceful adapter shutdown performed by Start.
 	stopTimeout = 15 * time.Second
@@ -40,12 +53,16 @@ const (
 const helpText = `Available commands:
 /stop — cancel the active turn
 /new or /reset — start a fresh session
-/status — session, model, token and approval info
+/status — session, model, token, approval and effort info
 /compress — compress conversation history now
 /model [provider:]<model> — switch model (or show the current one)
+/undo — remove the last turn from history
+/retry — undo the last turn and run its prompt again
+/export — send the session transcript as Markdown
+/effort [off|low|medium|high|xhigh] — show or set reasoning effort
 /skills — list available skills
 /memory — show MEMORY.md and USER.md snapshots with usage
-/yolo [on|off] — toggle auto-approval for this chat
+/yolo [on|off|ask|ask-all|deny] — set the approval mode for this chat
 /help — this message`
 
 // RouterConfig configures a Router. Config, Store and ProviderFactory are the
@@ -75,6 +92,13 @@ type RouterConfig struct {
 	// TypingInterval is how often SendTyping is called during a turn. A
 	// non-positive value selects DefaultTypingInterval.
 	TypingInterval time.Duration
+	// Backend, when non-nil, routes terminal and run_go execution (for both the
+	// agent tools and subagents) through a sandbox such as Docker.
+	Backend tools.ExecBackend
+	// StreamEditInterval throttles edits of the live progress message on
+	// adapters that implement EditableAdapter. A non-positive value selects
+	// DefaultStreamEditInterval.
+	StreamEditInterval time.Duration
 	// Logger receives non-fatal diagnostics. Optional.
 	Logger *slog.Logger
 }
@@ -93,6 +117,7 @@ type Router struct {
 
 	runMu     sync.Mutex
 	runCancel context.CancelFunc
+	msgWG     sync.WaitGroup
 }
 
 // chatState is one platform chat's conversation state.
@@ -103,10 +128,11 @@ type chatState struct {
 
 	// mu serializes turns (and stateful slash commands) for this chat. It is
 	// held for the whole duration of a turn.
-	mu      sync.Mutex
-	runner  *agent.SessionRunner
-	guard   *tools.CommandGuard
-	procMgr *tools.ProcessManager
+	mu             sync.Mutex
+	runner         *agent.SessionRunner
+	retiredRunners []*agent.SessionRunner
+	guard          *tools.CommandGuard
+	procMgr        *tools.ProcessManager
 
 	// targetMu guards the target of the in-flight request so approvals reach
 	// the user who asked.
@@ -202,7 +228,14 @@ func (r *Router) Start(ctx context.Context) error {
 				if mctx == nil {
 					mctx = runCtx
 				}
-				r.HandleMessage(mctx, a, msg)
+				// Dispatch asynchronously so adapters with single-threaded
+				// event loops (such as whatsmeow or disgo) never stall on
+				// long-running agent turns, approval replies, or /stop.
+				r.msgWG.Add(1)
+				go func() {
+					defer r.msgWG.Done()
+					r.HandleMessage(mctx, a, msg)
+				}()
 			})
 			// A nil return or a context error is the normal way Stop ends an
 			// adapter; only a genuine failure is fatal.
@@ -238,13 +271,22 @@ func (r *Router) Stop(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	r.stopChatTurns()
+	r.stopChatTurns(ctx)
 
 	var errs []error
 	for _, a := range r.adapterList() {
 		if err := a.Stop(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("gateway: adapter %s: %w", a.Name(), err))
 		}
+	}
+	waitDone := make(chan struct{})
+	go func() {
+		r.msgWG.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-ctx.Done():
 	}
 	return errors.Join(errs...)
 }
@@ -275,7 +317,7 @@ func (r *Router) Deliver(ctx context.Context, platform, targetChatID, message st
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return adapter.SendText(ctx, Target{Platform: platform, ChatID: targetChatID}, message)
+	return adapter.SendText(ctx, Target{Platform: platform, ChatID: targetChatID}, redact.Redact(message))
 }
 
 // HandleMessage processes one authorized incoming message. It is exported so
@@ -292,7 +334,8 @@ func (r *Router) HandleMessage(ctx context.Context, adapter Adapter, msg Incomin
 		msg.Target.Platform = adapter.Name()
 	}
 	text := strings.TrimSpace(msg.Text)
-	if text == "" {
+	// Image-only messages are legitimate prompts: keep them.
+	if text == "" && len(msg.Images) == 0 {
 		return
 	}
 	if strings.TrimSpace(msg.Target.ChatID) == "" {
@@ -334,6 +377,14 @@ func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingM
 		r.reply(ctx, adapter, msg.Target, r.skillsSummary())
 	case "/memory":
 		r.reply(ctx, adapter, msg.Target, r.memorySummary())
+	case "/undo":
+		r.reply(ctx, adapter, msg.Target, r.commandUndo(ctx, ch, msg.Target))
+	case "/retry":
+		r.commandRetry(ctx, adapter, msg, ch)
+	case "/export":
+		r.reply(ctx, adapter, msg.Target, r.commandExport(ctx, ch, msg.Target))
+	case "/effort":
+		r.reply(ctx, adapter, msg.Target, r.commandEffort(ctx, ch, msg.Target, args))
 	case "/yolo":
 		r.reply(ctx, adapter, msg.Target, r.commandYolo(ch, args))
 	case "/help", "/?":
@@ -349,6 +400,11 @@ func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingM
 func (r *Router) runTurn(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, text string) {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
+	r.runTurnLocked(ctx, adapter, msg, ch, text)
+}
+
+// runTurnLocked executes a turn with ch.mu already held.
+func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, text string) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -370,7 +426,25 @@ func (r *Router) runTurn(ctx context.Context, adapter Adapter, msg IncomingMessa
 	typingDone := make(chan struct{})
 	go r.typingLoop(turnCtx, adapter, msg.Target, typingDone)
 
-	result, runErr := runner.RunTurn(turnCtx, text, nil)
+	// Platforms with editable messages get a live progress message that is
+	// throttled-edit while the turn runs and finalized with the answer.
+	var (
+		live         *liveTurn
+		liveFinished bool
+		sink         agent.EventSink
+	)
+	if editable, ok := adapter.(EditableAdapter); ok {
+		live = newLiveTurn(adapter, editable, msg.Target, r.streamEditInterval())
+		live.begin(turnCtx)
+		defer func() {
+			if !liveFinished {
+				live.stopWorker()
+			}
+		}()
+		sink = live.handle
+	}
+
+	result, runErr := runner.RunTurnWithMedia(turnCtx, text, imageParts(msg.Images), sink)
 
 	cancel() // stop the typing loop before replying
 	select {
@@ -378,7 +452,29 @@ func (r *Router) runTurn(ctx context.Context, adapter Adapter, msg IncomingMessa
 	case <-time.After(typingStopGrace):
 	}
 
-	r.reply(ctx, adapter, msg.Target, turnReply(result, runErr))
+	replyText := turnReply(result, runErr)
+	if live != nil {
+		liveFinished = true
+		live.finish(ctx, replyText)
+		return
+	}
+	r.reply(ctx, adapter, msg.Target, replyText)
+}
+
+// imageParts converts adapter attachments into provider-neutral image parts.
+func imageParts(images []ImageAttachment) []llm.ImagePart {
+	if len(images) == 0 {
+		return nil
+	}
+	out := make([]llm.ImagePart, 0, len(images))
+	for _, img := range images {
+		out = append(out, llm.ImagePart{
+			MIMEType: img.MIMEType,
+			Data:     img.Data,
+			Filename: img.Filename,
+		})
+	}
+	return out
 }
 
 // typingLoop reports typing immediately and then every TypingInterval until
@@ -423,6 +519,291 @@ func turnReply(result *agent.TurnResult, err error) string {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// live turn progress
+// ---------------------------------------------------------------------------
+
+// liveToolStatus is one tool line in the live progress view.
+type liveToolStatus struct {
+	id      string
+	name    string
+	done    bool
+	failed  bool
+	elapsed time.Duration
+}
+
+// liveTurn keeps one editable "working" message up to date while a turn runs.
+// Updates are coalesced and throttled to at most one edit per interval so a
+// fast token stream cannot exhaust a platform's message-edit rate limit.
+type liveTurn struct {
+	adapter  Adapter
+	editable EditableAdapter
+	target   Target
+	interval time.Duration
+	ctx      context.Context
+
+	mu        sync.Mutex
+	messageID string
+	createErr error
+	tools     []liveToolStatus
+	streamed  strings.Builder
+	lastBody  string
+	lastEdit  time.Time
+	closed    bool
+
+	kick     chan struct{}
+	done     chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+	now      func() time.Time
+}
+
+// newLiveTurn prepares a live view. begin must be called before the turn runs.
+func newLiveTurn(adapter Adapter, editable EditableAdapter, target Target, interval time.Duration) *liveTurn {
+	if interval <= 0 {
+		interval = DefaultStreamEditInterval
+	}
+	return &liveTurn{
+		adapter:  adapter,
+		editable: editable,
+		target:   target,
+		interval: interval,
+		kick:     make(chan struct{}, 1),
+		done:     make(chan struct{}),
+		now:      time.Now,
+	}
+}
+
+// begin sends the initial placeholder message synchronously and starts the
+// edit worker. When the send fails the turn falls back to a plain SendText at
+// finish.
+func (l *liveTurn) begin(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	l.ctx = ctx
+	const placeholder = "⏳ Thinking..."
+	id, err := l.editable.SendTextReturningID(ctx, l.target, placeholder)
+	l.mu.Lock()
+	if err != nil {
+		l.createErr = err
+	} else {
+		l.messageID = id
+		l.lastBody = placeholder
+		l.lastEdit = l.now()
+	}
+	l.mu.Unlock()
+	l.wg.Add(1)
+	go l.run()
+}
+
+// handle consumes one agent event. It never blocks the turn on the network.
+func (l *liveTurn) handle(ev agent.Event) {
+	l.mu.Lock()
+	if l.closed || l.createErr != nil {
+		l.mu.Unlock()
+		return
+	}
+	switch ev.Type {
+	case agent.EventToolStart:
+		l.appendToolLocked(liveToolStatus{id: ev.ToolCallID, name: ev.ToolName})
+	case agent.EventToolEnd:
+		status := liveToolStatus{
+			id:      ev.ToolCallID,
+			name:    ev.ToolName,
+			done:    true,
+			failed:  ev.ToolErr != nil,
+			elapsed: ev.ToolDuration,
+		}
+		replaced := false
+		for i := len(l.tools) - 1; i >= 0; i-- {
+			if l.tools[i].id == status.id && !l.tools[i].done {
+				l.tools[i] = status
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			l.appendToolLocked(status)
+		}
+	case agent.EventTextDelta:
+		if ev.Text != "" {
+			l.streamed.WriteString(ev.Text)
+		}
+	default:
+		l.mu.Unlock()
+		return
+	}
+	l.mu.Unlock()
+
+	select {
+	case l.kick <- struct{}{}:
+	default:
+	}
+}
+
+// appendToolLocked adds a status line and caps the list. l.mu must be held.
+func (l *liveTurn) appendToolLocked(status liveToolStatus) {
+	l.tools = append(l.tools, status)
+	if len(l.tools) > liveToolLines {
+		l.tools = append([]liveToolStatus(nil), l.tools[len(l.tools)-liveToolLines:]...)
+	}
+}
+
+// run publishes throttled edits until the turn finishes.
+func (l *liveTurn) run() {
+	defer l.wg.Done()
+	for {
+		select {
+		case <-l.done:
+			return
+		case <-l.kick:
+		}
+
+		l.mu.Lock()
+		wait := l.interval - l.now().Sub(l.lastEdit)
+		closed := l.closed
+		l.mu.Unlock()
+		if closed {
+			return
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-l.done:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		l.publish()
+	}
+}
+
+// publish edits the live message with the newest view if it changed.
+func (l *liveTurn) publish() {
+	l.mu.Lock()
+	if l.closed || l.createErr != nil || l.messageID == "" {
+		l.mu.Unlock()
+		return
+	}
+	body := l.renderLocked()
+	last := l.lastBody
+	messageID := l.messageID
+	if body == "" || body == last {
+		l.mu.Unlock()
+		return
+	}
+	l.lastEdit = l.now()
+	editCtx := l.ctx
+	l.mu.Unlock()
+	if editCtx == nil {
+		editCtx = context.Background()
+	}
+	if err := l.editable.EditText(editCtx, l.target, messageID, body); err == nil {
+		l.mu.Lock()
+		l.lastBody = body
+		l.mu.Unlock()
+	}
+}
+
+// renderLocked builds the current live view, redacted and clipped to one
+// editable message. l.mu must be held.
+func (l *liveTurn) renderLocked() string {
+	var b strings.Builder
+	if len(l.tools) == 0 && l.streamed.Len() == 0 {
+		return "⏳ Thinking..."
+	}
+	b.WriteString("⏳ Working")
+	for _, status := range l.tools {
+		b.WriteString("\n")
+		switch {
+		case !status.done:
+			fmt.Fprintf(&b, "🔧 %s...", status.name)
+		case status.failed:
+			fmt.Fprintf(&b, "✗ %s (%s)", status.name, shortDuration(status.elapsed))
+		default:
+			fmt.Fprintf(&b, "✓ %s (%s)", status.name, shortDuration(status.elapsed))
+		}
+	}
+	if text := strings.TrimSpace(l.streamed.String()); text != "" {
+		b.WriteString("\n\n")
+		b.WriteString(text)
+	}
+	return clipLiveText(redact.Redact(b.String()))
+}
+
+// stopWorker stops the background edit worker idempotently.
+func (l *liveTurn) stopWorker() {
+	l.mu.Lock()
+	l.closed = true
+	l.mu.Unlock()
+	l.stopOnce.Do(func() { close(l.done) })
+	l.wg.Wait()
+}
+
+// finish stops the worker and replaces the live message with the final answer,
+// sending any overflow chunks as follow-ups. On failure it falls back to a
+// plain SendText so the user always gets the answer.
+func (l *liveTurn) finish(ctx context.Context, finalText string) {
+	l.stopWorker()
+	l.mu.Lock()
+	messageID := l.messageID
+	createErr := l.createErr
+	lastBody := l.lastBody
+	l.mu.Unlock()
+
+	finalText = redact.Redact(finalText)
+	if strings.TrimSpace(finalText) == "" {
+		finalText = "Done."
+	}
+	chunks := ChunkText(finalText, liveEditMaxRunes)
+	if len(chunks) == 0 {
+		chunks = []string{finalText}
+	}
+
+	if createErr != nil || messageID == "" {
+		_ = l.adapter.SendText(ctx, l.target, finalText)
+		return
+	}
+	if chunks[0] != lastBody {
+		if err := l.editable.EditText(ctx, l.target, messageID, chunks[0]); err != nil {
+			_ = l.adapter.SendText(ctx, l.target, finalText)
+			return
+		}
+	}
+	for _, chunk := range chunks[1:] {
+		if strings.TrimSpace(chunk) == "" {
+			continue
+		}
+		if err := l.adapter.SendText(ctx, l.target, chunk); err != nil {
+			return
+		}
+	}
+}
+
+// clipLiveText keeps the most recent part of text within one editable message.
+func clipLiveText(text string) string {
+	runes := []rune(text)
+	if len(runes) <= liveEditMaxRunes {
+		return text
+	}
+	const prefix = "…\n"
+	keep := liveEditMaxRunes - len([]rune(prefix))
+	if keep <= 0 {
+		return string(runes[len(runes)-liveEditMaxRunes:])
+	}
+	return prefix + string(runes[len(runes)-keep:])
+}
+
+// shortDuration renders a tool duration compactly for the live view.
+func shortDuration(d time.Duration) string {
+	if d < time.Millisecond {
+		return "0ms"
+	}
+	return d.Round(time.Millisecond).String()
+}
+
 // ensureRunner returns the chat's runner, resuming the most recent persisted
 // session for the chat on first use. ch.mu must be held.
 func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target) (*agent.SessionRunner, error) {
@@ -445,6 +826,30 @@ func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target)
 	}
 
 	runner, err := r.createRunner(ctx, ch, resumeID)
+	if err != nil {
+		return nil, err
+	}
+	ch.runner = runner
+	return runner, nil
+}
+
+// ensureExistingRunner returns the chat's runner, resuming a persisted session
+// if one exists, or (nil, nil) if the chat has never had a session. ch.mu must be held.
+func (r *Router) ensureExistingRunner(ctx context.Context, ch *chatState) (*agent.SessionRunner, error) {
+	if ch.runner != nil {
+		return ch.runner, nil
+	}
+	if r.cfg.Store == nil {
+		return nil, nil
+	}
+	sess, err := r.cfg.Store.FindLatestSessionByExternalChat(ctx, ch.platform, ch.chatID)
+	if errors.Is(err, store.ErrNotFound) || sess == nil {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("find session: %w", err)
+	}
+	runner, err := r.createRunner(ctx, ch, sess.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -492,6 +897,7 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 		Provider:       provider,
 		Guard:          ch.guard,
 		ProcessManager: ch.procMgr,
+		Backend:        r.cfg.Backend,
 		WorkingDir:     r.cfg.WorkingDir,
 		Source:         ch.platform,
 		ExternalChatID: ch.chatID,
@@ -525,17 +931,20 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model string, sessionID func() string) (*tools.Registry, error) {
 	cfg := r.config()
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
-		WorkDir:          r.cfg.WorkingDir,
-		Guard:            ch.guard,
-		ProcessManager:   ch.procMgr,
-		Memory:           r.cfg.Memory,
-		SkillsLoader:     r.cfg.SkillsLoader,
-		SkillsManager:    r.cfg.SkillsManager,
-		Store:            r.cfg.Store,
-		ExcludeSessionID: sessionID,
-		EnableWeb:        true,
-		Extra:            r.cfg.ExtraTools,
-		MaxConcurrent:    cfg.Subagent.MaxConcurrent,
+		WorkDir:            r.cfg.WorkingDir,
+		Guard:              ch.guard,
+		ProcessManager:     ch.procMgr,
+		Memory:             r.cfg.Memory,
+		SkillsLoader:       r.cfg.SkillsLoader,
+		SkillsManager:      r.cfg.SkillsManager,
+		Store:              r.cfg.Store,
+		ExcludeSessionID:   sessionID,
+		EnableWeb:          true,
+		WebMaxExtractChars: cfg.Web.MaxExtractChars,
+		EnableRunGo:        true,
+		Backend:            r.cfg.Backend,
+		Extra:              r.cfg.ExtraTools,
+		MaxConcurrent:      cfg.Subagent.MaxConcurrent,
 	})
 	if cfg.Subagent.MaxDepth <= 0 {
 		return registry, nil
@@ -624,8 +1033,8 @@ func (r *Router) adapterList() []Adapter {
 	return out
 }
 
-// stopChatTurns cancels every active turn.
-func (r *Router) stopChatTurns() {
+// stopChatTurns cancels every active turn and drains background work.
+func (r *Router) stopChatTurns(ctx context.Context) {
 	r.mu.RLock()
 	chats := make([]*chatState, 0, len(r.chats))
 	for _, ch := range r.chats {
@@ -637,6 +1046,7 @@ func (r *Router) stopChatTurns() {
 		if ch.procMgr != nil {
 			ch.procMgr.CloseAll()
 		}
+		ch.drainBackground(ctx)
 	}
 }
 
@@ -648,6 +1058,9 @@ func (r *Router) commandNew(ctx context.Context, ch *chatState, target Target) s
 	runner, err := r.createRunner(ctx, ch, "")
 	if err != nil {
 		return "Could not start a new session: " + err.Error()
+	}
+	if ch.runner != nil {
+		ch.retiredRunners = append(ch.retiredRunners, ch.runner)
 	}
 	ch.runner = runner
 	ch.setTarget(target)
@@ -664,35 +1077,48 @@ func (r *Router) commandStatus(ctx context.Context, ch *chatState) string {
 	if ch.guard != nil {
 		mode = ch.guard.Mode()
 	}
+	effort := strings.ToLower(strings.TrimSpace(r.config().ReasoningEffort))
 	if runner == nil {
 		cfg := r.config()
-		return fmt.Sprintf("No active session yet.\nProvider: %s / %s\nApproval mode: %s",
-			cfg.Provider, cfg.Model, mode)
+		return fmt.Sprintf("No active session yet.\nProvider: %s / %s\nApproval mode: %s\nReasoning effort: %s",
+			cfg.Provider, cfg.Model, mode, effortLabel(effort))
 	}
 	stats, err := runner.Stats(ctx)
 	if err != nil {
 		return "Could not read session stats: " + err.Error()
 	}
-	return formatStatus(stats, mode)
+	return formatStatus(stats, mode, runner.ReasoningEffort())
 }
 
 // formatStatus renders an agent.SessionStats block.
-func formatStatus(stats agent.SessionStats, mode tools.ApprovalMode) string {
+func formatStatus(stats agent.SessionStats, mode tools.ApprovalMode, effort string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Session: %s (%s)\n", shortSessionID(stats.SessionID), stats.Source)
 	fmt.Fprintf(&b, "Provider: %s / %s\n", stats.Provider, stats.Model)
 	fmt.Fprintf(&b, "Tokens: in %d, out %d, cache read %d (%.0f%% cached)\n",
 		stats.InputTokens, stats.OutputTokens, stats.CacheReadTokens, stats.CacheHitRate*100)
 	fmt.Fprintf(&b, "Active messages: %d\n", stats.ActiveMessages)
-	fmt.Fprintf(&b, "Approval mode: %s", mode)
+	fmt.Fprintf(&b, "Approval mode: %s\n", mode)
+	fmt.Fprintf(&b, "Reasoning effort: %s", effortLabel(effort))
 	return b.String()
+}
+
+// effortLabel renders an empty reasoning effort as its default.
+func effortLabel(effort string) string {
+	if e := strings.ToLower(strings.TrimSpace(effort)); e != "" {
+		return e
+	}
+	return "default"
 }
 
 // commandCompress runs a forced compression pass.
 func (r *Router) commandCompress(ctx context.Context, ch *chatState) string {
 	ch.mu.Lock()
-	runner := ch.runner
-	ch.mu.Unlock()
+	defer ch.mu.Unlock()
+	runner, err := r.ensureExistingRunner(ctx, ch)
+	if err != nil {
+		return "Compression failed: " + err.Error()
+	}
 	if runner == nil {
 		return "No active session to compress."
 	}
@@ -745,7 +1171,7 @@ func (r *Router) commandModel(ctx context.Context, ch *chatState, target Target,
 	return fmt.Sprintf("Switched to %s / %s.", providerKind, modelName)
 }
 
-// commandYolo toggles the chat-local approval guard.
+// commandYolo sets the chat-local approval guard.
 func (r *Router) commandYolo(ch *chatState, args string) string {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
@@ -761,17 +1187,124 @@ func (r *Router) commandYolo(ch *chatState, args string) string {
 		} else {
 			guard.SetMode(tools.ApprovalYOLO)
 		}
-	case "on", "true", "yes", "1":
+	case "on", "true", "yes", "1", "yolo":
 		guard.SetMode(tools.ApprovalYOLO)
-	case "off", "false", "no", "0":
+	case "off", "false", "no", "0", "ask":
 		guard.SetMode(tools.ApprovalAsk)
+	case "ask-all", "all":
+		guard.SetMode(tools.ApprovalAskAll)
+	case "deny", "deny-dangerous":
+		guard.SetMode(tools.ApprovalDenyDangerous)
 	default:
-		return "Usage: /yolo [on|off]"
+		return "Usage: /yolo [on|off|ask|ask-all|deny]"
 	}
-	if guard.Mode() == tools.ApprovalYOLO {
+	switch guard.Mode() {
+	case tools.ApprovalYOLO:
 		return "Approval mode for this chat: yolo (commands run without asking)."
+	case tools.ApprovalAskAll:
+		return "Approval mode for this chat: ask-all (every command requires approval)."
+	case tools.ApprovalDenyDangerous:
+		return "Approval mode for this chat: deny (dangerous commands are refused without asking)."
+	default:
+		return "Approval mode for this chat: ask (dangerous commands require approval)."
 	}
-	return "Approval mode for this chat: ask (commands require approval)."
+}
+
+// commandUndo removes the newest turn from the chat's session.
+func (r *Router) commandUndo(ctx context.Context, ch *chatState, target Target) string {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+
+	runner, err := r.ensureExistingRunner(ctx, ch)
+	if err != nil {
+		return "Could not undo: " + err.Error()
+	}
+	if runner == nil {
+		return "Nothing to undo."
+	}
+	ch.setTarget(target)
+	_, removed, err := runner.UndoLastTurn(ctx)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return "Nothing to undo."
+	case err != nil:
+		return "Could not undo: " + err.Error()
+	}
+	return fmt.Sprintf("Undid the last turn: removed %d message(s).", removed)
+}
+
+// commandRetry undoes the newest turn and runs its prompt again as a live turn,
+// holding ch.mu across undo and re-run so no concurrent message can interleave.
+func (r *Router) commandRetry(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState) {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+
+	runner, err := r.ensureExistingRunner(ctx, ch)
+	if err != nil {
+		r.reply(ctx, adapter, msg.Target, "Could not retry: "+err.Error())
+		return
+	}
+	var prompt string
+	if runner != nil {
+		prompt, _, err = runner.UndoLastTurn(ctx)
+	}
+
+	switch {
+	case runner == nil, errors.Is(err, store.ErrNotFound), strings.TrimSpace(prompt) == "":
+		r.reply(ctx, adapter, msg.Target, "Nothing to retry.")
+		return
+	case err != nil:
+		r.reply(ctx, adapter, msg.Target, "Could not retry: "+err.Error())
+		return
+	}
+
+	// Re-run the restored prompt without carrying over any attachments sent on /retry.
+	retry := msg
+	retry.Text = prompt
+	retry.Images = nil
+	r.runTurnLocked(ctx, adapter, retry, ch, prompt)
+}
+
+// commandExport renders the session transcript as redacted Markdown.
+func (r *Router) commandExport(ctx context.Context, ch *chatState, target Target) string {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	runner, err := r.ensureRunner(ctx, ch, target)
+	if err != nil {
+		return "Could not start a session: " + err.Error()
+	}
+	md, err := runner.ExportMarkdown(ctx)
+	if err != nil {
+		return "Export failed: " + err.Error()
+	}
+	if strings.TrimSpace(md) == "" {
+		return "Nothing to export yet."
+	}
+	return md
+}
+
+// commandEffort shows or updates the chat's reasoning effort.
+func (r *Router) commandEffort(ctx context.Context, ch *chatState, target Target, args string) string {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+
+	runner, err := r.ensureRunner(ctx, ch, target)
+	if err != nil {
+		return "Could not start a session: " + err.Error()
+	}
+	ch.setTarget(target)
+
+	arg := strings.ToLower(strings.TrimSpace(args))
+	if arg == "" {
+		return "Reasoning effort: " + effortLabel(runner.ReasoningEffort())
+	}
+	if arg == "default" {
+		arg = ""
+	}
+	if err := runner.SetReasoningEffort(arg); err != nil {
+		return "Usage: /effort [off|low|medium|high|xhigh|default]"
+	}
+	return "Reasoning effort set to " + effortLabel(runner.ReasoningEffort()) + "."
 }
 
 // skillsSummary renders /skills.
@@ -843,7 +1376,7 @@ func (r *Router) reply(ctx context.Context, adapter Adapter, target Target, text
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := adapter.SendText(ctx, target, text); err != nil {
+	if err := adapter.SendText(ctx, target, redact.Redact(text)); err != nil {
 		r.logf("gateway: send reply to %s/%s: %v", target.Platform, target.ChatID, err)
 	}
 }
@@ -856,6 +1389,14 @@ func (r *Router) typingInterval() time.Duration {
 	return DefaultTypingInterval
 }
 
+// streamEditInterval returns the effective live-edit throttle interval.
+func (r *Router) streamEditInterval() time.Duration {
+	if r.cfg.StreamEditInterval > 0 {
+		return r.cfg.StreamEditInterval
+	}
+	return DefaultStreamEditInterval
+}
+
 // config returns the configured settings.
 func (r *Router) config() *config.Config {
 	if r.cfg.Config == nil {
@@ -865,7 +1406,9 @@ func (r *Router) config() *config.Config {
 }
 
 // defaultProviderFactory builds providers from Config when no factory was
-// supplied.
+// supplied. BaseURL is only reused when providerKind matches cfg.Provider so
+// switching to another provider (for example /model anthropic:claude-...) uses
+// that provider's own default endpoint instead of sending incompatible traffic.
 func (r *Router) defaultProviderFactory(providerKind, _ string) (llm.Provider, error) {
 	cfg := r.config()
 	kind := strings.ToLower(strings.TrimSpace(providerKind))
@@ -874,9 +1417,13 @@ func (r *Router) defaultProviderFactory(providerKind, _ string) (llm.Provider, e
 	}
 	probe := *cfg
 	probe.Provider = kind
+	baseURL := ""
+	if strings.EqualFold(kind, cfg.Provider) {
+		baseURL = cfg.BaseURL
+	}
 	return llm.NewProvider(llm.ProviderConfig{
 		Kind:    kind,
-		BaseURL: cfg.BaseURL,
+		BaseURL: baseURL,
 		APIKey:  probe.ResolveAPIKey(),
 	})
 }
@@ -955,4 +1502,22 @@ func (c *chatState) stopActive() bool {
 	}
 	cancel()
 	return true
+}
+
+// drainBackground cancels and waits for the chat's active and retired runners
+// to finish any background review passes within ctx.
+func (c *chatState) drainBackground(ctx context.Context) {
+	c.mu.Lock()
+	var runners []*agent.SessionRunner
+	if c.runner != nil {
+		runners = append(runners, c.runner)
+	}
+	if len(c.retiredRunners) > 0 {
+		runners = append(runners, c.retiredRunners...)
+		c.retiredRunners = nil
+	}
+	c.mu.Unlock()
+	for _, runner := range runners {
+		_ = runner.ShutdownBackground(ctx)
+	}
 }

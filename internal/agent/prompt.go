@@ -44,6 +44,8 @@ Skills
 - Create or patch a skill with skill_manage when you work out a procedure worth repeating. Skills also apply from the next session onward.
 
 Working with tools
+- Prefer the built-in native tools first: read_file, patch, search_files, web_extract and delegate_task.
+- When computation, JSON/CSV/text transformation or batch processing needs a script, use run_go with compiled Go code. Do not write ad-hoc Python scripts unless the user explicitly asks for Python.
 - Batch independent reads; run one command at a time when order matters.
 - After changing something, verify it (run the test, read the file back, check the exit code).
 - Report failures honestly, including the command and the error text.`

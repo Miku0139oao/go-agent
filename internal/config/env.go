@@ -5,6 +5,8 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+
+	"go-agent/internal/redact"
 )
 
 // LoadEnvFile loads KEY=VALUE pairs from path into the process environment.
@@ -31,7 +33,17 @@ func LoadEnvFile(path string) error {
 		}
 		return err
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	// Snapshot pre-existing process environment keys so real process env always
+	// wins over the file, while later lines in .env override earlier lines.
+	preExisting := make(map[string]struct{})
+	for _, kv := range os.Environ() {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			preExisting[k] = struct{}{}
+		}
+	}
+
+	raw := strings.TrimPrefix(string(data), string(rune(0xFEFF)))
+	for _, line := range strings.Split(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -46,14 +58,53 @@ func LoadEnvFile(path string) error {
 			continue
 		}
 		value = unquote(strings.TrimSpace(value))
-		if _, exists := os.LookupEnv(key); exists {
-			continue
+		if _, exists := preExisting[key]; !exists {
+			if err := os.Setenv(key, value); err != nil {
+				return err
+			}
 		}
-		if err := os.Setenv(key, value); err != nil {
-			return err
+		// .env is reserved for secrets; register both the file value and any
+		// overriding process-env value unless the key is clearly a non-secret
+		// path/URL/host/proxy setting.
+		if !isNonSecretEnvKey(key) {
+			redact.RegisterSecret(value)
+			if active := strings.TrimSpace(os.Getenv(key)); active != "" {
+				redact.RegisterSecret(active)
+			}
 		}
 	}
 	return nil
+}
+
+func isNonSecretEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	switch upper {
+	case "GO_AGENT_HOME", "GO_AGENT_PROFILE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+		"ALL_PROXY", "LOG_LEVEL", "TZ", "LANG", "LC_ALL", "PATH", "HOME", "USER", "SHELL":
+		return true
+	}
+	for _, suffix := range []string{"_HOME", "_DIR", "_PATH", "_HOST", "_PORT", "_URL", "_MODEL", "_PROVIDER"} {
+		if strings.HasSuffix(upper, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSecretEnvKey reports whether an environment variable name holds a
+// credential that should be registered with the redactor and scrubbed from
+// untrusted child tool environments.
+func IsSecretEnvKey(key string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "" {
+		return false
+	}
+	for _, marker := range []string{"API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE_KEY", "AUTH_KEY", "ACCESS_KEY"} {
+		if strings.Contains(upper, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // trimExportPrefix removes a leading "export" keyword plus separating space.

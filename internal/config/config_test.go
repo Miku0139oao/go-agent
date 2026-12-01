@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"go-agent/internal/redact"
 	"gopkg.in/yaml.v3"
 )
 
@@ -754,6 +755,240 @@ func TestLoadPreservesProviderAliases(t *testing.T) {
 		if cfg.Provider != provider {
 			t.Fatalf("provider = %q, want %q", cfg.Provider, provider)
 		}
+	}
+}
+
+func TestRetryAndFallbackDefaults(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Retry.MaxRetries != DefaultRetryMaxRetries {
+		t.Fatalf("retry.max_retries = %d, want %d", cfg.Retry.MaxRetries, DefaultRetryMaxRetries)
+	}
+	if cfg.Retry.InitialBackoffMs != DefaultRetryInitialBackoffMs {
+		t.Fatalf("retry.initial_backoff_ms = %d, want %d", cfg.Retry.InitialBackoffMs, DefaultRetryInitialBackoffMs)
+	}
+	if cfg.Retry.MaxBackoffMs != DefaultRetryMaxBackoffMs {
+		t.Fatalf("retry.max_backoff_ms = %d, want %d", cfg.Retry.MaxBackoffMs, DefaultRetryMaxBackoffMs)
+	}
+	if cfg.Fallback.Enabled() {
+		t.Fatalf("fallback should be disabled by default: %+v", cfg.Fallback)
+	}
+	if cfg.Fallback.Provider != "" || cfg.Fallback.Model != "" || cfg.Fallback.BaseURL != "" || cfg.Fallback.APIKeyEnv != "" {
+		t.Fatalf("fallback should be empty by default: %+v", cfg.Fallback)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("defaults should validate: %v", err)
+	}
+
+	text := DefaultYAML()
+	for _, needle := range []string{"retry:", "max_retries", "initial_backoff_ms", "max_backoff_ms", "fallback:"} {
+		if !strings.Contains(text, needle) {
+			t.Fatalf("DefaultYAML missing %q:\n%s", needle, text)
+		}
+	}
+}
+
+func TestLoadRetryAndFallback(t *testing.T) {
+	home := t.TempDir()
+	writeFile(t, filepath.Join(home, "config.yaml"), `
+retry:
+  max_retries: 5
+  initial_backoff_ms: 100
+fallback:
+  provider: anthropic
+  model: claude-sonnet-5
+  base_url: https://api.anthropic.com
+  api_key_env: GO_AGENT_TEST_FALLBACK_KEY
+`)
+
+	cfg, _, err := Load(home)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Retry.MaxRetries != 5 || cfg.Retry.InitialBackoffMs != 100 {
+		t.Fatalf("retry = %+v", cfg.Retry)
+	}
+	if cfg.Retry.MaxBackoffMs != DefaultRetryMaxBackoffMs {
+		t.Fatalf("retry.max_backoff_ms default lost: %d", cfg.Retry.MaxBackoffMs)
+	}
+	if !cfg.Fallback.Enabled() {
+		t.Fatalf("fallback should be enabled: %+v", cfg.Fallback)
+	}
+	if cfg.Fallback.Provider != "anthropic" || cfg.Fallback.Model != "claude-sonnet-5" ||
+		cfg.Fallback.BaseURL != "https://api.anthropic.com" ||
+		cfg.Fallback.APIKeyEnv != "GO_AGENT_TEST_FALLBACK_KEY" {
+		t.Fatalf("fallback = %+v", cfg.Fallback)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+
+	// An explicit max_retries of zero disables retries and survives Load.
+	home = t.TempDir()
+	writeFile(t, filepath.Join(home, "config.yaml"), "retry:\n  max_retries: 0\n")
+	cfg, _, err = Load(home)
+	if err != nil {
+		t.Fatalf("Load with zero retries: %v", err)
+	}
+	if cfg.Retry.MaxRetries != 0 {
+		t.Fatalf("retry.max_retries = %d, want 0 (disabled)", cfg.Retry.MaxRetries)
+	}
+	if cfg.Retry.InitialBackoffMs != DefaultRetryInitialBackoffMs || cfg.Retry.MaxBackoffMs != DefaultRetryMaxBackoffMs {
+		t.Fatalf("backoff defaults not applied: %+v", cfg.Retry)
+	}
+}
+
+func TestValidateRetryAndFallback(t *testing.T) {
+	mutate := []func(c *Config){
+		func(c *Config) { c.Retry.MaxRetries = -1 },
+		func(c *Config) { c.Retry.InitialBackoffMs = -1 },
+		func(c *Config) { c.Retry.MaxBackoffMs = -1 },
+		func(c *Config) { c.Fallback.Provider = "unknown-provider" },
+	}
+	for i, mutateFn := range mutate {
+		cfg := DefaultConfig()
+		mutateFn(cfg)
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("mutation %d should be invalid: %+v", i, cfg)
+		}
+	}
+
+	valid := DefaultConfig()
+	valid.Retry = RetryConfig{} // zero disables retries, still valid
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("zero retry should be valid: %v", err)
+	}
+	for _, provider := range []string{"openai", "Anthropic", " openrouter ", "ollama", "lmstudio", "custom"} {
+		cfg := DefaultConfig()
+		cfg.Fallback.Provider = provider
+		cfg.Fallback.Model = "some-model"
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("fallback provider %q rejected: %v", provider, err)
+		}
+	}
+}
+
+func TestSetFieldRetryAndFallback(t *testing.T) {
+	cfg := DefaultConfig()
+	cases := []struct{ path, value, want string }{
+		{"retry.max_retries", "0", "0"},
+		{"retry.initial_backoff_ms", "750", "750"},
+		{"retry.max_backoff_ms", "30000", "30000"},
+		{"fallback.provider", "anthropic", "anthropic"},
+		{"fallback.model", "claude-sonnet-5", "claude-sonnet-5"},
+		{"fallback.base_url", "https://api.example.com", "https://api.example.com"},
+		{"fallback.api_key_env", "FALLBACK_KEY", "FALLBACK_KEY"},
+	}
+	for _, tc := range cases {
+		if err := SetField(cfg, tc.path, tc.value); err != nil {
+			t.Fatalf("SetField(%q, %q): %v", tc.path, tc.value, err)
+		}
+		got, err := GetField(cfg, tc.path)
+		if err != nil {
+			t.Fatalf("GetField(%q): %v", tc.path, err)
+		}
+		if got != tc.want {
+			t.Fatalf("GetField(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+	if cfg.Retry.MaxRetries != 0 || cfg.Retry.InitialBackoffMs != 750 || cfg.Retry.MaxBackoffMs != 30000 {
+		t.Fatalf("retry struct = %+v", cfg.Retry)
+	}
+	if cfg.Fallback != (FallbackConfig{
+		Provider:  "anthropic",
+		Model:     "claude-sonnet-5",
+		BaseURL:   "https://api.example.com",
+		APIKeyEnv: "FALLBACK_KEY",
+	}) {
+		t.Fatalf("fallback struct = %+v", cfg.Fallback)
+	}
+
+	// Errors for malformed paths and values.
+	for _, tc := range []struct{ path, value string }{
+		{"retry.max_retries", "many"},
+		{"fallback.nope", "x"},
+		{"retry", "x"},
+	} {
+		if err := SetField(cfg, tc.path, tc.value); err == nil {
+			t.Fatalf("SetField(%q, %q) should fail", tc.path, tc.value)
+		}
+	}
+}
+
+func TestFallbackEnabledAndResolveAPIKey(t *testing.T) {
+	cases := []struct {
+		model string
+		want  bool
+	}{
+		{"", false},
+		{"   ", false},
+		{"claude-sonnet-5", true},
+	}
+	for _, tc := range cases {
+		if got := (FallbackConfig{Model: tc.model}).Enabled(); got != tc.want {
+			t.Fatalf("Enabled(%q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+
+	const explicitKey = "GO_AGENT_TEST_FALLBACK_API_KEY"
+	t.Setenv(explicitKey, "explicit-fallback-key")
+	t.Setenv("ANTHROPIC_API_KEY", "anthropic-conventional")
+	t.Setenv("OPENAI_API_KEY", "openai-conventional")
+	t.Setenv("OPENROUTER_API_KEY", "")
+
+	if got := (FallbackConfig{APIKeyEnv: explicitKey, Provider: "anthropic"}).ResolveAPIKey("openai"); got != "explicit-fallback-key" {
+		t.Fatalf("explicit fallback key = %q", got)
+	}
+	if got := (FallbackConfig{Provider: "anthropic"}).ResolveAPIKey("openai"); got != "anthropic-conventional" {
+		t.Fatalf("anthropic conventional key = %q", got)
+	}
+	if got := (FallbackConfig{}).ResolveAPIKey("openai"); got != "openai-conventional" {
+		t.Fatalf("default provider key = %q", got)
+	}
+	if got := (FallbackConfig{}).ResolveAPIKey("openrouter"); got != "openai-conventional" {
+		t.Fatalf("openrouter fallback key = %q", got)
+	}
+}
+
+func TestLoadEnvFileRegistersSecrets(t *testing.T) {
+	const key = "GO_AGENT_TEST_REDACT_SECRET"
+	preserveEnv(t, key)
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatalf("unsetenv: %v", err)
+	}
+	const value = "supersecretvalue-c0ffee"
+
+	path := filepath.Join(t.TempDir(), ".env")
+	writeFile(t, path, key+"="+value+"\n")
+	if err := LoadEnvFile(path); err != nil {
+		t.Fatalf("LoadEnvFile: %v", err)
+	}
+	if got := os.Getenv(key); got != value {
+		t.Fatalf("%s = %q, want %q", key, got, value)
+	}
+
+	logged := "connecting with " + value + " now"
+	redacted := redact.Default().Redact(logged)
+	if strings.Contains(redacted, value) {
+		t.Fatalf(".env secret leaked through redaction: %q", redacted)
+	}
+	if !strings.Contains(redacted, redact.Placeholder) {
+		t.Fatalf("placeholder missing: %q", redacted)
+	}
+
+	// A value already present in the process environment is still protected:
+	// LoadEnvFile registers the parsed value even though it does not overwrite.
+	const presetKey = "GO_AGENT_TEST_REDACT_PRESET"
+	preserveEnv(t, presetKey)
+	t.Setenv(presetKey, "process-value-12345")
+	writeFile(t, path, presetKey+"=file-value-67890\n")
+	if err := LoadEnvFile(path); err != nil {
+		t.Fatalf("LoadEnvFile preset: %v", err)
+	}
+	if got := os.Getenv(presetKey); got != "process-value-12345" {
+		t.Fatalf("process env overwritten: %q", got)
+	}
+	if got := redact.Default().Redact("x file-value-67890 y"); strings.Contains(got, "file-value-67890") {
+		t.Fatalf("file value for existing key was not registered: %q", got)
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"go-agent/internal/config"
 	"go-agent/internal/llm"
 	"go-agent/internal/memory"
+	"go-agent/internal/redact"
 	"go-agent/internal/skills"
 	"go-agent/internal/store"
 	"go-agent/internal/tools"
@@ -52,6 +53,8 @@ type RunnerConfig struct {
 	Guard *tools.CommandGuard
 	// ProcessManager optionally enables background process management.
 	ProcessManager *tools.ProcessManager
+	// Backend optionally routes terminal execution through a sandbox (Docker).
+	Backend tools.ExecBackend
 
 	// NudgeTurns overrides config.Memory.NudgeTurns when > 0.
 	NudgeTurns int
@@ -78,6 +81,11 @@ type SessionRunner struct {
 	providerName  string
 	modelName     string
 	maxIterations int
+
+	// reasoningEffort is forwarded to every chat request.
+	reasoningEffort string
+	// reviewer runs the optional background learning pass after a turn.
+	reviewer *BackgroundReviewer
 
 	// nudge bookkeeping
 	turnsSinceNudge   int
@@ -121,6 +129,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 	if r.nudgeTurns <= 0 {
 		r.nudgeTurns = cfg.Config.Memory.NudgeTurns
 	}
+	r.reasoningEffort = strings.ToLower(strings.TrimSpace(cfg.Config.ReasoningEffort))
 
 	if strings.TrimSpace(resumeSessionID) != "" {
 		sess, err := cfg.Store.GetSession(ctx, resumeSessionID)
@@ -160,16 +169,19 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 	registry := cfg.Registry
 	if registry == nil {
 		registry = BuildStandardRegistry(StandardRegistryOpts{
-			WorkDir:          cfg.WorkingDir,
-			Guard:            cfg.Guard,
-			ProcessManager:   cfg.ProcessManager,
-			Memory:           cfg.Memory,
-			SkillsLoader:     cfg.SkillsLoader,
-			SkillsManager:    cfg.SkillsManager,
-			Store:            cfg.Store,
-			ExcludeSessionID: func() string { return r.session.ID },
-			EnableWeb:        true,
-			MaxConcurrent:    cfg.Config.Subagent.MaxConcurrent,
+			WorkDir:            cfg.WorkingDir,
+			Guard:              cfg.Guard,
+			ProcessManager:     cfg.ProcessManager,
+			Memory:             cfg.Memory,
+			SkillsLoader:       cfg.SkillsLoader,
+			SkillsManager:      cfg.SkillsManager,
+			Store:              cfg.Store,
+			ExcludeSessionID:   func() string { return r.session.ID },
+			EnableWeb:          true,
+			WebMaxExtractChars: cfg.Config.Web.MaxExtractChars,
+			EnableRunGo:        true,
+			Backend:            cfg.Backend,
+			MaxConcurrent:      cfg.Config.Subagent.MaxConcurrent,
 		})
 		r.registry = registry
 		if cfg.Config.Subagent.MaxDepth > 0 {
@@ -190,6 +202,21 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 	r.registry = registry
 	r.frozenTools = sortedToolDefs(registry)
 
+	// The background reviewer is optional and isolated: it learns through the
+	// memory and skill tools only, never through the session's registry.
+	if cfg.Config.Memory.BackgroundReview && (cfg.Memory != nil || cfg.SkillsManager != nil) {
+		reviewModel := firstNonEmpty(cfg.Config.SummaryModel, r.modelName)
+		r.reviewer = NewBackgroundReviewer(BackgroundReviewerConfig{
+			Provider:        cfg.Provider,
+			SummaryProvider: cfg.SummaryProvider,
+			Model:           reviewModel,
+			// Leave MaxTokens unset so BackgroundReviewer uses its compact default cap.
+			Memory:        cfg.Memory,
+			SkillsLoader:  cfg.SkillsLoader,
+			SkillsManager: cfg.SkillsManager,
+		})
+	}
+
 	return r, nil
 }
 
@@ -201,8 +228,16 @@ func (r *SessionRunner) SessionID() string {
 	return r.session.ID
 }
 
-// Session returns the current session metadata.
-func (r *SessionRunner) Session() *store.Session { return r.session }
+// Session returns a shallow copy of the current session metadata.
+func (r *SessionRunner) Session() *store.Session {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.session == nil {
+		return nil
+	}
+	cp := *r.session
+	return &cp
+}
 
 // SystemPrompt returns the frozen system prompt.
 func (r *SessionRunner) SystemPrompt() string { return r.systemPrompt }
@@ -215,10 +250,18 @@ func (r *SessionRunner) FrozenTools() []llm.ToolDef { return r.frozenTools }
 func (r *SessionRunner) Registry() *tools.Registry { return r.registry }
 
 // ProviderName returns the active provider name.
-func (r *SessionRunner) ProviderName() string { return r.providerName }
+func (r *SessionRunner) ProviderName() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.providerName
+}
 
 // ModelName returns the active model name.
-func (r *SessionRunner) ModelName() string { return r.modelName }
+func (r *SessionRunner) ModelName() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.modelName
+}
 
 // SetModel switches the provider/model used for subsequent calls. The frozen
 // system prompt and tool definitions are unchanged, so only the cache key
@@ -279,21 +322,34 @@ func (r *SessionRunner) Stats(ctx context.Context) (SessionStats, error) {
 
 // RunTurn runs one user turn to completion.
 func (r *SessionRunner) RunTurn(ctx context.Context, userMessage string, sink EventSink) (*TurnResult, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.runTurn(ctx, userMessage, sink)
+	return r.RunTurnWithMedia(ctx, userMessage, nil, sink)
 }
 
-func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, sink EventSink) (*TurnResult, error) {
-	if strings.TrimSpace(userMessage) == "" {
+// RunTurnWithMedia runs one user turn that may carry inline images. Images are
+// attached to the live user message for this turn's model calls only; SQLite
+// stores the clean text plus a short "[attached image: name]" marker so the
+// history stays searchable without base64 bloat.
+func (r *SessionRunner) RunTurnWithMedia(ctx context.Context, userMessage string, images []llm.ImagePart, sink EventSink) (*TurnResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.runTurn(ctx, userMessage, images, sink)
+}
+
+func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images []llm.ImagePart, sink EventSink) (*TurnResult, error) {
+	if strings.TrimSpace(userMessage) == "" && len(images) == 0 {
 		return nil, errors.New("agent: empty user message")
 	}
 
 	// Title from the first user message.
 	if strings.TrimSpace(r.session.Title) == "" {
 		title := makeTitle(userMessage)
-		if err := r.cfg.Store.UpdateSession(ctx, r.session.ID, title, "", ""); err == nil {
-			r.session.Title = title
+		if title == "" && len(images) > 0 {
+			title = makeTitle("Image: " + imageLabel(images[0]))
+		}
+		if title != "" {
+			if err := r.cfg.Store.UpdateSession(ctx, r.session.ID, title, "", ""); err == nil {
+				r.session.Title = title
+			}
 		}
 	}
 
@@ -305,8 +361,17 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, sink Ev
 		r.turnsSinceNudge = 0
 	}
 
-	// Persist the user message unchanged; the nudge only affects the wire copy.
-	userMsg := &store.Message{SessionID: r.session.ID, Role: "user", Content: userMessage}
+	// Persist the user message with concise image markers; the nudge only
+	// affects the wire copy.
+	storedContent := userMessage
+	for _, img := range images {
+		marker := "[attached image: " + imageLabel(img) + "]"
+		if storedContent != "" && !strings.HasSuffix(storedContent, "\n") {
+			storedContent += "\n"
+		}
+		storedContent += marker
+	}
+	userMsg := &store.Message{SessionID: r.session.ID, Role: "user", Content: storedContent}
 	if err := r.cfg.Store.AppendMessage(ctx, userMsg); err != nil {
 		return nil, fmt.Errorf("agent: persist user message: %w", err)
 	}
@@ -319,12 +384,13 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, sink Ev
 	}
 
 	usedTools := false
+	turnThinking := make(map[int64][]llm.ThinkingBlock)
 	for iter := 0; iter < r.maxIterations; iter++ {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
 
-		msgs, err := r.wireMessages(ctx, nudge)
+		msgs, err := r.wireMessages(ctx, nudge, userMsg.ID, images, turnThinking)
 		if err != nil {
 			return nil, err
 		}
@@ -353,21 +419,28 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, sink Ev
 		if err := r.cfg.Store.AppendMessage(ctx, assistant); err != nil {
 			return nil, fmt.Errorf("agent: persist assistant message: %w", err)
 		}
+		if len(resp.ThinkingBlocks) > 0 {
+			turnThinking[assistant.ID] = resp.ThinkingBlocks
+		}
 
 		if len(resp.ToolCalls) == 0 {
 			r.finishTurn(usedTools)
 			emit(sink, Event{Type: EventDone, Text: resp.Content})
+			r.maybeScheduleReview(ctx, userMessage, resp.Content, result.ToolCallsExecuted)
 			return result, nil
 		}
 		usedTools = true
 		outs := r.executeToolCalls(ctx, resp.ToolCalls, sink)
 		result.ToolCallsExecuted += len(outs)
 
+		// Persist every tool result with a detached bounded context so a mid-tool
+		// cancellation never leaves orphaned tool_calls in SQLite that brick the session.
+		persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		for i, out := range outs {
 			tc := resp.ToolCalls[i]
 			content := out.text
 			if out.err != nil && content == "" {
-				content = "error: " + out.err.Error()
+				content = "error: " + redact.Redact(out.err.Error())
 			}
 			msg := &store.Message{
 				SessionID:  r.session.ID,
@@ -376,9 +449,14 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, sink Ev
 				ToolCallID: tc.ID,
 				ToolName:   tc.Name,
 			}
-			if err := r.cfg.Store.AppendMessage(ctx, msg); err != nil {
+			if err := r.cfg.Store.AppendMessage(persistCtx, msg); err != nil {
+				cancelPersist()
 				return nil, fmt.Errorf("agent: persist tool result: %w", err)
 			}
+		}
+		cancelPersist()
+		if err := ctx.Err(); err != nil {
+			return result, err
 		}
 
 		// Re-check compression between iterations: tool output can be large.
@@ -411,11 +489,12 @@ func (r *SessionRunner) finishTurn(usedTools bool) {
 // callModel streams one completion and records usage.
 func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink EventSink, result *TurnResult) (*llm.CompletionResponse, error) {
 	req := llm.ChatRequest{
-		Model:        r.modelName,
-		SystemPrompt: r.systemPrompt,
-		Messages:     msgs,
-		Tools:        r.frozenTools,
-		MaxTokens:    r.cfg.Config.MaxTokens,
+		Model:           r.modelName,
+		SystemPrompt:    r.systemPrompt,
+		Messages:        msgs,
+		Tools:           r.frozenTools,
+		MaxTokens:       r.cfg.Config.MaxTokens,
+		ReasoningEffort: r.reasoningEffort,
 	}
 	resp, err := llm.Collect(ctx, r.provider, req, func(ev llm.StreamEvent) {
 		switch ev.Type {
@@ -448,8 +527,16 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink 
 
 // wireMessages renders the stored active history for the provider. Summaries are
 // sent as user messages prefixed with a marker, so providers that reject
-// non-standard roles still accept the request.
-func (r *SessionRunner) wireMessages(ctx context.Context, nudge bool) ([]llm.Message, error) {
+// non-standard roles still accept the request. Images are attached only to the
+// message matching imageMsgID (never a summary), and turnThinking replays
+// provider reasoning blocks (such as Anthropic signed thinking) within a turn.
+func (r *SessionRunner) wireMessages(
+	ctx context.Context,
+	nudge bool,
+	imageMsgID int64,
+	images []llm.ImagePart,
+	turnThinking map[int64][]llm.ThinkingBlock,
+) ([]llm.Message, error) {
 	active, err := r.cfg.Store.GetActiveMessages(ctx, r.session.ID)
 	if err != nil {
 		return nil, fmt.Errorf("agent: load history: %w", err)
@@ -479,13 +566,18 @@ func (r *SessionRunner) wireMessages(ctx context.Context, nudge bool) ([]llm.Mes
 				}
 			}
 			out = append(out, llm.Message{
-				Role:      llm.RoleAssistant,
-				Content:   m.Content,
-				ToolCalls: calls,
+				Role:           llm.RoleAssistant,
+				Content:        m.Content,
+				ThinkingBlocks: turnThinking[m.ID],
+				ToolCalls:      calls,
 			})
 		default:
 			lastUser = len(out)
-			out = append(out, llm.Message{Role: llm.RoleUser, Content: m.Content})
+			msg := llm.Message{Role: llm.RoleUser, Content: m.Content}
+			if imageMsgID > 0 && m.ID == imageMsgID && len(images) > 0 {
+				msg.Images = images
+			}
+			out = append(out, msg)
 		}
 	}
 
@@ -591,6 +683,7 @@ func (r *SessionRunner) invokeTool(ctx context.Context, call llm.ToolCall) (stri
 		text string
 		err  error
 	}
+	callCtx := tools.WithToolCallID(ctx, call.ID)
 	done := make(chan result, 1)
 	go func() {
 		defer func() {
@@ -598,7 +691,15 @@ func (r *SessionRunner) invokeTool(ctx context.Context, call llm.ToolCall) (stri
 				done <- result{err: fmt.Errorf("tool %q panicked: %v", call.Name, p)}
 			}
 		}()
-		text, err := t.Execute(ctx, args)
+		text, err := t.Execute(callCtx, args)
+		// Defence in depth: no credential reaches the transcript, the event
+		// stream or a later request even if a tool forgot to redact.
+		text = redact.Redact(text)
+		if err != nil {
+			if redacted := redact.Redact(err.Error()); redacted != err.Error() {
+				err = errors.New(redacted)
+			}
+		}
 		if len(text) > summarizeToolOutputCap {
 			text = text[:summarizeToolOutputCap] + "\n…[tool output truncated]"
 		}
@@ -611,6 +712,179 @@ func (r *SessionRunner) invokeTool(ctx context.Context, call llm.ToolCall) (stri
 	case res := <-done:
 		return res.text, res.err
 	}
+}
+
+// ReasoningEffort returns the reasoning effort level forwarded to providers.
+func (r *SessionRunner) ReasoningEffort() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reasoningEffort
+}
+
+// SetReasoningEffort changes the reasoning effort for subsequent requests. It
+// accepts "", "off", "low", "medium", "high" and "xhigh" (case-insensitive).
+func (r *SessionRunner) SetReasoningEffort(level string) error {
+	normalized := strings.ToLower(strings.TrimSpace(level))
+	switch normalized {
+	case "", "off", "low", "medium", "high", "xhigh":
+	default:
+		return fmt.Errorf("agent: invalid reasoning effort %q (want off, low, medium, high or xhigh)", level)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reasoningEffort = normalized
+	return nil
+}
+
+// UndoLastTurn removes the newest active turn (the latest user prompt and every
+// message that followed it) from the session. It returns the removed prompt
+// and the number of message rows deleted.
+func (r *SessionRunner) UndoLastTurn(ctx context.Context) (removedPrompt string, removedCount int, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	removedPrompt, removedCount, err = r.cfg.Store.DeleteLastTurn(ctx, r.session.ID)
+	if err == nil {
+		r.lastPromptTokens = 0
+	}
+	return removedPrompt, removedCount, err
+}
+
+// ExportMarkdown renders the full session transcript (compressed messages
+// included) as a Markdown document. Credentials are redacted.
+func (r *SessionRunner) ExportMarkdown(ctx context.Context) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sess, err := r.cfg.Store.GetSession(ctx, r.session.ID)
+	if err != nil {
+		return "", fmt.Errorf("agent: export session: %w", err)
+	}
+	msgs, err := r.cfg.Store.GetAllMessages(ctx, r.session.ID)
+	if err != nil {
+		return "", fmt.Errorf("agent: export messages: %w", err)
+	}
+	return renderTranscriptMarkdown(sess, msgs), nil
+}
+
+// WaitBackground blocks until any scheduled background review pass finishes.
+// It is intended for graceful shutdown and for tests.
+func (r *SessionRunner) WaitBackground() {
+	if r.reviewer != nil {
+		r.reviewer.Wait()
+	}
+}
+
+// ShutdownBackground cancels any in-flight background review pass and waits
+// until it exits or ctx expires.
+func (r *SessionRunner) ShutdownBackground(ctx context.Context) error {
+	if r.reviewer != nil {
+		return r.reviewer.Shutdown(ctx)
+	}
+	return nil
+}
+
+// maybeScheduleReview starts an optional background learning pass after a
+// tool-using turn. It never blocks the turn.
+func (r *SessionRunner) maybeScheduleReview(ctx context.Context, userMessage, finalText string, toolCalls int) {
+	if r.reviewer == nil || !r.cfg.Config.Memory.BackgroundReview || toolCalls <= 0 {
+		return
+	}
+	var b strings.Builder
+	b.WriteString("User:\n")
+	b.WriteString(strings.TrimSpace(userMessage))
+	b.WriteString("\n\nAssistant (final):\n")
+	b.WriteString(strings.TrimSpace(finalText))
+	r.reviewer.Schedule(ctx, b.String())
+}
+
+// renderTranscriptMarkdown formats a session transcript.
+func renderTranscriptMarkdown(sess *store.Session, msgs []*store.Message) string {
+	var b strings.Builder
+	title := strings.TrimSpace(sess.Title)
+	if title == "" {
+		title = "Session " + sess.ID
+	}
+	fmt.Fprintf(&b, "# %s\n\n", title)
+	fmt.Fprintf(&b, "- Session ID: `%s`\n", sess.ID)
+	fmt.Fprintf(&b, "- Source: %s\n", firstNonEmpty(sess.Source, "unknown"))
+	fmt.Fprintf(&b, "- Provider: %s\n", firstNonEmpty(sess.Provider, "unknown"))
+	fmt.Fprintf(&b, "- Model: %s\n", firstNonEmpty(sess.Model, "unknown"))
+	fmt.Fprintf(&b, "- Created: %s\n", sess.CreatedAt.UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "- Messages: %d\n", len(msgs))
+	fmt.Fprintf(&b, "- Tokens: %d input, %d output, %d cache read\n",
+		sess.InputTokens, sess.OutputTokens, sess.CacheReadTokens)
+
+	for _, m := range msgs {
+		b.WriteString("\n")
+		b.WriteString(roleHeading(m))
+		b.WriteString("\n\n")
+		if m.IsCompressed {
+			b.WriteString("_(compressed)_\n\n")
+		}
+		if m.Role == "assistant" {
+			if names := toolCallNames(m.ToolCallsJSON); len(names) > 0 {
+				fmt.Fprintf(&b, "_Tool calls: %s_\n\n", strings.Join(names, ", "))
+			}
+		}
+		content := strings.TrimRight(m.Content, "\n")
+		if strings.TrimSpace(content) == "" {
+			content = "_(empty)_"
+		}
+		b.WriteString(content)
+		b.WriteString("\n")
+	}
+	return redact.Redact(strings.TrimRight(b.String(), "\n") + "\n")
+}
+
+// roleHeading renders the section heading for one stored message.
+func roleHeading(m *store.Message) string {
+	switch m.Role {
+	case "user":
+		return "## User"
+	case "assistant":
+		return "## Assistant"
+	case "tool":
+		if name := strings.TrimSpace(m.ToolName); name != "" {
+			return "## Tool (" + name + ")"
+		}
+		return "## Tool"
+	case "summary":
+		return "## Summary"
+	default:
+		role := strings.TrimSpace(m.Role)
+		if role == "" {
+			return "## Message"
+		}
+		return "## " + strings.ToUpper(role[:1]) + role[1:]
+	}
+}
+
+// toolCallNames extracts tool names from a stored tool_calls_json column.
+func toolCallNames(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var calls []llm.ToolCall
+	if err := json.Unmarshal([]byte(raw), &calls); err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(calls))
+	for _, c := range calls {
+		if name := strings.TrimSpace(c.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// imageLabel names an image for the persisted marker.
+func imageLabel(img llm.ImagePart) string {
+	if name := strings.TrimSpace(img.Filename); name != "" {
+		return name
+	}
+	if mime := strings.TrimSpace(img.MIMEType); mime != "" {
+		return "image (" + mime + ")"
+	}
+	return "image"
 }
 
 // maybeCompress runs a compression pass when the estimated prompt size exceeds
@@ -635,7 +909,7 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 		return nil
 	}
 
-	wire, err := r.wireMessages(ctx, false)
+	wire, err := r.wireMessages(ctx, false, 0, nil, nil)
 	if err != nil {
 		return err
 	}

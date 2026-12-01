@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/signal"
 	"strings"
@@ -30,6 +31,8 @@ type rootFlags struct {
 	yolo     bool
 	provider string
 	model    string
+	effort   string
+	images   []string
 }
 
 // NewRootCmd builds the `go-agent` command tree.
@@ -60,6 +63,8 @@ skills, scheduled jobs, MCP tool servers, and WhatsApp/Discord gateways.`,
 
 	cmd.PersistentFlags().StringVar(&homeFlag, "home", "",
 		"go-agent home directory (default $GO_AGENT_HOME or ~/.go-agent)")
+	cmd.PersistentFlags().String("profile", "",
+		"profile to use: default, or a name under <home>/profiles (default $GO_AGENT_PROFILE or the active profile)")
 	cmd.PersistentFlags().StringVar(&workdirFlag, "workdir", "",
 		"working directory for tools (default: current directory)")
 
@@ -75,6 +80,10 @@ skills, scheduled jobs, MCP tool servers, and WhatsApp/Discord gateways.`,
 		"override the configured provider for this execution")
 	cmd.Flags().StringVar(&f.model, "model", "",
 		"override the configured model for this execution")
+	cmd.Flags().StringVar(&f.effort, "effort", "",
+		"override reasoning effort for this execution (off, low, medium, high, xhigh)")
+	cmd.Flags().StringArrayVar(&f.images, "image", nil,
+		"attach an image file (PNG, JPEG, WebP or GIF, <= 5 MiB) to the -q prompt; repeatable")
 
 	cmd.AddCommand(
 		newConfigCmd(),
@@ -83,6 +92,9 @@ skills, scheduled jobs, MCP tool servers, and WhatsApp/Discord gateways.`,
 		newSkillsCmd(),
 		newCronCmd(),
 		newGatewayCmd(),
+		newSetupCmd(),
+		newProfileCmd(),
+		newACPCmd(),
 	)
 	return cmd
 }
@@ -116,12 +128,17 @@ func runRoot(cmd *cobra.Command, f rootFlags) error {
 	ctx, stop := commandSignalContext(cmd)
 	defer stop()
 
+	home, err := effectiveHomeFromCmd(cmd)
+	if err != nil {
+		return err
+	}
 	rt, err := LoadRuntime(ctx, RuntimeOptions{
-		HomeDir:              homeFromCmd(cmd),
-		WorkDir:              workdirFromCmd(cmd),
-		ProviderOverride:     f.provider,
-		ModelOverride:        f.model,
-		ApprovalModeOverride: yoloMode(f.yolo),
+		HomeDir:                 home,
+		WorkDir:                 workdirFromCmd(cmd),
+		ProviderOverride:        f.provider,
+		ModelOverride:           f.model,
+		ApprovalModeOverride:    yoloMode(f.yolo),
+		ReasoningEffortOverride: f.effort,
 	})
 	if err != nil {
 		return err
@@ -174,17 +191,36 @@ func runRoot(cmd *cobra.Command, f rootFlags) error {
 		},
 	}
 
+	if len(f.images) > 0 && !f.querySet {
+		return errors.New("--image can only be attached to a single prompt (-q/--query)")
+	}
 	if f.querySet {
 		prompt, err := resolveQuery(cmd, f.query)
 		if err != nil {
 			return err
+		}
+		if len(f.images) > 0 {
+			images, err := loadLocalImages(f.images)
+			if err != nil {
+				return err
+			}
+			return tui.RunSingleQueryWithMedia(ctx, opts, prompt, images, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		}
 		return tui.RunSingleQuery(ctx, opts, prompt, cmd.OutOrStdout(), cmd.ErrOrStderr())
 	}
 
 	plain := f.plain || !isTerminal(os.Stdin) || !isTerminal(os.Stdout)
 	if plain {
-		return tui.RunPlainREPL(ctx, opts, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+		replCtx := ctx
+		if isTerminal(os.Stdin) {
+			// Let RunPlainREPL handle os.Interrupt itself (cancel active turn
+			// mid-flight, exit at idle prompt) while SIGTERM still stops everything.
+			stop()
+			var stopTerm context.CancelFunc
+			replCtx, stopTerm = commandTermContext(cmd)
+			defer stopTerm()
+		}
+		return tui.RunPlainREPL(replCtx, opts, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 	}
 	return tui.RunTUI(ctx, opts)
 }
@@ -206,6 +242,18 @@ func commandSignalContext(cmd *cobra.Command) (context.Context, context.CancelFu
 		}
 	}
 	return signal.NotifyContext(base, os.Interrupt, syscall.SIGTERM)
+}
+
+// commandTermContext derives a context cancelled only by SIGTERM, used when an
+// interactive front end handles SIGINT (Ctrl+C) directly.
+func commandTermContext(cmd *cobra.Command) (context.Context, context.CancelFunc) {
+	base := context.Background()
+	if cmd != nil {
+		if ctx := cmd.Context(); ctx != nil {
+			base = ctx
+		}
+	}
+	return signal.NotifyContext(base, syscall.SIGTERM)
 }
 
 // resolveQuery turns the -q flag (or stdin when "-" / empty) into one prompt.
@@ -259,7 +307,11 @@ func isTerminal(f *os.File) bool {
 	return term.IsTerminal(int(f.Fd()))
 }
 
-// homeFromCmd resolves the --home flag with the GO_AGENT_HOME fallback.
+// homeFromCmd resolves the --home flag with the GO_AGENT_HOME fallback. It
+// always returns the BASE home (the directory holding config.yaml, state.db and
+// the profiles/ directory), never the active profile's home: the profile
+// command must keep operating on the base so a profile can never nest inside
+// another profile.
 func homeFromCmd(cmd *cobra.Command) string {
 	if cmd != nil {
 		if v, err := cmd.Flags().GetString("home"); err == nil && strings.TrimSpace(v) != "" {
@@ -267,6 +319,64 @@ func homeFromCmd(cmd *cobra.Command) string {
 		}
 	}
 	return config.ResolveHomeDir()
+}
+
+// profileFromCmd returns the --profile flag value, or "".
+func profileFromCmd(cmd *cobra.Command) string {
+	if cmd != nil {
+		if v, err := cmd.Flags().GetString("profile"); err == nil {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// underProfileCmd reports whether cmd belongs to the `profile` command tree.
+func underProfileCmd(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		if c.Name() == "profile" {
+			return true
+		}
+	}
+	return false
+}
+
+// effectiveHomeFromCmd resolves the home directory the conversation and config
+// commands should use. An explicit --home without --profile uses that directory
+// directly (isolating from ambient GO_AGENT_PROFILE / active_profile); when
+// --profile is also passed, it is resolved beneath that --home. Non-default
+// profiles must already exist on disk so a typo never silently bootstraps an
+// unhardened directory. The profile management command always sees the base home.
+func effectiveHomeFromCmd(cmd *cobra.Command) (string, error) {
+	base := homeFromCmd(cmd)
+	if cmd == nil || underProfileCmd(cmd) {
+		return base, nil
+	}
+	explicitProfile := profileFromCmd(cmd)
+	explicitHome := cmd.Flags().Changed("home")
+	if !explicitHome {
+		if v, err := cmd.Flags().GetString("home"); err == nil && strings.TrimSpace(v) != "" {
+			explicitHome = true
+		}
+	}
+	if explicitHome && explicitProfile == "" {
+		return base, nil
+	}
+	name, home, err := config.ResolveProfileHome(base, explicitProfile)
+	if err != nil {
+		return "", err
+	}
+	if name != config.DefaultProfileName {
+		if info, statErr := os.Stat(home); statErr != nil {
+			if errors.Is(statErr, fs.ErrNotExist) {
+				return "", fmt.Errorf("profile %q does not exist (create it with `go-agent profile create %s`)", name, name)
+			}
+			return "", fmt.Errorf("stat profile %q: %w", name, statErr)
+		} else if !info.IsDir() {
+			return "", fmt.Errorf("profile %q path %s is not a directory", name, home)
+		}
+	}
+	return home, nil
 }
 
 // workdirFromCmd resolves the --workdir flag.

@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"go-agent/internal/redact"
 )
 
 // Defaults applied by DefaultConfig and by Load when a field is unset.
@@ -31,6 +33,9 @@ const (
 	DefaultSearchProvider        = "auto"
 	DefaultMaxExtractChars       = 16000
 	DefaultDiscordTokenEnv       = "DISCORD_BOT_TOKEN"
+	DefaultRetryMaxRetries       = 3
+	DefaultRetryInitialBackoffMs = 500
+	DefaultRetryMaxBackoffMs     = 15000
 )
 
 // Approval modes understood by the command guard:
@@ -51,6 +56,18 @@ var validApprovalModes = map[string]struct{}{
 	ApprovalAskAll:        {},
 	ApprovalYOLO:          {},
 	ApprovalDenyDangerous: {},
+}
+
+// knownProviders are the provider names the chat backend understands. The
+// primary provider is not restricted to this set (a custom gateway is fine),
+// but a configured fallback provider must be one the backend can build.
+var knownProviders = map[string]struct{}{
+	"openai":     {},
+	"anthropic":  {},
+	"openrouter": {},
+	"ollama":     {},
+	"lmstudio":   {},
+	"custom":     {},
 }
 
 // Config is the root of config.yaml.
@@ -80,6 +97,9 @@ type Config struct {
 	SummaryModel string `yaml:"summary_model"`
 	// ApprovalMode is one of "ask", "ask-all", "deny-dangerous" or "yolo".
 	ApprovalMode string `yaml:"approval_mode"`
+	// ReasoningEffort optionally tunes thinking/reasoning effort ("off",
+	// "low", "medium", "high", "xhigh"). Empty leaves the model default.
+	ReasoningEffort string `yaml:"reasoning_effort,omitempty"`
 	// MaxIterations caps tool-calling iterations per user turn.
 	MaxIterations int `yaml:"max_iterations"`
 
@@ -87,16 +107,39 @@ type Config struct {
 	Skills   SkillsConfig   `yaml:"skills"`
 	Subagent SubagentConfig `yaml:"subagent"`
 	Web      WebConfig      `yaml:"web"`
+	// Sandbox configures optional container isolation for terminal commands.
+	Sandbox SandboxConfig `yaml:"sandbox"`
 	// MCPServers declares external MCP servers keyed by name.
 	MCPServers map[string]MCPServerConfig `yaml:"mcp_servers"`
 	Gateway    GatewayConfig              `yaml:"gateway"`
+	// Retry controls backoff for transient LLM request failures.
+	Retry RetryConfig `yaml:"retry"`
+	// Fallback selects an alternate provider/model when the primary fails.
+	// It is disabled (and ignored) while Model is empty.
+	Fallback FallbackConfig `yaml:"fallback"`
 }
 
 // MemoryConfig bounds the curated memory files.
 type MemoryConfig struct {
-	MemoryCharLimit int `yaml:"memory_char_limit"`
-	UserCharLimit   int `yaml:"user_char_limit"`
-	NudgeTurns      int `yaml:"nudge_turns"`
+	MemoryCharLimit  int  `yaml:"memory_char_limit"`
+	UserCharLimit    int  `yaml:"user_char_limit"`
+	NudgeTurns       int  `yaml:"nudge_turns"`
+	BackgroundReview bool `yaml:"background_review"`
+}
+
+// SandboxConfig configures the terminal execution backend ("local" or "docker").
+type SandboxConfig struct {
+	Backend      string   `yaml:"backend"` // "local" (default) or "docker"
+	Image        string   `yaml:"image"`
+	Network      string   `yaml:"network"`
+	MountWorkDir *bool    `yaml:"mount_work_dir,omitempty"`
+	ReadOnlyRoot *bool    `yaml:"read_only_root,omitempty"`
+	MemoryLimit  string   `yaml:"memory_limit"`
+	CPULimit     string   `yaml:"cpu_limit"`
+	PIDsLimit    int      `yaml:"pids_limit"`
+	Shell        string   `yaml:"shell"`
+	DockerBinary string   `yaml:"docker_binary"`
+	ExtraArgs    []string `yaml:"extra_args,omitempty"`
 }
 
 // SkillsConfig controls skill discovery.
@@ -116,6 +159,46 @@ type SubagentConfig struct {
 type WebConfig struct {
 	SearchProvider  string `yaml:"search_provider"`
 	MaxExtractChars int    `yaml:"max_extract_chars"`
+}
+
+// RetryConfig controls retry/backoff for LLM requests.
+//
+// MaxRetries is the number of retries after the initial attempt; zero
+// disables retries entirely. InitialBackoffMs is the first delay before a
+// retry and MaxBackoffMs caps the exponential growth.
+type RetryConfig struct {
+	MaxRetries       int `yaml:"max_retries"`
+	InitialBackoffMs int `yaml:"initial_backoff_ms"`
+	MaxBackoffMs     int `yaml:"max_backoff_ms"`
+}
+
+// FallbackConfig names an alternate provider/model used when the primary
+// provider fails after its retries. An empty Model disables the fallback.
+type FallbackConfig struct {
+	Provider  string `yaml:"provider,omitempty"`
+	Model     string `yaml:"model,omitempty"`
+	BaseURL   string `yaml:"base_url,omitempty"`
+	APIKeyEnv string `yaml:"api_key_env,omitempty"`
+}
+
+// Enabled reports whether a fallback model was configured. Without a model
+// the fallback is inert no matter which other fields are set.
+func (f FallbackConfig) Enabled() bool {
+	return strings.TrimSpace(f.Model) != ""
+}
+
+// ResolveAPIKey returns the API key for the fallback provider.
+//
+// An explicit APIKeyEnv wins when it names a non-empty environment variable.
+// Otherwise the fallback provider's conventional variables are consulted,
+// where an empty fallback Provider means defaultProvider — normally the
+// primary provider, whose key is already in the environment.
+func (f FallbackConfig) ResolveAPIKey(defaultProvider string) string {
+	provider := strings.TrimSpace(f.Provider)
+	if provider == "" {
+		provider = strings.TrimSpace(defaultProvider)
+	}
+	return resolveAPIKeyFromEnv(f.APIKeyEnv, provider)
 }
 
 // MCPServerConfig describes one Model Context Protocol server.
@@ -184,9 +267,24 @@ func DefaultConfig() *Config {
 			SearchProvider:  DefaultSearchProvider,
 			MaxExtractChars: DefaultMaxExtractChars,
 		},
+		Sandbox: SandboxConfig{
+			Backend:      "local",
+			Image:        "alpine:3.20",
+			Network:      "none",
+			MemoryLimit:  "512m",
+			CPULimit:     "1.0",
+			PIDsLimit:    128,
+			Shell:        "sh",
+			DockerBinary: "docker",
+		},
 		MCPServers: map[string]MCPServerConfig{},
 		Gateway: GatewayConfig{
 			Discord: DiscordConfig{TokenEnv: DefaultDiscordTokenEnv},
+		},
+		Retry: RetryConfig{
+			MaxRetries:       DefaultRetryMaxRetries,
+			InitialBackoffMs: DefaultRetryInitialBackoffMs,
+			MaxBackoffMs:     DefaultRetryMaxBackoffMs,
 		},
 	}
 }
@@ -217,7 +315,25 @@ func Load(homeDir string) (*Config, Paths, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, paths, err
 	}
+	cfg.registerActiveSecrets()
 	return cfg, paths, nil
+}
+
+// registerActiveSecrets ensures configured credentials coming from the process
+// environment (even when no .env file is present) are registered for redaction.
+func (c *Config) registerActiveSecrets() {
+	if c == nil {
+		return
+	}
+	for _, secret := range []string{
+		c.ResolveAPIKey(),
+		c.Fallback.ResolveAPIKey(c.Provider),
+		os.Getenv(c.Gateway.Discord.TokenEnv),
+		os.Getenv("TAVILY_API_KEY"),
+		os.Getenv("BRAVE_API_KEY"),
+	} {
+		redact.RegisterSecret(strings.TrimSpace(secret))
+	}
 }
 
 // applyDefaults fills every zero/empty field with its default. Fields are
@@ -261,9 +377,9 @@ func (c *Config) applyDefaults() {
 	if c.Subagent.MaxConcurrent == 0 {
 		c.Subagent.MaxConcurrent = d.Subagent.MaxConcurrent
 	}
-	if c.Subagent.MaxDepth == 0 {
-		c.Subagent.MaxDepth = d.Subagent.MaxDepth
-	}
+	// Subagent.MaxDepth is deliberately NOT defaulted when 0: explicit 0
+	// disables subagents (e.g. guest profile), while absent fields already
+	// inherit DefaultMaxSubagentDepth from DefaultConfig().
 	if c.Subagent.MaxIterations == 0 {
 		c.Subagent.MaxIterations = d.Subagent.MaxIterations
 	}
@@ -278,6 +394,42 @@ func (c *Config) applyDefaults() {
 	}
 	if strings.TrimSpace(c.Gateway.Discord.TokenEnv) == "" {
 		c.Gateway.Discord.TokenEnv = d.Gateway.Discord.TokenEnv
+	}
+	// A zero backoff is never meaningful, so those fields fall back to the
+	// defaults. MaxRetries is deliberately not defaulted here: zero disables
+	// retries and must stay distinguishable from an unset field. Load starts
+	// from DefaultConfig, so an absent retry section still gets 3 retries.
+	if c.Retry.InitialBackoffMs == 0 {
+		c.Retry.InitialBackoffMs = d.Retry.InitialBackoffMs
+	}
+	if c.Retry.MaxBackoffMs == 0 {
+		c.Retry.MaxBackoffMs = d.Retry.MaxBackoffMs
+	}
+	c.ReasoningEffort = strings.ToLower(strings.TrimSpace(c.ReasoningEffort))
+	if strings.TrimSpace(c.Sandbox.Backend) == "" {
+		c.Sandbox.Backend = d.Sandbox.Backend
+	}
+	c.Sandbox.Backend = strings.ToLower(strings.TrimSpace(c.Sandbox.Backend))
+	if strings.TrimSpace(c.Sandbox.Image) == "" {
+		c.Sandbox.Image = d.Sandbox.Image
+	}
+	if strings.TrimSpace(c.Sandbox.Network) == "" {
+		c.Sandbox.Network = d.Sandbox.Network
+	}
+	if strings.TrimSpace(c.Sandbox.MemoryLimit) == "" {
+		c.Sandbox.MemoryLimit = d.Sandbox.MemoryLimit
+	}
+	if strings.TrimSpace(c.Sandbox.CPULimit) == "" {
+		c.Sandbox.CPULimit = d.Sandbox.CPULimit
+	}
+	if c.Sandbox.PIDsLimit == 0 {
+		c.Sandbox.PIDsLimit = d.Sandbox.PIDsLimit
+	}
+	if strings.TrimSpace(c.Sandbox.Shell) == "" {
+		c.Sandbox.Shell = d.Sandbox.Shell
+	}
+	if strings.TrimSpace(c.Sandbox.DockerBinary) == "" {
+		c.Sandbox.DockerBinary = d.Sandbox.DockerBinary
 	}
 }
 
@@ -324,6 +476,68 @@ func (c *Config) Validate() error {
 	if c.Web.MaxExtractChars <= 0 {
 		return fmt.Errorf("config: web.max_extract_chars must be positive, got %d", c.Web.MaxExtractChars)
 	}
+	if c.Retry.MaxRetries < 0 {
+		return fmt.Errorf("config: retry.max_retries must not be negative, got %d", c.Retry.MaxRetries)
+	}
+	if c.Retry.InitialBackoffMs < 0 {
+		return fmt.Errorf("config: retry.initial_backoff_ms must not be negative, got %d", c.Retry.InitialBackoffMs)
+	}
+	if c.Retry.MaxBackoffMs < 0 {
+		return fmt.Errorf("config: retry.max_backoff_ms must not be negative, got %d", c.Retry.MaxBackoffMs)
+	}
+	if provider := strings.TrimSpace(c.Fallback.Provider); provider != "" {
+		if _, ok := knownProviders[strings.ToLower(provider)]; !ok {
+			return fmt.Errorf("config: invalid fallback.provider %q", c.Fallback.Provider)
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(c.ReasoningEffort)) {
+	case "", "off", "low", "medium", "high", "xhigh":
+	default:
+		return fmt.Errorf("config: invalid reasoning_effort %q (want off, low, medium, high or xhigh)", c.ReasoningEffort)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Sandbox.Backend)) {
+	case "", "local":
+	case "docker":
+		img := strings.TrimSpace(c.Sandbox.Image)
+		if img == "" || strings.HasPrefix(img, "-") {
+			return fmt.Errorf("config: invalid sandbox.image %q", c.Sandbox.Image)
+		}
+		if strings.EqualFold(strings.TrimSpace(c.Sandbox.Network), "host") {
+			return errors.New("config: sandbox.network \"host\" is not permitted")
+		}
+		for _, arg := range c.Sandbox.ExtraArgs {
+			if err := validateSandboxExtraArg(arg); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("config: invalid sandbox.backend %q (want local or docker)", c.Sandbox.Backend)
+	}
+	if c.Sandbox.PIDsLimit < 0 {
+		return fmt.Errorf("config: sandbox.pids_limit must not be negative, got %d", c.Sandbox.PIDsLimit)
+	}
+	return nil
+}
+
+// validateSandboxExtraArg blocks Docker flags that weaken container isolation.
+func validateSandboxExtraArg(arg string) error {
+	a := strings.ToLower(strings.TrimSpace(arg))
+	if a == "" {
+		return nil
+	}
+	blocked := []string{
+		"--privileged", "--cap-add", "-v", "--volume", "--mount", "--device",
+		"--security-opt", "--net", "--network", "--ipc", "--uts", "--userns",
+		"--cgroupns", "--pid", "--read-only", "--memory", "--cpus", "--pids-limit",
+	}
+	for _, prefix := range blocked {
+		if a == prefix || strings.HasPrefix(a, prefix+"=") {
+			if prefix == "--privileged" && a == "--privileged=false" {
+				continue
+			}
+			return fmt.Errorf("config: sandbox.extra_args disallows %q", arg)
+		}
+	}
 	return nil
 }
 
@@ -338,26 +552,36 @@ func (c *Config) ResolveAPIKey() string {
 	if c == nil {
 		return ""
 	}
-	if name := strings.TrimSpace(c.APIKeyEnv); name != "" {
+	return resolveAPIKeyFromEnv(c.APIKeyEnv, c.Provider)
+}
+
+// resolveAPIKeyFromEnv returns the first non-empty value among the explicit
+// APIKeyEnv variable (when named) and the provider's conventional variables.
+func resolveAPIKeyFromEnv(apiKeyEnv, provider string) string {
+	if name := strings.TrimSpace(apiKeyEnv); name != "" {
 		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
 			return v
 		}
 	}
-	var candidates []string
-	switch strings.ToLower(strings.TrimSpace(c.Provider)) {
-	case "anthropic":
-		candidates = []string{"ANTHROPIC_API_KEY"}
-	case "openrouter":
-		candidates = []string{"OPENROUTER_API_KEY", "OPENAI_API_KEY"}
-	default:
-		candidates = []string{"OPENAI_API_KEY", "OPENROUTER_API_KEY"}
-	}
-	for _, name := range candidates {
+	for _, name := range providerAPIKeyEnvNames(provider) {
 		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
 			return v
 		}
 	}
 	return ""
+}
+
+// providerAPIKeyEnvNames lists the conventional API key variables for a
+// provider, in preference order.
+func providerAPIKeyEnvNames(provider string) []string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "anthropic":
+		return []string{"ANTHROPIC_API_KEY"}
+	case "openrouter":
+		return []string{"OPENROUTER_API_KEY", "OPENAI_API_KEY"}
+	default:
+		return []string{"OPENAI_API_KEY", "OPENROUTER_API_KEY"}
+	}
 }
 
 // Save writes cfg to path as YAML. The write is atomic: data is written to a
@@ -438,6 +662,14 @@ func DefaultYAML() string {
 	b.WriteString("#   ask-all        every command prompts for approval, safe or dangerous\n")
 	b.WriteString("#   deny-dangerous safe commands run; dangerous commands are refused\n")
 	b.WriteString("#   yolo           every command runs without prompting\n\n")
+	b.WriteString("# retry controls backoff for transient LLM request failures.\n")
+	b.WriteString("#   max_retries         retries after the first attempt (0 disables retries)\n")
+	b.WriteString("#   initial_backoff_ms  first retry delay in milliseconds\n")
+	b.WriteString("#   max_backoff_ms      cap for the exponential backoff\n\n")
+	b.WriteString("# fallback selects an alternate provider/model when the primary fails.\n")
+	b.WriteString("# Set fallback.model to enable it; leave it empty to disable fallback.\n")
+	b.WriteString("# fallback.api_key_env names the environment variable holding its key;\n")
+	b.WriteString("# when empty, the fallback provider's conventional variable is used.\n\n")
 	b.Write(data)
 	return b.String()
 }

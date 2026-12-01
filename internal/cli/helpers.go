@@ -1,15 +1,23 @@
 package cli
 
 import (
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
 	"go-agent/internal/config"
+	"go-agent/internal/llm"
 	"go-agent/internal/skills"
 	"go-agent/internal/store"
 )
+
+// maxLocalImageBytes caps each --image attachment at 5 MiB.
+const maxLocalImageBytes = 5 * 1024 * 1024
 
 // newSkillsLoader builds a skills loader from the effective configuration.
 func newSkillsLoader(cfg *config.Config, paths config.Paths) *skills.Loader {
@@ -22,7 +30,11 @@ func newSkillsLoader(cfg *config.Config, paths config.Paths) *skills.Loader {
 // openStoreOnly opens state.db for commands that need nothing else. It ensures
 // the home layout exists first.
 func openStoreOnly(cmd *cobra.Command) (*store.Store, config.Paths, error) {
-	paths := config.NewPaths(homeFromCmd(cmd))
+	home, err := effectiveHomeFromCmd(cmd)
+	if err != nil {
+		return nil, config.Paths{}, err
+	}
+	paths := config.NewPaths(home)
 	if err := paths.EnsureDirs(); err != nil {
 		return nil, paths, err
 	}
@@ -35,12 +47,84 @@ func openStoreOnly(cmd *cobra.Command) (*store.Store, config.Paths, error) {
 
 // loadConfigForHome loads config.yaml plus .env for read-only commands.
 func loadConfigForHome(cmd *cobra.Command) (*config.Config, config.Paths, error) {
-	paths := config.NewPaths(homeFromCmd(cmd))
+	home, err := effectiveHomeFromCmd(cmd)
+	if err != nil {
+		return nil, config.Paths{}, err
+	}
+	paths := config.NewPaths(home)
 	if err := paths.EnsureDirs(); err != nil {
 		return nil, paths, err
 	}
 	cfg, paths, err := config.Load(paths.Home)
 	return cfg, paths, err
+}
+
+// loadLocalImages reads the --image files into llm.ImagePart values. Formats are
+// sniffed from content (with an extension fallback) and each file is capped at
+// 5 MiB. Supported formats are PNG, JPEG, WebP and GIF.
+func loadLocalImages(paths []string) ([]llm.ImagePart, error) {
+	images := make([]llm.ImagePart, 0, len(paths))
+	for _, raw := range paths {
+		path := strings.TrimSpace(raw)
+		if path == "" {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, fmt.Errorf("image %s: %w", path, err)
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("image %s: is a directory", path)
+		}
+		if info.Size() > maxLocalImageBytes {
+			return nil, fmt.Errorf("image %s: %d bytes exceeds the %d MiB limit", path, info.Size(), maxLocalImageBytes/(1024*1024))
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("image %s: %w", path, err)
+		}
+		mimeType := detectImageMIME(path, data)
+		if mimeType == "" {
+			return nil, fmt.Errorf("image %s: unsupported format (want PNG, JPEG, WebP or GIF)", path)
+		}
+		images = append(images, llm.ImagePart{
+			MIMEType: mimeType,
+			Data:     data,
+			Filename: filepath.Base(path),
+		})
+	}
+	return images, nil
+}
+
+// detectImageMIME sniffs data with http.DetectContentType and falls back to the
+// file extension. It returns "" when the file is not a supported image.
+func detectImageMIME(name string, data []byte) string {
+	if len(data) > 0 {
+		if mime := normalizeImageMIME(http.DetectContentType(data)); mime != "" {
+			return mime
+		}
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	}
+	return ""
+}
+
+// normalizeImageMIME returns a supported image MIME type or "".
+func normalizeImageMIME(mime string) string {
+	mime = strings.ToLower(strings.TrimSpace(strings.SplitN(mime, ";", 2)[0]))
+	switch mime {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return mime
+	}
+	return ""
 }
 
 // clip shortens s to at most n runes for table output.

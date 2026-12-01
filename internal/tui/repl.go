@@ -21,6 +21,7 @@ import (
 
 	"go-agent/internal/agent"
 	"go-agent/internal/config"
+	"go-agent/internal/llm"
 	"go-agent/internal/memory"
 	"go-agent/internal/skills"
 	"go-agent/internal/store"
@@ -95,6 +96,10 @@ func slashRegistry() []slashSpec {
 		{name: "new", usage: "/new", summary: "start a new session", run: slashNew},
 		{name: "model", usage: "/model [provider:]<model>", summary: "switch provider/model", run: slashModel},
 		{name: "compress", usage: "/compress", summary: "compress the conversation history", run: slashCompress},
+		{name: "undo", usage: "/undo", summary: "remove the last turn from the session", run: slashUndo},
+		{name: "retry", usage: "/retry", summary: "run the last prompt again", run: slashRetry},
+		{name: "export", usage: "/export [path]", summary: "export the transcript as Markdown", run: slashExport},
+		{name: "effort", usage: "/effort [off|low|medium|high|xhigh]", summary: "show or set reasoning effort", run: slashEffort},
 		{name: "skills", usage: "/skills", summary: "list installed skills", run: slashSkills},
 		{name: "memory", usage: "/memory", summary: "show curated memory usage", run: slashMemory},
 		{name: "yolo", usage: "/yolo [ask|yolo|deny]", summary: "toggle command approval mode", run: slashYolo},
@@ -123,6 +128,28 @@ func HandleSlashCommand(ctx context.Context, s *Session, line string) (handled b
 	}
 	return true, fmt.Sprintf("unknown command %q — try /help", fields[0]), false, nil
 }
+
+// slashName returns the lower-cased command word of a slash line, or "" when
+// the line is not a slash command.
+func slashName(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "/") {
+		return ""
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimPrefix(fields[0], "/"))
+}
+
+// isRetryCommand reports whether line invokes /retry. The REPL and the TUI
+// intercept it before generic dispatch because retrying re-runs a turn.
+func isRetryCommand(line string) bool { return slashName(line) == "retry" }
+
+// isUndoCommand reports whether line invokes /undo. The TUI intercepts it so it
+// can also prune the rendered transcript.
+func isUndoCommand(line string) bool { return slashName(line) == "undo" }
 
 // SlashCommands returns the command names in help/dispatch order. The TUI uses
 // it to build its autocomplete hint bar.
@@ -229,6 +256,96 @@ func slashCompress(ctx context.Context, s *Session, _ []string) (string, bool, e
 	}
 	return fmt.Sprintf("compressed %d messages into a summary (%d active messages remain)",
 		res.CompressedCount, res.KeptCount), false, nil
+}
+
+// undoLastTurn removes the newest active turn and returns its prompt and the
+// number of message rows deleted. store.ErrNotFound means there was nothing to
+// undo.
+func undoLastTurn(ctx context.Context, s *Session) (string, int, error) {
+	runner, err := s.Active()
+	if err != nil {
+		return "", 0, err
+	}
+	return runner.UndoLastTurn(ctx)
+}
+
+// UndoForRetry removes the newest turn and returns the prompt it contained so
+// the caller can run it again. It returns store.ErrNotFound when the session
+// has no turn to retry.
+func UndoForRetry(ctx context.Context, s *Session) (string, error) {
+	prompt, _, err := undoLastTurn(ctx, s)
+	if err != nil {
+		return "", err
+	}
+	return prompt, nil
+}
+
+func slashUndo(ctx context.Context, s *Session, _ []string) (string, bool, error) {
+	prompt, removed, err := undoLastTurn(ctx, s)
+	if errors.Is(err, store.ErrNotFound) {
+		return "nothing to undo", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	msg := fmt.Sprintf("removed the last turn (%d message(s))", removed)
+	if p := strings.TrimSpace(prompt); p != "" {
+		msg += ": " + clipLine(p, 80)
+	}
+	return msg, false, nil
+}
+
+// slashRetry is the direct-invocation fallback. The plain REPL and the TUI
+// intercept /retry so it can undo and immediately re-run the turn; reaching
+// this handler means the front end has no turn loop to restart.
+func slashRetry(context.Context, *Session, []string) (string, bool, error) {
+	return "retry is handled by the interactive front ends — use /retry in the TUI or the REPL to run the last prompt again", false, nil
+}
+
+func slashExport(ctx context.Context, s *Session, args []string) (string, bool, error) {
+	runner, err := s.Active()
+	if err != nil {
+		return "", false, err
+	}
+	transcript, err := runner.ExportMarkdown(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	path := strings.TrimSpace(strings.Join(args, " "))
+	if path == "" {
+		return transcript, false, nil
+	}
+	if err := os.WriteFile(path, []byte(transcript), 0o644); err != nil {
+		return "", false, fmt.Errorf("export transcript: %w", err)
+	}
+	return fmt.Sprintf("exported %d bytes to %s", len(transcript), path), false, nil
+}
+
+func slashEffort(_ context.Context, s *Session, args []string) (string, bool, error) {
+	runner, err := s.Active()
+	if err != nil {
+		return "", false, err
+	}
+	if len(args) == 0 {
+		return "reasoning effort: " + effortLabel(runner.ReasoningEffort()), false, nil
+	}
+	level := strings.ToLower(strings.TrimSpace(args[0]))
+	if level == "default" {
+		level = ""
+	}
+	if err := runner.SetReasoningEffort(level); err != nil {
+		return "", false, err
+	}
+	return "reasoning effort → " + effortLabel(level), false, nil
+}
+
+// effortLabel renders a reasoning-effort value for display; the empty value is
+// the provider/model default.
+func effortLabel(level string) string {
+	if strings.TrimSpace(level) == "" {
+		return "default"
+	}
+	return level
 }
 
 func slashSkills(_ context.Context, s *Session, _ []string) (string, bool, error) {
@@ -354,21 +471,44 @@ func slashQuit(context.Context, *Session, []string) (string, bool, error) {
 // approval helpers
 // ---------------------------------------------------------------------------
 
-// promptApprovalHandler asks a human on stderr/stdin.
-type promptApprovalHandler struct {
-	in  *bufio.Reader
-	out io.Writer
+type replLine struct {
+	text string
+	err  error
 }
 
-func (h *promptApprovalHandler) RequestApproval(_ context.Context, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
+// promptApprovalHandler asks a human on stderr/stdin. When lines is set (the
+// plain REPL's single-reader channel), approval prompts share stdin without
+// racing the main prompt loop and immediately honor ctx cancellation.
+type promptApprovalHandler struct {
+	in    *bufio.Reader
+	lines <-chan replLine
+	out   io.Writer
+}
+
+func (h *promptApprovalHandler) RequestApproval(ctx context.Context, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
 	fmt.Fprintf(h.out, "\n  ⚠ approval required: %s\n", req.Command)
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
 		fmt.Fprintf(h.out, "    risk: %s\n", reason)
 	}
 	fmt.Fprint(h.out, "    [y] allow once  [a] allow session  [N] deny: ")
-	line, err := h.in.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return tools.DecisionDeny, nil
+
+	var line string
+	if h.lines != nil {
+		select {
+		case res, ok := <-h.lines:
+			if !ok || (res.err != nil && !errors.Is(res.err, io.EOF)) {
+				return tools.DecisionDeny, nil
+			}
+			line = res.text
+		case <-ctx.Done():
+			return tools.DecisionDeny, ctx.Err()
+		}
+	} else {
+		var err error
+		line, err = h.in.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return tools.DecisionDeny, nil
+		}
 	}
 	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "y", "yes":
@@ -380,12 +520,17 @@ func (h *promptApprovalHandler) RequestApproval(_ context.Context, req tools.App
 	}
 }
 
-// safeApprovalHandler decides without a human: dangerous commands are denied,
-// ordinary ones are allowed. It keeps headless runs (pipes, CI) usable in
-// ApprovalAsk mode while never auto-approving something the classifier flags.
-type safeApprovalHandler struct{}
+// safeApprovalHandler decides without a human: dangerous commands (and every
+// command when the guard is in ask-all mode) are denied; ordinary ones in
+// ApprovalAsk mode are allowed.
+type safeApprovalHandler struct {
+	guard *tools.CommandGuard
+}
 
-func (safeApprovalHandler) RequestApproval(_ context.Context, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
+func (h safeApprovalHandler) RequestApproval(_ context.Context, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
+	if h.guard != nil && h.guard.Mode() == tools.ApprovalAskAll {
+		return tools.DecisionDeny, nil
+	}
 	if strings.TrimSpace(req.Reason) != "" {
 		return tools.DecisionDeny, nil
 	}
@@ -411,7 +556,7 @@ func installHeadlessApproval(guard *tools.CommandGuard, in *bufio.Reader, out io
 	if stdinIsTerminal() && in != nil {
 		guard.SetHandler(&promptApprovalHandler{in: in, out: out})
 	} else {
-		guard.SetHandler(safeApprovalHandler{})
+		guard.SetHandler(safeApprovalHandler{guard: guard})
 	}
 	return func() { guard.SetHandler(nil) }
 }
@@ -506,6 +651,12 @@ func (p *streamPrinter) finish(turnErr error) {
 // makes the approval handler deny dangerous commands; an interactive one asks
 // on stderr.
 func RunSingleQuery(ctx context.Context, opts Options, prompt string, stdout, stderr io.Writer) error {
+	return RunSingleQueryWithMedia(ctx, opts, prompt, nil, stdout, stderr)
+}
+
+// RunSingleQueryWithMedia is RunSingleQuery with inline images attached to the
+// user turn. It is the -q entry point used with --image.
+func RunSingleQueryWithMedia(ctx context.Context, opts Options, prompt string, images []llm.ImagePart, stdout, stderr io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -513,7 +664,7 @@ func RunSingleQuery(ctx context.Context, opts Options, prompt string, stdout, st
 	if runner == nil {
 		return errors.New("tui: single query requires an active session")
 	}
-	if strings.TrimSpace(prompt) == "" {
+	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
 		return errors.New("tui: empty prompt")
 	}
 	if stdout == nil {
@@ -528,7 +679,7 @@ func RunSingleQuery(ctx context.Context, opts Options, prompt string, stdout, st
 
 	printer := newStreamPrinter(stdout, stderr)
 	printer.begin()
-	_, err := runner.RunTurn(ctx, prompt, printer.sink)
+	_, err := runner.RunTurnWithMedia(ctx, prompt, images, printer.sink)
 	printer.finish(err)
 	return err
 }
@@ -561,12 +712,33 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 	}
 
 	reader := bufio.NewReader(in)
+	lines := make(chan replLine)
+	stopRead := make(chan struct{})
+	defer close(stopRead)
+	go func() {
+		defer close(lines)
+		for {
+			raw, readErr := reader.ReadString('\n')
+			if len(raw) > 0 || readErr != nil {
+				select {
+				case lines <- replLine{text: strings.TrimRight(raw, "\r\n"), err: readErr}:
+				case <-stopRead:
+					return
+				}
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+
 	if opts.Guard != nil {
 		if stdinIsTerminal() {
-			opts.Guard.SetHandler(&promptApprovalHandler{in: reader, out: errOut})
+			opts.Guard.SetHandler(&promptApprovalHandler{lines: lines, out: errOut})
 		} else {
-			opts.Guard.SetHandler(safeApprovalHandler{})
+			opts.Guard.SetHandler(safeApprovalHandler{guard: opts.Guard})
 		}
+		defer opts.Guard.SetHandler(nil)
 	}
 
 	fmt.Fprintf(out, "go-agent · %s/%s · session %s · approval %s\n",
@@ -575,8 +747,6 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 	fmt.Fprintln(out, "type /help for commands, /quit to exit; Ctrl+C cancels a running turn")
 	fmt.Fprintln(out)
 
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	printer := newStreamPrinter(out, errOut)
 
 	for {
@@ -584,19 +754,69 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 			return err
 		}
 		fmt.Fprint(out, "> ")
-		if !scanner.Scan() {
-			fmt.Fprintln(out)
-			if err := scanner.Err(); err != nil {
-				return err
+
+		// At the idle prompt on a TTY, SIGINT exits the REPL cleanly; mid-turn
+		// SIGINT is handled inside runTurnWithInterrupt without quitting.
+		var idleSig chan os.Signal
+		if stdinIsTerminal() {
+			idleSig = make(chan os.Signal, 1)
+			signal.Notify(idleSig, os.Interrupt)
+		}
+		var (
+			res replLine
+			ok  bool
+		)
+		select {
+		case <-ctx.Done():
+			if idleSig != nil {
+				signal.Stop(idleSig)
 			}
+			fmt.Fprintln(out)
+			return ctx.Err()
+		case <-idleSig:
+			signal.Stop(idleSig)
+			fmt.Fprintln(out)
+			return nil
+		case res, ok = <-lines:
+			if idleSig != nil {
+				signal.Stop(idleSig)
+			}
+		}
+		if !ok {
+			fmt.Fprintln(out)
 			return nil
 		}
-		line := strings.TrimSpace(scanner.Text())
+		if res.err != nil && !errors.Is(res.err, io.EOF) {
+			fmt.Fprintln(out)
+			return res.err
+		}
+		line := strings.TrimSpace(res.text)
 		if line == "" {
+			if errors.Is(res.err, io.EOF) {
+				fmt.Fprintln(out)
+				return nil
+			}
 			continue
 		}
 
-		if handled, output, quit, cmdErr := HandleSlashCommand(ctx, session, line); handled {
+		if isRetryCommand(line) {
+			// /retry undoes the newest turn and immediately re-runs its prompt;
+			// it must bypass the synchronous slash dispatcher.
+			retryPrompt, undoErr := UndoForRetry(ctx, session)
+			switch {
+			case errors.Is(undoErr, store.ErrNotFound):
+				fmt.Fprintln(out, "nothing to retry")
+				continue
+			case undoErr != nil:
+				fmt.Fprintf(errOut, "  ✗ %v\n", undoErr)
+				continue
+			case strings.TrimSpace(retryPrompt) == "":
+				fmt.Fprintln(out, "nothing to retry")
+				continue
+			}
+			fmt.Fprintf(errOut, "  ↻ retrying: %s\n", clipLine(retryPrompt, 100))
+			line = retryPrompt
+		} else if handled, output, quit, cmdErr := HandleSlashCommand(ctx, session, line); handled {
 			if output != "" {
 				fmt.Fprintln(out, output)
 			}

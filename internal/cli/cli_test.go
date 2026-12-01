@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,7 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"go-agent/internal/acp"
 	"go-agent/internal/store"
 )
 
@@ -37,6 +40,22 @@ func mustRun(t *testing.T, home, stdin string, args ...string) string {
 		t.Fatalf("go-agent %v failed: %v\nstdout:\n%s\nstderr:\n%s", args, err, out, errOut)
 	}
 	return out
+}
+
+// runCLIEnvHome executes a command with GO_AGENT_HOME set instead of --home, so
+// the --profile overlay applies (an explicit --home intentionally wins over
+// --profile).
+func runCLIEnvHome(t *testing.T, home, stdin string, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	t.Setenv("GO_AGENT_HOME", home)
+	cmd := NewRootCmd()
+	var out, errBuf bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&errBuf)
+	cmd.SetIn(strings.NewReader(stdin))
+	cmd.SetArgs(args)
+	err = cmd.Execute()
+	return out.String(), errBuf.String(), err
 }
 
 // newEchoProviderServer is an OpenAI-compatible SSE endpoint that replies
@@ -98,6 +117,98 @@ func setupEchoLLM(t *testing.T, home string) *httptest.Server {
 	mustRun(t, home, "", "config", "set", "model", "gpt-4o")
 	mustRun(t, home, "", "config", "set", "base_url", srv.URL)
 	return srv
+}
+
+// newCapturingProviderServer replies with a canned SSE response and publishes
+// each decoded request body on the returned channel.
+func newCapturingProviderServer(t *testing.T) (*httptest.Server, <-chan map[string]any) {
+	t.Helper()
+	bodies := make(chan map[string]any, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		select {
+		case bodies <- body:
+		default:
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		chunk := map[string]any{
+			"choices": []any{map[string]any{
+				"index":         0,
+				"delta":         map[string]any{"role": "assistant", "content": "canned response"},
+				"finish_reason": nil,
+			}},
+		}
+		data, _ := json.Marshal(chunk)
+		fmt.Fprintf(w, "data: %s\n\n", data)
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, bodies
+}
+
+// setupCapturingLLM configures the test home against a request-capturing mock.
+func setupCapturingLLM(t *testing.T, home string) <-chan map[string]any {
+	t.Helper()
+	srv, bodies := newCapturingProviderServer(t)
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	mustRun(t, home, "", "config", "init")
+	mustRun(t, home, "", "config", "set", "provider", "openai")
+	mustRun(t, home, "", "config", "set", "model", "gpt-4o")
+	mustRun(t, home, "", "config", "set", "base_url", srv.URL)
+	return bodies
+}
+
+// nextBody waits for one captured request body.
+func nextBody(t *testing.T, bodies <-chan map[string]any) map[string]any {
+	t.Helper()
+	select {
+	case body := <-bodies:
+		return body
+	case <-time.After(10 * time.Second):
+		t.Fatal("no provider request was recorded")
+		return nil
+	}
+}
+
+// userImageURL extracts the image_url value from the last user message's
+// multimodal content, or "" when none is present.
+func userImageURL(body map[string]any) string {
+	msgs, _ := body["messages"].([]any)
+	for i := len(msgs) - 1; i >= 0; i-- {
+		msg, _ := msgs[i].(map[string]any)
+		if msg == nil || msg["role"] != "user" {
+			continue
+		}
+		parts, ok := msg["content"].([]any)
+		if !ok {
+			continue
+		}
+		for _, part := range parts {
+			pm, _ := part.(map[string]any)
+			if pm == nil || pm["type"] != "image_url" {
+				continue
+			}
+			if img, ok := pm["image_url"].(map[string]any); ok {
+				if url, ok := img["url"].(string); ok {
+					return url
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func TestConfigInitAndGetSetShow(t *testing.T) {
@@ -487,5 +598,327 @@ func TestSingleQueryAgainstMockProvider(t *testing.T) {
 	mustRun(t, home, "", "config", "set", "base_url", "http://127.0.0.1:1")
 	if _, _, err := runCLI(t, home, "", "-q", "fail"); err == nil {
 		t.Fatal("-q against an unreachable endpoint succeeded, want error")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// profiles, effort, images, ACP
+// ---------------------------------------------------------------------------
+
+func TestProfileFlagKeepsStateSeparate(t *testing.T) {
+	home := t.TempDir()
+	setupEchoLLM(t, home)
+	mustRun(t, home, "", "profile", "create", "guest")
+
+	out, errOut, err := runCLIEnvHome(t, home, "", "--profile", "guest", "-q", "hello guest")
+	if err != nil {
+		t.Fatalf("--profile guest -q failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, errOut)
+	}
+	if !strings.Contains(out, "echo[gpt-4o]:hello guest") {
+		t.Fatalf("--profile guest stdout:\n%s", out)
+	}
+
+	// The run must land in the guest profile, never the base state.db.
+	baseDB := filepath.Join(home, "state.db")
+	if _, statErr := os.Stat(baseDB); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("base state.db created by a --profile run (stat err = %v)", statErr)
+	}
+	guestDB := filepath.Join(home, "profiles", "guest", "state.db")
+	st, err := store.Open(guestDB)
+	if err != nil {
+		t.Fatalf("open guest store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	sessions, err := st.ListSessions(context.Background(), 10, 0)
+	if err != nil {
+		t.Fatalf("list guest sessions: %v", err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("guest sessions = %d, want 1", len(sessions))
+	}
+
+	// The profile command itself still resolves the base home: a second create
+	// must not nest under profiles/guest.
+	mustRun(t, home, "", "--profile", "guest", "profile", "create", "work")
+	if _, err := os.Stat(filepath.Join(home, "profiles", "work")); err != nil {
+		t.Fatalf("profile create nested under the active profile: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "profiles", "guest", "profiles")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("profiles/guest/profiles exists: %v", err)
+	}
+}
+
+func TestEffortFlagReachesProvider(t *testing.T) {
+	home := t.TempDir()
+	bodies := setupCapturingLLM(t, home)
+
+	out, errOut, err := runCLI(t, home, "", "-q", "effort probe", "--effort", "high")
+	if err != nil {
+		t.Fatalf("--effort high failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, errOut)
+	}
+	body := nextBody(t, bodies)
+	if got, _ := body["reasoning_effort"].(string); got != "high" {
+		t.Fatalf("reasoning_effort = %q, want high (body: %v)", got, body)
+	}
+
+	// An invalid level is rejected before any request is made.
+	if _, _, err := runCLI(t, home, "", "-q", "x", "--effort", "insane"); err == nil {
+		t.Fatal("--effort insane succeeded, want error")
+	}
+}
+
+func TestImageFlagSendsMultimodalContent(t *testing.T) {
+	home := t.TempDir()
+	bodies := setupCapturingLLM(t, home)
+
+	imgPath := filepath.Join(t.TempDir(), "pixel.png")
+	content := append([]byte("\x89PNG\r\n\x1a\n"), []byte("test-image-payload")...)
+	if err := os.WriteFile(imgPath, content, 0o644); err != nil {
+		t.Fatalf("write image: %v", err)
+	}
+
+	out, errOut, err := runCLI(t, home, "", "-q", "what is this", "--image", imgPath)
+	if err != nil {
+		t.Fatalf("--image failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, errOut)
+	}
+	body := nextBody(t, bodies)
+	url := userImageURL(body)
+	if !strings.HasPrefix(url, "data:image/png;base64,") {
+		t.Fatalf("image_url = %q, want a PNG data URI (body: %v)", url, body)
+	}
+
+	// Unsupported files are rejected.
+	txtPath := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(txtPath, []byte("plain text"), 0o644); err != nil {
+		t.Fatalf("write txt: %v", err)
+	}
+	if _, _, err := runCLI(t, home, "", "-q", "x", "--image", txtPath); err == nil {
+		t.Fatal("--image with a text file succeeded, want error")
+	}
+
+	// Images require a single-query prompt.
+	if _, _, err := runCLI(t, home, "", "--image", imgPath); err == nil {
+		t.Fatal("--image without -q succeeded, want error")
+	}
+}
+
+func TestACPCommandEndToEnd(t *testing.T) {
+	home := t.TempDir()
+	setupEchoLLM(t, home)
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	t.Cleanup(func() { _ = inW.Close(); _ = outR.Close() })
+
+	cmd := NewRootCmd()
+	cmd.SetIn(inR)
+	cmd.SetOut(outW)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--home", home, "acp"})
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Execute() }()
+
+	enc := json.NewEncoder(inW)
+	dec := json.NewDecoder(outR)
+	send := func(v any) {
+		t.Helper()
+		if err := enc.Encode(v); err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+	}
+
+	// Decode frames on a helper goroutine so a stuck server fails the test
+	// instead of hanging it.
+	type readResult struct {
+		msg acp.RPCMessage
+		err error
+	}
+	frames := make(chan readResult, 64)
+	stopRead := make(chan struct{})
+	t.Cleanup(func() { close(stopRead) })
+	go func() {
+		for {
+			var msg acp.RPCMessage
+			err := dec.Decode(&msg)
+			select {
+			case frames <- readResult{msg: msg, err: err}:
+			case <-stopRead:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	read := func() acp.RPCMessage {
+		t.Helper()
+		select {
+		case res := <-frames:
+			if res.err != nil {
+				t.Fatalf("decode: %v", res.err)
+			}
+			return res.msg
+		case <-time.After(20 * time.Second):
+			t.Fatal("timed out waiting for an ACP frame")
+			return acp.RPCMessage{}
+		}
+	}
+
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"protocolVersion": acp.ProtocolVersion},
+	})
+	msg := read()
+	if string(msg.ID) != "1" || msg.Error != nil {
+		t.Fatalf("initialize response = %+v", msg)
+	}
+	var init acp.InitializeResult
+	if err := json.Unmarshal(msg.Result, &init); err != nil {
+		t.Fatalf("decode initialize result: %v", err)
+	}
+	if !init.AgentCapabilities.LoadSession {
+		t.Fatalf("agent does not advertise loadSession: %+v", init.AgentCapabilities)
+	}
+
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "session/new",
+		"params": map[string]any{"cwd": home, "mcpServers": []any{}},
+	})
+	msg = read()
+	if string(msg.ID) != "2" || msg.Error != nil {
+		t.Fatalf("session/new response = %+v", msg)
+	}
+	var newRes acp.SessionNewResult
+	if err := json.Unmarshal(msg.Result, &newRes); err != nil || newRes.SessionID == "" {
+		t.Fatalf("session/new result = %+v err=%v", newRes, err)
+	}
+	if newRes.Modes == nil || len(newRes.Modes.AvailableModes) != 4 {
+		t.Fatalf("session/new modes = %+v, want 4 approval modes", newRes.Modes)
+	}
+
+	// session/set_mode switches the approval policy.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "session/set_mode",
+		"params": map[string]any{"sessionId": newRes.SessionID, "modeId": "deny-dangerous"},
+	})
+	msg = read()
+	if string(msg.ID) != "4" || msg.Error != nil {
+		t.Fatalf("session/set_mode response = %+v", msg)
+	}
+
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+		"params": map[string]any{
+			"sessionId": newRes.SessionID,
+			"prompt":    []any{map[string]any{"type": "text", "text": "hello acp"}},
+		},
+	})
+
+	sawChunk := false
+	stopReason := ""
+	for stopReason == "" {
+		msg = read()
+		if string(msg.ID) == "3" {
+			if msg.Error != nil {
+				t.Fatalf("session/prompt error: %+v", msg.Error)
+			}
+			var res acp.SessionPromptResult
+			if err := json.Unmarshal(msg.Result, &res); err != nil {
+				t.Fatalf("decode prompt result: %v", err)
+			}
+			stopReason = res.StopReason
+			break
+		}
+		if msg.Method == "session/update" {
+			var upd acp.SessionUpdate
+			if err := json.Unmarshal(msg.Params, &upd); err != nil {
+				t.Fatalf("decode session/update: %v", err)
+			}
+			if upd.Update.SessionUpdate == acp.UpdateAgentMessageChunk {
+				sawChunk = true
+			}
+		}
+	}
+	if !sawChunk {
+		t.Fatal("no agent_message_chunk notification was sent")
+	}
+	if stopReason != acp.StopEndTurn {
+		t.Fatalf("stopReason = %q, want %q", stopReason, acp.StopEndTurn)
+	}
+
+	// session/load replays the persisted conversation as streamed history.
+	send(map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "session/load",
+		"params": map[string]any{"sessionId": newRes.SessionID, "cwd": home, "mcpServers": []any{}},
+	})
+	var sawUserHistory, sawAgentHistory bool
+	for loaded := false; !loaded; {
+		msg = read()
+		if string(msg.ID) == "5" {
+			if msg.Error != nil {
+				t.Fatalf("session/load error: %+v", msg.Error)
+			}
+			loaded = true
+			break
+		}
+		if msg.Method == "session/update" {
+			var upd acp.SessionUpdate
+			if err := json.Unmarshal(msg.Params, &upd); err != nil {
+				t.Fatalf("decode load update: %v", err)
+			}
+			switch upd.Update.SessionUpdate {
+			case acp.UpdateUserMessageChunk:
+				sawUserHistory = true
+			case acp.UpdateAgentMessageChunk:
+				sawAgentHistory = true
+			}
+		}
+	}
+	if !sawUserHistory || !sawAgentHistory {
+		t.Fatalf("session/load history replay: user=%v agent=%v", sawUserHistory, sawAgentHistory)
+	}
+
+	// Closing stdin ends the server cleanly.
+	_ = inW.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("acp exited with error: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("acp did not exit after stdin closed")
+	}
+}
+
+func TestProfileFlagAppliesToConfigAndFailsClosedWhenMissing(t *testing.T) {
+	home := t.TempDir()
+	mustRun(t, home, "", "config", "init")
+	mustRun(t, home, "", "profile", "create", "guest")
+
+	// Missing profile fails closed and does NOT silently create a directory.
+	if _, _, err := runCLIEnvHome(t, home, "", "--profile", "doesnotexist", "config", "get", "approval_mode"); err == nil {
+		t.Fatal("expected missing --profile to fail closed")
+	}
+	if _, err := os.Stat(filepath.Join(home, "profiles", "doesnotexist")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing profile directory was created: stat err=%v", err)
+	}
+
+	// `config get` with --profile reads the profile's own config (and works with --home too).
+	out, errOut, err := runCLI(t, home, "", "--profile", "guest", "config", "get", "approval_mode")
+	if err != nil {
+		t.Fatalf("--home + --profile guest config get failed: %v\nstdout:\n%s\nstderr:\n%s", err, out, errOut)
+	}
+	if strings.TrimSpace(out) != "deny-dangerous" {
+		t.Fatalf("guest approval_mode = %q, want deny-dangerous", strings.TrimSpace(out))
+	}
+
+	// `config set` with --profile writes only to the profile, leaving default untouched.
+	if _, errOut, err := runCLI(t, home, "", "--profile", "guest", "config", "set", "model", "guest-only-model"); err != nil {
+		t.Fatalf("--profile guest config set failed: %v\nstderr:\n%s", err, errOut)
+	}
+	baseModel := strings.TrimSpace(mustRun(t, home, "", "config", "get", "model"))
+	if baseModel == "guest-only-model" {
+		t.Fatalf("base config mutated by --profile guest config set: %q", baseModel)
 	}
 }

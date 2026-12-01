@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -730,5 +731,205 @@ func TestAnthropicDefaultEndpointAndMaxTokens(t *testing.T) {
 	body := buildAnthropicRequest(ChatRequest{Model: "m"})
 	if body.MaxTokens != anthropicDefaultMaxTokens {
 		t.Errorf("MaxTokens = %d, want %d", body.MaxTokens, anthropicDefaultMaxTokens)
+	}
+}
+
+// --- multimodal vision -----------------------------------------------------
+
+func TestOpenAIVisionWireFormat(t *testing.T) {
+	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+	jpeg := []byte{0xff, 0xd8, 0xff, 0xe0}
+
+	msgs := buildOpenAIMessages("", []Message{
+		{Role: RoleUser, Content: "What is in these?", Images: []ImagePart{
+			{MIMEType: "image/png", Data: png, Filename: "a.png"},
+			{Data: jpeg},             // no MIME type -> image/png default
+			{MIMEType: "image/webp"}, // no data -> skipped
+		}},
+		{Role: RoleUser, Content: "plain turn"},
+	})
+	if len(msgs) != 2 {
+		t.Fatalf("messages len = %d, want 2", len(msgs))
+	}
+
+	parts, ok := msgs[0].Content.([]openAIContentPart)
+	if !ok {
+		t.Fatalf("image message content = %T, want []openAIContentPart", msgs[0].Content)
+	}
+	if len(parts) != 3 {
+		t.Fatalf("content parts len = %d, want 3: %#v", len(parts), parts)
+	}
+	if parts[0].Type != "text" || parts[0].Text != "What is in these?" {
+		t.Errorf("parts[0] = %+v, want text part", parts[0])
+	}
+	wantPNG := "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+	if parts[1].Type != "image_url" || parts[1].ImageURL == nil || parts[1].ImageURL.URL != wantPNG {
+		t.Errorf("parts[1] = %+v, want image_url %q", parts[1], wantPNG)
+	}
+	wantDefault := "data:image/png;base64," + base64.StdEncoding.EncodeToString(jpeg)
+	if parts[2].Type != "image_url" || parts[2].ImageURL == nil || parts[2].ImageURL.URL != wantDefault {
+		t.Errorf("parts[2] = %+v, want image_url %q", parts[2], wantDefault)
+	}
+
+	// Turns without images keep the historical plain-string content form.
+	if s, ok := msgs[1].Content.(string); !ok || s != "plain turn" {
+		t.Errorf("text-only content = %#v, want string %q", msgs[1].Content, "plain turn")
+	}
+
+	// The marshalled wire shape must use OpenAI's content-part schema.
+	raw, err := json.Marshal(msgs[0])
+	if err != nil {
+		t.Fatalf("marshal message: %v", err)
+	}
+	for _, want := range []string{
+		`"type":"text"`,
+		`"type":"image_url"`,
+		`"image_url":{"url":"` + wantPNG + `"}`,
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("wire JSON missing %s: %s", want, raw)
+		}
+	}
+}
+
+func TestAnthropicVisionWireFormatAndCacheControl(t *testing.T) {
+	jpeg := []byte{0xff, 0xd8, 0xff, 0xe0}
+	png := []byte{0x89, 'P', 'N', 'G'}
+
+	body := buildAnthropicRequest(ChatRequest{
+		Model: "claude-test",
+		Messages: []Message{
+			{Role: RoleUser, Content: "first:", Images: []ImagePart{{MIMEType: "image/jpeg", Data: jpeg}}},
+			{Role: RoleAssistant, Content: "a cat"},
+			{Role: RoleUser, Content: "second:", Images: []ImagePart{{Data: png}}},
+			// Adjacent user turn merges into the previous one, images included.
+			{Role: RoleUser, Content: "more text"},
+		},
+	})
+
+	if len(body.Messages) != 3 {
+		t.Fatalf("messages len = %d, want 3: %+v", len(body.Messages), body.Messages)
+	}
+	if got := []string{body.Messages[0].Role, body.Messages[1].Role, body.Messages[2].Role}; !reflect.DeepEqual(got, []string{"user", "assistant", "user"}) {
+		t.Fatalf("roles = %v, want [user assistant user]", got)
+	}
+
+	// First user turn: text then image, image carrying the cache breakpoint.
+	m0 := body.Messages[0].Content
+	if len(m0) != 2 {
+		t.Fatalf("messages[0].content len = %d, want 2: %+v", len(m0), m0)
+	}
+	if m0[0].Type != "text" || m0[0].Text != "first:" {
+		t.Errorf("messages[0].content[0] = %+v, want text block", m0[0])
+	}
+	img0 := m0[1]
+	if img0.Type != "image" || img0.Source == nil {
+		t.Fatalf("messages[0].content[1] = %+v, want image block with source", img0)
+	}
+	if img0.Source.Type != "base64" || img0.Source.MediaType != "image/jpeg" ||
+		img0.Source.Data != base64.StdEncoding.EncodeToString(jpeg) {
+		t.Errorf("image source = %+v", img0.Source)
+	}
+	if img0.CacheControl == nil || img0.CacheControl.Type != "ephemeral" {
+		t.Errorf("image block missing cache breakpoint: %+v", img0)
+	}
+	if m0[0].CacheControl != nil {
+		t.Errorf("text block unexpectedly carries cache_control: %+v", m0[0])
+	}
+
+	// Merged last user turn: text, image (default MIME), then merged text.
+	m2 := body.Messages[2].Content
+	if len(m2) != 3 {
+		t.Fatalf("messages[2].content len = %d, want 3: %+v", len(m2), m2)
+	}
+	if m2[0].Type != "text" || m2[0].Text != "second:" {
+		t.Errorf("messages[2].content[0] = %+v", m2[0])
+	}
+	if m2[1].Type != "image" || m2[1].Source == nil || m2[1].Source.MediaType != "image/png" {
+		t.Errorf("messages[2].content[1] = %+v, want image/png block", m2[1])
+	}
+	if m2[2].Type != "text" || m2[2].Text != "more text" {
+		t.Errorf("messages[2].content[2] = %+v, want merged trailing text", m2[2])
+	}
+	if m2[2].CacheControl != nil {
+		t.Errorf("last user block unexpectedly carries cache_control: %+v", m2[2])
+	}
+
+	// Wire shape: image blocks marshal as Anthropic base64 image sources.
+	raw, err := json.Marshal(body.Messages[0])
+	if err != nil {
+		t.Fatalf("marshal message: %v", err)
+	}
+	for _, want := range []string{
+		`"type":"image"`,
+		`"source":{"type":"base64","media_type":"image/jpeg","data":"` + base64.StdEncoding.EncodeToString(jpeg) + `"}`,
+		`"cache_control":{"type":"ephemeral"}`,
+	} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("wire JSON missing %s: %s", want, raw)
+		}
+	}
+}
+
+func TestAnthropicThinkingBlocksCapturedAndReplayed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sw := newSSEWriter(w)
+		sw.event("message_start", `{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":10,"output_tokens":1}}}`)
+		sw.event("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`)
+		sw.event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}`)
+		sw.event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc"}}`)
+		sw.event("content_block_stop", `{"type":"content_block_stop","index":0}`)
+		sw.event("content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"lookup"}}`)
+		sw.event("content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`)
+		sw.event("content_block_stop", `{"type":"content_block_stop","index":1}`)
+		sw.event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}`)
+		sw.event("message_stop", `{"type":"message_stop"}`)
+	}))
+	defer srv.Close()
+
+	p := NewAnthropicProvider(ProviderConfig{BaseURL: srv.URL, APIKey: "sk-ant-test"})
+	resp, err := Collect(context.Background(), p, ChatRequest{
+		Model:           "claude-sonnet-4-5",
+		ReasoningEffort: "medium",
+		Messages:        []Message{{Role: RoleUser, Content: "go"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if len(resp.ThinkingBlocks) != 1 || resp.ThinkingBlocks[0].Thinking != "step 1" || resp.ThinkingBlocks[0].Signature != "sig_abc" {
+		t.Fatalf("ThinkingBlocks = %+v", resp.ThinkingBlocks)
+	}
+
+	// Replaying the signed thinking block keeps thinking enabled and prepends
+	// the thinking block ahead of tool_use.
+	next := buildAnthropicRequest(ChatRequest{
+		Model:           "claude-sonnet-4-5",
+		ReasoningEffort: "medium",
+		Messages: []Message{
+			{Role: RoleUser, Content: "go"},
+			{Role: RoleAssistant, ThinkingBlocks: resp.ThinkingBlocks, ToolCalls: resp.ToolCalls},
+			{Role: RoleTool, ToolCallID: "toolu_1", Content: "ok"},
+		},
+	})
+	if next.Thinking == nil {
+		t.Fatal("expected thinking enabled when signed ThinkingBlocks are replayed")
+	}
+	if got := next.Messages[1].Content; len(got) < 2 || got[0].Type != "thinking" || got[0].Signature != "sig_abc" || got[1].Type != "tool_use" {
+		t.Fatalf("replayed assistant blocks = %+v", got)
+	}
+
+	// Missing thinking blocks on an in-turn assistant tool_use omits thinking so
+	// Anthropic does not return HTTP 400.
+	fallback := buildAnthropicRequest(ChatRequest{
+		Model:           "claude-sonnet-4-5",
+		ReasoningEffort: "medium",
+		Messages: []Message{
+			{Role: RoleUser, Content: "go"},
+			{Role: RoleAssistant, ToolCalls: resp.ToolCalls},
+			{Role: RoleTool, ToolCallID: "toolu_1", Content: "ok"},
+		},
+	})
+	if fallback.Thinking != nil {
+		t.Fatalf("expected thinking omitted when tool_use lacks signed thinking block, got %+v", fallback.Thinking)
 	}
 }

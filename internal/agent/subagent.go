@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"go-agent/internal/llm"
+	"go-agent/internal/redact"
 	"go-agent/internal/tools"
 )
 
@@ -149,10 +150,10 @@ func (r *SubagentRunner) runOne(ctx context.Context, task tools.DelegateTaskInpu
 	}
 
 	text, iterations, err := r.runLoop(ctx, task, workDir, registry)
-	out.Output = text
+	out.Output = redact.Redact(text)
 	out.Iterations = iterations
 	if err != nil {
-		out.Err = err.Error()
+		out.Err = redact.Redact(err.Error())
 	}
 	out.Duration = time.Since(start)
 	return out
@@ -242,6 +243,7 @@ func (r *SubagentRunner) invokeChildTool(ctx context.Context, registry *tools.Re
 		text string
 		err  error
 	}
+	callCtx := tools.WithToolCallID(ctx, call.ID)
 	done := make(chan result, 1)
 	go func() {
 		defer func() {
@@ -249,8 +251,8 @@ func (r *SubagentRunner) invokeChildTool(ctx context.Context, registry *tools.Re
 				done <- result{err: fmt.Errorf("panicked: %v", p)}
 			}
 		}()
-		text, err := t.Execute(ctx, args)
-		done <- result{text: text, err: err}
+		text, err := t.Execute(callCtx, args)
+		done <- result{text: redact.Redact(text), err: err}
 	}()
 
 	select {
@@ -258,10 +260,11 @@ func (r *SubagentRunner) invokeChildTool(ctx context.Context, registry *tools.Re
 		return "error: " + ctx.Err().Error()
 	case res := <-done:
 		if res.err != nil {
+			errMsg := redact.Redact(res.err.Error())
 			if res.text == "" {
-				return "error: " + res.err.Error()
+				return "error: " + errMsg
 			}
-			return res.text + "\nerror: " + res.err.Error()
+			return res.text + "\nerror: " + errMsg
 		}
 		return res.text
 	}

@@ -1,0 +1,305 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"go-agent/internal/llm"
+	"go-agent/internal/memory"
+	"go-agent/internal/skills"
+	"go-agent/internal/tools"
+)
+
+// Background review defaults.
+const (
+	// backgroundReviewMaxIterations bounds the reviewer's tool loop.
+	backgroundReviewMaxIterations = 4
+	// backgroundReviewMaxTokens caps each reviewer completion.
+	backgroundReviewMaxTokens = 2048
+	// backgroundReviewTimeout bounds a whole review pass.
+	backgroundReviewTimeout = 2 * time.Minute
+	// backgroundReviewSnippetCap bounds the transcript excerpt handed to the
+	// reviewer.
+	backgroundReviewSnippetCap = 8 * 1024
+	// backgroundReviewToolCap bounds each tool result the reviewer reads.
+	backgroundReviewToolCap = 16 * 1024
+)
+
+// backgroundReviewPrompt is the reviewer's frozen system prompt. The reviewer
+// is deliberately restricted to learning tools: it must never run commands,
+// edit files or delegate work.
+const backgroundReviewPrompt = `You are a background learning reviewer. A turn just finished; decide whether it produced durable, reusable knowledge.
+
+Save something only when it is durable and would change future behavior:
+- a stable user preference or fact about the user (use memory target "user"),
+- an environment quirk, project convention or reusable procedure (use memory target "memory", or skill_manage for a multi-step procedure worth repeating).
+
+Never store transient task state, file contents, command output, secrets or credentials.
+Read existing memory and skills before adding so you do not duplicate entries.
+You have only these tools: memory, skills_list, skill_view, skill_manage. You cannot run commands or edit files.
+If nothing durable was learned, reply with exactly NOOP and make no tool calls.
+Otherwise make the tool calls and finish with a one-line summary of what you saved.`
+
+// BackgroundReviewerConfig configures a BackgroundReviewer.
+type BackgroundReviewerConfig struct {
+	// Provider runs the review; SummaryProvider, when set, is preferred.
+	Provider        llm.Provider
+	SummaryProvider llm.Provider
+	// Model is the model identifier for reviewer calls.
+	Model string
+	// MaxTokens caps each reviewer completion (default 2048).
+	MaxTokens int
+	// Learning targets. At least one must be configured.
+	Memory        *memory.Store
+	SkillsLoader  *skills.Loader
+	SkillsManager *skills.Manager
+}
+
+// BackgroundReviewer runs an isolated post-turn learning review in a
+// background goroutine. At most one review runs at a time; triggers while busy
+// are skipped. Its tool registry is frozen at construction and contains only
+// the learning tools, so a review can never run commands or mutate the
+// workspace.
+type BackgroundReviewer struct {
+	provider      llm.Provider
+	model         string
+	maxTokens     int
+	maxIterations int
+
+	registry *tools.Registry
+	toolDefs []llm.ToolDef
+
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+
+	mu     sync.Mutex
+	busy   bool
+	closed bool
+	wg     sync.WaitGroup
+}
+
+// NewBackgroundReviewer creates a reviewer. It returns nil when no provider or
+// no learning tool (memory or skill management) is configured, in which case
+// review passes are simply disabled.
+func NewBackgroundReviewer(cfg BackgroundReviewerConfig) *BackgroundReviewer {
+	provider := cfg.Provider
+	if cfg.SummaryProvider != nil {
+		provider = cfg.SummaryProvider
+	}
+	if provider == nil {
+		return nil
+	}
+
+	registry := tools.NewRegistry()
+	if cfg.Memory != nil {
+		registry.Register(tools.NewMemoryTool(cfg.Memory))
+	}
+	if cfg.SkillsLoader != nil {
+		registry.Register(tools.NewSkillsListTool(cfg.SkillsLoader))
+		registry.Register(tools.NewSkillViewTool(cfg.SkillsLoader))
+	}
+	if cfg.SkillsManager != nil {
+		registry.Register(tools.NewSkillManageTool(cfg.SkillsManager))
+	}
+	if registry.Len() == 0 {
+		return nil
+	}
+
+	maxTokens := cfg.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = backgroundReviewMaxTokens
+	}
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	return &BackgroundReviewer{
+		provider:      provider,
+		model:         strings.TrimSpace(cfg.Model),
+		maxTokens:     maxTokens,
+		maxIterations: backgroundReviewMaxIterations,
+		registry:      registry,
+		toolDefs:      sortedToolDefs(registry),
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
+	}
+}
+
+// Tools returns the frozen reviewer tool definitions. The returned slice must
+// not be modified.
+func (r *BackgroundReviewer) Tools() []llm.ToolDef {
+	if r == nil {
+		return nil
+	}
+	return r.toolDefs
+}
+
+// Schedule starts a review of snippet unless one is already running. It never
+// blocks the caller. The review is detached from ctx's cancellation (a
+// finished turn's ctx is usually cancelled immediately) but keeps ctx values
+// and has its own timeout.
+func (r *BackgroundReviewer) Schedule(ctx context.Context, snippet string) {
+	if r == nil || strings.TrimSpace(snippet) == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.busy || r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.busy = true
+	r.wg.Add(1)
+	r.mu.Unlock()
+
+	go func() {
+		defer r.wg.Done()
+		defer func() {
+			r.mu.Lock()
+			r.busy = false
+			r.mu.Unlock()
+		}()
+
+		parent := r.baseCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		runCtx, cancel := context.WithTimeout(parent, backgroundReviewTimeout)
+		defer cancel()
+		r.review(runCtx, snippet)
+	}()
+}
+
+// Close rejects new review passes and cancels any in-flight review.
+func (r *BackgroundReviewer) Close() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.closed = true
+	cancel := r.baseCancel
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Shutdown cancels any in-flight review and waits until it finishes or ctx expires.
+func (r *BackgroundReviewer) Shutdown(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	r.Close()
+	done := make(chan struct{})
+	go func() {
+		r.wg.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		<-done
+		return nil
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Wait blocks until every scheduled review has finished. It is safe to call
+// concurrently and is a no-op on a nil reviewer.
+func (r *BackgroundReviewer) Wait() {
+	if r == nil {
+		return
+	}
+	r.wg.Wait()
+}
+
+// review is the isolated ReAct loop. It stops at the first response without
+// tool calls (the NOOP path) or after maxIterations.
+func (r *BackgroundReviewer) review(ctx context.Context, snippet string) {
+	snippet = capString(snippet, backgroundReviewSnippetCap)
+	messages := []llm.Message{{
+		Role:    llm.RoleUser,
+		Content: "Completed turn excerpt:\n\n" + snippet + "\n\nDecide whether to save durable knowledge, or reply NOOP.",
+	}}
+
+	for iter := 0; iter < r.maxIterations; iter++ {
+		if ctx.Err() != nil {
+			return
+		}
+		resp, err := llm.Collect(ctx, r.provider, llm.ChatRequest{
+			Model:        r.model,
+			SystemPrompt: backgroundReviewPrompt,
+			Messages:     messages,
+			Tools:        r.toolDefs,
+			MaxTokens:    r.maxTokens,
+		}, nil)
+		if err != nil {
+			return
+		}
+		if len(resp.ToolCalls) == 0 {
+			return
+		}
+		messages = append(messages, llm.Message{
+			Role:      llm.RoleAssistant,
+			Content:   resp.Content,
+			ToolCalls: resp.ToolCalls,
+		})
+		for _, call := range resp.ToolCalls {
+			messages = append(messages, llm.Message{
+				Role:       llm.RoleTool,
+				Content:    r.invoke(ctx, call),
+				ToolCallID: call.ID,
+				ToolName:   call.Name,
+			})
+		}
+	}
+}
+
+// invoke runs one reviewer tool call defensively: unknown tools, bad JSON and
+// panics become tool-result text instead of aborting the pass.
+func (r *BackgroundReviewer) invoke(ctx context.Context, call llm.ToolCall) string {
+	t, ok := r.registry.Get(call.Name)
+	if !ok {
+		return fmt.Sprintf("error: tool %q is not available to the background reviewer", call.Name)
+	}
+	args := json.RawMessage(call.Arguments)
+	if strings.TrimSpace(call.Arguments) == "" {
+		args = json.RawMessage("{}")
+	}
+	if !json.Valid(args) {
+		return fmt.Sprintf("error: tool %q arguments are not valid JSON", call.Name)
+	}
+
+	type result struct {
+		text string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer func() {
+			if p := recover(); p != nil {
+				done <- result{err: fmt.Errorf("panicked: %v", p)}
+			}
+		}()
+		text, err := t.Execute(ctx, args)
+		done <- result{text: text, err: err}
+	}()
+
+	var res result
+	select {
+	case <-ctx.Done():
+		return "error: " + ctx.Err().Error()
+	case res = <-done:
+	}
+	text := capString(res.text, backgroundReviewToolCap)
+	if res.err != nil {
+		if text == "" {
+			return "error: " + res.err.Error()
+		}
+		return text + "\nerror: " + res.err.Error()
+	}
+	return text
+}

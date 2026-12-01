@@ -628,6 +628,222 @@ func TestCompressMessagesDerivedSeqAndErrors(t *testing.T) {
 	})
 }
 
+func TestDeleteLastTurn(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	sess := mustCreateSession(t, s, "cli")
+
+	firstUser := mustAppend(t, s, sess.ID, "user", "first question")
+	firstAnswer := mustAppend(t, s, sess.ID, "assistant", "first answer")
+	before, _ := s.GetSession(ctx, sess.ID)
+
+	// Second turn: user prompt, assistant tool call, tool result, final answer.
+	userMsg := mustAppend(t, s, sess.ID, "user", "second question")
+	toolCall := &Message{
+		SessionID:     sess.ID,
+		Role:          "assistant",
+		Content:       "let me check",
+		ToolCallsJSON: `[{"id":"call-1","name":"terminal"}]`,
+	}
+	if err := s.AppendMessage(ctx, toolCall); err != nil {
+		t.Fatalf("append tool call: %v", err)
+	}
+	toolResult := &Message{
+		SessionID:  sess.ID,
+		Role:       "tool",
+		Content:    "terminal output",
+		ToolCallID: "call-1",
+		ToolName:   "terminal",
+	}
+	if err := s.AppendMessage(ctx, toolResult); err != nil {
+		t.Fatalf("append tool result: %v", err)
+	}
+	finalAnswer := mustAppend(t, s, sess.ID, "assistant", "final answer")
+
+	// A third user message would become the "latest" turn, so delete only
+	// after confirming the full second turn is what goes.
+	removedPrompt, removedCount, err := s.DeleteLastTurn(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("DeleteLastTurn: %v", err)
+	}
+	if removedPrompt != "second question" {
+		t.Fatalf("removed prompt = %q", removedPrompt)
+	}
+	if removedCount != 4 {
+		t.Fatalf("removed count = %d, want 4", removedCount)
+	}
+
+	all, err := s.GetAllMessages(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetAllMessages: %v", err)
+	}
+	if len(all) != 2 || all[0].ID != firstUser.ID || all[1].ID != firstAnswer.ID {
+		t.Fatalf("remaining messages = %+v", all)
+	}
+	for _, msg := range all {
+		if msg.ID == userMsg.ID || msg.ID == finalAnswer.ID || msg.ID == toolCall.ID || msg.ID == toolResult.ID {
+			t.Fatalf("deleted turn message survived: %+v", msg)
+		}
+	}
+	active, _ := s.GetActiveMessages(ctx, sess.ID)
+	if len(active) != 2 {
+		t.Fatalf("active messages = %v", messageSeqs(active))
+	}
+
+	// The deleted messages are gone from the FTS index too.
+	if hits, err := s.SearchMessages(ctx, "second", "", 10); err != nil || len(hits) != 0 {
+		t.Fatalf("deleted turn still searchable: %+v, %v", hits, err)
+	}
+	if hits, err := s.SearchMessages(ctx, "terminal output", "", 10); err != nil || len(hits) != 0 {
+		t.Fatalf("deleted tool result still searchable: %+v, %v", hits, err)
+	}
+	if hits, err := s.SearchMessages(ctx, "first answer", "", 10); err != nil || len(hits) != 1 || hits[0].MessageID != firstAnswer.ID {
+		t.Fatalf("earlier turn lost from FTS: %+v, %v", hits, err)
+	}
+
+	// updated_at moved forward.
+	after, _ := s.GetSession(ctx, sess.ID)
+	if after.UpdatedAt.Before(before.UpdatedAt) {
+		t.Fatalf("updated_at went backwards: %v -> %v", before.UpdatedAt, after.UpdatedAt)
+	}
+
+	// The remaining first turn is now the last turn.
+	removedPrompt, removedCount, err = s.DeleteLastTurn(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("second DeleteLastTurn: %v", err)
+	}
+	if removedPrompt != "first question" || removedCount != 2 {
+		t.Fatalf("second removal = %q, %d", removedPrompt, removedCount)
+	}
+	if all, _ := s.GetAllMessages(ctx, sess.ID); len(all) != 0 {
+		t.Fatalf("session should be empty, has %d messages", len(all))
+	}
+
+	if _, _, err := s.DeleteLastTurn(ctx, sess.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("empty session error = %v, want ErrNotFound", err)
+	}
+	if _, _, err := s.DeleteLastTurn(ctx, ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("empty id error = %v, want ErrNotFound", err)
+	}
+	if _, _, err := s.DeleteLastTurn(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing session error = %v, want ErrNotFound", err)
+	}
+
+	// A session with no user messages has no turn to delete.
+	assistantOnly := mustCreateSession(t, s, "cli")
+	mustAppend(t, s, assistantOnly.ID, "assistant", "orphan assistant message")
+	if _, _, err := s.DeleteLastTurn(ctx, assistantOnly.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("assistant-only error = %v, want ErrNotFound", err)
+	}
+	if all, _ := s.GetAllMessages(ctx, assistantOnly.ID); len(all) != 1 {
+		t.Fatalf("assistant-only messages changed: %d", len(all))
+	}
+}
+
+func TestDeleteLastTurnKeepsCompressedHistory(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	sess := mustCreateSession(t, s, "cli")
+
+	oldUser := mustAppend(t, s, sess.ID, "user", "old question")
+	oldAnswer := mustAppend(t, s, sess.ID, "assistant", "old answer")
+	summary, err := s.CompressMessages(ctx, sess.ID, []int64{oldUser.ID, oldAnswer.ID}, "summary of the old turn", 0)
+	if err != nil {
+		t.Fatalf("CompressMessages: %v", err)
+	}
+
+	newUser := mustAppend(t, s, sess.ID, "user", "new question")
+	newAnswer := mustAppend(t, s, sess.ID, "assistant", "new answer")
+
+	removedPrompt, removedCount, err := s.DeleteLastTurn(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("DeleteLastTurn: %v", err)
+	}
+	if removedPrompt != "new question" || removedCount != 2 {
+		t.Fatalf("removed = %q, %d, want new question, 2", removedPrompt, removedCount)
+	}
+
+	// Compressed originals and the summary survive.
+	all, err := s.GetAllMessages(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetAllMessages: %v", err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("remaining messages = %d (%+v)", len(all), all)
+	}
+	var sawOldUser, sawOldAnswer, sawSummary bool
+	for _, msg := range all {
+		switch msg.ID {
+		case oldUser.ID:
+			sawOldUser = true
+		case oldAnswer.ID:
+			sawOldAnswer = true
+		case summary.ID:
+			sawSummary = true
+			if msg.Role != "summary" || msg.IsCompressed {
+				t.Fatalf("summary damaged: %+v", msg)
+			}
+		}
+		if msg.ID == newUser.ID || msg.ID == newAnswer.ID {
+			t.Fatalf("new turn survived deletion: %+v", msg)
+		}
+	}
+	if !sawOldUser || !sawOldAnswer || !sawSummary {
+		t.Fatalf("compressed history lost: user=%v answer=%v summary=%v", sawOldUser, sawOldAnswer, sawSummary)
+	}
+
+	active, err := s.GetActiveMessages(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetActiveMessages: %v", err)
+	}
+	if len(active) != 1 || active[0].ID != summary.ID {
+		t.Fatalf("active messages = %+v", active)
+	}
+
+	// Compressed content is still searchable.
+	if hits, err := s.SearchMessages(ctx, "old answer", "", 10); err != nil || len(hits) != 1 {
+		t.Fatalf("compressed search = %+v, %v", hits, err)
+	}
+	if hits, err := s.SearchMessages(ctx, "new answer", "", 10); err != nil || len(hits) != 0 {
+		t.Fatalf("deleted answer search = %+v, %v", hits, err)
+	}
+}
+
+func TestDeleteLastTurnDoesNotCrossSummaryBoundary(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	sess := mustCreateSession(t, s, "cli")
+
+	// Head user/assistant stay uncompressed; middle gets compressed into summary.
+	mustAppend(t, s, sess.ID, "user", "retained head question")
+	mustAppend(t, s, sess.ID, "assistant", "retained head answer")
+	midUser := mustAppend(t, s, sess.ID, "user", "middle question")
+	midAns := mustAppend(t, s, sess.ID, "assistant", "middle answer")
+	summary, err := s.CompressMessages(ctx, sess.ID, []int64{midUser.ID, midAns.ID}, "middle summary", midUser.Seq)
+	if err != nil {
+		t.Fatalf("CompressMessages: %v", err)
+	}
+
+	// No user message exists after summary: DeleteLastTurn must return ErrNotFound
+	// rather than jumping backward across the summary and deleting it.
+	if _, _, err := s.DeleteLastTurn(ctx, sess.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteLastTurn across summary boundary = %v, want ErrNotFound", err)
+	}
+	active, err := s.GetActiveMessages(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetActiveMessages: %v", err)
+	}
+	foundSummary := false
+	for _, m := range active {
+		if m.ID == summary.ID {
+			foundSummary = true
+		}
+	}
+	if !foundSummary {
+		t.Fatalf("summary was deleted by DeleteLastTurn: %+v", active)
+	}
+}
+
 func TestSearchMessages(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()

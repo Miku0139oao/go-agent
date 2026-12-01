@@ -1,0 +1,509 @@
+package tools
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"go-agent/internal/redact"
+)
+
+// Limits for the run_go tool.
+const (
+	runGoDefaultTimeout = 30 * time.Second
+	runGoMaxTimeout     = 120 * time.Second
+	runGoMaxOutput      = 32 * 1024
+	runGoKillGrace      = 5 * time.Second
+	runGoGoMod          = "module script\n\ngo 1.21\n"
+	runGoTempPrefix     = "go-agent-rungo-"
+)
+
+// RunGoTool compiles and runs a small Go program in a throwaway module. It is
+// the preferred scripting tool: type-checked at compile time, fast under a
+// warm GOCACHE, and runnable on every platform the agent supports.
+type RunGoTool struct {
+	workDir string
+	guard   *CommandGuard
+	backend ExecBackend
+}
+
+// HasGoToolchain reports whether a "go" binary is available on PATH.
+func HasGoToolchain() bool {
+	_, err := exec.LookPath("go")
+	return err == nil
+}
+
+// NewRunGoTool creates a run_go tool rooted at workDir. A nil guard uses
+// deny-dangerous mode, matching the other execution tools.
+func NewRunGoTool(workDir string, guard *CommandGuard) *RunGoTool {
+	if guard == nil {
+		guard = NewCommandGuard(ApprovalDenyDangerous, nil)
+	}
+	return &RunGoTool{workDir: workDir, guard: guard}
+}
+
+// SetBackend routes script execution through b (for example a Docker sandbox).
+// When b is nil the script runs directly on the host.
+func (t *RunGoTool) SetBackend(b ExecBackend) { t.backend = b }
+
+// Name implements Tool.
+func (t *RunGoTool) Name() string { return "run_go" }
+
+// Description implements Tool.
+func (t *RunGoTool) Description() string {
+	return "Run a short Go program and return its output, exit code and duration. " +
+		"Pass complete package main Go source code, including any imports; fragments without a package clause are " +
+		"wrapped in package main / func main() automatically. Use this for computation, JSON/CSV/text transformation " +
+		"and batch processing instead of ad-hoc Python scripts. The program runs in a temporary module; relative " +
+		"paths resolve against working_dir. Output is capped at 32KB and timed out at 120s."
+}
+
+// ParametersSchema implements Tool.
+func (t *RunGoTool) ParametersSchema() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"code": map[string]any{
+				"type":        "string",
+				"description": "Go source to run. Prefer a complete `package main` program with imports and func main(); a bare function body is wrapped automatically.",
+			},
+			"args": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Optional command-line arguments exposed to the program via os.Args.",
+			},
+			"working_dir": map[string]any{
+				"type":        "string",
+				"description": "Directory to run the program in. Defaults to the agent workspace directory.",
+			},
+			"timeout_seconds": map[string]any{
+				"type":        "integer",
+				"description": "Timeout in seconds (default 30, maximum 120).",
+			},
+		},
+		"required":             []string{"code"},
+		"additionalProperties": false,
+	}
+}
+
+type runGoArgs struct {
+	Code           string   `json:"code"`
+	Args           []string `json:"args"`
+	WorkingDir     string   `json:"working_dir"`
+	TimeoutSeconds int      `json:"timeout_seconds"`
+}
+
+var dangerousGoImports = map[string]string{
+	"os/exec":                  "external process execution (os/exec)",
+	"syscall":                  "raw system calls (syscall)",
+	"unsafe":                   "unsafe memory manipulation (unsafe)",
+	"C":                        "cgo native execution (import \"C\")",
+	"plugin":                   "dynamic plugin loading (plugin)",
+	"net":                      "direct network access (net)",
+	"net/http":                 "HTTP network access (net/http)",
+	"net/netip":                "network access (net/netip)",
+	"os/signal":                "signal manipulation (os/signal)",
+	"golang.org/x/sys/unix":    "raw system calls (x/sys/unix)",
+	"golang.org/x/sys/windows": "raw system calls (x/sys/windows)",
+}
+
+var dangerousGoSelectors = map[string]string{
+	"StartProcess":   "external process execution (StartProcess)",
+	"RemoveAll":      "recursive file deletion (RemoveAll)",
+	"Remove":         "file deletion (Remove)",
+	"WriteFile":      "file write (WriteFile)",
+	"OpenFile":       "file mutation (OpenFile)",
+	"Create":         "file creation/truncation (Create)",
+	"CreateTemp":     "file creation (CreateTemp)",
+	"Truncate":       "file truncation (Truncate)",
+	"Rename":         "file rename/overwrite (Rename)",
+	"Chmod":          "permission change (Chmod)",
+	"Chown":          "ownership change (Chown)",
+	"Symlink":        "symlink creation (Symlink)",
+	"Link":           "hardlink creation (Link)",
+	"Command":        "external process execution (Command)",
+	"CommandContext": "external process execution (CommandContext)",
+	"Kill":           "process kill (Kill)",
+}
+
+// ClassifyGoCode inspects Go source using go/parser + go/ast (with directive
+// and string fallback on unparseable fragments) to detect high-risk operations
+// regardless of package aliases, dot imports, or raw-string imports.
+func ClassifyGoCode(code string) (dangerous bool, reason string) {
+	if strings.Contains(code, "//go:linkname") || strings.Contains(code, "#cgo") {
+		return true, "compiler/cgo directive"
+	}
+	src := wrapGoSource(code)
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
+	if err != nil {
+		// Unparseable code: fall back to conservative substring scan on imports/calls.
+		for pkg, r := range dangerousGoImports {
+			if strings.Contains(code, pkg) {
+				return true, r
+			}
+		}
+		for _, sel := range []string{"StartProcess", "RemoveAll", "Remove", "Command", "syscall."} {
+			if strings.Contains(code, sel) {
+				return true, "potentially dangerous Go operation (" + sel + ")"
+			}
+		}
+		return false, ""
+	}
+	for _, cg := range file.Comments {
+		for _, c := range cg.List {
+			if strings.HasPrefix(c.Text, "//go:linkname") || strings.Contains(c.Text, "#cgo") {
+				return true, "compiler/cgo directive"
+			}
+		}
+	}
+	for _, imp := range file.Imports {
+		pkgPath, uerr := strconv.Unquote(imp.Path.Value)
+		if uerr != nil {
+			continue
+		}
+		if r, bad := dangerousGoImports[pkgPath]; bad {
+			return true, r
+		}
+	}
+	var found bool
+	var foundReason string
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok || sel.Sel == nil {
+			return true
+		}
+		if ident, ok := sel.X.(*ast.Ident); ok {
+			switch ident.Name {
+			case "syscall", "unsafe", "C":
+				found = true
+				foundReason = fmt.Sprintf("raw system/unsafe call (%s.%s)", ident.Name, sel.Sel.Name)
+				return false
+			}
+		}
+		if r, bad := dangerousGoSelectors[sel.Sel.Name]; bad {
+			found = true
+			foundReason = r
+			return false
+		}
+		return true
+	})
+	if found {
+		return true, foundReason
+	}
+	return false, ""
+}
+
+// wrapGoSource normalizes code into a compilable package main file.
+func wrapGoSource(code string) string {
+	trimmed := strings.TrimSpace(code)
+	if strings.HasPrefix(trimmed, "package ") {
+		return code
+	}
+	if strings.Contains(code, "func main(") {
+		return "package main\n\n" + code
+	}
+	return "package main\n\nfunc main() {\n" + code + "\n}\n"
+}
+
+// codeSummary renders a compact one-line description of code for approval
+// prompts.
+func codeSummary(code string) string {
+	first := strings.TrimSpace(code)
+	if i := strings.IndexByte(first, '\n'); i >= 0 {
+		first = strings.TrimSpace(first[:i])
+	}
+	const max = 80
+	if len(first) > max {
+		first = first[:max] + "…"
+	}
+	if first == "" {
+		return "(empty)"
+	}
+	return first
+}
+
+// Execute implements Tool.
+func (t *RunGoTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+	var args runGoArgs
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return "", fmt.Errorf("run_go: invalid arguments: %w", err)
+		}
+	}
+	if strings.TrimSpace(args.Code) == "" {
+		return "", errors.New("run_go: code is required")
+	}
+	if strings.ContainsAny(args.Code, "\x00") {
+		return "", errors.New("run_go: code must not contain NUL bytes")
+	}
+	for _, a := range args.Args {
+		if strings.ContainsAny(a, "\x00") {
+			return "", errors.New("run_go: args must not contain NUL bytes")
+		}
+	}
+
+	dir := args.WorkingDir
+	if dir == "" {
+		dir = t.workDir
+	} else if !filepath.IsAbs(dir) && t.workDir != "" {
+		dir = filepath.Join(t.workDir, dir)
+	}
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
+	if t.backend != nil && t.workDir != "" && dir != "" {
+		if err := ensureDirWithinWorkspace(t.workDir, dir); err != nil {
+			return "", fmt.Errorf("run_go: %w", err)
+		}
+	}
+
+	dangerous, reason := ClassifyGoCode(args.Code)
+	if t.guard != nil {
+		// Key session allowlist by SHA-256 of full source + dir so two scripts
+		// sharing the first line ("package main") can never collide.
+		sum := sha256.Sum256([]byte(dir + "\x00" + args.Code))
+		cacheKey := "run_go:" + hex.EncodeToString(sum[:])
+		if err := t.guard.CheckClassifiedKeyed(ctx, cacheKey, "run_go: "+codeSummary(args.Code), dir, dangerous, reason); err != nil {
+			return "", err
+		}
+	}
+
+	timeout := runGoDefaultTimeout
+	if args.TimeoutSeconds > 0 {
+		maxSecs := int(runGoMaxTimeout / time.Second)
+		if args.TimeoutSeconds >= maxSecs {
+			timeout = runGoMaxTimeout
+		} else {
+			timeout = time.Duration(args.TimeoutSeconds) * time.Second
+		}
+	}
+	if timeout <= 0 {
+		timeout = runGoDefaultTimeout
+	}
+
+	scratchBase := runGoScratchBase()
+	if t.backend != nil && dir != "" {
+		if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+			// Stage inside the mounted workspace so container backends (which mount
+			// WorkingDir at /workspace) can see and compile the script module.
+			scratchBase = dir
+		}
+	}
+	tmpDir, err := os.MkdirTemp(scratchBase, "."+runGoTempPrefix+"*")
+	if err != nil {
+		return "", fmt.Errorf("run_go: create temp dir: %w", err)
+	}
+	defer removeAllRetry(tmpDir)
+
+	mainPath := filepath.Join(tmpDir, "main.go")
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(runGoGoMod), 0o600); err != nil {
+		return "", fmt.Errorf("run_go: write go.mod: %w", err)
+	}
+	if err := os.WriteFile(mainPath, []byte(wrapGoSource(args.Code)), 0o600); err != nil {
+		return "", fmt.Errorf("run_go: write main.go: %w", err)
+	}
+
+	if t.backend != nil {
+		return t.executeBackend(ctx, tmpDir, mainPath, args.Args, dir, timeout)
+	}
+	return t.executeLocal(ctx, mainPath, args.Args, dir, timeout)
+}
+
+func removeAllRetry(path string) {
+	for i := 0; i < 4; i++ {
+		if err := os.RemoveAll(path); err == nil || os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func runGoScratchBase() string {
+	dir, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	sub := filepath.Join(dir, "go-agent", "rungo")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		return ""
+	}
+	return sub
+}
+
+func scrubbedHostEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		isSecret := false
+		for _, marker := range []string{"API_KEY", "SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE_KEY", "AUTH_KEY", "ACCESS_KEY"} {
+			if strings.Contains(upper, marker) {
+				isSecret = true
+				break
+			}
+		}
+		if !isSecret {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// executeLocal runs `go run` directly on the host with credential env vars
+// scrubbed while keeping GOCACHE warm.
+func (t *RunGoTool) executeLocal(ctx context.Context, mainPath string, scriptArgs []string, dir string, timeout time.Duration) (string, error) {
+	cmdArgs := append([]string{"run", mainPath}, scriptArgs...)
+	cmd := exec.Command("go", cmdArgs...)
+	cmd.Dir = dir
+	cmd.Stdin = nil
+	cmd.Env = scrubbedHostEnv()
+	out := newBoundedBuffer(runGoMaxOutput)
+	cmd.Stdout = out
+	cmd.Stderr = out
+	setProcAttr(cmd)
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	start := time.Now()
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("run_go: failed to start go: %w (is the Go toolchain installed?)", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	var runErr error
+	var timedOut, canceled bool
+	select {
+	case runErr = <-done:
+	case <-runCtx.Done():
+		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
+		canceled = errors.Is(runCtx.Err(), context.Canceled)
+		killProcessTree(cmd)
+		select {
+		case runErr = <-done:
+		case <-time.After(runGoKillGrace):
+			runErr = errors.New("go process did not exit after kill")
+		}
+	}
+	duration := time.Since(start)
+
+	exitCode := 0
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		exitCode = exitErr.ExitCode()
+	} else if runErr != nil {
+		exitCode = -1
+	}
+
+	res := ExecResult{Output: out.String(), ExitCode: exitCode, Duration: duration, TimedOut: timedOut}
+	text := runGoResultText(res, timeout, timedOut, canceled)
+
+	switch {
+	case timedOut:
+		return text, fmt.Errorf("run_go: script timed out after %s", timeout)
+	case canceled:
+		if ctx.Err() != nil {
+			return text, fmt.Errorf("run_go: script canceled: %w", ctx.Err())
+		}
+		return text, fmt.Errorf("run_go: script aborted: %w", runCtx.Err())
+	case exitCode == -1 && runErr != nil:
+		return text, fmt.Errorf("run_go: %w", runErr)
+	}
+	return text, nil
+}
+
+// executeBackend runs the script through an ExecBackend (for example Docker).
+// When the scratch module was staged under dir, the container sees it at
+// /workspace/<basename>/main.go and compiles into an exec-capable tmp dir under
+// that mount so --read-only --tmpfs /tmp:noexec containers can run `go run`.
+func (t *RunGoTool) executeBackend(ctx context.Context, tmpDir, mainPath string, scriptArgs []string, dir string, timeout time.Duration) (string, error) {
+	runMain := mainPath
+	envPrefix := ""
+	if dir != "" && filepath.Dir(tmpDir) == dir {
+		relDir := filepath.Base(tmpDir)
+		containerDir := path.Join("/workspace", relDir)
+		runMain = path.Join(containerDir, "main.go")
+		// Provide exec-capable GOTMPDIR and writable GOCACHE under the mount.
+		tmpSub := filepath.Join(tmpDir, ".gotmp")
+		cacheSub := filepath.Join(tmpDir, ".gocache")
+		_ = os.MkdirAll(tmpSub, 0o700)
+		_ = os.MkdirAll(cacheSub, 0o700)
+		envPrefix = fmt.Sprintf("GOTMPDIR=%s GOCACHE=%s ",
+			quoteShellArg(path.Join(containerDir, ".gotmp")),
+			quoteShellArg(path.Join(containerDir, ".gocache")))
+	}
+	parts := []string{"go", "run", quoteShellArg(runMain)}
+	for _, a := range scriptArgs {
+		parts = append(parts, quoteShellArg(a))
+	}
+	res, err := t.backend.Execute(ctx, ExecRequest{
+		Command:    envPrefix + strings.Join(parts, " "),
+		WorkingDir: dir,
+		Timeout:    timeout,
+	})
+	canceled := err != nil && !res.TimedOut && ctx.Err() != nil
+	text := runGoResultText(res, timeout, res.TimedOut, canceled)
+	switch {
+	case res.TimedOut:
+		return text, fmt.Errorf("run_go: script timed out after %s", timeout)
+	case canceled:
+		return text, fmt.Errorf("run_go: script canceled: %w", ctx.Err())
+	case err != nil:
+		return text, fmt.Errorf("run_go: %w", err)
+	}
+	return text, nil
+}
+
+// runGoResultText formats an execution result the same way for host and
+// sandbox runs, redacting credentials before the text enters the transcript.
+func runGoResultText(res ExecResult, timeout time.Duration, timedOut, canceled bool) string {
+	output := redact.Redact(res.Output)
+	var b strings.Builder
+	switch {
+	case timedOut:
+		fmt.Fprintf(&b, "status: timed out after %s (process tree killed)\n", timeout)
+	case canceled:
+		b.WriteString("status: canceled (process tree killed)\n")
+	case res.ExitCode == -1:
+		b.WriteString("status: failed to run\n")
+	default:
+		fmt.Fprintf(&b, "status: exited with code %d\n", res.ExitCode)
+	}
+	fmt.Fprintf(&b, "duration: %s\n", res.Duration.Round(time.Millisecond))
+	b.WriteString("output:\n")
+	b.WriteString(output)
+	if output != "" && !strings.HasSuffix(output, "\n") {
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// quoteShellArg strictly POSIX single-quotes s so neither $(...), backticks,
+// $VAR, newlines, nor trailing backslashes can ever be interpreted by sh -c.
+func quoteShellArg(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}

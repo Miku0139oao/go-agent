@@ -1051,3 +1051,441 @@ func TestSetModelAndResume(t *testing.T) {
 		t.Fatalf("resumed history = %d messages", len(msgs))
 	}
 }
+
+// ---------------------------------------------------------------------------
+// multimodal turns
+// ---------------------------------------------------------------------------
+
+func TestRunTurnWithMediaAttachesImagesButStoresMarker(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("A cat.")}}
+	runner := h.newRunner(provider, nil)
+
+	images := []llm.ImagePart{{
+		MIMEType: "image/png",
+		Data:     []byte{0x89, 0x50, 0x4E, 0x47},
+		Filename: "photo.png",
+	}}
+	res, err := runner.RunTurnWithMedia(context.Background(), "What is in this photo?", images, nil)
+	if err != nil {
+		t.Fatalf("RunTurnWithMedia: %v", err)
+	}
+	if res.FinalText != "A cat." {
+		t.Fatalf("final text = %q", res.FinalText)
+	}
+
+	req := provider.lastRequest(t)
+	var lastUser *llm.Message
+	for i := range req.Messages {
+		if req.Messages[i].Role == llm.RoleUser {
+			lastUser = &req.Messages[i]
+		}
+	}
+	if lastUser == nil {
+		t.Fatal("no user message sent to provider")
+	}
+	if len(lastUser.Images) != 1 || lastUser.Images[0].Filename != "photo.png" ||
+		string(lastUser.Images[0].Data) != string(images[0].Data) {
+		t.Fatalf("images not attached to live message: %+v", lastUser.Images)
+	}
+
+	// SQLite stores clean text plus a concise marker, never base64.
+	msgs, err := h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) == 0 || msgs[0].Role != "user" {
+		t.Fatalf("stored messages = %+v", msgs)
+	}
+	stored := msgs[0].Content
+	if !strings.Contains(stored, "What is in this photo?") || !strings.Contains(stored, "[attached image: photo.png]") {
+		t.Fatalf("stored user content = %q", stored)
+	}
+	if strings.Contains(stored, "\x89PNG") {
+		t.Fatalf("image bytes leaked into SQLite: %q", stored)
+	}
+}
+
+func TestRunTurnWithMediaAllowsImageOnlyPrompt(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("described")}}
+	runner := h.newRunner(provider, nil)
+
+	images := []llm.ImagePart{{MIMEType: "image/jpeg", Data: []byte{0xFF, 0xD8}, Filename: "cat.jpg"}}
+	if _, err := runner.RunTurnWithMedia(context.Background(), "", images, nil); err != nil {
+		t.Fatalf("image-only turn: %v", err)
+	}
+	sess, err := h.store.GetSession(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(sess.Title, "Image") {
+		t.Fatalf("title = %q", sess.Title)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// undo / export / reasoning effort
+// ---------------------------------------------------------------------------
+
+func TestUndoLastTurn(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("first answer")}}
+	runner := h.newRunner(provider, nil)
+
+	if _, err := runner.RunTurn(context.Background(), "first prompt", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	removed, count, err := runner.UndoLastTurn(context.Background())
+	if err != nil {
+		t.Fatalf("UndoLastTurn: %v", err)
+	}
+	if removed != "first prompt" || count != 2 {
+		t.Fatalf("removed=%q count=%d", removed, count)
+	}
+	msgs, err := h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("messages remained after undo: %d", len(msgs))
+	}
+
+	if _, _, err := runner.UndoLastTurn(context.Background()); err == nil {
+		t.Fatal("expected error when there is no turn to undo")
+	}
+}
+
+// leakyTool returns a credential to exercise output redaction.
+type leakyTool struct{}
+
+func (l *leakyTool) Name() string                     { return "secret_leak" }
+func (l *leakyTool) Description() string              { return "leaks a token" }
+func (l *leakyTool) ParametersSchema() map[string]any { return map[string]any{"type": "object"} }
+func (l *leakyTool) Execute(context.Context, json.RawMessage) (string, error) {
+	return "TOKEN=abcdef1234567890", nil
+}
+
+func TestExportMarkdown(t *testing.T) {
+	h := newHarness(t)
+	reg := tools.NewRegistry()
+	reg.Register(&leakyTool{})
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("checking", toolCall("c1", "secret_leak", `{}`)),
+		textReply("done"),
+	}}
+	runner := h.newRunner(provider, reg)
+	if _, err := runner.RunTurn(context.Background(), "export please", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	md, err := runner.ExportMarkdown(context.Background())
+	if err != nil {
+		t.Fatalf("ExportMarkdown: %v", err)
+	}
+	for _, want := range []string{
+		"# export please",
+		"- Session ID: `",
+		"- Provider: ",
+		"- Messages: 4",
+		"## User",
+		"## Assistant",
+		"## Tool (secret_leak)",
+		"_Tool calls: secret_leak_",
+		"[REDACTED]",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("export missing %q:\n%s", want, md)
+		}
+	}
+	if strings.Contains(md, "abcdef1234567890") {
+		t.Fatalf("secret leaked into export:\n%s", md)
+	}
+}
+
+func TestSetReasoningEffort(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("ok")}}
+	cfg := h.cfg(provider, nil)
+	cfg.Config.ReasoningEffort = "low"
+	runner, err := NewSessionRunner(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := runner.ReasoningEffort(); got != "low" {
+		t.Fatalf("initial effort = %q", got)
+	}
+	if err := runner.SetReasoningEffort("HIGH"); err != nil {
+		t.Fatalf("SetReasoningEffort: %v", err)
+	}
+	if got := runner.ReasoningEffort(); got != "high" {
+		t.Fatalf("effort = %q", got)
+	}
+	if err := runner.SetReasoningEffort("insane"); err == nil {
+		t.Fatal("invalid level accepted")
+	}
+	if err := runner.SetReasoningEffort(""); err != nil {
+		t.Fatalf("clear effort: %v", err)
+	}
+	if err := runner.SetReasoningEffort("xhigh"); err != nil {
+		t.Fatalf("xhigh: %v", err)
+	}
+	if _, err := runner.RunTurn(context.Background(), "hello", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if got := provider.lastRequest(t).ReasoningEffort; got != "xhigh" {
+		t.Fatalf("request reasoning effort = %q", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// background learning review
+// ---------------------------------------------------------------------------
+
+func TestBackgroundReviewerSavesMemoryAndIsRestricted(t *testing.T) {
+	h := newHarness(t)
+	reg := tools.NewRegistry()
+	var echoes atomic.Int32
+	reg.Register(&echoTool{name: "echo", saw: &echoes})
+
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("Looking up.", toolCall("c1", "echo", `{"value":"x"}`)),
+		textReply("Final answer."),
+		toolReply("", toolCall("m1", "memory", `{"target":"user","action":"add","content":"User prefers Windows 11"}`)),
+		textReply("Saved."),
+	}}
+	cfg := h.cfg(provider, reg)
+	cfg.Config.Memory.BackgroundReview = true
+	runner, err := NewSessionRunner(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozenPrompt := runner.SystemPrompt()
+
+	res, err := runner.RunTurn(context.Background(), "remember my platform", nil)
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if res.ToolCallsExecuted != 1 {
+		t.Fatalf("tool calls = %d", res.ToolCallsExecuted)
+	}
+
+	runner.WaitBackground()
+
+	content, _, err := h.mem.Read(memory.TargetUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(content, "User prefers Windows 11") {
+		t.Fatalf("review did not save memory: %q", content)
+	}
+
+	provider.mu.Lock()
+	reqs := append([]llm.ChatRequest(nil), provider.requests...)
+	provider.mu.Unlock()
+	if len(reqs) < 4 {
+		t.Fatalf("expected turn+review requests, got %d", len(reqs))
+	}
+
+	// The session's main calls still use the frozen prompt, unaffected by the
+	// reviewer's own prompt.
+	for _, req := range reqs[:2] {
+		if req.SystemPrompt != frozenPrompt {
+			t.Fatal("frozen prompt changed")
+		}
+	}
+
+	// Review calls are isolated: only learning tools, and the reviewer prompt.
+	allowed := map[string]bool{"memory": true, "skills_list": true, "skill_view": true, "skill_manage": true}
+	for _, req := range reqs[2:] {
+		if !strings.Contains(req.SystemPrompt, "background learning reviewer") {
+			t.Fatalf("review request used unexpected prompt:\n%s", req.SystemPrompt)
+		}
+		if len(req.Tools) == 0 {
+			t.Fatal("review request has no tools")
+		}
+		for _, td := range req.Tools {
+			if !allowed[td.Name] {
+				t.Fatalf("reviewer registry leaked tool %q", td.Name)
+			}
+		}
+	}
+}
+
+func TestBackgroundReviewerSkipsWithoutToolTurns(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{textReply("just chatting")}}
+	cfg := h.cfg(provider, nil)
+	cfg.Config.Memory.BackgroundReview = true
+	runner, err := NewSessionRunner(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.RunTurn(context.Background(), "hi", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	runner.WaitBackground()
+	if got := provider.requestCount(); got != 1 {
+		t.Fatalf("review ran without tool calls: %d requests", got)
+	}
+}
+
+func TestToolOutputRedactionIsDefenseInDepth(t *testing.T) {
+	h := newHarness(t)
+	reg := tools.NewRegistry()
+	reg.Register(&leakyTool{})
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", toolCall("c1", "secret_leak", `{}`)),
+		textReply("done"),
+	}}
+	runner := h.newRunner(provider, reg)
+
+	var toolOutput string
+	if _, err := runner.RunTurn(context.Background(), "go", func(ev Event) {
+		if ev.Type == EventToolEnd {
+			toolOutput = ev.ToolOutput
+		}
+	}); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if strings.Contains(toolOutput, "abcdef1234567890") || !strings.Contains(toolOutput, "[REDACTED]") {
+		t.Fatalf("event tool output not redacted: %q", toolOutput)
+	}
+	msgs, err := h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.Role == "tool" && (strings.Contains(m.Content, "abcdef1234567890") || !strings.Contains(m.Content, "[REDACTED]")) {
+			t.Fatalf("stored tool result not redacted: %q", m.Content)
+		}
+	}
+}
+
+// agentFakeBackend records ExecBackend requests for registry wiring tests.
+type agentFakeBackend struct {
+	req    tools.ExecRequest
+	result tools.ExecResult
+}
+
+func (b *agentFakeBackend) Name() string { return "fake" }
+
+func (b *agentFakeBackend) Execute(_ context.Context, req tools.ExecRequest) (tools.ExecResult, error) {
+	b.req = req
+	return b.result, nil
+}
+
+func TestBuildStandardRegistryWiresBackendAndRunGo(t *testing.T) {
+	h := newHarness(t)
+	backend := &agentFakeBackend{result: tools.ExecResult{Output: "sandboxed\n"}}
+	reg := BuildStandardRegistry(StandardRegistryOpts{
+		WorkDir:     h.workDir,
+		Guard:       tools.NewCommandGuard(tools.ApprovalYOLO, nil),
+		Backend:     backend,
+		EnableRunGo: true,
+	})
+
+	term, ok := reg.Get("terminal")
+	if !ok {
+		t.Fatal("terminal not registered")
+	}
+	if _, err := term.Execute(context.Background(), json.RawMessage(`{"command":"echo hi"}`)); err != nil {
+		t.Fatalf("terminal via backend: %v", err)
+	}
+	if backend.req.Command != "echo hi" {
+		t.Fatalf("backend command = %q", backend.req.Command)
+	}
+
+	_, hasRunGo := reg.Get("run_go")
+	if tools.HasGoToolchain() && !hasRunGo {
+		t.Fatal("run_go not registered despite toolchain and EnableRunGo")
+	}
+	if !tools.HasGoToolchain() && hasRunGo {
+		t.Fatal("run_go registered without a toolchain")
+	}
+
+	// EnableRunGo=false never registers run_go.
+	off := BuildStandardRegistry(StandardRegistryOpts{WorkDir: h.workDir})
+	if _, ok := off.Get("run_go"); ok {
+		t.Fatal("run_go registered without EnableRunGo")
+	}
+}
+
+func TestDefaultSoulPromptPrefersRunGo(t *testing.T) {
+	for _, want := range []string{"read_file", "patch", "search_files", "web_extract", "delegate_task", "run_go", "Python"} {
+		if !strings.Contains(DefaultSoulPrompt, want) {
+			t.Fatalf("DefaultSoulPrompt missing %q", want)
+		}
+	}
+}
+
+func TestBuildStandardRegistryOmitsProcessManageUnderSandbox(t *testing.T) {
+	h := newHarness(t)
+	guard := tools.NewCommandGuard(tools.ApprovalYOLO, nil)
+	pm := tools.NewProcessManager(h.workDir, guard)
+	defer pm.CloseAll()
+
+	localReg := BuildStandardRegistry(StandardRegistryOpts{
+		WorkDir:        h.workDir,
+		Guard:          guard,
+		ProcessManager: pm,
+	})
+	if _, ok := localReg.Get("process_manage"); !ok {
+		t.Fatal("expected process_manage in local mode")
+	}
+
+	sandboxReg := BuildStandardRegistry(StandardRegistryOpts{
+		WorkDir:        h.workDir,
+		Guard:          guard,
+		ProcessManager: pm,
+		Backend:        &agentFakeBackend{},
+	})
+	if _, ok := sandboxReg.Get("process_manage"); ok {
+		t.Fatal("process_manage must be omitted when a sandbox backend is configured")
+	}
+}
+
+func TestCancelDuringToolStillPersistsToolResultRow(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	reg := tools.NewRegistry()
+	reg.Register(&cancelTool{cancel: cancel})
+
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("running", toolCall("call-cancel-1", "cancel_tool", `{}`)),
+	}}
+	runner := h.newRunner(provider, reg)
+
+	_, err := runner.RunTurn(ctx, "trigger cancel", nil)
+	if err == nil {
+		t.Fatal("expected cancellation error")
+	}
+
+	msgs, listErr := h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if listErr != nil {
+		t.Fatal(listErr)
+	}
+	var foundTool bool
+	for _, m := range msgs {
+		if m.Role == "tool" && m.ToolCallID == "call-cancel-1" {
+			foundTool = true
+		}
+	}
+	if !foundTool {
+		t.Fatalf("tool result row missing after mid-tool cancellation; session would have orphaned tool_calls: %+v", msgs)
+	}
+}
+
+type cancelTool struct {
+	cancel context.CancelFunc
+}
+
+func (c *cancelTool) Name() string                     { return "cancel_tool" }
+func (c *cancelTool) Description() string              { return "cancels ctx" }
+func (c *cancelTool) ParametersSchema() map[string]any { return map[string]any{"type": "object"} }
+func (c *cancelTool) Execute(ctx context.Context, _ json.RawMessage) (string, error) {
+	c.cancel()
+	<-ctx.Done()
+	return "", ctx.Err()
+}

@@ -3,7 +3,9 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"charm.land/bubbles/v2/key"
@@ -15,6 +17,7 @@ import (
 
 	"go-agent/internal/agent"
 	"go-agent/internal/llm"
+	"go-agent/internal/store"
 	"go-agent/internal/tools"
 )
 
@@ -108,11 +111,15 @@ type Model struct {
 	items           []*convItem
 	activeAssistant *convItem
 	activeThinking  *convItem
+	// turnStarts is a stack of items indices where each turn began; consecutive
+	// /undo and /retry commands pop back cleanly.
+	turnStarts []int
 
 	busy        bool
 	cancelTurn  context.CancelFunc
 	interrupted bool
 	sawError    bool
+	wg          sync.WaitGroup
 
 	events    chan tea.Msg
 	approvals chan approvalRequest
@@ -398,6 +405,7 @@ func (m *Model) submit() tea.Cmd {
 	m.history = append(m.history, value)
 	m.histIndex = len(m.history)
 	m.follow = true
+	m.turnStarts = append(m.turnStarts, len(m.items))
 	m.items = append(m.items, &convItem{kind: itemUser, text: value})
 	m.activeAssistant = nil
 	m.activeThinking = nil
@@ -417,7 +425,9 @@ func (m *Model) startTurn(prompt string) tea.Cmd {
 	events := m.events
 	done := m.baseCtx.Done()
 
+	m.wg.Add(1)
 	go func() {
+		defer m.wg.Done()
 		defer cancel()
 		_, err := runner.RunTurn(ctx, prompt, func(ev agent.Event) {
 			select {
@@ -598,17 +608,26 @@ func (m *Model) refreshStats() {
 
 // executeSlash dispatches a slash command. Everything runs synchronously
 // except /compress, which calls the summarizer and therefore runs off the UI
-// thread.
+// thread. /undo and /retry are special-cased because they change what the
+// transcript shows and /retry immediately starts a new turn.
 func (m *Model) executeSlash(line string) tea.Cmd {
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "/compress") {
+	if slashName(line) == "compress" {
 		session := m.sess
 		ctx := m.baseCtx
 		m.slashPending = true
 		m.appendNotice("compressing context…")
+		m.wg.Add(1)
 		return func() tea.Msg {
+			defer m.wg.Done()
 			_, output, quit, err := HandleSlashCommand(ctx, session, line)
 			return slashResultMsg{output: output, quit: quit, err: err}
 		}
+	}
+	if isUndoCommand(line) {
+		return m.undoLastTurn()
+	}
+	if isRetryCommand(line) {
+		return m.retryLastTurn()
 	}
 
 	oldRunner := m.sess.Runner
@@ -616,6 +635,7 @@ func (m *Model) executeSlash(line string) tea.Cmd {
 	if m.sess.Runner != oldRunner {
 		// A session switch starts a clean transcript and counters.
 		m.items = nil
+		m.turnStarts = nil
 		m.activeAssistant = nil
 		m.activeThinking = nil
 		m.usage = llm.Usage{}
@@ -634,6 +654,84 @@ func (m *Model) executeSlash(line string) tea.Cmd {
 		return tea.Quit
 	}
 	return nil
+}
+
+// undoLastTurn removes the newest turn from the session and prunes its
+// rendered items, so the transcript matches the stored history again.
+func (m *Model) undoLastTurn() tea.Cmd {
+	if m.sess.Runner == nil {
+		m.appendNotice("no active session — use /new or /resume first")
+		m.rerender()
+		return nil
+	}
+	prompt, removed, err := m.sess.Runner.UndoLastTurn(m.baseCtx)
+	if errors.Is(err, store.ErrNotFound) {
+		m.appendNotice("nothing to undo")
+		m.rerender()
+		return nil
+	}
+	if err != nil {
+		m.appendNotice("✗ " + err.Error())
+		m.rerender()
+		return nil
+	}
+	m.pruneLastTurnItems()
+	msg := fmt.Sprintf("removed the last turn (%d message(s))", removed)
+	if p := strings.TrimSpace(prompt); p != "" {
+		msg += ": " + clipLine(p, 80)
+	}
+	m.appendNotice(msg)
+	m.refreshStats()
+	m.rerender()
+	return nil
+}
+
+// retryLastTurn undoes the newest turn and immediately runs its prompt again.
+func (m *Model) retryLastTurn() tea.Cmd {
+	if m.sess.Runner == nil {
+		m.appendNotice("no active session — use /new or /resume first")
+		m.rerender()
+		return nil
+	}
+	prompt, err := UndoForRetry(m.baseCtx, m.sess)
+	if errors.Is(err, store.ErrNotFound) {
+		m.appendNotice("nothing to retry")
+		m.rerender()
+		return nil
+	}
+	if err != nil {
+		m.appendNotice("✗ " + err.Error())
+		m.rerender()
+		return nil
+	}
+	if strings.TrimSpace(prompt) == "" {
+		m.appendNotice("nothing to retry")
+		m.rerender()
+		return nil
+	}
+	m.pruneLastTurnItems()
+	m.turnStarts = append(m.turnStarts, len(m.items))
+	m.appendNotice("↻ retrying: " + clipLine(prompt, 80))
+	m.follow = true
+	m.rerender()
+	return m.startTurn(prompt)
+}
+
+// pruneLastTurnItems drops the conversation items belonging to the most recent
+// turn by popping the turnStarts stack (supporting repeated /undo calls).
+func (m *Model) pruneLastTurnItems() {
+	if n := len(m.turnStarts); n > 0 {
+		start := m.turnStarts[n-1]
+		m.turnStarts = m.turnStarts[:n-1]
+		if start >= 0 && start <= len(m.items) {
+			m.items = m.items[:start]
+		}
+	} else {
+		m.items = nil
+	}
+	m.activeAssistant = nil
+	m.activeThinking = nil
+	m.follow = true
 }
 
 // completeSlash replaces the composer with the top matching command.
@@ -804,6 +902,11 @@ func (m *Model) rerender() {
 // RunTUI
 // ---------------------------------------------------------------------------
 
+// Wait blocks until any in-flight turn or slash goroutine started by m exits.
+func (m *Model) Wait() {
+	m.wg.Wait()
+}
+
 // RunTUI runs the interactive interface until the user quits or ctx is
 // cancelled. The command guard's approval handler is pointed at the modal for
 // the duration of the run.
@@ -815,6 +918,18 @@ func RunTUI(ctx context.Context, opts Options) error {
 	defer cancel()
 
 	model := NewModel(runCtx, opts)
+	defer func() {
+		cancel()
+		waitDone := make(chan struct{})
+		go func() {
+			model.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(5 * time.Second):
+		}
+	}()
 	if opts.Guard != nil {
 		opts.Guard.SetHandler(model.ApprovalHandler())
 		// CommandGuard exposes no handler getter, so the safest restoration is

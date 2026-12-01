@@ -17,6 +17,8 @@ import (
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
+
+	"go-agent/internal/redact"
 )
 
 // ---------------------------------------------------------------------------
@@ -379,6 +381,9 @@ type WebExtractTool struct {
 	HTTPClient *http.Client
 	// MaxBytes caps the downloaded body (default 2MB).
 	MaxBytes int64
+	// DefaultMaxChars overrides the default and maximum extracted text length
+	// when > 0 (default 16000).
+	DefaultMaxChars int
 	// AllowPrivateForTest permits loopback/private addresses, for httptest.
 	// Never enable this in production.
 	AllowPrivateForTest bool
@@ -439,9 +444,15 @@ func (t *WebExtractTool) Execute(ctx context.Context, raw json.RawMessage) (stri
 		return "", err
 	}
 
+	defaultCap := t.DefaultMaxChars
+	if defaultCap <= 0 {
+		defaultCap = defaultExtractMaxChars
+	}
 	maxChars := args.MaxChars
 	if maxChars <= 0 {
-		maxChars = defaultExtractMaxChars
+		maxChars = defaultCap
+	} else if t.DefaultMaxChars > 0 && maxChars > t.DefaultMaxChars {
+		maxChars = t.DefaultMaxChars
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -503,7 +514,7 @@ func (t *WebExtractTool) Execute(ctx context.Context, raw json.RawMessage) (stri
 	if text == "" {
 		return "", fmt.Errorf("web_extract: no readable content found at %s", u.String())
 	}
-	return truncateRunes(text, maxChars), nil
+	return redact.Redact(truncateRunes(text, maxChars)), nil
 }
 
 func (t *WebExtractTool) client() *http.Client {

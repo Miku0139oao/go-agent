@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"go-agent/internal/agent"
 	"go-agent/internal/config"
 	"go-agent/internal/cron"
 	"go-agent/internal/llm"
 	"go-agent/internal/memory"
+	"go-agent/internal/redact"
 	"go-agent/internal/skills"
 	"go-agent/internal/store"
 	"go-agent/internal/tools"
@@ -23,6 +27,7 @@ import (
 // Compile-time contract checks.
 var (
 	_ Adapter           = (*mockAdapter)(nil)
+	_ EditableAdapter   = (*editableMockAdapter)(nil)
 	_ llm.Provider      = (*mockProvider)(nil)
 	_ cron.DeliveryFunc = (*Router)(nil).Deliver
 	_ tools.Tool        = echoTool{}
@@ -173,6 +178,88 @@ func (a *mockAdapter) isStopped() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.stopped
+}
+
+// editCall records one EditText call on the editable mock.
+type editCall struct {
+	MessageID string
+	Text      string
+}
+
+// editableMockAdapter adds live-edit support to mockAdapter.
+type editableMockAdapter struct {
+	*mockAdapter
+
+	editMu     sync.Mutex
+	created    []sentMessage
+	edits      []editCall
+	nextID     int
+	failCreate bool
+}
+
+func newEditableMockAdapter(name string) *editableMockAdapter {
+	return &editableMockAdapter{mockAdapter: newMockAdapter(name)}
+}
+
+func (a *editableMockAdapter) SendTextReturningID(_ context.Context, target Target, text string) (string, error) {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	if a.failCreate {
+		return "", errors.New("editable mock: create failed")
+	}
+	a.nextID++
+	id := fmt.Sprintf("live-%d", a.nextID)
+	a.created = append(a.created, sentMessage{Target: target, Text: text})
+	return id, nil
+}
+
+func (a *editableMockAdapter) EditText(_ context.Context, target Target, messageID, text string) error {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	a.edits = append(a.edits, editCall{MessageID: messageID, Text: text})
+	return nil
+}
+
+func (a *editableMockAdapter) setFailCreate(fail bool) {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	a.failCreate = fail
+}
+
+func (a *editableMockAdapter) createdMessages() []sentMessage {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	return append([]sentMessage(nil), a.created...)
+}
+
+func (a *editableMockAdapter) editCalls() []editCall {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	return append([]editCall(nil), a.edits...)
+}
+
+func (a *editableMockAdapter) lastEditText() string {
+	edits := a.editCalls()
+	if len(edits) == 0 {
+		return ""
+	}
+	return edits[len(edits)-1].Text
+}
+
+// waitForEdit waits until an EditText call contains substr.
+func waitForEdit(t *testing.T, a *editableMockAdapter, substr string) editCall {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, call := range a.editCalls() {
+			if strings.Contains(call.Text, substr) {
+				return call
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for an edit containing %q; edits: %+v", substr, a.editCalls())
+	return editCall{}
 }
 
 // mockProvider is an llm.Provider driven by a test-supplied function.
@@ -328,16 +415,23 @@ func newRouterFixture(t *testing.T, extra ...tools.Tool) *routerFixture {
 // makeRouter builds an additional router over the same store, simulating a
 // process restart.
 func (f *routerFixture) makeRouter(adapter *mockAdapter) *Router {
+	return f.makeRouterWith(adapter, 0)
+}
+
+// makeRouterWith builds a router over the fixture's store with the given
+// adapter and live-edit throttle.
+func (f *routerFixture) makeRouterWith(adapter Adapter, streamInterval time.Duration) *Router {
 	r := NewRouter(RouterConfig{
-		Config:          f.cfg,
-		Paths:           f.paths,
-		Store:           f.store,
-		Memory:          f.memoryStore,
-		SkillsLoader:    f.skills,
-		WorkingDir:      f.workingDir,
-		ExtraTools:      f.extraTools,
-		ProviderFactory: f.factory,
-		TypingInterval:  time.Hour,
+		Config:             f.cfg,
+		Paths:              f.paths,
+		Store:              f.store,
+		Memory:             f.memoryStore,
+		SkillsLoader:       f.skills,
+		WorkingDir:         f.workingDir,
+		ExtraTools:         f.extraTools,
+		ProviderFactory:    f.factory,
+		TypingInterval:     time.Hour,
+		StreamEditInterval: streamInterval,
 	})
 	if adapter != nil {
 		r.RegisterAdapter(adapter)
@@ -384,7 +478,7 @@ func (f *routerFixture) chatState(chatID string) *chatState {
 }
 
 // sendMessage drives the router exactly like an adapter callback would.
-func sendMessage(t *testing.T, r *Router, adapter *mockAdapter, chatID, userID, text string) {
+func sendMessage(t *testing.T, r *Router, adapter Adapter, chatID, userID, text string) {
 	t.Helper()
 	r.HandleMessage(context.Background(), adapter, IncomingMessage{
 		ID:        "msg-" + text,
@@ -392,6 +486,19 @@ func sendMessage(t *testing.T, r *Router, adapter *mockAdapter, chatID, userID, 
 		Text:      text,
 		IsDM:      true,
 		Timestamp: time.Now(),
+	})
+}
+
+// sendWithImages drives the router with an attachment-carrying message.
+func sendWithImages(t *testing.T, r *Router, adapter Adapter, chatID, text string, images []ImageAttachment) {
+	t.Helper()
+	r.HandleMessage(context.Background(), adapter, IncomingMessage{
+		ID:        "msg-images",
+		Target:    Target{Platform: adapter.Name(), ChatID: chatID, UserID: "user-1", DisplayName: "Tester"},
+		Text:      text,
+		IsDM:      true,
+		Timestamp: time.Now(),
+		Images:    images,
 	})
 }
 
@@ -1096,5 +1203,341 @@ func TestRouterDeliverMatchesCronSignature(t *testing.T) {
 	}
 	if got := f.lastText(); got != "job result" {
 		t.Fatalf("delivered text = %q", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// live streaming edits
+// ---------------------------------------------------------------------------
+
+func TestLiveTurnThrottlesEdits(t *testing.T) {
+	adapter := newEditableMockAdapter("discord")
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat-1"}, 40*time.Millisecond)
+	live.begin(context.Background())
+
+	created := adapter.createdMessages()
+	if len(created) != 1 || !strings.Contains(created[0].Text, "Thinking") {
+		t.Fatalf("initial live message = %+v", created)
+	}
+
+	// A burst of deltas must not produce one edit per delta.
+	for i := 0; i < 40; i++ {
+		live.handle(agent.Event{Type: agent.EventTextDelta, Text: fmt.Sprintf("tok%d ", i)})
+	}
+	live.finish(context.Background(), "final answer")
+
+	edits := adapter.editCalls()
+	if len(edits) == 0 {
+		t.Fatal("finish did not edit the live message")
+	}
+	if got := edits[len(edits)-1].Text; got != "final answer" {
+		t.Fatalf("final edit = %q, want the answer", got)
+	}
+	if len(edits) > 3 {
+		t.Fatalf("edit throttle failed: %d edits for one burst", len(edits))
+	}
+}
+
+func TestRouterLiveProgressStreamsToolStatus(t *testing.T) {
+	f := newRouterFixture(t, echoTool{})
+	adapter := newEditableMockAdapter("discord")
+	router := f.makeRouterWith(adapter, time.Millisecond)
+
+	release := make(chan struct{})
+	var mu sync.Mutex
+	calls := 0
+	f.provider.setFn(func(ctx context.Context, _ llm.ChatRequest) (*llm.CompletionResponse, error) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if n == 1 {
+			return &llm.CompletionResponse{ToolCalls: []llm.ToolCall{{
+				ID: "call-1", Name: "echo_extra", Arguments: "{}",
+			}}}, nil
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return &llm.CompletionResponse{Content: "final answer"}, nil
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		router.HandleMessage(context.Background(), adapter, IncomingMessage{
+			ID:     "msg-live",
+			Target: Target{Platform: "discord", ChatID: "chat-live", UserID: "user-1"},
+			Text:   "use the tool",
+			IsDM:   true,
+		})
+	}()
+
+	// While the model is still blocked, the live message must show the tool.
+	if got := waitForEdit(t, adapter, "🔧 echo_extra"); !strings.Contains(got.Text, "echo_extra") {
+		t.Fatalf("tool start was not streamed: %+v", got)
+	}
+	waitForEdit(t, adapter, "✓ echo_extra")
+
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn did not finish")
+	}
+
+	if got := adapter.lastEditText(); got != "final answer" {
+		t.Fatalf("final live edit = %q", got)
+	}
+	// The final answer belonged in the edited message, not a second send.
+	for _, text := range adapter.sentTexts() {
+		if strings.Contains(text, "final answer") {
+			t.Fatalf("final answer was also sent as a plain message: %q", text)
+		}
+	}
+}
+
+func TestRouterLiveFinalOverflowChunks(t *testing.T) {
+	f := newRouterFixture(t)
+	adapter := newEditableMockAdapter("discord")
+	router := f.makeRouterWith(adapter, time.Millisecond)
+
+	long := strings.Repeat("x", liveEditMaxRunes) + "\n\n" + strings.Repeat("y", 500)
+	f.provider.setFn(textReply(long))
+	sendMessage(t, router, adapter, "chat-long", "user-1", "write a lot")
+
+	if got := adapter.lastEditText(); runeLen(got) > liveEditMaxRunes {
+		t.Fatalf("final edit has %d runes, cap %d", runeLen(got), liveEditMaxRunes)
+	}
+	sent := adapter.sentTexts()
+	if len(sent) != 1 || !strings.Contains(sent[0], "yyyy") {
+		t.Fatalf("overflow chunks = %q", sent)
+	}
+}
+
+func TestRouterLiveCreateFailureFallsBackToSendText(t *testing.T) {
+	f := newRouterFixture(t)
+	adapter := newEditableMockAdapter("discord")
+	adapter.setFailCreate(true)
+	router := f.makeRouterWith(adapter, time.Millisecond)
+
+	f.provider.setFn(textReply("fallback reply"))
+	sendMessage(t, router, adapter, "chat-fallback", "user-1", "hi")
+
+	if got := adapter.lastText(); got != "fallback reply" {
+		t.Fatalf("fallback reply = %q", got)
+	}
+	if edits := adapter.editCalls(); len(edits) != 0 {
+		t.Fatalf("unexpected edits after a failed create: %+v", edits)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// multimodal input
+// ---------------------------------------------------------------------------
+
+func TestRouterForwardsImagesToProvider(t *testing.T) {
+	f := newRouterFixture(t)
+	f.provider.setFn(textReply("seen"))
+
+	image := ImageAttachment{MIMEType: "image/png", Data: []byte{0x89, 0x50}, Filename: "shot.png"}
+	sendWithImages(t, f.router, f.adapter, "chat-img", "what is this?", []ImageAttachment{image})
+	sendWithImages(t, f.router, f.adapter, "chat-img", "", []ImageAttachment{image})
+
+	reqs := f.provider.snapshotRequests()
+	if len(reqs) != 2 {
+		t.Fatalf("provider calls = %d, want 2 (text+image and image-only)", len(reqs))
+	}
+	for i, req := range reqs {
+		var last llm.Message
+		for j := len(req.Messages) - 1; j >= 0; j-- {
+			if req.Messages[j].Role == llm.RoleUser {
+				last = req.Messages[j]
+				break
+			}
+		}
+		if len(last.Images) != 1 {
+			t.Fatalf("request %d carried %d images, want 1", i, len(last.Images))
+		}
+		if last.Images[0].MIMEType != "image/png" || last.Images[0].Filename != "shot.png" {
+			t.Fatalf("request %d image = %+v", i, last.Images[0])
+		}
+		if !bytes.Equal(last.Images[0].Data, image.Data) {
+			t.Fatalf("request %d image data was not preserved", i)
+		}
+	}
+	if got := f.lastText(); got != "seen" {
+		t.Fatalf("image-only reply = %q", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// outbound redaction
+// ---------------------------------------------------------------------------
+
+func TestRouterRedactsOutboundSecrets(t *testing.T) {
+	const secret = "router-secret-value-9876"
+	redact.RegisterSecret(secret)
+
+	t.Run("plain send", func(t *testing.T) {
+		f := newRouterFixture(t)
+		f.provider.setFn(textReply("the key is " + secret))
+		f.send("chat-redact", "show the key")
+		got := f.lastText()
+		if strings.Contains(got, secret) {
+			t.Fatalf("secret leaked to SendText: %q", got)
+		}
+		if !strings.Contains(got, redact.Placeholder) {
+			t.Fatalf("secret was not replaced: %q", got)
+		}
+	})
+
+	t.Run("live edit", func(t *testing.T) {
+		f := newRouterFixture(t)
+		adapter := newEditableMockAdapter("discord")
+		router := f.makeRouterWith(adapter, time.Millisecond)
+		f.provider.setFn(textReply("the key is " + secret))
+		sendMessage(t, router, adapter, "chat-redact-live", "user-1", "show the key")
+		got := adapter.lastEditText()
+		if strings.Contains(got, secret) {
+			t.Fatalf("secret leaked to EditText: %q", got)
+		}
+		if !strings.Contains(got, redact.Placeholder) {
+			t.Fatalf("secret was not replaced in the live edit: %q", got)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// undo / retry / export / effort / yolo modes
+// ---------------------------------------------------------------------------
+
+func TestRouterUndo(t *testing.T) {
+	f := newRouterFixture(t)
+	f.send("chat-undo", "hello")
+	f.send("chat-undo", "/undo")
+	if got := f.lastText(); !strings.Contains(got, "removed 2 message(s)") {
+		t.Fatalf("/undo reply = %q", got)
+	}
+
+	sess := f.sessionFor("chat-undo")
+	msgs, err := f.store.GetActiveMessages(context.Background(), sess.ID)
+	if err != nil {
+		t.Fatalf("GetActiveMessages: %v", err)
+	}
+	if len(msgs) != 0 {
+		t.Fatalf("active messages after /undo = %d, want 0", len(msgs))
+	}
+
+	f.send("chat-undo", "/undo")
+	if got := f.lastText(); got != "Nothing to undo." {
+		t.Fatalf("empty /undo reply = %q", got)
+	}
+}
+
+func TestRouterRetryRunsPreviousPrompt(t *testing.T) {
+	f := newRouterFixture(t)
+	f.provider.setFn(textReply("first reply"))
+	f.send("chat-retry", "hello")
+	if got := f.lastText(); got != "first reply" {
+		t.Fatalf("first reply = %q", got)
+	}
+
+	f.provider.setFn(textReply("second reply"))
+	f.send("chat-retry", "/retry")
+	if got := f.lastText(); got != "second reply" {
+		t.Fatalf("/retry reply = %q", got)
+	}
+	reqs := f.provider.snapshotRequests()
+	if len(reqs) < 2 {
+		t.Fatalf("provider requests = %d, want at least 2", len(reqs))
+	}
+	if got := lastUserText(reqs[len(reqs)-1]); got != "hello" {
+		t.Fatalf("/retry re-ran %q, want the previous prompt", got)
+	}
+
+	// The retried turn replaced the undone one: history holds one turn.
+	sess := f.sessionFor("chat-retry")
+	msgs, err := f.store.GetActiveMessages(context.Background(), sess.ID)
+	if err != nil {
+		t.Fatalf("GetActiveMessages: %v", err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("active messages after /retry = %d, want 2", len(msgs))
+	}
+
+	// A chat with no history has nothing to retry.
+	f.send("chat-empty", "/retry")
+	if got := f.lastText(); got != "Nothing to retry." {
+		t.Fatalf("empty /retry reply = %q", got)
+	}
+}
+
+func TestRouterExportMarkdown(t *testing.T) {
+	f := newRouterFixture(t)
+	f.send("chat-export", "hello export")
+	f.send("chat-export", "/export")
+
+	got := f.lastText()
+	for _, want := range []string{"# ", "hello export", "mock reply", "Session ID"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("/export missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestRouterEffort(t *testing.T) {
+	f := newRouterFixture(t)
+
+	f.send("chat-effort", "/effort")
+	if got := f.lastText(); got != "Reasoning effort: default" {
+		t.Fatalf("/effort reply = %q", got)
+	}
+
+	f.send("chat-effort", "/effort high")
+	if got := f.lastText(); !strings.Contains(got, "set to high") {
+		t.Fatalf("/effort high reply = %q", got)
+	}
+
+	f.send("chat-effort", "hello")
+	reqs := f.provider.snapshotRequests()
+	if len(reqs) == 0 || reqs[len(reqs)-1].ReasoningEffort != "high" {
+		t.Fatalf("reasoning effort forwarded = %q", reqs[len(reqs)-1].ReasoningEffort)
+	}
+
+	f.send("chat-effort", "/status")
+	if got := f.lastText(); !strings.Contains(got, "Reasoning effort: high") {
+		t.Fatalf("/status missing effort:\n%s", got)
+	}
+
+	f.send("chat-effort", "/effort insane")
+	if got := f.lastText(); !strings.Contains(got, "Usage: /effort") {
+		t.Fatalf("/effort invalid reply = %q", got)
+	}
+}
+
+func TestRouterYoloModes(t *testing.T) {
+	f := newRouterFixture(t)
+	f.send("chat-modes", "hi")
+	ch := f.chatState("chat-modes")
+
+	f.send("chat-modes", "/yolo ask-all")
+	if mode := ch.guard.Mode(); mode != tools.ApprovalAskAll {
+		t.Fatalf("after /yolo ask-all mode = %q", mode)
+	}
+	if got := f.lastText(); !strings.Contains(got, "ask-all") {
+		t.Fatalf("/yolo ask-all reply = %q", got)
+	}
+
+	f.send("chat-modes", "/yolo deny")
+	if mode := ch.guard.Mode(); mode != tools.ApprovalDenyDangerous {
+		t.Fatalf("after /yolo deny mode = %q", mode)
+	}
+
+	f.send("chat-modes", "/yolo bogus")
+	if got := f.lastText(); !strings.Contains(got, "Usage: /yolo") {
+		t.Fatalf("invalid /yolo reply = %q", got)
 	}
 }

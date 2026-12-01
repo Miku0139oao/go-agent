@@ -1,15 +1,21 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
 
-	"github.com/bwmarrin/discordgo"
+	"github.com/disgoorg/disgo/discord"
+	disgoevents "github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/snowflake/v2"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -581,15 +587,15 @@ func TestWhatsAppMentionDetection(t *testing.T) {
 func TestDiscordIsAllowedDenyByDefault(t *testing.T) {
 	a := NewDiscordAdapter(config.DiscordConfig{}, "token")
 	a.botUserID = "999"
-	user := &discordgo.User{ID: "42", Username: "alice"}
+	user := discord.User{ID: 42, Username: "alice"}
 
 	if a.IsAllowed(user, "chan-1", true, false) {
 		t.Fatal("empty AllowedUserIDs must deny everyone")
 	}
-	if a.IsAllowed(&discordgo.User{ID: "42", Bot: true}, "chan-1", true, false) {
+	if a.IsAllowed(discord.User{ID: 42, Bot: true}, "chan-1", true, false) {
 		t.Fatal("bots must be denied")
 	}
-	if a.IsAllowed(&discordgo.User{ID: "999"}, "chan-1", true, false) {
+	if a.IsAllowed(discord.User{ID: 999}, "chan-1", true, false) {
 		t.Fatal("the bot itself must be denied")
 	}
 }
@@ -600,7 +606,7 @@ func TestDiscordIsAllowedDMAndGuild(t *testing.T) {
 		AllowedChannelIDs: []string{"chan-allowed"},
 	}, "token")
 	a.botUserID = "999"
-	user := &discordgo.User{ID: "42", Username: "alice"}
+	user := discord.User{ID: 42, Username: "alice"}
 
 	// DMs from an allowed user always pass.
 	if !a.IsAllowed(user, "dm-1", true, false) {
@@ -619,7 +625,7 @@ func TestDiscordIsAllowedDMAndGuild(t *testing.T) {
 		t.Fatal("unlisted channel without a mention must be refused")
 	}
 	// Allowed user on a wrong channel is still refused when not mentioned.
-	if a.IsAllowed(&discordgo.User{ID: "77"}, "chan-allowed", false, false) {
+	if a.IsAllowed(discord.User{ID: 77}, "chan-allowed", false, false) {
 		t.Fatal("unlisted user must be refused even in an allowed channel")
 	}
 }
@@ -639,8 +645,7 @@ func TestDiscordMentionDetectionAndStripping(t *testing.T) {
 		{"plain text", false, "plain text"},
 	}
 	for _, tc := range cases {
-		msg := &discordgo.Message{Content: tc.content}
-		if got := a.isBotMentioned(msg); got != tc.mentioned {
+		if got := a.isBotMentioned(tc.content); got != tc.mentioned {
 			t.Fatalf("isBotMentioned(%q) = %v, want %v", tc.content, got, tc.mentioned)
 		}
 		if got := a.stripMention(tc.content); got != tc.stripped {
@@ -650,7 +655,7 @@ func TestDiscordMentionDetectionAndStripping(t *testing.T) {
 
 	// Before the bot's own ID is known, mention detection is deny-by-default.
 	b := NewDiscordAdapter(config.DiscordConfig{}, "")
-	if b.isBotMentioned(&discordgo.Message{Content: "<@555> hi"}) {
+	if b.isBotMentioned("<@555> hi") {
 		t.Fatal("unknown bot ID must not count any leading mention as the bot")
 	}
 	if got := b.stripMention("<@555> hi"); got != "<@555> hi" {
@@ -659,23 +664,20 @@ func TestDiscordMentionDetectionAndStripping(t *testing.T) {
 }
 
 func TestApprovalButtonCustomIDs(t *testing.T) {
-	row, ok := approvalButtons("ab12cd").(discordgo.ActionsRow)
-	if !ok {
-		t.Fatal("approvalButtons did not return an ActionsRow")
-	}
-	if len(row.Components) != 3 {
-		t.Fatalf("want 3 buttons, got %d", len(row.Components))
+	row := approvalButtons("ab12cd")
+	if len(row) != 3 {
+		t.Fatalf("want 3 buttons, got %d", len(row))
 	}
 	want := []struct {
 		id    string
-		style discordgo.ButtonStyle
+		style discord.ButtonStyle
 	}{
-		{"approval:ab12cd:once", discordgo.SuccessButton},
-		{"approval:ab12cd:session", discordgo.PrimaryButton},
-		{"approval:ab12cd:deny", discordgo.DangerButton},
+		{"approval:ab12cd:once", discord.ButtonStyleSuccess},
+		{"approval:ab12cd:session", discord.ButtonStylePrimary},
+		{"approval:ab12cd:deny", discord.ButtonStyleDanger},
 	}
 	for i, w := range want {
-		btn, ok := row.Components[i].(discordgo.Button)
+		btn, ok := row[i].(discord.ButtonComponent)
 		if !ok {
 			t.Fatalf("component %d is not a button", i)
 		}
@@ -768,5 +770,367 @@ func TestWhatsAppStoreOpens(t *testing.T) {
 	}
 	if _, err := os.Stat(dbPath); err != nil {
 		t.Fatalf("database file was not created: %v", err)
+	}
+}
+
+func TestImageMIMEHelpers(t *testing.T) {
+	supported := []string{
+		"image/png",
+		"image/jpeg",
+		"image/jpg",
+		"image/webp",
+		"image/gif",
+		"IMAGE/JPEG; charset=binary",
+		" image/png ; q=1",
+	}
+	for _, mime := range supported {
+		if !IsSupportedImageMIME(mime) {
+			t.Fatalf("IsSupportedImageMIME(%q) = false, want true", mime)
+		}
+	}
+	unsupported := []string{
+		"", "text/plain", "image/svg+xml", "image/bmp", "application/octet-stream",
+	}
+	for _, mime := range unsupported {
+		if IsSupportedImageMIME(mime) {
+			t.Fatalf("IsSupportedImageMIME(%q) = true, want false", mime)
+		}
+	}
+
+	normalized := map[string]string{
+		" Image/JPG ; q=1":          "image/jpeg",
+		"image/png; charset=binary": "image/png",
+		"IMAGE/WEBP":                "image/webp",
+		"image/jpeg":                "image/jpeg",
+	}
+	for in, want := range normalized {
+		if got := NormalizeImageMIME(in); got != want {
+			t.Fatalf("NormalizeImageMIME(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestDiscordAttachmentMIME(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+	cases := []struct {
+		att  *discord.Attachment
+		want string
+	}{
+		{&discord.Attachment{ContentType: strPtr("image/png"), Filename: "shot.png"}, "image/png"},
+		{&discord.Attachment{ContentType: strPtr("IMAGE/JPEG; charset=binary"), Filename: "x"}, "image/jpeg"},
+		// Empty or generic content type falls back to the extension.
+		{&discord.Attachment{Filename: "photo.PNG"}, "image/png"},
+		{&discord.Attachment{ContentType: strPtr("application/octet-stream"), Filename: "photo.jpeg"}, "image/jpeg"},
+		{&discord.Attachment{ContentType: strPtr("application/octet-stream"), Filename: "photo.webp"}, "image/webp"},
+		{&discord.Attachment{Filename: "loop.gif"}, "image/gif"},
+		// Non-images are skipped.
+		{&discord.Attachment{ContentType: strPtr("text/plain"), Filename: "notes.txt"}, ""},
+		{&discord.Attachment{Filename: "archive.zip"}, ""},
+		{nil, ""},
+	}
+	for _, tc := range cases {
+		if got := imageAttachmentMIME(tc.att); got != tc.want {
+			t.Fatalf("imageAttachmentMIME(%+v) = %q, want %q", tc.att, got, tc.want)
+		}
+	}
+}
+
+// testPNG is a minimal 1x1 PNG; attachment handling trusts the declared MIME
+// type, so its exact contents only need to be stable.
+var testPNG = []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01}
+
+// newImageTestServer serves small images plus oversized bodies and counts
+// requests per path so tests can assert what was (not) fetched.
+func newImageTestServer(t *testing.T) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var downloads atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ok.png", func(w http.ResponseWriter, _ *http.Request) {
+		downloads.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(testPNG)
+	})
+	mux.HandleFunc("/ok.jpg", func(w http.ResponseWriter, _ *http.Request) {
+		downloads.Add(1)
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte{0xFF, 0xD8, 0xFF, 0xE0})
+	})
+	mux.HandleFunc("/notes.txt", func(w http.ResponseWriter, _ *http.Request) {
+		downloads.Add(1)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("not an image"))
+	})
+	mux.HandleFunc("/stream-big.png", func(w http.ResponseWriter, _ *http.Request) {
+		downloads.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		// The declared attachment size is small; the body lies and exceeds the
+		// cap, so the reader must enforce it.
+		_, _ = w.Write(bytes.Repeat([]byte{0xAB}, MaxImageBytesPerFile+1))
+	})
+	return httptest.NewServer(mux), &downloads
+}
+
+func TestDiscordExtractImages(t *testing.T) {
+	srv, downloads := newImageTestServer(t)
+	defer srv.Close()
+
+	a := NewDiscordAdapter(config.DiscordConfig{}, "token")
+	a.allowAnyImageHostForTest = true
+	a.httpClient = srv.Client()
+
+	strPtr := func(s string) *string { return &s }
+	atts := []discord.Attachment{
+		{ID: 1, URL: srv.URL + "/ok.png", Filename: "shot.png", ContentType: strPtr("image/png"), Size: len(testPNG)},
+		{ID: 2, URL: srv.URL + "/ok.jpg", Filename: "photo.jpg", ContentType: strPtr("image/jpeg"), Size: 4},
+		// Non-image content type: filtered before any request.
+		{ID: 3, URL: srv.URL + "/notes.txt", Filename: "notes.txt", ContentType: strPtr("text/plain"), Size: 12},
+		// Declared size above the cap: rejected before any request.
+		{ID: 4, URL: srv.URL + "/ok.png", Filename: "huge.png", ContentType: strPtr("image/png"), Size: MaxImageBytesPerFile + 1},
+		// Declared small but the body exceeds the cap.
+		{ID: 5, URL: srv.URL + "/stream-big.png", Filename: "stream.png", ContentType: strPtr("image/png"), Size: 1024},
+	}
+
+	images := a.extractImages(context.Background(), atts)
+	if len(images) != 2 {
+		t.Fatalf("got %d images, want 2: %+v", len(images), images)
+	}
+	if images[0].MIMEType != "image/png" || images[0].Filename != "shot.png" {
+		t.Fatalf("first image = %+v", images[0])
+	}
+	if !bytes.Equal(images[0].Data, testPNG) {
+		t.Fatalf("first image data was not preserved")
+	}
+	if images[1].MIMEType != "image/jpeg" || images[1].Filename != "photo.jpg" {
+		t.Fatalf("second image = %+v", images[1])
+	}
+	// ok.png was fetched once (attachment 4 was rejected before download);
+	// notes.txt was never fetched.
+	if got := downloads.Load(); got != 3 {
+		t.Fatalf("server saw %d downloads, want 3 (ok.png, ok.jpg, stream-big.png)", got)
+	}
+}
+
+func TestDiscordExtractImagesCapsAtFour(t *testing.T) {
+	srv, _ := newImageTestServer(t)
+	defer srv.Close()
+
+	a := NewDiscordAdapter(config.DiscordConfig{}, "token")
+	a.allowAnyImageHostForTest = true
+	a.httpClient = srv.Client()
+
+	strPtr := func(s string) *string { return &s }
+	atts := make([]discord.Attachment, 0, 6)
+	for i := 0; i < 6; i++ {
+		atts = append(atts, discord.Attachment{
+			URL: srv.URL + "/ok.png", Filename: "shot.png", ContentType: strPtr("image/png"), Size: len(testPNG),
+		})
+	}
+	if images := a.extractImages(context.Background(), atts); len(images) != MaxImagesPerMessage {
+		t.Fatalf("got %d images, want %d", len(images), MaxImagesPerMessage)
+	}
+}
+
+func TestDiscordImageURLTrust(t *testing.T) {
+	a := NewDiscordAdapter(config.DiscordConfig{}, "token")
+	for _, raw := range []string{
+		"https://cdn.discordapp.com/attachments/1/2/shot.png",
+		"https://media.discordapp.net/attachments/1/2/shot.png",
+	} {
+		if !a.imageURLAllowed(raw) {
+			t.Fatalf("%q should be trusted", raw)
+		}
+	}
+	for _, raw := range []string{
+		"https://evil.example/shot.png",
+		"http://cdn.discordapp.com/attachments/1/2/shot.png",
+		"https://cdn.discordapp.com.evil.example/shot.png",
+		"file:///etc/passwd",
+		"",
+	} {
+		if a.imageURLAllowed(raw) {
+			t.Fatalf("%q must not be trusted", raw)
+		}
+	}
+
+	// The test override accepts httptest servers but no other scheme.
+	a.allowAnyImageHostForTest = true
+	if !a.imageURLAllowed("http://127.0.0.1:1234/shot.png") {
+		t.Fatal("test override should accept http hosts")
+	}
+	if a.imageURLAllowed("ftp://127.0.0.1/shot.png") {
+		t.Fatal("test override must still reject non-HTTP schemes")
+	}
+
+	// A default adapter refuses to download from an untrusted host.
+	srv, downloads := newImageTestServer(t)
+	defer srv.Close()
+	a.allowAnyImageHostForTest = false
+	a.httpClient = srv.Client()
+	strPtr := func(s string) *string { return &s }
+	att := discord.Attachment{URL: srv.URL + "/ok.png", Filename: "shot.png", ContentType: strPtr("image/png"), Size: 10}
+	if images := a.extractImages(context.Background(), []discord.Attachment{att}); len(images) != 0 {
+		t.Fatalf("untrusted host produced %d images", len(images))
+	}
+	if got := downloads.Load(); got != 0 {
+		t.Fatalf("untrusted host was contacted %d times", got)
+	}
+}
+
+func TestDiscordImageOnlyMessageDispatched(t *testing.T) {
+	srv, _ := newImageTestServer(t)
+	defer srv.Close()
+
+	a := NewDiscordAdapter(config.DiscordConfig{AllowedUserIDs: []string{"42"}}, "token")
+	a.botUserID = "999"
+	a.allowAnyImageHostForTest = true
+	a.httpClient = srv.Client()
+
+	var got []IncomingMessage
+	a.onMessage = func(_ context.Context, m IncomingMessage) { got = append(got, m) }
+
+	msg := &disgoevents.MessageCreate{GenericMessage: &disgoevents.GenericMessage{
+		MessageID: snowflake.ID(1),
+		ChannelID: snowflake.ID(7777),
+		Message: discord.Message{
+			ID:        snowflake.ID(1),
+			ChannelID: snowflake.ID(7777),
+			Author:    discord.User{ID: 42, Username: "alice"},
+			Content:   "<@999>", // mention only, no text
+			Attachments: []discord.Attachment{{
+				URL: srv.URL + "/ok.png", Filename: "shot.png",
+				ContentType: func(s string) *string { return &s }("image/png"),
+				Size:        len(testPNG),
+			}},
+			CreatedAt: time.Now(),
+		},
+	}}
+	a.handleMessage(context.Background(), msg)
+
+	if len(got) != 1 {
+		t.Fatalf("image-only message was not dispatched (got %d messages)", len(got))
+	}
+	if got[0].Text != "" {
+		t.Fatalf("stripped text = %q, want empty", got[0].Text)
+	}
+	if !got[0].IsDM {
+		t.Fatal("message should be marked as a DM")
+	}
+	if len(got[0].Images) != 1 || got[0].Images[0].MIMEType != "image/png" {
+		t.Fatalf("dispatched images = %+v", got[0].Images)
+	}
+}
+
+// DiscordAdapter must satisfy the optional live-edit interface.
+var _ EditableAdapter = (*DiscordAdapter)(nil)
+
+func TestDiscordEditableAdapterNotStarted(t *testing.T) {
+	a := NewDiscordAdapter(config.DiscordConfig{}, "")
+	if _, err := a.SendTextReturningID(context.Background(), Target{ChatID: "c1"}, "hello"); err == nil {
+		t.Fatal("SendTextReturningID before Start should fail")
+	}
+	if err := a.EditText(context.Background(), Target{ChatID: "c1"}, "m1", "hello"); err == nil {
+		t.Fatal("EditText before Start should fail")
+	}
+}
+
+func TestTruncateDiscordText(t *testing.T) {
+	if got := truncateDiscordText(""); got != "" {
+		t.Fatalf("empty text = %q", got)
+	}
+	if got := truncateDiscordText("hello"); got != "hello" {
+		t.Fatalf("short text = %q", got)
+	}
+
+	// A long run with no whitespace is hard-cut below the limit.
+	long := strings.Repeat("你", discordMaxRunes+500)
+	got := truncateDiscordText(long)
+	if n := runeLen(got); n == 0 || n > discordMaxRunes {
+		t.Fatalf("long text has %d runes, cap %d", n, discordMaxRunes)
+	}
+
+	// A cut inside a code fence is closed, so the live message stays valid.
+	fenced := "```go\n" + strings.Repeat("fmt.Println(\"hello world\")\n", 300) + "```\n"
+	got = truncateDiscordText(fenced)
+	if n := runeLen(got); n > discordMaxRunes {
+		t.Fatalf("fenced text has %d runes, cap %d", n, discordMaxRunes)
+	}
+	if !strings.HasSuffix(got, "```") {
+		t.Fatalf("fenced text was cut without closing the fence:\n%q", got[len(got)-20:])
+	}
+	if strings.Count(got, "```")%2 != 0 {
+		t.Fatalf("fenced text has an unbalanced fence count:\n%q", got)
+	}
+}
+
+func whatsAppImageMessage(mimeType, caption string, fileLength uint64) *waE2E.Message {
+	return &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+		Mimetype:   proto.String(mimeType),
+		Caption:    proto.String(caption),
+		FileLength: proto.Uint64(fileLength),
+	}}
+}
+
+func TestEligibleWhatsAppImage(t *testing.T) {
+	caption, mimeType, ok := eligibleWhatsAppImage(whatsAppImageMessage("image/png", "look at this", 2048))
+	if !ok || caption != "look at this" || mimeType != "image/png" {
+		t.Fatalf("eligible image = %q, %q, %v", caption, mimeType, ok)
+	}
+
+	// image/jpg normalizes to image/jpeg.
+	_, mimeType, ok = eligibleWhatsAppImage(whatsAppImageMessage("image/jpg", "", 2048))
+	if !ok || mimeType != "image/jpeg" {
+		t.Fatalf("image/jpg = %q, %v", mimeType, ok)
+	}
+
+	// Exactly at the cap is allowed.
+	if _, _, ok := eligibleWhatsAppImage(whatsAppImageMessage("image/png", "", MaxImageBytesPerFile)); !ok {
+		t.Fatal("image at the size cap should be eligible")
+	}
+
+	// Unsupported MIME types and oversized files are rejected; captions are
+	// still returned so text-only fallback works.
+	for _, msg := range []*waE2E.Message{
+		whatsAppImageMessage("image/bmp", "bitmap", 2048),
+		whatsAppImageMessage("image/png", "too big", MaxImageBytesPerFile+1),
+	} {
+		caption, _, ok := eligibleWhatsAppImage(msg)
+		if ok {
+			t.Fatalf("message %+v should not be eligible", msg)
+		}
+		if caption == "" {
+			t.Fatal("caption should be returned for ineligible images")
+		}
+	}
+
+	if _, _, ok := eligibleWhatsAppImage(conversationMessage("plain text")); ok {
+		t.Fatal("text message reported as an image")
+	}
+	if _, _, ok := eligibleWhatsAppImage(nil); ok {
+		t.Fatal("nil message reported as an image")
+	}
+}
+
+func TestWhatsAppImageCaptionDispatched(t *testing.T) {
+	a, own := whatsAppFixture(config.WhatsAppConfig{AllowedPhones: []string{"886912345678"}})
+	var got []IncomingMessage
+	a.onMessage = func(_ context.Context, m IncomingMessage) { got = append(got, m) }
+
+	evt := &events.Message{}
+	evt.Info.ID = "IMG1"
+	evt.Info.Chat = own
+	evt.Info.Sender = own
+	evt.Info.Timestamp = time.Now()
+	evt.Message = whatsAppImageMessage("image/png", "screenshot attached", 2048)
+
+	a.handleMessage(context.Background(), evt)
+	if len(got) != 1 {
+		t.Fatalf("image message with caption was not dispatched (got %d)", len(got))
+	}
+	if got[0].Text != "screenshot attached" {
+		t.Fatalf("text = %q, want the caption", got[0].Text)
+	}
+	// No client is connected in this fixture, so nothing can be downloaded.
+	if len(got[0].Images) != 0 {
+		t.Fatalf("images = %+v, want none without a client", got[0].Images)
 	}
 }
