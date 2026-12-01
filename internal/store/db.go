@@ -23,8 +23,12 @@ const (
 	driverName = "sqlite"
 	// dsnPragmas are applied to every new connection. busy_timeout lets a
 	// second process wait instead of failing immediately on a locked database;
-	// foreign_keys enables ON DELETE CASCADE (SQLite leaves it off by default).
-	dsnPragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	// foreign_keys enables ON DELETE CASCADE (SQLite leaves it off by default);
+	// _txlock=immediate makes BeginTx take the write lock up front so a
+	// read-then-write transaction waits via busy_timeout instead of failing
+	// with SQLITE_BUSY_SNAPSHOT when another process (gateway service, TUI)
+	// commits between the read and the write.
+	dsnPragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
 	// dbTimeLayout is the fixed-width, UTC, lexicographically sortable format
 	// used for every timestamp the store writes. SQLite's CURRENT_TIMESTAMP
 	// default uses the same prefix (space-separated UTC), so values written by
