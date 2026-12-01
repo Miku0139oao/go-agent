@@ -320,14 +320,26 @@ func (p *mockProvider) snapshotRequests() []llm.ChatRequest {
 }
 
 // echoTool is a tiny extra tool used to verify RouterConfig.ExtraTools wiring.
-type echoTool struct{}
+// When release is non-nil, Execute blocks until it is closed (or ctx is
+// cancelled), which lets tests observe the in-progress tool state. The zero
+// value stays instant.
+type echoTool struct{ release <-chan struct{} }
 
 func (echoTool) Name() string        { return "echo_extra" }
 func (echoTool) Description() string { return "Returns a fixed marker." }
 func (echoTool) ParametersSchema() map[string]any {
 	return map[string]any{"type": "object", "properties": map[string]any{}}
 }
-func (echoTool) Execute(context.Context, json.RawMessage) (string, error) { return "extra-ok", nil }
+func (t echoTool) Execute(ctx context.Context, _ json.RawMessage) (string, error) {
+	if t.release != nil {
+		select {
+		case <-t.release:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return "extra-ok", nil
+}
 
 // ---------------------------------------------------------------------------
 // fixture
@@ -1239,7 +1251,11 @@ func TestLiveTurnThrottlesEdits(t *testing.T) {
 }
 
 func TestRouterLiveProgressStreamsToolStatus(t *testing.T) {
-	f := newRouterFixture(t, echoTool{})
+	// The tool stays in flight until the test has observed its start state, so
+	// the throttled live-edit worker cannot coalesce ToolStart and ToolEnd into
+	// a single "finished" edit.
+	gate := make(chan struct{})
+	f := newRouterFixture(t, echoTool{release: gate})
 	adapter := newEditableMockAdapter("discord")
 	router := f.makeRouterWith(adapter, time.Millisecond)
 
@@ -1275,12 +1291,17 @@ func TestRouterLiveProgressStreamsToolStatus(t *testing.T) {
 		})
 	}()
 
-	// While the model is still blocked, the live message must show the tool.
+	// While the tool is still blocked inside Execute, the live message must
+	// show the running tool.
 	if got := waitForEdit(t, adapter, "🔧 echo_extra"); !strings.Contains(got.Text, "echo_extra") {
 		t.Fatalf("tool start was not streamed: %+v", got)
 	}
+
+	// Release the tool; its finished status must be streamed too.
+	close(gate)
 	waitForEdit(t, adapter, "✓ echo_extra")
 
+	// Now let the model's follow-up call finish the turn.
 	close(release)
 	select {
 	case <-done:

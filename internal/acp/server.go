@@ -524,9 +524,15 @@ func (s *Server) startPrompt(ctx context.Context, msg RPCMessage) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		defer st.endTurn()
 		stop, err := s.runPromptTurn(turnCtx, st, input)
 		cancel()
+		// Release the turn slot before writing the response. Otherwise a client
+		// that reacts to the response by immediately sending the next
+		// session/prompt races with endTurn and is rejected with "session
+		// already has an active prompt". This is the goroutine's only endTurn
+		// call on every path: a deferred second endTurn would clear the active
+		// flag of a turn begun after this one released the slot.
+		st.endTurn()
 		if err != nil {
 			s.sendError(msg.ID, ErrCodeInternal, "prompt failed: "+err.Error())
 			return
