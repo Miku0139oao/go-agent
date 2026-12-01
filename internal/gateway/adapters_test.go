@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1107,6 +1108,40 @@ func TestEligibleWhatsAppImage(t *testing.T) {
 	}
 	if _, _, ok := eligibleWhatsAppImage(nil); ok {
 		t.Fatal("nil message reported as an image")
+	}
+}
+
+// TestWhatsAppRejectedImageKeepsCaption pins the fallback the eligibility
+// check exists for: an image that cannot be attached (too large, unsupported
+// type) must still deliver its caption as the message text.
+func TestWhatsAppRejectedImageKeepsCaption(t *testing.T) {
+	a, own := whatsAppFixture(config.WhatsAppConfig{AllowedPhones: []string{"886912345678"}})
+	var got []IncomingMessage
+	a.onMessage = func(_ context.Context, m IncomingMessage) { got = append(got, m) }
+
+	cases := []*waE2E.Message{
+		whatsAppImageMessage("image/png", "huge image note", MaxImageBytesPerFile+1),
+		whatsAppImageMessage("image/bmp", "bitmap note", 2048),
+	}
+	for i, msg := range cases {
+		evt := &events.Message{}
+		evt.Info.ID = fmt.Sprintf("REJ%d", i)
+		evt.Info.Chat = own
+		evt.Info.Sender = own
+		evt.Info.Timestamp = time.Now()
+		evt.Message = msg
+		a.handleMessage(context.Background(), evt)
+	}
+	if len(got) != len(cases) {
+		t.Fatalf("rejected images were not dispatched (got %d, want %d)", len(got), len(cases))
+	}
+	for i, want := range []string{"huge image note", "bitmap note"} {
+		if got[i].Text != want {
+			t.Fatalf("message %d text = %q, want caption %q", i, got[i].Text, want)
+		}
+		if len(got[i].Images) != 0 {
+			t.Fatalf("message %d images = %+v, want none", i, got[i].Images)
+		}
 	}
 }
 

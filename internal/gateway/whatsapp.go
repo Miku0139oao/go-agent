@@ -393,11 +393,15 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 		return
 	}
 	text := extractWhatsAppText(evt.Message)
+	caption, mimeType, imageEligible := eligibleWhatsAppImage(evt.Message)
+	if strings.TrimSpace(text) == "" {
+		// The caption is the message text even when the image itself is
+		// rejected (unsupported type, too large): dropping both silently
+		// loses what the sender wrote.
+		text = caption
+	}
 	var images []ImageAttachment
-	if caption, mimeType, ok := eligibleWhatsAppImage(evt.Message); ok {
-		if strings.TrimSpace(text) == "" {
-			text = caption
-		}
+	if imageEligible {
 		images = a.downloadWhatsAppImage(ctx, evt.Message.GetImageMessage(), mimeType)
 	}
 	if audioMIME, ok := eligibleWhatsAppAudio(evt.Message); ok {
