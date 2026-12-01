@@ -915,8 +915,9 @@ api_key`.
 `auth status` prints `auth mode:`, optional `subscription provider:`, `auth
 dir:`, then a table `PROVIDER STATUS ACCOUNT PLAN EXPIRES PROJECT` for
 `antigravity, claude, codex, gemini`. Statuses: `not logged in`, `valid`,
-`refresh due` (inside the 3-minute refresh window), `refreshable` (no expiry
-but a refresh token exists), `expired (login required)`. PLAN is populated only
+`refresh due` (a refresh token exists and expiry is less than 3 minutes away
+or already past), `refreshable` (no expiry but a refresh token exists),
+`expired (login required)` (no refresh token). PLAN is populated only
 for Codex (from the ChatGPT plan claim) and Gemini/Antigravity (Cloud Code
 tier); Claude credentials carry no plan, so its PLAN is `-`. PROJECT applies
 to gemini/antigravity only (`missing` when absent).
@@ -1922,11 +1923,14 @@ read + cache write` for Anthropic and `input` for everyone else. Session
 counters store input, output and cache read; cache creation is not stored per
 session (the ledger has it).
 
-Documented trade-off: an endpoint that speaks the OpenAI schema but bills
-Anthropic-style (reporting cached tokens inside `prompt_tokens` when they are
-not, i.e. `cache_read > input`) cannot be detected from the payload. If your
-relay really is Anthropic, configure `provider: anthropic` so both accounting
-and the endpoint match.
+Documented trade-off: an endpoint that speaks the OpenAI schema but reports
+exclusive Anthropic-style counts (`input_tokens` already excluding cache
+tokens) is only partly detectable. When `cache_read > input` the inversion is
+impossible for an inclusive `prompt_tokens`, so the code recognizes it and
+bills the input in full. When `cache_read <= input`, an exclusive reporter is
+indistinguishable from an inclusive one and its input is billed net of cache
+reads. If your relay really is Anthropic, configure `provider: anthropic` so
+both accounting and the endpoint match.
 
 Usage attribution is stamped by the provider that served the attempt: when a
 fallback or an auxiliary role on a different provider answers, its usage is
