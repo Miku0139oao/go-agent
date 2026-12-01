@@ -311,11 +311,12 @@ func (a *DiscordAdapter) onMessageCreate(e *events.MessageCreate) {
 		if channelID == 0 {
 			channelID = e.Message.ChannelID
 		}
-		// Commands such as /stop answer immediately and never need send
-		// order; queuing one behind an earlier message's attachment work
-		// would delay cancellation. The router skips its own arrival slot for
-		// the same reason.
-		if channelID != 0 && !isDiscordSlashCommand(a.stripMention(e.Message.Content)) {
+		// Only /stop preempts queued work. Other slash commands may produce a
+		// turn (/steer with no active turn, /retry), so bypassing the queue
+		// would let them run ahead of an earlier message that is still
+		// downloading; the router skips its own arrival slot for /stop for the
+		// same reason.
+		if channelID != 0 && !isDiscordStopCommand(a.stripMention(e.Message.Content)) {
 			order = a.channelOrder(channelID.String())
 			ticket = order.take()
 		}
@@ -330,10 +331,11 @@ func (a *DiscordAdapter) onMessageCreate(e *events.MessageCreate) {
 	}()
 }
 
-// isDiscordSlashCommand reports whether the stripped message text is a
-// command the router answers immediately (for example /stop).
-func isDiscordSlashCommand(text string) bool {
-	return strings.HasPrefix(strings.TrimSpace(text), "/")
+// isDiscordStopCommand reports whether the stripped message text is the /stop
+// command, the one command that must preempt queued work.
+func isDiscordStopCommand(text string) bool {
+	fields := strings.Fields(strings.TrimSpace(text))
+	return len(fields) > 0 && strings.EqualFold(fields[0], "/stop")
 }
 
 // channelOrder returns the arrival FIFO for one Discord channel.

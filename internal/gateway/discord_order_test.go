@@ -203,3 +203,82 @@ func TestDiscordSlashCommandBypassesChannelOrder(t *testing.T) {
 	}
 	release()
 }
+
+// TestDiscordSteerCommandKeepsChannelOrder pins that only /stop bypasses the
+// channel queue: /steer can become a turn when no turn is active, so it must
+// wait behind an earlier message that is still downloading and not run ahead
+// of it.
+func TestDiscordSteerCommandKeepsChannelOrder(t *testing.T) {
+	started := make(chan struct{}, 1)
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-releaseCh
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(testPNG)
+	}))
+	defer srv.Close()
+
+	a := NewDiscordAdapter(config.DiscordConfig{AllowedUserIDs: []string{"42"}}, "token")
+	a.botUserID = "999"
+	a.allowAnyImageHostForTest = true
+	a.httpClient = srv.Client()
+	a.started = true
+	a.runCtx = context.Background()
+
+	var mu sync.Mutex
+	var got []string
+	a.onMessage = func(_ context.Context, m IncomingMessage) {
+		mu.Lock()
+		got = append(got, m.Text)
+		mu.Unlock()
+	}
+	defer a.wg.Wait()
+	defer release()
+
+	mime := "image/png"
+	a.onMessageCreate(discordEvent(1, 7777, 42, "first", discord.Attachment{
+		URL: srv.URL + "/slow.png", Filename: "slow.png",
+		ContentType: &mime, Size: len(testPNG),
+	}))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("attachment download never started")
+	}
+	a.onMessageCreate(discordEvent(2, 7777, 42, "/steer be concise"))
+
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	before := len(got)
+	mu.Unlock()
+	if before != 0 {
+		t.Fatalf("slash command overtook the downloading message: %v", got)
+	}
+
+	release()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d message(s) dispatched after release", n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got[0] != "first" || got[1] != "/steer be concise" {
+		t.Fatalf("dispatch order = %v, want send order", got)
+	}
+}
