@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"os"
@@ -567,4 +568,60 @@ func TestProfileDelete(t *testing.T) {
 // boolPtr returns a pointer to v.
 func boolPtr(v bool) *bool {
 	return &v
+}
+
+// Subscription OAuth credentials live in <home>/auth; a new profile without
+// them cannot start on Gemini/Antigravity or another subscription provider.
+func TestCreateProfileCopiesAuth(t *testing.T) {
+	isolateProfileEnv(t)
+	base := t.TempDir()
+	basePaths := NewPaths(base)
+	if err := basePaths.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	token := []byte(`{"access_token":"subscription-secret"}`)
+	src := filepath.Join(basePaths.AuthDir, "google.json")
+	if err := os.WriteFile(src, token, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := CreateProfile(base, "sub", CreateProfileOptions{})
+	if err != nil {
+		t.Fatalf("CreateProfile: %v", err)
+	}
+	dst := filepath.Join(NewPaths(info.HomeDir).AuthDir, "google.json")
+	got, err := os.ReadFile(dst)
+	if err != nil || !bytes.Equal(got, token) {
+		t.Fatalf("auth not copied: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(dst)
+		if err != nil || st.Mode().Perm() != 0o600 {
+			t.Fatalf("auth file mode = %v (%v), want 0600", st.Mode().Perm(), err)
+		}
+	}
+}
+
+// A profile whose inherited endpoint settings are invalid is refused before
+// anything is written.
+func TestCreateProfileRejectsInvalidInheritedConfig(t *testing.T) {
+	isolateProfileEnv(t)
+	base := t.TempDir()
+	basePaths := NewPaths(base)
+	if err := basePaths.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	baseCfg := DefaultConfig()
+	baseCfg.Fallback = FallbackConfig{Provider: "not-a-provider"}
+	if err := Save(basePaths.ConfigFile, baseCfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := CreateProfile(base, "broken", CreateProfileOptions{}); err == nil ||
+		!strings.Contains(err.Error(), "not-a-provider") {
+		t.Fatalf("CreateProfile error = %v, want a validation failure", err)
+	}
+	if _, err := os.Stat(filepath.Join(base, ProfilesDirName, "broken")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("failed creation left a profile directory behind: %v", err)
+	}
 }

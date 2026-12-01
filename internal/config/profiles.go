@@ -286,6 +286,11 @@ func CreateProfile(baseHome, name string, opts CreateProfileOptions) (ProfileInf
 		cfg.Gateway = GatewayConfig{}
 		cfg.MCPServers = map[string]MCPServerConfig{}
 	}
+	// Refuse to create a profile that could never start: the inherited
+	// endpoint settings must form a valid configuration.
+	if err := cfg.Validate(); err != nil {
+		return ProfileInfo{}, fmt.Errorf("config: profile %q: %w", name, err)
+	}
 
 	paths := NewPaths(profileHome)
 	if err := paths.EnsureDirs(); err != nil {
@@ -314,9 +319,47 @@ func CreateProfile(baseHome, name string, opts CreateProfileOptions) (ProfileInf
 			return ProfileInfo{}, err
 		}
 	}
+	// Subscription OAuth credentials (Gemini/Antigravity, Codex, Claude login)
+	// live in <home>/auth. A new profile on such a provider cannot start
+	// without them, and they are same-user local credentials, so they are
+	// always copied — with 0600 permissions, into the profile's own auth dir.
+	if err := copyAuthDir(baseHome, profileHome); err != nil {
+		return ProfileInfo{}, err
+	}
 
 	complete = true
 	return profileInfoFromConfig(name, profileHome, cfg, ActiveProfile(baseHome)), nil
+}
+
+// copyAuthDir copies the base home's subscription credentials into the new
+// profile. A missing auth directory is fine (API-key profiles have none).
+func copyAuthDir(baseHome, profileHome string) error {
+	src := NewPaths(baseHome).AuthDir
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("config: read %s: %w", src, err)
+	}
+	dst := NewPaths(profileHome).AuthDir
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		return fmt.Errorf("config: create %s: %w", dst, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue // credentials are flat files; ignore anything else
+		}
+		data, err := os.ReadFile(filepath.Join(src, entry.Name()))
+		if err != nil {
+			return fmt.Errorf("config: read %s: %w", entry.Name(), err)
+		}
+		target := filepath.Join(dst, entry.Name())
+		if err := os.WriteFile(target, data, 0o600); err != nil {
+			return fmt.Errorf("config: write %s: %w", target, err)
+		}
+	}
+	return nil
 }
 
 // DeleteProfile removes a profile directory. The built-in "default" profile can
