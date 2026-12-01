@@ -40,13 +40,14 @@ type palette struct {
 
 	// Chrome for the block layout: the user band, its rounded edge, the
 	// composer border, timestamps and the footer key hints.
-	bandBg   color.Color
-	band     lipgloss.Style
-	bandEdge lipgloss.Style
-	border   lipgloss.Style
-	ts       lipgloss.Style
-	key      lipgloss.Style
-	label    lipgloss.Style
+	bandBg    color.Color
+	menuSelBg color.Color
+	band      lipgloss.Style
+	bandEdge  lipgloss.Style
+	border    lipgloss.Style
+	ts        lipgloss.Style
+	key       lipgloss.Style
+	label     lipgloss.Style
 }
 
 func newPalette(hasDark bool) *palette {
@@ -57,6 +58,7 @@ func newPalette(hasDark bool) *palette {
 	accentColor := lightDark(lipgloss.Color("#0e7490"), lipgloss.Color("#22d3ee"))
 	borderColor := lightDark(lipgloss.Color("#c3ccd8"), lipgloss.Color("#3d4350"))
 	bandColor := lightDark(lipgloss.Color("#e9eef5"), lipgloss.Color("#1b1e25"))
+	menuSelColor := lightDark(lipgloss.Color("#d5deea"), lipgloss.Color("#2a3040"))
 
 	p := &palette{
 		dark:      hasDark,
@@ -77,13 +79,14 @@ func newPalette(hasDark bool) *palette {
 			BorderForeground(borderColor).
 			Padding(1, 2),
 
-		bandBg:   bandColor,
-		band:     lipgloss.NewStyle().Background(bandColor),
-		bandEdge: lipgloss.NewStyle().Foreground(bandColor),
-		border:   lipgloss.NewStyle().Foreground(borderColor),
-		ts:       lipgloss.NewStyle().Faint(true),
-		key:      lipgloss.NewStyle().Bold(true),
-		label:    c("#475569", "#94a3b8"),
+		bandBg:    bandColor,
+		menuSelBg: menuSelColor,
+		band:      lipgloss.NewStyle().Background(bandColor),
+		bandEdge:  lipgloss.NewStyle().Foreground(bandColor),
+		border:    lipgloss.NewStyle().Foreground(borderColor),
+		ts:        lipgloss.NewStyle().Faint(true),
+		key:       lipgloss.NewStyle().Bold(true),
+		label:     c("#475569", "#94a3b8"),
 	}
 	return p
 }
@@ -127,6 +130,20 @@ type block struct {
 	started  time.Time
 	active   bool
 	folded   bool
+
+	// rev/cache implement the per-block render cache: rev is bumped on every
+	// mutation, and the rendered lines are reused until rev or width changes.
+	rev        int
+	cache      []string
+	cacheRev   int
+	cacheWidth int
+	cacheValid bool
+}
+
+// touch marks the block as changed so the next render bypasses its cache.
+func (b *block) touch() {
+	b.rev++
+	b.cacheValid = false
 }
 
 // contentWidth is the usable transcript width, leaving a two-column gutter
@@ -157,14 +174,13 @@ func (m *Model) renderContent() string {
 	}
 	m.blockTops = m.blockTops[:0]
 	m.blockHeights = m.blockHeights[:0]
-	width := m.contentWidth()
 	var lines []string
 	for i, b := range m.items {
 		if len(lines) > 0 {
 			lines = append(lines, "")
 		}
 		m.blockTops = append(m.blockTops, len(lines))
-		bl := fitLines(m.blockLines(b), width)
+		bl := m.renderedBlockLines(b)
 		selected := m.focus == focusScrollback && i == m.selected
 		for _, ln := range bl {
 			if ln == "" {
@@ -182,6 +198,21 @@ func (m *Model) renderContent() string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// renderedBlockLines returns the cached, width-fitted lines for one block.
+// Only blocks whose revision or width changed are re-rendered.
+func (m *Model) renderedBlockLines(b *block) []string {
+	width := m.contentWidth()
+	if b.cacheValid && b.cacheRev == b.rev && b.cacheWidth == width {
+		return b.cache
+	}
+	lines := fitLines(m.blockLines(b), width)
+	b.cache = lines
+	b.cacheRev = b.rev
+	b.cacheWidth = width
+	b.cacheValid = true
+	return lines
 }
 
 func (m *Model) blockLines(b *block) []string {
@@ -290,11 +321,7 @@ func (m *Model) thinkingBlockLines(b *block) []string {
 	var head string
 	switch {
 	case b.active:
-		elapsed := time.Since(b.started)
-		if elapsed < 0 {
-			elapsed = 0
-		}
-		head = m.spin.View() + m.pal.faint.Render(fmt.Sprintf(" Thinking… %s", formatElapsed(elapsed)))
+		head = m.pal.faint.Render("✻ Thinking…")
 	case b.duration > 0:
 		head = m.pal.faint.Render("✦ Thought for " + thoughtDuration(b.duration))
 	default:
@@ -339,7 +366,9 @@ func (m *Model) toolBlockLines(b *block) []string {
 	status := m.pal.ok.Render("✓")
 	switch {
 	case tc.running:
-		status = m.spin.View()
+		// A static glyph keeps the block render cache stable; the animated
+		// spinner lives on the status line.
+		status = m.pal.faint.Render("◌")
 	case tc.err != nil:
 		status = m.pal.errStyle.Render("✗")
 	}
@@ -438,7 +467,7 @@ func (m *Model) toolFullLines(b *block) []string {
 	}
 	status := m.pal.ok.Render("✓")
 	if tc.running {
-		status = m.spin.View()
+		status = m.pal.faint.Render("◌")
 	} else if tc.err != nil {
 		status = m.pal.errStyle.Render("✗")
 	}
@@ -586,58 +615,11 @@ func (m *Model) jumpView() string {
 	return strings.Repeat(" ", pad) + m.pal.faint.Render("▼")
 }
 
-// completionView is the slash/@ completion row above the composer.
-func (m *Model) completionView() string {
-	if m.showKeys || m.pendingApproval != nil || m.fullscreen {
-		return ""
-	}
-	if matches := m.slashMatches(); len(matches) > 0 {
-		parts := make([]string, 0, len(matches))
-		for i, spec := range matches {
-			label := "/" + spec.name
-			if i == 0 {
-				parts = append(parts, m.pal.accent.Bold(true).Render(label))
-			} else {
-				parts = append(parts, m.pal.muted.Render(label))
-			}
-		}
-		return clipAnsi("  "+strings.Join(parts, "  ")+"  "+m.pal.faint.Render("⇥ tab"), m.width)
-	}
-	if m.refActive {
-		if len(m.refHints) > 0 {
-			shown := m.refHints
-			if len(shown) > 8 {
-				shown = shown[:8]
-			}
-			parts := make([]string, 0, len(shown))
-			for i, cand := range shown {
-				label := "@" + cand.Path
-				if i == 0 {
-					parts = append(parts, m.pal.accent.Bold(true).Render(label))
-				} else {
-					parts = append(parts, m.pal.muted.Render(label))
-				}
-			}
-			line := "  " + strings.Join(parts, "  ")
-			if extra := len(m.refHints) - len(shown); extra > 0 {
-				line += "  " + m.pal.faint.Render(fmt.Sprintf("+%d", extra))
-			}
-			if m.refIdx != nil && m.refIdx.truncated {
-				line += "  " + m.pal.faint.Render("(partial)")
-			}
-			return clipAnsi(line+"  "+m.pal.faint.Render("⇥ tab"), m.width)
-		}
-		if m.refIndexing {
-			return "  " + m.pal.faint.Render("(indexing…)")
-		}
-	}
-	return ""
-}
-
 // slashMatches returns the commands matching the current composer input, or
-// nil when the input is not a bare slash token.
+// nil when the input is not a bare slash token. A trailing space ends the
+// token, so a completed command stops matching.
 func (m *Model) slashMatches() []slashSpec {
-	value := strings.TrimSpace(m.input.Value())
+	value := m.input.Value()
 	if !strings.HasPrefix(value, "/") || strings.ContainsAny(value, " \t\n") {
 		return nil
 	}
@@ -650,17 +632,6 @@ func (m *Model) slashMatches() []slashSpec {
 		}
 	}
 	return out
-}
-
-// composerActive reports whether the completion row must be reserved.
-func (m *Model) composerActive() bool {
-	if m.showKeys || m.pendingApproval != nil || m.fullscreen {
-		return false
-	}
-	if len(m.slashMatches()) > 0 {
-		return true
-	}
-	return m.refActive && (len(m.refHints) > 0 || m.refIndexing)
 }
 
 // composerStatus is the model/effort/approval text embedded in the bottom
@@ -739,11 +710,12 @@ func (m *Model) footerHints() []keyHint {
 			{"Esc", "stop"}, {"Ctrl+C", "cancel"}, {"Tab", "scrollback"},
 			{"Shift+Tab", "mode"}, {"Ctrl+.", "shortcuts"}, {"Ctrl+O", "tools"},
 		}
-	case m.composerActive():
-		return []keyHint{
-			{"Tab", "complete"}, {"Enter", "send"}, {"Esc", "close"},
-			{"Ctrl+.", "shortcuts"},
+	case m.menu != nil:
+		hints := []keyHint{{"↑/↓", "navigate"}, {"Enter", "select"}, {"Tab", "complete"}, {"Esc", "close"}}
+		if m.menu.kind == menuModel {
+			hints[2] = keyHint{"Ctrl+N", "next"}
 		}
+		return hints
 	default:
 		return []keyHint{
 			{"Enter", "send"}, {"Shift+Enter", "newline"}, {"Tab", "scrollback"},

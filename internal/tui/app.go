@@ -28,6 +28,17 @@ import (
 // agentEventMsg carries one streaming event from a turn goroutine.
 type agentEventMsg struct{ ev agent.Event }
 
+// agentBatchMsg carries a drained batch of streaming events. tail holds a
+// non-event message (turnDoneMsg) that was consumed while draining, so channel
+// ordering is preserved.
+type agentBatchMsg struct {
+	events []agent.Event
+	tail   tea.Msg
+}
+
+// streamFlushMsg is the throttled render tick for streaming deltas.
+type streamFlushMsg struct{}
+
 // turnDoneMsg reports the end of a turn.
 type turnDoneMsg struct {
 	result *agent.TurnResult
@@ -122,9 +133,6 @@ type layout struct {
 	jumpY      int
 	jumpHeight int
 
-	completionY      int
-	completionHeight int
-
 	composerY      int
 	composerHeight int
 
@@ -201,6 +209,18 @@ type Model struct {
 	refActive   bool
 	refIndexing bool
 
+	// completion menu (slash commands, @ references, model picker)
+	menu         *menuState
+	recentModels []modelChoice
+
+	// render bookkeeping: contentSig keys the last transcript written to the
+	// viewport, and the stream fields throttle rerenders while deltas arrive.
+	contentSig         uint64
+	transcriptGen      uint64
+	paletteGen         uint64
+	streamDirty        bool
+	streamFlushPending bool
+
 	lastCtrlC time.Time
 
 	usage    llm.Usage
@@ -275,10 +295,33 @@ func (m *Model) View() tea.View {
 		body = lipgloss.Place(max(20, m.width), height, lipgloss.Center, lipgloss.Center, m.shortcutsView())
 	}
 
-	sections := []string{m.headerView(), body, m.statusView(), m.jumpView()}
-	if completion := m.completionView(); completion != "" {
-		sections = append(sections, completion)
+	status := m.statusView()
+	jump := m.jumpView()
+	if overlay := m.overlayLines(); len(overlay) > 0 {
+		// The panel floats directly above the composer: its bottom rows take
+		// over the status and jump rows, and anything taller overlays the
+		// bottom of the transcript. The viewport height is untouched, so
+		// opening a menu never reflows the conversation.
+		below := min(2, len(overlay))
+		switch below {
+		case 2:
+			status = overlay[len(overlay)-2]
+			jump = overlay[len(overlay)-1]
+		case 1:
+			jump = overlay[len(overlay)-1]
+		}
+		if spill := overlay[:len(overlay)-below]; len(spill) > 0 {
+			if lines := strings.Split(body, "\n"); len(lines) > 0 {
+				if len(spill) > len(lines) {
+					spill = spill[len(spill)-len(lines):]
+				}
+				copy(lines[len(lines)-len(spill):], spill)
+				body = strings.Join(lines, "\n")
+			}
+		}
 	}
+
+	sections := []string{m.headerView(), body, status, jump}
 	sections = append(sections, m.composerView()...)
 	sections = append(sections, m.footerView())
 	content := strings.Join(sections, "\n")
@@ -309,6 +352,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pal = newPalette(msg.IsDark())
 		m.applyComposerStyles()
 		m.spin.Style = m.pal.accent
+		m.paletteGen++
+		m.invalidateBlockCaches()
+		m.contentSig = 0
 		m.rerender()
 		return m, nil
 
@@ -316,15 +362,32 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.busy {
 			return m, nil
 		}
+		// Only the spinner frame changes; View re-evaluates the status row.
+		// Rerendering the transcript here is what froze typing in the first
+		// place, so it is deliberately omitted.
 		var cmd tea.Cmd
 		m.spin, cmd = m.spin.Update(msg)
-		m.rerender()
 		return m, cmd
 
 	case agentEventMsg:
-		m.handleAgentEvent(msg.ev)
-		m.rerender()
-		return m, m.waitEvent()
+		cmd := m.applyEvents([]agent.Event{msg.ev})
+		return m, tea.Batch(m.waitEvent(), cmd)
+
+	case agentBatchMsg:
+		cmd := m.applyEvents(msg.events)
+		if msg.tail != nil {
+			_, tailCmd := m.Update(msg.tail)
+			return m, tea.Batch(cmd, tailCmd)
+		}
+		return m, tea.Batch(m.waitEvent(), cmd)
+
+	case streamFlushMsg:
+		m.streamFlushPending = false
+		if m.streamDirty {
+			m.streamDirty = false
+			m.rerender()
+		}
+		return m, nil
 
 	case turnDoneMsg:
 		m.finishTurn(msg)
@@ -374,8 +437,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.PasteMsg:
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
+		refCmd := m.refreshContextCompletion()
+		m.refreshMenu()
 		m.rerender()
-		return m, tea.Batch(cmd, m.refreshContextCompletion())
+		return m, tea.Batch(cmd, refCmd)
 
 	case refIndexMsg:
 		m.refIndexing = false
@@ -385,6 +450,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.refHints = nil
 		}
+		m.refreshMenu()
 		m.rerender()
 		return m, nil
 
@@ -402,6 +468,12 @@ func (m *Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.showKeys {
 		m.showKeys = false
+		m.rerender()
+		return m, nil
+	}
+	if m.menu != nil {
+		// The panel floats over the transcript; a click must not select the
+		// block hidden underneath it.
 		m.rerender()
 		return m, nil
 	}
@@ -454,6 +526,9 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if isCtrlDot(msg) {
 		if m.pendingApproval == nil {
 			m.showKeys = !m.showKeys
+			if m.showKeys {
+				m.menu = nil
+			}
 			m.rerender()
 		}
 		return m, nil
@@ -497,6 +572,18 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// An open menu owns the navigation keys and, for the model picker, the
+	// whole keyboard (it is modal until Esc or a selection).
+	if m.menu != nil && m.focus == focusPrompt && m.menuRows() > 0 {
+		if m.menu.kind == menuModel {
+			return m, m.menuKey(stroke)
+		}
+		switch stroke {
+		case "up", "down", "ctrl+p", "ctrl+n", "pgup", "pgdown", "tab", "enter", "esc":
+			return m, m.menuKey(stroke)
+		}
+	}
+
 	if m.focus == focusScrollback || m.fullscreen {
 		return m.handleScrollbackKey(msg, stroke)
 	}
@@ -537,9 +624,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "shift+enter", "alt+enter", "ctrl+j":
 		m.input.InsertString("\n")
-		cmd := m.refreshContextCompletion()
+		refCmd := m.refreshContextCompletion()
+		m.refreshMenu()
 		m.rerender()
-		return m, cmd
+		return m, refCmd
 
 	case "pgup", "pgdown":
 		m.viewport, _ = m.viewport.Update(msg)
@@ -548,22 +636,25 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	case "up":
 		if m.historyUp() {
-			cmd := m.refreshContextCompletion()
+			refCmd := m.refreshContextCompletion()
+			m.refreshMenu()
 			m.rerender()
-			return m, cmd
+			return m, refCmd
 		}
 
 	case "down":
 		if m.historyDown() {
-			cmd := m.refreshContextCompletion()
+			refCmd := m.refreshContextCompletion()
+			m.refreshMenu()
 			m.rerender()
-			return m, cmd
+			return m, refCmd
 		}
 	}
 
 	var cmd tea.Cmd
 	m.input, cmd = m.input.Update(msg)
 	refCmd := m.refreshContextCompletion()
+	m.refreshMenu()
 	m.rerender()
 	return m, tea.Batch(cmd, refCmd)
 }
@@ -683,6 +774,7 @@ func (m *Model) enterScrollback() {
 	if len(m.items) == 0 {
 		return
 	}
+	m.menu = nil
 	m.focus = focusScrollback
 	m.fullscreen = false
 	if m.selected < 0 || m.selected >= len(m.items) {
@@ -763,6 +855,7 @@ func (m *Model) toggleSelectedFold() {
 		return
 	}
 	b.folded = !b.folded
+	b.touch()
 	m.rerender()
 	m.ensureSelectionVisible()
 }
@@ -803,6 +896,7 @@ func (m *Model) toggleToolExpansion() {
 	for _, b := range m.items {
 		if b.kind == blockTool {
 			b.folded = !m.expandTools
+			b.touch()
 		}
 	}
 	m.rerender()
@@ -822,6 +916,7 @@ func (m *Model) submit() tea.Cmd {
 	if value == "" {
 		return nil
 	}
+	m.menu = nil
 	if m.slashPending {
 		m.appendNotice("still working — wait for the current operation to finish")
 		m.rerender()
@@ -963,6 +1058,8 @@ func (m *Model) startTurn(prompt string, expand bool) tea.Cmd {
 func (m *Model) finishTurn(msg turnDoneMsg) {
 	m.busy = false
 	m.phase = phaseIdle
+	m.streamDirty = false
+	m.streamFlushPending = false
 	if m.cancelTurn != nil {
 		m.cancelTurn()
 		m.cancelTurn = nil
@@ -984,6 +1081,7 @@ func (m *Model) finishTurn(msg turnDoneMsg) {
 		}
 	}
 	m.refreshStats()
+	m.menu = nil // the ref index was just dropped; the menu is stale
 }
 
 // interrupt cancels the in-flight turn without quitting.
@@ -1011,6 +1109,7 @@ func (m *Model) finalizeThinking() {
 		b.duration = 0
 	}
 	b.folded = true
+	b.touch()
 	m.activeThinking = nil
 }
 
@@ -1018,6 +1117,7 @@ func (m *Model) finalizeThinking() {
 func (m *Model) deactivateAssistant() {
 	if b := m.activeAssistant; b != nil {
 		b.active = false
+		b.touch()
 		m.activeAssistant = nil
 	}
 }
@@ -1036,6 +1136,7 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 			m.activeAssistant = b
 		}
 		m.activeAssistant.text += ev.Text
+		m.activeAssistant.touch()
 		if m.phase != phaseResponding {
 			m.phase = phaseResponding
 			m.phaseStart = time.Now()
@@ -1053,6 +1154,7 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 			m.activeThinking = b
 		}
 		m.activeThinking.text += ev.Text
+		m.activeThinking.touch()
 		if m.phase != phaseThinking {
 			m.phase = phaseThinking
 			m.phaseStart = time.Now()
@@ -1084,6 +1186,7 @@ func (m *Model) handleAgentEvent(ev agent.Event) {
 			if card.duration <= 0 {
 				card.duration = time.Since(card.started)
 			}
+			item.touch()
 		}
 		m.deactivateAssistant()
 		m.phase = phaseResponding
@@ -1186,6 +1289,17 @@ func (m *Model) totalTokens() int {
 // long. /undo and /retry are special-cased because they change what the
 // transcript shows and /retry immediately starts a new turn.
 func (m *Model) executeSlash(line string) tea.Cmd {
+	if name := slashName(line); name == "model" && len(strings.Fields(line)) == 1 {
+		// Bare /model opens the picker; /model <name> takes the usual path.
+		if m.busy {
+			m.appendNotice("a turn is running — wait for it to finish before switching models")
+			m.rerender()
+			return nil
+		}
+		m.openModelMenu()
+		m.rerender()
+		return nil
+	}
 	if name := slashName(line); name == "compress" || name == "goal" {
 		session := m.sess
 		ctx := m.baseCtx
@@ -1232,6 +1346,7 @@ func (m *Model) executeSlash(line string) tea.Cmd {
 
 // resetTranscript clears the rendered conversation and block state.
 func (m *Model) resetTranscript() {
+	m.transcriptGen++
 	m.items = nil
 	m.turnStarts = nil
 	m.activeAssistant = nil
@@ -1311,6 +1426,7 @@ func (m *Model) retryLastTurn() tea.Cmd {
 // pruneLastTurnItems drops the conversation items belonging to the most recent
 // turn by popping the turnStarts stack (supporting repeated /undo calls).
 func (m *Model) pruneLastTurnItems() {
+	m.transcriptGen++
 	if n := len(m.turnStarts); n > 0 {
 		start := m.turnStarts[n-1]
 		m.turnStarts = m.turnStarts[:n-1]
@@ -1422,13 +1538,72 @@ func (m *Model) ApprovalHandler() tools.ApprovalHandler {
 // commands & layout
 // ---------------------------------------------------------------------------
 
+// Streaming cadence: deltas are drained from the event channel in batches and
+// the transcript is re-rendered at most once per streamFlushInterval, so a
+// fast model cannot starve the keyboard with one render per token.
+const (
+	streamFlushInterval = 33 * time.Millisecond
+	maxEventBatch       = 512
+)
+
+// applyEvents folds a batch of agent events into the transcript. Tool,
+// notice and error events render immediately; text/thinking deltas schedule
+// one throttled flush instead.
+func (m *Model) applyEvents(events []agent.Event) tea.Cmd {
+	urgent := false
+	for _, ev := range events {
+		m.handleAgentEvent(ev)
+		switch ev.Type {
+		case agent.EventTextDelta, agent.EventThinkingDelta, agent.EventUsage:
+		default:
+			urgent = true
+		}
+	}
+	if !m.busy {
+		m.rerender()
+		return nil
+	}
+	if urgent {
+		m.streamDirty = false
+		m.rerender()
+		return nil
+	}
+	m.streamDirty = true
+	if m.streamFlushPending {
+		return nil
+	}
+	m.streamFlushPending = true
+	return tea.Tick(streamFlushInterval, func(time.Time) tea.Msg { return streamFlushMsg{} })
+}
+
+// waitEvent blocks for the next message, then drains and coalesces everything
+// already queued behind it (up to maxEventBatch). A non-event message ends the
+// batch and is carried in tail so ordering is preserved.
 func (m *Model) waitEvent() tea.Cmd {
 	ch := m.events
 	done := m.baseCtx.Done()
 	return func() tea.Msg {
 		select {
 		case msg := <-ch:
-			return msg
+			ev, ok := msg.(agentEventMsg)
+			if !ok {
+				return msg
+			}
+			batch := agentBatchMsg{events: []agent.Event{ev.ev}}
+			for len(batch.events) < maxEventBatch {
+				select {
+				case next := <-ch:
+					if nev, ok := next.(agentEventMsg); ok {
+						batch.events = append(batch.events, nev.ev)
+						continue
+					}
+					batch.tail = next
+					return batch
+				default:
+					return batch
+				}
+			}
+			return batch
 		case <-done:
 			return nil
 		}
@@ -1472,32 +1647,75 @@ func (m *Model) computeLayout() layout {
 	if composerHeight > 8 {
 		composerHeight = 8
 	}
-	completionHeight := 0
-	if m.composerActive() {
-		completionHeight = 1
-	}
-	// header(1) + status(1) + jump(1) + composer(+borders) + footer(1)
-	available := m.height - 4 - completionHeight - (composerHeight + 2)
+	// header(1) + status(1) + jump(1) + composer(+borders) + footer(1); the
+	// completion menu floats over these rows instead of reserving space.
+	available := m.height - 4 - (composerHeight + 2)
 	if available < 1 {
 		available = 1
 	}
 	statusY := 1 + available
 	jumpY := statusY + 1
-	completionY := jumpY + 1
-	composerY := completionY + completionHeight
+	composerY := jumpY + 1
 	return layout{
-		viewportY:        1,
-		viewportHeight:   available,
-		statusY:          statusY,
-		statusHeight:     1,
-		jumpY:            jumpY,
-		jumpHeight:       1,
-		completionY:      completionY,
-		completionHeight: completionHeight,
-		composerY:        composerY,
-		composerHeight:   composerHeight + 2,
-		footerY:          composerY + composerHeight + 2,
+		viewportY:      1,
+		viewportHeight: available,
+		statusY:        statusY,
+		statusHeight:   1,
+		jumpY:          jumpY,
+		jumpHeight:     1,
+		composerY:      composerY,
+		composerHeight: composerHeight + 2,
+		footerY:        composerY + composerHeight + 2,
 	}
+}
+
+// invalidateBlockCaches drops every rendered block (palette changes alter the
+// cached ANSI, and the revision counter does not track that).
+func (m *Model) invalidateBlockCaches() {
+	for _, b := range m.items {
+		b.cacheValid = false
+	}
+}
+
+// contentSignature hashes everything that changes the transcript rendering.
+// When it matches the last write, rerender skips renderContent and the O(n)
+// SetContent rewrap entirely.
+func (m *Model) contentSignature() uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	mix := func(v int64) {
+		h ^= uint64(v)
+		h *= prime64
+	}
+	mix(int64(m.paletteGen))
+	mix(int64(m.transcriptGen))
+	mix(int64(m.width))
+	mix(int64(m.focus))
+	if m.focus == focusScrollback {
+		mix(int64(m.selected))
+	} else {
+		mix(-1)
+	}
+	if m.fullscreen {
+		mix(1)
+	} else {
+		mix(0)
+	}
+	if m.raw {
+		mix(1)
+	} else {
+		mix(0)
+	}
+	mix(int64(len(m.items)))
+	for _, b := range m.items {
+		mix(int64(b.kind))
+		mix(int64(b.rev))
+		mix(b.at.Unix())
+	}
+	return h
 }
 
 func (m *Model) rerender() {
@@ -1506,7 +1724,10 @@ func (m *Model) rerender() {
 	m.viewport.SetWidth(width)
 	m.viewport.SetHeight(m.layout.viewportHeight)
 	m.input.SetWidth(max(10, width-4))
-	m.viewport.SetContent(m.renderContent())
+	if sig := m.contentSignature(); sig != m.contentSig {
+		m.contentSig = sig
+		m.viewport.SetContent(m.renderContent())
+	}
 	if m.follow {
 		m.viewport.GotoBottom()
 	}

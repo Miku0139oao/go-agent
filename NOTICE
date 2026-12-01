@@ -1,0 +1,11 @@
+go-agent
+Copyright (c) 2026 Miku0139oao
+
+The terminal interface (internal/tui) is an independent Go reimplementation of
+the behaviour and visual layout of xai-org/grok-build's terminal pager
+(https://github.com/xai-org/grok-build), Copyright 2023-2026 SpaceXAI,
+licensed under the Apache License, Version 2.0. The grooves of that interface
+(block transcript, contextual footer, completion popups, model picker) were
+ported to Go; no upstream source code is included, and no Grok/xAI names,
+logos or iconography are used. Source-level attribution is kept in
+internal/tui/menu.go.

@@ -678,8 +678,8 @@ func TestModelContextRefCompletion(t *testing.T) {
 	if len(hints) == 0 || hints[0].Path != "notes/" {
 		t.Fatalf("hints = %+v", hints)
 	}
-	if hint := viewContent(m); !strings.Contains(hint, "@notes/") || !strings.Contains(hint, "⇥ tab") {
-		t.Fatalf("hint bar missing candidates:\n%s", hint)
+	if hint := viewContent(m); !strings.Contains(hint, "@notes/") || !strings.Contains(hint, "Enter:select") {
+		t.Fatalf("completion popup missing candidates:\n%s", hint)
 	}
 
 	_, _ = m.Update(keyPress("tab"))
@@ -687,10 +687,10 @@ func TestModelContextRefCompletion(t *testing.T) {
 		t.Fatalf("after first tab = %q", got)
 	}
 
-	// Drill down: Tab again with the directory as the query.
+	// Drill down: Tab again accepts the first child of the directory.
 	runRefIndexCmd(t, m, m.refreshContextCompletion())
 	_, _ = m.Update(keyPress("tab"))
-	got := m.input.Value()
+	got := strings.TrimSpace(m.input.Value())
 	if got != "read @notes/one.txt" && got != "read @notes/two.txt" {
 		t.Fatalf("after drill-down tab = %q", got)
 	}
