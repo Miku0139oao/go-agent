@@ -37,8 +37,8 @@ type rootFlags struct {
 }
 
 // BuildVersion is the release version, injected at build time with
-// -ldflags "-X github.com/Miku0139oao/go-agent/internal/cli.BuildVersion=vX.Y.Z" (GoReleaser does
-// this); source builds report "dev".
+// -ldflags "-X github.com/Miku0139oao/go-agent/internal/cli.BuildVersion=X.Y.Z" (GoReleaser does
+// this, dropping the tag's leading "v"); source builds report "dev".
 var BuildVersion = "dev"
 
 // NewRootCmd builds the `go-agent` command tree.
