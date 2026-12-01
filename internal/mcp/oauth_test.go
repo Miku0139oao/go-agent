@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -209,4 +210,88 @@ func TestOAuthTokenStoreRejectsEmptySave(t *testing.T) {
 	if _, _, ok, err := store.load("remote"); err != nil || ok {
 		t.Fatalf("empty store load = ok %v err %v", ok, err)
 	}
+}
+
+func TestTokenUsable(t *testing.T) {
+	past := time.Now().Add(-time.Hour)
+	cases := []struct {
+		name  string
+		token *oauth2.Token
+		want  bool
+	}{
+		{"nil", nil, false},
+		{"empty", &oauth2.Token{}, false},
+		{"expired without refresh", &oauth2.Token{AccessToken: "a", Expiry: past}, false},
+		{"expired with refresh", &oauth2.Token{AccessToken: "a", RefreshToken: "r", Expiry: past}, true},
+		{"unexpired", &oauth2.Token{AccessToken: "a", Expiry: time.Now().Add(time.Hour)}, true},
+		{"no expiry", &oauth2.Token{AccessToken: "a"}, true},
+	}
+	for _, tc := range cases {
+		if got := tokenUsable(tc.token); got != tc.want {
+			t.Errorf("%s: tokenUsable = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The callback listener answers requests even with no authorization in flight
+// (no accept-backlog socket leak) and serves repeated attempts: a failed or
+// stale authorization can be retried, and a stale state cannot kill the live
+// attempt.
+func TestLoopbackAuthAnswersAndRetries(t *testing.T) {
+	l, err := newLoopbackAuth("")
+	if err != nil {
+		t.Fatalf("newLoopbackAuth: %v", err)
+	}
+	defer l.close()
+
+	get := func(u string) int {
+		t.Helper()
+		resp, err := http.Get(u)
+		if err != nil {
+			t.Fatalf("GET %s: %v", u, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		return resp.StatusCode
+	}
+
+	if code := get(l.url); code != http.StatusGone {
+		t.Fatalf("idle callback status = %d, want 410", code)
+	}
+
+	attempt := l.beginAttempt("state-a")
+	if code := get(l.url + "?state=state-a&code=code-1"); code != http.StatusOK {
+		t.Fatalf("first callback status = %d", code)
+	}
+	select {
+	case res := <-attempt.result:
+		if res.err != nil || res.code != "code-1" || res.state != "state-a" {
+			t.Fatalf("first result = %+v", res)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first attempt got no result")
+	}
+	l.finishAttempt(attempt)
+
+	// A later re-authorization (revoked token) must work on the same listener.
+	retry := l.beginAttempt("state-b")
+	if code := get(l.url + "?state=state-a&code=stale"); code != http.StatusBadRequest {
+		t.Fatalf("stale state status = %d, want 400", code)
+	}
+	select {
+	case res := <-retry.result:
+		t.Fatalf("stale callback delivered %+v", res)
+	default:
+	}
+	if code := get(l.url + "?state=state-b&code=code-2"); code != http.StatusOK {
+		t.Fatalf("retry callback status = %d", code)
+	}
+	select {
+	case res := <-retry.result:
+		if res.err != nil || res.code != "code-2" {
+			t.Fatalf("retry result = %+v", res)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("retry got no result")
+	}
+	l.finishAttempt(retry)
 }

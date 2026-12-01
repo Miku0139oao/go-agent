@@ -238,13 +238,35 @@ func newSavingTokenSource(src oauth2.TokenSource, cfg *oauth2.Config, initial *o
 	return &savingTokenSource{src: src, saver: saver, config: cfg, accessToken: accessToken}
 }
 
-// loopbackAuth serves the one OAuth callback and drives the user's browser.
+// loopbackAuth serves OAuth callbacks on a loopback listener. The listener is
+// bound once, because its port must appear in the redirect URL before the SDK
+// handler is built. It always accepts connections: a callback that arrives
+// outside an authorization attempt is answered and closed instead of
+// lingering in the accept backlog, and a failed attempt can be retried on the
+// same listener.
 type loopbackAuth struct {
 	url      string
 	path     string
 	listener net.Listener
-	result   chan authResult
-	once     sync.Once
+	server   *http.Server
+
+	mu      sync.Mutex
+	pending *authAttempt
+}
+
+// authAttempt is one interactive authorization in flight.
+type authAttempt struct {
+	wantState string
+	result    chan authResult
+}
+
+// deliver hands the first result of an attempt to the waiting authorize call;
+// duplicate callbacks after the first are ignored.
+func (a *authAttempt) deliver(res authResult) {
+	select {
+	case a.result <- res:
+	default:
+	}
 }
 
 type authResult struct {
@@ -254,8 +276,9 @@ type authResult struct {
 	err   error
 }
 
-// newLoopbackAuth binds the callback listener. An empty redirectURL selects an
-// ephemeral 127.0.0.1 port; a custom URL must point at a loopback interface.
+// newLoopbackAuth binds the callback listener and starts serving it. An empty
+// redirectURL selects an ephemeral 127.0.0.1 port; a custom URL must point at
+// a loopback interface.
 func newLoopbackAuth(redirectURL string) (*loopbackAuth, error) {
 	redirectURL = strings.TrimSpace(redirectURL)
 	host := "127.0.0.1:0"
@@ -281,12 +304,71 @@ func newLoopbackAuth(redirectURL string) (*loopbackAuth, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mcp oauth: listen for callback: %w", err)
 	}
-	return &loopbackAuth{
+	l := &loopbackAuth{
 		url:      "http://" + listener.Addr().String() + path,
 		path:     path,
 		listener: listener,
-		result:   make(chan authResult, 1),
-	}, nil
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc(path, l.handleCallback)
+	l.server = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = l.server.Serve(listener) }()
+	return l, nil
+}
+
+// beginAttempt makes a fresh attempt the live one; a callback still queued for
+// a previous attempt is rejected by its state.
+func (l *loopbackAuth) beginAttempt(wantState string) *authAttempt {
+	attempt := &authAttempt{wantState: wantState, result: make(chan authResult, 1)}
+	l.mu.Lock()
+	l.pending = attempt
+	l.mu.Unlock()
+	return attempt
+}
+
+// finishAttempt clears the live attempt if it is still ours.
+func (l *loopbackAuth) finishAttempt(attempt *authAttempt) {
+	l.mu.Lock()
+	if l.pending == attempt {
+		l.pending = nil
+	}
+	l.mu.Unlock()
+}
+
+// handleCallback answers every request on the callback path. With no attempt
+// in flight it replies 410 so the connection is closed immediately; a stale
+// callback whose state does not match the live attempt is ignored rather than
+// allowed to kill it; and only the first valid callback of an attempt is
+// delivered.
+func (l *loopbackAuth) handleCallback(w http.ResponseWriter, r *http.Request) {
+	l.mu.Lock()
+	attempt := l.pending
+	l.mu.Unlock()
+	if attempt == nil {
+		http.Error(w, "no authorization in progress", http.StatusGone)
+		return
+	}
+	query := r.URL.Query()
+	if attempt.wantState != "" && query.Get("state") != attempt.wantState {
+		http.Error(w, "state mismatch", http.StatusBadRequest)
+		return
+	}
+	if errText := query.Get("error"); errText != "" {
+		detail := query.Get("error_description")
+		if detail != "" {
+			errText += ": " + detail
+		}
+		http.Error(w, "authorization failed", http.StatusBadRequest)
+		attempt.deliver(authResult{err: errors.New("mcp oauth: " + errText)})
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = w.Write([]byte("<!doctype html><title>go-agent</title><p>Authorization complete. You can close this window.</p>"))
+	attempt.deliver(authResult{
+		code:  query.Get("code"),
+		state: query.Get("state"),
+		iss:   query.Get("iss"),
+	})
 }
 
 func isLoopbackHost(host string) bool {
@@ -302,6 +384,7 @@ func isLoopbackHost(host string) bool {
 
 // authorize is the auth.AuthorizationCodeFetcher: it prints the URL, opens a
 // browser best-effort, and waits for the redirect to the loopback listener.
+// Every call starts a fresh attempt, so a failed authorization can be retried.
 func (l *loopbackAuth) authorize(ctx context.Context, args *auth.AuthorizationArgs) (*auth.AuthorizationResult, error) {
 	wantState := ""
 	if u, err := url.Parse(args.URL); err == nil {
@@ -310,37 +393,11 @@ func (l *loopbackAuth) authorize(ctx context.Context, args *auth.AuthorizationAr
 	fmt.Fprintf(os.Stderr, "\nMCP server requires authorization.\nOpen this URL in your browser:\n\n  %s\n\n", args.URL)
 	go openBrowser(args.URL)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc(l.path, func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query()
-		if wantState != "" && query.Get("state") != wantState {
-			http.Error(w, "state mismatch", http.StatusBadRequest)
-			l.deliver(authResult{err: errors.New("mcp oauth: callback state mismatch")})
-			return
-		}
-		if errText := query.Get("error"); errText != "" {
-			detail := query.Get("error_description")
-			if detail != "" {
-				errText += ": " + detail
-			}
-			http.Error(w, "authorization failed", http.StatusBadRequest)
-			l.deliver(authResult{err: errors.New("mcp oauth: " + errText)})
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte("<!doctype html><title>go-agent</title><p>Authorization complete. You can close this window.</p>"))
-		l.deliver(authResult{
-			code:  query.Get("code"),
-			state: query.Get("state"),
-			iss:   query.Get("iss"),
-		})
-	})
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = server.Serve(l.listener) }()
-	defer func() { _ = server.Close() }()
+	attempt := l.beginAttempt(wantState)
+	defer l.finishAttempt(attempt)
 
 	select {
-	case res := <-l.result:
+	case res := <-attempt.result:
 		if res.err != nil {
 			return nil, res.err
 		}
@@ -353,11 +410,10 @@ func (l *loopbackAuth) authorize(ctx context.Context, args *auth.AuthorizationAr
 	}
 }
 
-func (l *loopbackAuth) deliver(res authResult) {
-	l.once.Do(func() { l.result <- res })
-}
-
 func (l *loopbackAuth) close() {
+	if l.server != nil {
+		_ = l.server.Close()
+	}
 	if l.listener != nil {
 		_ = l.listener.Close()
 	}
@@ -378,6 +434,17 @@ func openBrowser(rawURL string) {
 	_ = cmd.Start()
 }
 
+// tokenUsable reports whether a stored token can be used or refreshed. An
+// expired token with no refresh token makes oauth2's token source fail
+// forever, so such a session must fall through to a fresh interactive
+// authorization instead of wedging every request.
+func tokenUsable(token *oauth2.Token) bool {
+	if token == nil || strings.TrimSpace(token.AccessToken) == "" {
+		return false
+	}
+	return token.Valid() || strings.TrimSpace(token.RefreshToken) != ""
+}
+
 // newOAuthHandler builds the authorization-code handler for one server,
 // restoring any stored session and persisting new or refreshed tokens.
 func newOAuthHandler(server string, cfg ServerConfig) (auth.OAuthHandler, error) {
@@ -396,7 +463,7 @@ func newOAuthHandler(server string, cfg ServerConfig) (auth.OAuthHandler, error)
 		return nil, err
 	}
 	var initial oauth2.TokenSource
-	if restored {
+	if restored && tokenUsable(loadedToken) {
 		initial = newSavingTokenSource(
 			loadedCfg.TokenSource(context.Background(), loadedToken),
 			loadedCfg, loadedToken,
