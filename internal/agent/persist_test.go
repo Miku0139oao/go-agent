@@ -2,7 +2,9 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"go-agent/internal/store"
 	"go-agent/internal/tools"
@@ -71,4 +73,33 @@ func TestPersistToolResultsIgnoresCanceledContext(t *testing.T) {
 		}
 	}
 	t.Fatal("tool result was not persisted after cancellation")
+}
+
+// TestPersistToolResultsSharesOneBatchDeadline pins that the batch budget is
+// shared, not renewed per row: with the budget already spent, every row is
+// still attempted (so none is skipped) and each fails fast instead of waiting
+// out a fresh timeout. This is the regression guard against N rows × 10s of
+// lock contention stalling a stopped turn.
+func TestPersistToolResultsSharesOneBatchDeadline(t *testing.T) {
+	h := newHarness(t)
+	runner := h.newRunner(&mockProvider{}, tools.NewRegistry())
+
+	msgs := []*store.Message{
+		{SessionID: runner.SessionID(), Role: "tool", Content: "one", ToolCallID: "d1", ToolName: "a"},
+		{SessionID: runner.SessionID(), Role: "tool", Content: "two", ToolCallID: "d2", ToolName: "b"},
+		{SessionID: runner.SessionID(), Role: "tool", Content: "three", ToolCallID: "d3", ToolName: "c"},
+	}
+	start := time.Now()
+	err := runner.persistToolResultsWithin(context.Background(), time.Nanosecond, msgs)
+	if err == nil {
+		t.Fatal("persistToolResultsWithin with an expired budget = nil, want per-row errors")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("expired batch budget still took %s", elapsed)
+	}
+	for _, name := range []string{"a", "b", "c"} {
+		if !strings.Contains(err.Error(), "persist "+name+" result") {
+			t.Fatalf("row %q was not attempted: %v", name, err)
+		}
+	}
 }

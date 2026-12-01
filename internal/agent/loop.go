@@ -704,35 +704,40 @@ func (r *SessionRunner) persistAbortedToolResults(ctx context.Context, calls []l
 	return nil
 }
 
-// persistToolResults writes one tool-result message per call, each under its
-// own detached bounded context with a retry. Persistence failures are joined
-// and returned only after every row has been attempted: one bad or slow row
-// must never skip its siblings, or the assistant's recorded tool_calls would
-// dangle and every later request in the session would fail validation.
+// persistToolResultsTimeout bounds persisting one tool batch. It is detached
+// from the turn so an aborted turn still records its results, but the whole
+// batch shares it: a state.db held by another process must not stall a stopped
+// turn for one timeout per row.
+const persistToolResultsTimeout = 5 * time.Second
+
+// persistToolResults writes one tool-result message per call. All rows share
+// one detached bounded context, and each row is attempted independently: one
+// bad or slow row must never skip its siblings, or the assistant's recorded
+// tool_calls would dangle and every later request in the session would fail
+// validation. Failures are joined and returned only after every row has been
+// attempted.
 func (r *SessionRunner) persistToolResults(ctx context.Context, msgs []*store.Message) error {
+	return r.persistToolResultsWithin(ctx, persistToolResultsTimeout, msgs)
+}
+
+// persistToolResultsWithin is persistToolResults with an explicit batch
+// budget, separated so tests can exercise the deadline without waiting.
+func (r *SessionRunner) persistToolResultsWithin(ctx context.Context, timeout time.Duration, msgs []*store.Message) error {
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
 	var errs []error
 	for _, msg := range msgs {
-		if err := r.appendMessageDetached(ctx, msg); err != nil {
+		err := r.cfg.Store.AppendMessage(persistCtx, msg)
+		if err != nil && persistCtx.Err() == nil {
+			// One immediate retry for a transient hold, inside the same batch
+			// budget; a timeout leaves no time to retry.
+			err = r.cfg.Store.AppendMessage(persistCtx, msg)
+		}
+		if err != nil {
 			errs = append(errs, fmt.Errorf("persist %s result: %w", msg.ToolName, err))
 		}
 	}
 	return errors.Join(errs...)
-}
-
-// appendMessageDetached persists one message under a fresh bounded context
-// that keeps ctx's values but not its cancellation, retrying once. The caller
-// has already been canceled or aborted; the row must still land.
-func (r *SessionRunner) appendMessageDetached(ctx context.Context, msg *store.Message) error {
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		err = r.cfg.Store.AppendMessage(persistCtx, msg)
-		cancel()
-		if err == nil {
-			return nil
-		}
-	}
-	return err
 }
 
 // Steer queues mid-turn guidance for the running turn. It is delivered to the
