@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"go-agent/internal/procguard"
 )
 
 const (
@@ -35,7 +37,7 @@ func runShellCommand(ctx context.Context, command string, timeout time.Duration)
 	defer cancel()
 
 	shell, args := cronShell(command)
-	cmd := exec.CommandContext(runCtx, shell, args...)
+	cmd := procguard.CommandContext(runCtx, shell, args...)
 	buf := &cappedBuffer{max: maxCommandOutput}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -47,6 +49,14 @@ func runShellCommand(ctx context.Context, command string, timeout time.Duration)
 			return output, -1, fmt.Errorf("timed out after %s", timeout)
 		}
 		return output, -1, runCtx.Err()
+	}
+	// The command itself finished; only an orphaned grandchild kept the stdio
+	// pipes open until WaitDelay closed them. Report its real exit code.
+	if code, ok := procguard.StartedExit(cmd, err); ok {
+		if code == 0 {
+			return output, 0, nil
+		}
+		return output, code, nil
 	}
 	if err != nil {
 		var exitErr *exec.ExitError

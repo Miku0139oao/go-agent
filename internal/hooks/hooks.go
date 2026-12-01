@@ -22,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"go-agent/internal/procguard"
 	"go-agent/internal/redact"
 )
 
@@ -255,7 +256,7 @@ func (r *Runner) runCommand(ctx context.Context, hook HookConfig, payload []byte
 	timeout := hook.timeout()
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, strings.TrimSpace(hook.Command), hook.Args...)
+	cmd := procguard.CommandContext(cctx, strings.TrimSpace(hook.Command), hook.Args...)
 	cmd.Stdin = bytes.NewReader(payload)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -263,6 +264,14 @@ func (r *Runner) runCommand(ctx context.Context, hook HookConfig, payload []byte
 	err := cmd.Run()
 	if cctx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
 		return fmt.Errorf("timed out after %s", timeout)
+	}
+	// The command itself finished; only an orphaned grandchild kept the stdio
+	// pipes open until WaitDelay closed them. Treat its exit code as the result.
+	if code, ok := procguard.StartedExit(cmd, err); ok {
+		if code == 0 {
+			return nil
+		}
+		return fmt.Errorf("exited with status %d", code)
 	}
 	if err != nil {
 		var exitErr *exec.ExitError

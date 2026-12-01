@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -238,5 +239,23 @@ func TestTruncate(t *testing.T) {
 	}
 	if short := Truncate("ok"); short != "ok" {
 		t.Fatalf("Truncate changed a short string: %q", short)
+	}
+}
+
+// A hook that forks a child inheriting stdio must still hit its timeout as a
+// hard bound (process-group kill + WaitDelay), not hang until the child exits.
+func TestHookCommandTimeoutIsHardBound(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process-group kill is POSIX-only")
+	}
+	hook := HookConfig{Command: "sh", Args: []string{"-c", "sleep 30 & sleep 30"}, TimeoutSeconds: 1}
+	r := New(Config{OnToolBefore: hook})
+	start := time.Now()
+	err := r.ToolBefore(context.Background(), Event{Tool: "noop"})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("ToolBefore error = %v, want a timeout veto", err)
+	}
+	if elapsed := time.Since(start); elapsed > 6*time.Second {
+		t.Fatalf("hook ran for %s, the timeout was not a hard bound", elapsed)
 	}
 }
