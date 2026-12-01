@@ -372,6 +372,7 @@ func (a *openAICallAccumulator) toToolCall() ToolCall {
 func (p *OpenAIProvider) parseStream(ctx context.Context, r io.Reader, ch chan<- StreamEvent) error {
 	calls := make(map[int]*openAICallAccumulator)
 	var finishReason string
+	sawDone := false
 
 	err := ReadSSE(ctx, r, func(ev SSEEvent) error {
 		data := strings.TrimSpace(ev.Data)
@@ -379,6 +380,7 @@ func (p *OpenAIProvider) parseStream(ctx context.Context, r io.Reader, ch chan<-
 			return nil
 		}
 		if isDoneSentinel(ev.Data) {
+			sawDone = true
 			return errStreamDone
 		}
 
@@ -470,9 +472,15 @@ func (p *OpenAIProvider) parseStream(ctx context.Context, r io.Reader, ch chan<-
 	}
 
 	if finishReason == "" {
-		if len(calls) > 0 {
+		switch {
+		case !sawDone:
+			// The connection closed without [DONE] and without a
+			// finish_reason chunk: the response is partial. Treat it like a
+			// length truncation so no partial tool call is executed.
+			finishReason = "length"
+		case len(calls) > 0:
 			finishReason = "tool_calls"
-		} else {
+		default:
 			finishReason = "stop"
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -122,6 +123,45 @@ func retryableStatus(code int) bool {
 	default:
 		return false
 	}
+}
+
+// contextOverflowMarkers are the provider error-body phrases that mean the
+// request exceeded the model's context window. Retrying the identical request
+// cannot succeed; the caller must compress first.
+var contextOverflowMarkers = []string{
+	"context_length_exceeded",
+	"maximum context length",
+	"context length exceeded",
+	"context window",            // e.g. "exceeds the context window"
+	"prompt is too long",        // Anthropic
+	"input token count exceeds", // Gemini via gateways
+	"exceeds the maximum number of tokens",
+	"payload size exceeds",
+	"request too large",
+	"too many input tokens",
+}
+
+// IsContextOverflow reports whether err is a provider rejection caused by the
+// prompt exceeding the model's context window. It is deliberately narrow: a
+// bare 400/413 is not enough, the body must carry an overflow signature.
+func IsContextOverflow(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error())
+	var hs *HTTPStatusError
+	if errors.As(err, &hs) {
+		text = strings.ToLower(hs.Body)
+		if text == "" {
+			text = strings.ToLower(hs.Error())
+		}
+	}
+	for _, marker := range contextOverflowMarkers {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // ResilientConfig configures a ResilientProvider. Primary is required.

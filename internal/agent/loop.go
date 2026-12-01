@@ -25,7 +25,6 @@ import (
 // Defaults used when RunnerConfig leaves a field unset.
 const (
 	defaultMaxIterations = 100
-	defaultContextWindow = 128000
 	defaultCompressAt    = 0.65
 	// maxTitleRunes bounds the auto-generated session title.
 	maxTitleRunes = 60
@@ -37,7 +36,43 @@ const (
 	// defaultFailedStallRepeats aborts sooner when every call in the repeated
 	// batch is failing: retrying a broken command three times teaches nothing.
 	defaultFailedStallRepeats = 3
+	// maxTruncatedToolRetries bounds re-requests when the provider cut the
+	// stream off in the middle of a tool call. Partial calls are never
+	// executed; the output budget is raised instead.
+	maxTruncatedToolRetries = 2
+	// maxContinuationRounds bounds continuation requests after a text answer
+	// stopped at the output token limit.
+	maxContinuationRounds = 3
+	// maxOverflowCompressions bounds forced compressions per turn when the
+	// provider rejects a request for exceeding the context window.
+	maxOverflowCompressions = 3
+	// outputTokenCeiling caps max_tokens escalation.
+	outputTokenCeiling = 32768
 )
+
+// continuationInstruction asks the model to resume a cut-off text answer. It
+// is sent as an ephemeral user turn (never persisted): only the combined
+// answer is stored.
+const continuationInstruction = "Your previous message was cut off by the output token limit. Continue it from exactly where it stopped. Do not repeat any text already written, do not restart the answer, and do not add any preamble."
+
+// bumpMaxTokens returns the output budget for the next attempt: the current
+// budget (or the configured default) doubled, capped at outputTokenCeiling.
+func bumpMaxTokens(current, configured int) int {
+	if current <= 0 {
+		current = configured
+	}
+	if current <= 0 {
+		current = config.DefaultMaxTokens
+	}
+	next := current * 2
+	if next > outputTokenCeiling {
+		next = outputTokenCeiling
+	}
+	if next < current {
+		next = current
+	}
+	return next
+}
 
 // steerMessagePrefix marks a mid-turn steering message in the persisted
 // transcript and on the wire. It is a standalone user message (never smeared
@@ -529,6 +564,11 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	turnThinking := make(map[int64][]llm.ThinkingBlock)
 	lastBatchSig := ""
 	repeatedBatches := 0
+	// Output-budget, truncation and overflow state for this turn.
+	maxTokens := 0
+	truncatedToolRetries := 0
+	continuationRounds := 0
+	overflowCompressions := 0
 	// A steer that never reaches the model (the turn was cancelled, or it landed
 	// just as the final answer was produced) is still persisted before returning,
 	// so the next turn sees it as an ordinary user message instead of losing it.
@@ -550,10 +590,77 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 			return nil, err
 		}
 
-		resp, err := r.callModel(ctx, msgs, sink, result)
-		if err != nil {
-			emit(sink, Event{Type: EventError, Err: err})
-			return result, err
+		// callWithOverflow runs one model request, forcing a compression pass
+		// and re-wiring the history when the provider rejects it for context
+		// overflow. Bounded per turn.
+		callWithOverflow := func(extra []llm.Message) (*llm.CompletionResponse, error) {
+			for {
+				resp, callErr := r.callModel(ctx, msgs, extra, maxTokens, sink, result)
+				if callErr == nil {
+					return resp, nil
+				}
+				if !llm.IsContextOverflow(callErr) || overflowCompressions >= maxOverflowCompressions || ctx.Err() != nil {
+					return nil, callErr
+				}
+				overflowCompressions++
+				emit(sink, Event{Type: EventNotice, Text: fmt.Sprintf("context overflow (attempt %d/%d): compressing before retrying", overflowCompressions, maxOverflowCompressions)})
+				if cerr := r.forceCompress(ctx, sink, result); cerr != nil {
+					return nil, callErr
+				}
+				var werr error
+				msgs, werr = r.wireMessages(ctx, false, userMsg.ID, images, turnThinking)
+				if werr != nil {
+					return nil, werr
+				}
+			}
+		}
+
+		var resp *llm.CompletionResponse
+		var extra []llm.Message
+		var combined, combinedThinking strings.Builder
+		for {
+			var callErr error
+			resp, callErr = callWithOverflow(extra)
+			if callErr != nil {
+				emit(sink, Event{Type: EventError, Err: callErr})
+				return result, callErr
+			}
+			if !llm.IsTruncatedFinish(resp.FinishReason) {
+				break
+			}
+			if len(resp.ToolCalls) > 0 {
+				// The stream died mid tool-call. Nothing was persisted, so the
+				// transcript is consistent; raise the output budget and ask
+				// again. Partial tool calls are never executed.
+				if truncatedToolRetries >= maxTruncatedToolRetries {
+					r.finishTurn(usedTools)
+					terr := fmt.Errorf("agent: model output hit the token limit in the middle of a tool call; partial tool calls were not executed (raise max_tokens)")
+					emit(sink, Event{Type: EventError, Err: terr})
+					return result, terr
+				}
+				truncatedToolRetries++
+				maxTokens = bumpMaxTokens(maxTokens, r.cfg.Config.MaxTokens)
+				emit(sink, Event{Type: EventNotice, Text: fmt.Sprintf("model output truncated mid tool-call; retrying with max_tokens=%d", maxTokens)})
+				continue
+			}
+			// Text answer cut off at the output limit: continue it where it
+			// stopped, with a larger budget, up to the round limit.
+			if continuationRounds >= maxContinuationRounds {
+				emit(sink, Event{Type: EventNotice, Text: "answer truncated at the output token limit; it may be incomplete"})
+				break
+			}
+			continuationRounds++
+			maxTokens = bumpMaxTokens(maxTokens, r.cfg.Config.MaxTokens)
+			combined.WriteString(resp.Content)
+			combinedThinking.WriteString(resp.Thinking)
+			extra = append(extra,
+				llm.Message{Role: llm.RoleAssistant, Content: resp.Content},
+				llm.Message{Role: llm.RoleUser, Content: continuationInstruction},
+			)
+		}
+		if combined.Len() > 0 {
+			resp.Content = combined.String() + resp.Content
+			resp.Thinking = combinedThinking.String() + resp.Thinking
 		}
 		nudge = false // the nudge applies to exactly one request
 
@@ -1026,16 +1133,25 @@ func (r *SessionRunner) promptCacheKey() string {
 	return r.session.ID
 }
 
-func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink EventSink, result *TurnResult) (*llm.CompletionResponse, error) {
+func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, extra []llm.Message, maxTokens int, sink EventSink, result *TurnResult) (*llm.CompletionResponse, error) {
 	if err := r.checkBudget(ctx, sink); err != nil {
 		return nil, err
+	}
+	if maxTokens <= 0 {
+		maxTokens = r.cfg.Config.MaxTokens
+	}
+	wire := msgs
+	if len(extra) > 0 {
+		wire = make([]llm.Message, 0, len(msgs)+len(extra))
+		wire = append(wire, msgs...)
+		wire = append(wire, extra...)
 	}
 	req := llm.ChatRequest{
 		Model:           r.modelName,
 		SystemPrompt:    r.systemPrompt,
-		Messages:        msgs,
+		Messages:        wire,
 		Tools:           r.frozenTools,
-		MaxTokens:       r.cfg.Config.MaxTokens,
+		MaxTokens:       maxTokens,
 		ReasoningEffort: r.reasoningEffort,
 		PromptCacheKey:  r.promptCacheKey(),
 	}
@@ -1602,10 +1718,7 @@ func imageLabel(img llm.ImagePart) string {
 // the configured threshold.
 func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, result *TurnResult) error {
 	cfg := r.cfg.Config
-	window := cfg.ContextWindow
-	if window <= 0 {
-		window = defaultContextWindow
-	}
+	window := cfg.ContextWindowFor(r.providerName, r.modelName)
 	threshold := cfg.CompressThreshold
 	if threshold <= 0 {
 		threshold = defaultCompressAt
@@ -1637,6 +1750,21 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 		// still answer from the current window.
 		emit(sink, Event{Type: EventNotice, Text: "context compression skipped: " + err.Error()})
 		return nil
+	}
+	if res != nil && res.CompressedCount > 0 {
+		result.Compressed = true
+	}
+	return nil
+}
+
+// forceCompress runs a compression pass regardless of thresholds. It is used
+// when the provider rejected a request for exceeding the context window:
+// retrying the identical prompt cannot succeed.
+func (r *SessionRunner) forceCompress(ctx context.Context, sink EventSink, result *TurnResult) error {
+	res, err := r.compress(ctx, sink)
+	if err != nil {
+		emit(sink, Event{Type: EventNotice, Text: "context overflow compression failed: " + err.Error()})
+		return err
 	}
 	if res != nil && res.CompressedCount > 0 {
 		result.Compressed = true

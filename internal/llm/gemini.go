@@ -555,6 +555,7 @@ func (p *GeminiProvider) parseStream(ctx context.Context, r io.Reader, ch chan<-
 		toolCalls int
 		nextID    int
 		produced  bool // any text/thinking/tool part was emitted
+		sawDone   bool // the [DONE] sentinel arrived
 	)
 	err := ReadSSE(ctx, r, func(ev SSEEvent) error {
 		data := strings.TrimSpace(ev.Data)
@@ -562,6 +563,7 @@ func (p *GeminiProvider) parseStream(ctx context.Context, r io.Reader, ch chan<-
 			return nil
 		}
 		if isDoneSentinel(ev.Data) {
+			sawDone = true
 			return errStreamDone
 		}
 		chunk, err := decodeGeminiChunk([]byte(data))
@@ -656,7 +658,12 @@ func (p *GeminiProvider) parseStream(ctx context.Context, r io.Reader, ch chan<-
 	default:
 		reason = strings.ToLower(finish)
 	}
-	if toolCalls > 0 {
+	if finish == "" && !sawDone {
+		// Neither a finishReason chunk nor the sentinel arrived: the stream
+		// was cut off, so partial tool calls must not be executed.
+		reason = "length"
+	}
+	if toolCalls > 0 && reason != "length" {
 		reason = "tool_calls"
 	}
 	// A stream that was terminated for policy or malformation without

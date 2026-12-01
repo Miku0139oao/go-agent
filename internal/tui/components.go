@@ -558,6 +558,11 @@ func (m *Model) headerView() string {
 }
 
 func (m *Model) contextWindow() int {
+	// RefreshStats caches the per-model window; View must not call runner
+	// methods (the turn holds the runner mutex).
+	if m.windowTokens > 0 {
+		return m.windowTokens
+	}
 	if m.sess != nil && m.sess.Opts.Config != nil && m.sess.Opts.Config.ContextWindow > 0 {
 		return m.sess.Opts.Config.ContextWindow
 	}

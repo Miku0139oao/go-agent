@@ -389,6 +389,7 @@ func (a *responsesCallAccumulator) toToolCall() ToolCall {
 func (p *OpenAIResponsesProvider) parseStream(ctx context.Context, r io.Reader, ch chan<- StreamEvent) error {
 	calls := make(map[string]*responsesCallAccumulator)
 	finishReason := ""
+	sawDone := false
 
 	emitDoneCalls := func() bool {
 		for _, acc := range calls {
@@ -410,6 +411,7 @@ func (p *OpenAIResponsesProvider) parseStream(ctx context.Context, r io.Reader, 
 			return nil
 		}
 		if isDoneSentinel(ev.Data) {
+			sawDone = true
 			return errStreamDone
 		}
 		var event responsesStreamEvent
@@ -574,9 +576,14 @@ func (p *OpenAIResponsesProvider) parseStream(ctx context.Context, r io.Reader, 
 		return ctx.Err()
 	}
 	if finishReason == "" {
-		if len(calls) > 0 {
+		switch {
+		case !sawDone:
+			// Clean EOF without response.completed/incomplete or [DONE]:
+			// the stream was cut off; keep partial calls non-executable.
+			finishReason = "length"
+		case len(calls) > 0:
 			finishReason = "tool_calls"
-		} else {
+		default:
 			finishReason = "stop"
 		}
 	}

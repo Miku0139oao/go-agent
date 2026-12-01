@@ -465,6 +465,7 @@ func (p *AnthropicProvider) parseStream(ctx context.Context, r io.Reader, ch cha
 	var (
 		usage          anthropicStreamUsage
 		finishReason   string
+		gotMessageStop bool
 		toolBlocks     = make(map[int]*anthropicToolBlock)
 		thinkingBlocks = make(map[int]*ThinkingBlock)
 	)
@@ -574,6 +575,7 @@ func (p *AnthropicProvider) parseStream(ctx context.Context, r io.Reader, ch cha
 			}
 			usage.merge(se.Usage)
 		case "message_stop":
+			gotMessageStop = true
 			return errStreamDone
 		case "ping":
 			// Keep-alive.
@@ -636,7 +638,13 @@ func (p *AnthropicProvider) parseStream(ctx context.Context, r io.Reader, ch cha
 	sendEvent(ctx, ch, StreamEvent{Type: EventUsage, Usage: &u})
 
 	if finishReason == "" {
-		finishReason = "end_turn"
+		if !gotMessageStop {
+			// EOF without message_stop: the stream was dropped mid-response.
+			// Mark it truncated so partial tool blocks are never executed.
+			finishReason = "length"
+		} else {
+			finishReason = "end_turn"
+		}
 	}
 	sendEvent(ctx, ch, StreamEvent{Type: EventDone, FinishReason: finishReason})
 	return nil

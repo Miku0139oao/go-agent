@@ -31,6 +31,9 @@ type mockProvider struct {
 	replies  []func(req llm.ChatRequest) *llm.CompletionResponse
 	requests []llm.ChatRequest
 	calls    int
+	// errs scripts a terminal provider error for a specific call index,
+	// emitted before any content.
+	errs map[int]error
 	// gate, when non-nil, is waited on before each reply is produced.
 	gate func(call int)
 }
@@ -46,6 +49,7 @@ func (p *mockProvider) Stream(ctx context.Context, req llm.ChatRequest) (<-chan 
 	if call < len(p.replies) {
 		reply = p.replies[call]
 	}
+	streamErr := p.errs[call]
 	gate := p.gate
 	p.mu.Unlock()
 
@@ -56,6 +60,10 @@ func (p *mockProvider) Stream(ctx context.Context, req llm.ChatRequest) (<-chan 
 	ch := make(chan llm.StreamEvent)
 	go func() {
 		defer close(ch)
+		if streamErr != nil {
+			ch <- llm.StreamEvent{Type: llm.EventError, Err: streamErr}
+			return
+		}
 		if reply == nil {
 			ch <- llm.StreamEvent{Type: llm.EventError, Err: fmt.Errorf("mock: no reply scripted for call %d", call)}
 			return
@@ -84,7 +92,11 @@ func (p *mockProvider) Stream(ctx context.Context, req llm.ChatRequest) (<-chan 
 		}
 		usage := resp.Usage
 		ch <- llm.StreamEvent{Type: llm.EventUsage, Usage: &usage}
-		ch <- llm.StreamEvent{Type: llm.EventDone, FinishReason: "stop"}
+		finish := resp.FinishReason
+		if finish == "" {
+			finish = "stop"
+		}
+		ch <- llm.StreamEvent{Type: llm.EventDone, FinishReason: finish}
 	}()
 	return ch, nil
 }

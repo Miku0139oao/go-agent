@@ -60,33 +60,76 @@ type CompressionResult struct {
 	Usage llm.Usage
 }
 
-// EstimateTokens approximates the prompt size in tokens using a fast
-// characters/4 heuristic plus fixed per-message and per-tool-call overhead. It
-// intentionally does not tokenize precisely: it only needs to be good enough to
-// decide when to compress.
+// imageTokenCost is the fixed context cost attributed to one inline image.
+const imageTokenCost = 1024
+
+// EstimateTokens approximates the prompt size in tokens. ASCII text is about
+// four characters per token, but CJK, fullwidth and emoji runes cost about one
+// token each — counting them at chars/4 underestimated Chinese sessions by
+// 4-8x and let the context overflow before compression ever ran. Images carry
+// a fixed cost and thinking blocks are counted in full. It intentionally does
+// not tokenize precisely: it only needs to be good enough to decide when to
+// compress.
 func EstimateTokens(systemPrompt string, tools []llm.ToolDef, msgs []llm.Message) int {
-	tokens := (utf8.RuneCountInString(systemPrompt) + 3) / 4
+	tokens := estimateTextTokens(systemPrompt)
 
 	for _, t := range tools {
-		chars := utf8.RuneCountInString(t.Name) + utf8.RuneCountInString(t.Description)
+		tokens += estimateTextTokens(t.Name) + estimateTextTokens(t.Description)
 		if data, err := json.Marshal(t.Parameters); err == nil {
-			chars += len(data)
+			tokens += estimateTextTokens(string(data))
 		}
-		tokens += (chars + 3) / 4
 		// Wrapper/name/formatting overhead the schema itself does not show.
 		tokens += 8
 	}
 
 	for _, m := range msgs {
-		chars := utf8.RuneCountInString(m.Content) + utf8.RuneCountInString(m.ToolName)
+		tokens += estimateTextTokens(m.Content) + estimateTextTokens(m.ToolName)
 		for _, tc := range m.ToolCalls {
-			chars += utf8.RuneCountInString(tc.Name) + utf8.RuneCountInString(tc.Arguments)
+			tokens += estimateTextTokens(tc.Name) + estimateTextTokens(tc.Arguments)
 		}
-		tokens += (chars + 3) / 4
+		for _, tb := range m.ThinkingBlocks {
+			tokens += estimateTextTokens(tb.Thinking) + estimateTextTokens(tb.Signature) + estimateTextTokens(tb.Data)
+		}
+		tokens += len(m.Images) * imageTokenCost
 		tokens += 4                     // per-message role/delimiter overhead
 		tokens += len(m.ToolCalls) * 12 // tool-call framing overhead
 	}
 	return tokens
+}
+
+// estimateTextTokens approximates the token count of s: ASCII ~4 chars/token,
+// CJK/fullwidth/emoji ~1 token per rune, other non-ASCII ~2 chars/token.
+func estimateTextTokens(s string) int {
+	if s == "" {
+		return 0
+	}
+	ascii, other, wide := 0, 0, 0
+	for _, r := range s {
+		switch {
+		case r < 0x80:
+			ascii++
+		case isWideTokenRune(r):
+			wide++
+		default:
+			other++
+		}
+	}
+	return (ascii+3)/4 + (other+1)/2 + wide
+}
+
+// isWideTokenRune reports whether r belongs to a script that tokenizes near
+// one token per rune (CJK, kana, Hangul, fullwidth forms, emoji).
+func isWideTokenRune(r rune) bool {
+	switch {
+	case r >= 0x2E80 && r <= 0x9FFF, // CJK radicals, kana, unified ideographs
+		r >= 0xAC00 && r <= 0xD7AF,   // Hangul syllables
+		r >= 0xF900 && r <= 0xFAFF,   // CJK compatibility ideographs
+		r >= 0xFE30 && r <= 0xFE4F,   // CJK compatibility forms
+		r >= 0xFF00 && r <= 0xFFEF,   // fullwidth forms
+		r >= 0x1F300 && r <= 0x1FAFF: // emoji and pictographs
+		return true
+	}
+	return false
 }
 
 // SelectCompressionSpan picks the active messages a compression pass may

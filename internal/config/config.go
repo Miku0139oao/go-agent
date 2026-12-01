@@ -141,6 +141,10 @@ type Config struct {
 	// ContextWindow is the model context size in tokens, used to decide when
 	// to compress history.
 	ContextWindow int `yaml:"context_window"`
+	// ContextWindowOverrides maps "provider:model", "provider/model" or a
+	// bare model name to a context size in tokens. It wins over the built-in
+	// known-model table and ContextWindow. Matching is case-insensitive.
+	ContextWindowOverrides map[string]int `yaml:"context_window_overrides,omitempty"`
 	// MaxTokens caps a single completion.
 	MaxTokens int `yaml:"max_tokens"`
 	// CompressThreshold triggers history compression once the estimated
@@ -209,6 +213,63 @@ type CompressionConfig struct {
 	// rewrites. Tool-call/tool-result pairs are always kept together even when
 	// the boundary has to slide.
 	ProtectLastN int `yaml:"protect_last_n"`
+}
+
+// knownContextWindows maps lowercase model-name prefixes to their documented
+// context sizes. Only confident entries live here; unknown models fall through
+// to the configured default, and the agent's overflow recovery covers the rest.
+var knownContextWindows = []struct {
+	prefix string
+	window int
+}{
+	{"claude-", 200_000},
+	{"gpt-4.1", 1_047_576},
+	{"gpt-4o", 128_000},
+	{"gpt-4-turbo", 128_000},
+	{"gpt-5", 400_000},
+	{"o1", 200_000},
+	{"o3", 200_000},
+	{"o4", 200_000},
+	{"deepseek", 128_000},
+	{"gemini-", 1_048_576},
+	{"qwen", 131_072},
+	{"llama", 131_072},
+}
+
+// ContextWindowFor resolves the context window for a provider/model pair:
+// explicit overrides first, then the known-model table, then the configured
+// default.
+func (c Config) ContextWindowFor(provider, model string) int {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	m := strings.ToLower(strings.TrimSpace(model))
+	if len(c.ContextWindowOverrides) > 0 && m != "" {
+		for _, key := range []string{p + ":" + m, p + "/" + m, m} {
+			if p == "" && (strings.HasPrefix(key, ":") || strings.HasPrefix(key, "/")) {
+				continue
+			}
+			if v, ok := c.ContextWindowOverrides[key]; ok && v > 0 {
+				return v
+			}
+		}
+		for k, v := range c.ContextWindowOverrides {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if v <= 0 {
+				continue
+			}
+			if (p != "" && (lk == p+":"+m || lk == p+"/"+m)) || lk == m {
+				return v
+			}
+		}
+	}
+	for _, entry := range knownContextWindows {
+		if m != "" && strings.HasPrefix(m, entry.prefix) {
+			return entry.window
+		}
+	}
+	if c.ContextWindow > 0 {
+		return c.ContextWindow
+	}
+	return DefaultContextWindow
 }
 
 // MemoryConfig bounds the curated memory files.
@@ -875,6 +936,11 @@ func (c *Config) Validate() error {
 	if c.ContextWindow <= 0 {
 		return fmt.Errorf("config: context_window must be positive, got %d", c.ContextWindow)
 	}
+	for key, v := range c.ContextWindowOverrides {
+		if v <= 0 {
+			return fmt.Errorf("config: context_window_overrides[%q] must be positive, got %d", key, v)
+		}
+	}
 	if c.MaxTokens <= 0 {
 		return fmt.Errorf("config: max_tokens must be positive, got %d", c.MaxTokens)
 	}
@@ -1236,6 +1302,9 @@ func DefaultYAML() string {
 	b.WriteString("# in session_search) through an OpenAI-compatible /embeddings endpoint.\n")
 	b.WriteString("# It is disabled by default: enabling it sends message text to that\n")
 	b.WriteString("# external endpoint and incurs embedding cost on your API key.\n\n")
+	b.WriteString("# context_window_overrides pins the context size for specific models when\n")
+	b.WriteString("# the built-in table is wrong, e.g. \"custom:my-model\": 65536. Keys are\n")
+	b.WriteString("# \"provider:model\", \"provider/model\" or a bare model name.\n\n")
 	b.Write(data)
 	return b.String()
 }

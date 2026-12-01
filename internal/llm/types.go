@@ -1,5 +1,7 @@
 package llm
 
+import "strings"
+
 // Role identifies the author of a chat message.
 type Role = string
 
@@ -130,4 +132,16 @@ type CompletionResponse struct {
 	ToolCalls      []ToolCall
 	Usage          Usage
 	FinishReason   string
+}
+
+// IsTruncatedFinish reports whether a provider finish reason means the
+// response was cut off before the model finished: the output token limit was
+// hit (length/max_tokens) or the stream ended incomplete. Tool calls in such
+// a response are partial and must never be executed.
+func IsTruncatedFinish(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "length", "max_tokens", "incomplete":
+		return true
+	}
+	return false
 }
