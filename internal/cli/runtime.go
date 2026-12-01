@@ -849,7 +849,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		}
 	}
 	if provider != nil && visionAllowed {
-		registry.Register(tools.NewVisionTool(workDir, func(ctx context.Context, req tools.VisionRequest) (string, error) {
+		vision := tools.NewVisionTool(workDir, func(ctx context.Context, req tools.VisionRequest) (string, error) {
 			// Vision is a model call outside the main loop; enforce the same
 			// budget gate so pause mode stops it too.
 			budgetSession := ""
@@ -877,7 +877,9 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 			}
 			rt.recordUsage("vision", budgetSession, provider.Name(), model, resp.Usage)
 			return resp.Content, nil
-		}))
+		})
+		vision.DenyNetwork = cfg.Security.NetworkOff()
+		registry.Register(vision)
 	}
 
 	if cfg.Subagent.MaxDepth <= 0 {

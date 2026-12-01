@@ -190,3 +190,45 @@ func TestVisionToolAnalyzeErrors(t *testing.T) {
 		t.Fatalf("nil analyze = %v", err)
 	}
 }
+
+// TestVisionToolDenyNetwork pins security.network=off for vision: remote
+// URLs are refused before any request is made, while local files still work.
+func TestVisionToolDenyNetwork(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "shot.png"), testPNG(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	requested := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested = true
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(testPNG())
+	}))
+	defer srv.Close()
+
+	tool := NewVisionTool(dir, func(context.Context, VisionRequest) (string, error) { return "ok", nil })
+	tool.AllowPrivateForTest = true
+	tool.DenyNetwork = true
+
+	raw, _ := json.Marshal(map[string]string{"image": srv.URL + "/img.png", "prompt": "describe"})
+	if _, err := tool.Execute(context.Background(), raw); err == nil {
+		t.Fatal("vision fetched a URL with security.network off")
+	} else if !strings.Contains(err.Error(), "security.network") {
+		t.Fatalf("refusal does not name the policy: %v", err)
+	}
+	if requested {
+		t.Fatal("a request reached the network despite the policy")
+	}
+
+	raw, _ = json.Marshal(map[string]string{"image": "shot.png", "prompt": "describe"})
+	if _, err := tool.Execute(context.Background(), raw); err != nil {
+		t.Fatalf("local image refused under network off: %v", err)
+	}
+
+	// Policy off: the same URL works.
+	tool.DenyNetwork = false
+	raw, _ = json.Marshal(map[string]string{"image": srv.URL + "/img.png", "prompt": "describe"})
+	if _, err := tool.Execute(context.Background(), raw); err != nil {
+		t.Fatalf("URL refused with the policy off: %v", err)
+	}
+}

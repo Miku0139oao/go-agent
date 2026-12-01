@@ -57,3 +57,48 @@ func TestGuardDenyNetworkPolicy(t *testing.T) {
 		t.Fatalf("policy off still refused curl: %v", err)
 	}
 }
+
+// TestYOLOHonorsNetworkPolicy pins that yolo and always-approve do not lift
+// security.network=off: the guard refuses network commands even when it asks
+// nothing else.
+func TestYOLOHonorsNetworkPolicy(t *testing.T) {
+	ctx := context.Background()
+	for _, mode := range []ApprovalMode{ApprovalYOLO} {
+		g := NewCommandGuard(mode, nil)
+		g.SetDenyNetwork(true)
+		err := g.Check(ctx, "curl https://example.com", "/tmp")
+		if err == nil {
+			t.Fatalf("mode %q let a network command through with network off", mode)
+		}
+		if !strings.Contains(err.Error(), "security.network") {
+			t.Fatalf("mode %q refusal does not name the policy: %v", mode, err)
+		}
+		if cerr := g.CheckClassified(ctx, "wget https://example.com", "/tmp", false, ""); cerr == nil {
+			t.Fatalf("mode %q CheckClassified let a network command through", mode)
+		}
+		if err := g.Check(ctx, "echo hi", "/tmp"); err != nil {
+			t.Fatalf("mode %q refused a local command: %v", mode, err)
+		}
+	}
+
+	// allow-always → yolo still refuses network commands.
+	h := &recordingHandler{decision: DecisionAllowAlways}
+	g := NewCommandGuard(ApprovalAsk, h)
+	g.SetDenyNetwork(true)
+	if err := g.Check(ctx, "git status", "/tmp"); err != nil {
+		t.Fatalf("safe command refused: %v", err)
+	}
+	if g.Mode() != ApprovalYOLO {
+		// git status is safe: no prompt happened. Trigger the prompt with a
+		// dangerous local command instead.
+		if err := g.Check(ctx, "git reset --hard HEAD", "/repo"); err != nil {
+			t.Fatalf("prompt path refused: %v", err)
+		}
+	}
+	if g.Mode() != ApprovalYOLO {
+		t.Fatalf("mode = %q, want yolo", g.Mode())
+	}
+	if err := g.Check(ctx, "curl https://example.com", "/tmp"); err == nil {
+		t.Fatal("yolo after allow-always let a network command through")
+	}
+}

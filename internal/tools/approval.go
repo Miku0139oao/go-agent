@@ -530,6 +530,66 @@ func (g *CommandGuard) floorRefusal(displayCmd string) error {
 	return nil
 }
 
+// RequireApproval asks the handler regardless of the approval mode: yolo and
+// always-approve do not skip it, and with no handler configured the action is
+// refused (fail closed). It backs the protected-instruction-file gate, where
+// the point is that a human sees the write. DecisionAllowSession caches the
+// exact action; DecisionAllowAlways also switches the guard to yolo as usual.
+func (g *CommandGuard) RequireApproval(ctx context.Context, displayCmd, detail, workingDir, reason string) error {
+	if strings.TrimSpace(displayCmd) == "" {
+		return errors.New("refusing to approve an empty action")
+	}
+	if err := g.floorRefusal(displayCmd); err != nil {
+		return err
+	}
+	cacheKey := approvalCacheKey(workingDir, displayCmd)
+
+	g.mu.Lock()
+	_, preApproved := g.allowed[cacheKey]
+	handler := g.handler
+	g.nextID++
+	id := fmt.Sprintf("approval-%d", g.nextID)
+	g.mu.Unlock()
+
+	if preApproved {
+		return nil
+	}
+	if handler == nil {
+		return fmt.Errorf("refused: %s requires human approval and no approval handler is configured", displayCmd)
+	}
+	decision, err := handler.RequestApproval(ctx, ApprovalRequest{
+		ID:         id,
+		Command:    displayCmd,
+		Reason:     reason,
+		WorkingDir: workingDir,
+		Detail:     detail,
+	})
+	if err != nil {
+		return fmt.Errorf("approval request for %s failed: %w", displayCmd, err)
+	}
+	switch decision {
+	case DecisionAllowOnce:
+		return nil
+	case DecisionAllowSession:
+		g.AllowSession(cacheKey)
+		return nil
+	case DecisionAllowAlways:
+		g.SetMode(ApprovalYOLO)
+		return nil
+	case DecisionDeny:
+		return fmt.Errorf("denied by user: %s", displayCmd)
+	default:
+		return fmt.Errorf("refused: approval handler returned unknown decision %q", decision)
+	}
+}
+
+// networkPolicyRefusal is the refusal for a command that reaches the network
+// while security.network is off. It is a policy refusal, not an approval
+// prompt: no mode may override it.
+func networkPolicyRefusal(displayCmd string) error {
+	return fmt.Errorf("command refused: %s reaches the network and security.network is off; the policy applies in every approval mode, including yolo", displayCmd)
+}
+
 // AllowSession pre-approves an exact command for this session.
 func (g *CommandGuard) AllowSession(cmd string) {
 	g.mu.Lock()
@@ -610,6 +670,12 @@ func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error 
 
 	switch mode {
 	case ApprovalYOLO:
+		// yolo means "do not ask", not "ignore the operator's network
+		// policy": a network-off session must not reach the network just
+		// because approvals are disabled.
+		if denyNetwork && IsNetworkCommand(cmd) {
+			return networkPolicyRefusal(cmd)
+		}
 		return nil
 	case ApprovalDenyDangerous:
 		if dangerous {
@@ -689,8 +755,8 @@ func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd
 		return nil
 	}
 
-	// The caller's own classification wins, but the session network policy can
-	// still escalate a command it would otherwise allow.
+	// The caller's own classification wins, but the session network policy
+	// still escalates a command it would otherwise allow.
 	if denyNetwork && !dangerous && IsNetworkCommand(displayCmd) {
 		dangerous = true
 		reason = "network access (security.network is off)"
@@ -698,6 +764,9 @@ func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd
 
 	switch mode {
 	case ApprovalYOLO:
+		if denyNetwork && IsNetworkCommand(displayCmd) {
+			return networkPolicyRefusal(displayCmd)
+		}
 		return nil
 	case ApprovalDenyDangerous:
 		if dangerous {

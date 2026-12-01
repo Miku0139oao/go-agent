@@ -41,6 +41,10 @@ type VisionTool struct {
 	HTTPClient *http.Client
 	// AllowPrivateForTest disables the SSRF guard, mirroring WebExtractTool.
 	AllowPrivateForTest bool
+	// DenyNetwork enforces security.network=off: remote URL fetches are
+	// refused. Local files still work (the analysis itself is a model call,
+	// which uses the session provider the operator configured).
+	DenyNetwork bool
 }
 
 // NewVisionTool creates a vision_analyze tool rooted at workDir.
@@ -121,6 +125,9 @@ func (t *VisionTool) Execute(ctx context.Context, raw json.RawMessage) (string, 
 // loadImage reads a local path or downloads an http(s) URL.
 func (t *VisionTool) loadImage(ctx context.Context, image string) (VisionRequest, error) {
 	if u, err := url.Parse(image); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+		if t.DenyNetwork {
+			return VisionRequest{}, fmt.Errorf("vision_analyze: fetching %s is refused because security.network is off", u.Redacted())
+		}
 		return t.fetchImage(ctx, u)
 	}
 	path := resolvePath(image, t.workDir)
