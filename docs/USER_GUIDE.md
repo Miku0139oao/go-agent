@@ -1914,6 +1914,13 @@ Agent 的長期學習除了背景記憶審查（見 [6-1](#6-1-記憶memorymd-�
 - 暫存檔是 0600 JSON，包含動作、目標與 diff；核准後才透過正常的 Memory Store／Skills Manager 套用。
 - TUI 內同樣可用 `/memory pending|approve|discard` 與 `/skills pending|approve|discard`。
 
+**Agent 直接安裝與搜尋技能**：`skill_manage` 另外支援兩個動作——
+
+- `install`：給 GitHub 來源（`owner/repo`、子目錄或 github.com URL），下載並安裝整包技能。內容一律先過安全 lint；**只要有警告就拒絕**，需由你親自檢視後執行 `go-agent skills install <source> --allow-warnings`。安裝不會覆蓋同名技能；上限 10 MiB／200 檔。
+- `search`：以關鍵字（名稱、分類、描述、標籤，不分大小寫）過濾已安裝技能索引；`skills_list` 會全部列出，技能很多時用 `search` 找比較快。
+
+`skills.write_approval: true` 時 Agent 的 `install` 一律被拒（改由你執行 CLI），背景審查者也無法安裝。
+
 ### 8-17 目標迴圈：`/goal` 與 `go-agent goal`
 
 想要「自動修到驗證通過」時，除了下一道指令，還可以給一個**目標**加一條**驗證指令**：

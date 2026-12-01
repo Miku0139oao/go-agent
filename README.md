@@ -25,7 +25,8 @@ binary runs on Windows, Linux and macOS.
   tool for image files and URLs), effort `off` … `xhigh`, and the `run_go`
   tool for fast, type-checked Go scripts instead of ad-hoc Python.
 - **Learning** — bounded `MEMORY.md`/`USER.md`, optional background review,
-  progressive-disclosure skills, and `go-agent skills install` from GitHub.
+  progressive-disclosure skills, `go-agent skills install` from GitHub, and
+  agent-driven `skill_manage` install/search (installs are lint-gated).
 - **Conversation control** — `/undo`, `/retry`, `/rollback` (restore the
   files a turn changed), `/export`, plus `/model`, `/effort`, `/compress`,
   `/memory`; sessions live in pure-Go SQLite with FTS5.

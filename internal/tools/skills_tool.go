@@ -200,9 +200,13 @@ func (t *SkillViewTool) recordUse(name string) {
 // skill_manage
 // ---------------------------------------------------------------------------
 
-// SkillManageTool creates, patches, extends and deletes managed skills.
+// SkillManageTool creates, patches, extends and deletes managed skills, and
+// can install skills from GitHub or search the installed index.
 type SkillManageTool struct {
 	mgr *skills.Manager
+	// InstallOptions overrides installer settings. Production uses the zero
+	// value (GitHub defaults); tests point it at a local archive server.
+	InstallOptions skills.InstallOptions
 }
 
 // NewSkillManageTool creates a skill_manage tool.
@@ -215,9 +219,11 @@ func (t *SkillManageTool) Name() string { return "skill_manage" }
 
 // Description implements Tool.
 func (t *SkillManageTool) Description() string {
-	return "Create or maintain reusable procedural skills. " +
+	return "Create, maintain, install or search reusable procedural skills. " +
 		"Actions: create (name, description, content), patch (name, old_text, new_text), " +
-		"write_file (name, file_path under references|scripts|templates|assets, content), delete (name). " +
+		"write_file (name, file_path under references|scripts|templates|assets, content), delete (name), " +
+		"install (source: GitHub \"owner/repo\" or a github.com URL; the content is security-linted and the install is refused on warnings), " +
+		"search (query: filters installed skills by name, category, description or tags). " +
 		"Skill content is linted for prompt-injection and credential patterns; warnings are returned in the result. " +
 		"Skills load into future sessions via the index; the current session's prompt snapshot is frozen."
 }
@@ -227,17 +233,19 @@ func (t *SkillManageTool) ParametersSchema() map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"action":      map[string]any{"type": "string", "enum": []string{"create", "patch", "write_file", "delete"}, "description": "Operation to perform."},
-			"name":        map[string]any{"type": "string", "description": "Skill slug matching ^[a-z0-9][a-z0-9_-]{0,63}$."},
-			"category":    map[string]any{"type": "string", "description": "Optional category path, e.g. \"devops\" or \"devops/containers\"."},
+			"action":      map[string]any{"type": "string", "enum": []string{"create", "patch", "write_file", "delete", "install", "search"}, "description": "Operation to perform."},
+			"name":        map[string]any{"type": "string", "description": "Skill slug matching ^[a-z0-9][a-z0-9_-]{0,63}$; required for create, patch, write_file and delete."},
+			"category":    map[string]any{"type": "string", "description": "Optional category path, e.g. \"devops\" or \"devops/containers\" (create, install)."},
 			"description": map[string]any{"type": "string", "description": "One-line description shown in the skill index (create)."},
 			"content":     map[string]any{"type": "string", "description": "Markdown body of SKILL.md (create) or support file content (write_file)."},
 			"old_text":    map[string]any{"type": "string", "description": "Exact text to replace (patch); must match exactly once."},
 			"new_text":    map[string]any{"type": "string", "description": "Replacement text (patch)."},
 			"file_path":   map[string]any{"type": "string", "description": "Support file path for write_file, e.g. \"references/notes.md\"."},
 			"tags":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional tags (create)."},
+			"source":      map[string]any{"type": "string", "description": "GitHub source for install: \"owner/repo\", \"owner/repo/sub/path\", or a github.com URL."},
+			"query":       map[string]any{"type": "string", "description": "Case-insensitive search text for search (name, category, description or tags)."},
 		},
-		"required":             []string{"action", "name"},
+		"required":             []string{"action"},
 		"additionalProperties": false,
 	}
 }
@@ -252,23 +260,32 @@ type skillManageArgs struct {
 	NewText     string   `json:"new_text"`
 	FilePath    string   `json:"file_path"`
 	Tags        []string `json:"tags"`
+	Source      string   `json:"source"`
+	Query       string   `json:"query"`
 }
 
 // Execute implements Tool.
-func (t *SkillManageTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+func (t *SkillManageTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
 	var args skillManageArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", fmt.Errorf("skill_manage: invalid arguments: %w", err)
 	}
 	name := strings.TrimSpace(args.Name)
-	if name == "" {
-		return "", errors.New("skill_manage: name is required")
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	if action == "" {
+		return "", errors.New("skill_manage: action is required (create, patch, write_file, delete, install or search)")
 	}
 	if t.mgr == nil {
 		return "", errors.New("skill_manage: skills manager is not configured")
 	}
+	switch action {
+	case "create", "patch", "write_file", "delete":
+		if name == "" {
+			return "", errors.New("skill_manage: name is required")
+		}
+	}
 
-	switch strings.ToLower(strings.TrimSpace(args.Action)) {
+	switch action {
 	case "create":
 		meta, warnings, err := t.mgr.Create(name, args.Category, args.Description, args.Content, args.Tags)
 		if err != nil {
@@ -336,11 +353,95 @@ func (t *SkillManageTool) Execute(_ context.Context, raw json.RawMessage) (strin
 		}
 		return fmt.Sprintf("Deleted skill %q.", name), nil
 
-	case "":
-		return "", errors.New("skill_manage: action is required (create, patch, write_file or delete)")
+	case "install":
+		return t.install(ctx, args)
+
+	case "search":
+		return t.search(args)
+
 	default:
-		return "", fmt.Errorf("skill_manage: unknown action %q (want create, patch, write_file or delete)", args.Action)
+		return "", fmt.Errorf("skill_manage: unknown action %q (want create, patch, write_file, delete, install or search)", args.Action)
 	}
+}
+
+// install downloads skills from GitHub into the primary skills directory. The
+// security lint always runs with warnings refused: clearing a warning is a
+// human decision made through `go-agent skills install --allow-warnings`.
+func (t *SkillManageTool) install(ctx context.Context, args skillManageArgs) (string, error) {
+	source := strings.TrimSpace(args.Source)
+	if source == "" {
+		return "", errors.New("skill_manage: install requires source (GitHub owner/repo or URL)")
+	}
+	if t.mgr.Staging() {
+		return "", errors.New("skill_manage: agent installs are disabled while skills.write_approval is on; ask the user to review the source and run `go-agent skills install <source>`")
+	}
+	opts := t.InstallOptions
+	opts.Category = strings.TrimSpace(args.Category)
+	installed, err := skills.InstallFromGitHub(ctx, t.mgr.PrimaryDir(), source, opts)
+	if err != nil {
+		if errors.Is(err, skills.ErrLintWarnings) {
+			return "", fmt.Errorf("skill_manage: install refused because the content tripped the security lint; the user can review it and run `go-agent skills install %s --allow-warnings`: %w", source, err)
+		}
+		return "", fmt.Errorf("skill_manage: install failed: %w", err)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Installed %d skill(s) from %s:\n", len(installed), source)
+	for _, sk := range installed {
+		fmt.Fprintf(&b, "- %s", sk.Name)
+		if sk.Category != "" {
+			fmt.Fprintf(&b, " [%s]", sk.Category)
+		}
+		fmt.Fprintf(&b, ": %s (%d file(s), %s)\n", sk.Description, sk.Files, sk.Dir)
+		if t.mgr.OnCreate != nil {
+			t.mgr.OnCreate(sk.Name)
+		}
+	}
+	b.WriteString("Installed skills load into future sessions; this session's skill index is already fixed.")
+	return b.String(), nil
+}
+
+// search filters the installed skill index by a case-insensitive query.
+func (t *SkillManageTool) search(args skillManageArgs) (string, error) {
+	query := strings.ToLower(strings.TrimSpace(args.Query))
+	if query == "" {
+		return "", errors.New("skill_manage: search requires query")
+	}
+	loader := t.mgr.Loader()
+	if loader == nil {
+		return "", errors.New("skill_manage: skills loader is not configured")
+	}
+	list, err := loader.List()
+	if err != nil {
+		return "", fmt.Errorf("skill_manage: search failed: %w", err)
+	}
+	var b strings.Builder
+	matches := 0
+	for _, meta := range list {
+		haystack := strings.ToLower(strings.Join([]string{
+			meta.Name, meta.Category, meta.Description, strings.Join(meta.Tags, " "),
+		}, " "))
+		if !strings.Contains(haystack, query) {
+			continue
+		}
+		if matches == 0 {
+			b.WriteString("Matching skills (call skill_view to load instructions):\n")
+		}
+		matches++
+		b.WriteString("- ")
+		b.WriteString(meta.Name)
+		if meta.Category != "" {
+			fmt.Fprintf(&b, " [%s]", meta.Category)
+		}
+		if desc := strings.TrimSpace(meta.Description); desc != "" {
+			b.WriteString(": ")
+			b.WriteString(desc)
+		}
+		b.WriteString("\n")
+	}
+	if matches == 0 {
+		return fmt.Sprintf("No skills match %q. Use skill_manage with action \"search\" and a broader query, \"install\" to add skills from GitHub, or \"create\" to write one.", strings.TrimSpace(args.Query)), nil
+	}
+	return b.String(), nil
 }
 
 // appendLintWarnings renders lint warnings, if any, into the tool result.
