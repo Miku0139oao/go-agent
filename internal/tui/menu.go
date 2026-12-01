@@ -673,9 +673,11 @@ func (m *Model) modelMenuItems() []menuItem {
 	}
 
 	currentProvider := ""
-	if runner := m.sess.Runner; runner != nil {
-		currentProvider = runner.ProviderName()
-		add(currentProvider, runner.ModelName(), "current")
+	if m.sess.Runner != nil {
+		// Read the cached identity: refreshMenu can run while a turn holds the
+		// runner mutex, and calling the runner here would freeze the UI.
+		currentProvider = m.curProvider
+		add(currentProvider, m.curModel, "current")
 	}
 	if cfg := m.sess.Opts.Config; cfg != nil {
 		if cfg.Fallback.Enabled() {
@@ -708,7 +710,7 @@ func (m *Model) chooseModel(it menuItem) tea.Cmd {
 	}
 	provider := it.provider
 	if provider == "" && m.sess.Runner != nil {
-		provider = m.sess.Runner.ProviderName()
+		provider = m.curProvider
 	}
 	switchFn := m.sess.Opts.SwitchModelFn
 	if switchFn == nil {

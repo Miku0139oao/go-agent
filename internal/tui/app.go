@@ -283,6 +283,11 @@ type Model struct {
 	// never call runner methods: RunTurnWithMedia holds the runner mutex for
 	// the whole turn, so reading it from the render path freezes the UI.
 	modelLabel string
+	// curProvider/curModel/effortLevel cache the active model identity for the
+	// model picker and slash completion, for the same reason as modelLabel.
+	curProvider string
+	curModel    string
+	effortLevel string
 	// windowTokens is the context window for the session's provider/model,
 	// resolved once in refreshStats for the same reason.
 	windowTokens int
@@ -1406,16 +1411,24 @@ func (m *Model) refreshStats() {
 	if runner == nil || m.busy {
 		return
 	}
-	// Cache the label View needs; runner access from View would block on the
-	// turn-held mutex.
+	// Cache everything View or refreshMenu may need; runner access from those
+	// paths would block on the turn-held mutex.
+	provider := runner.ProviderName()
 	modelName := runner.ModelName()
+	level := strings.ToLower(strings.TrimSpace(runner.ReasoningEffort()))
+	if level == "off" {
+		level = ""
+	}
 	model := modelName
-	if level := strings.ToLower(strings.TrimSpace(runner.ReasoningEffort())); level != "" && level != "off" {
+	if level != "" {
 		model += " (" + level + ")"
 	}
 	m.modelLabel = model
+	m.curProvider = provider
+	m.curModel = modelName
+	m.effortLevel = level
 	if cfg := m.sess.Opts.Config; cfg != nil {
-		m.windowTokens = cfg.ContextWindowFor(runner.ProviderName(), modelName)
+		m.windowTokens = cfg.ContextWindowFor(provider, modelName)
 	}
 	ctx, cancel := context.WithTimeout(m.baseCtx, 3*time.Second)
 	defer cancel()
