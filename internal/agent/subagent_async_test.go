@@ -248,8 +248,8 @@ func TestAgentJobsScopedToSession(t *testing.T) {
 		t.Fatalf("CreateSubagentJob: %v", err)
 	}
 
-	a := newAsyncAgentManager(h.store, func() string { return "sess-a" })
-	b := newAsyncAgentManager(h.store, func() string { return "sess-b" })
+	a := newAsyncAgentManager(h.store, func() string { return "sess-a" }, 0)
+	b := newAsyncAgentManager(h.store, func() string { return "sess-b" }, 0)
 
 	infosA, err := a.List(10)
 	if err != nil || len(infosA) != 1 || infosA[0].ID != "job-a" {
@@ -266,8 +266,48 @@ func TestAgentJobsScopedToSession(t *testing.T) {
 	}
 
 	// An unscoped manager (non-session contexts, tests) still sees everything.
-	all := newAsyncAgentManager(h.store, nil)
+	all := newAsyncAgentManager(h.store, nil, 0)
 	if infos, err := all.List(10); err != nil || len(infos) != 1 {
 		t.Fatalf("unscoped List = %+v, %v", infos, err)
 	}
+}
+
+// TestAsyncDelegationRespectsMaxConcurrent pins the bound: background jobs
+// consume subagent.max_concurrent slots, a start beyond the bound is refused
+// with a clear error, and cancelling a job frees its slot.
+func TestAsyncDelegationRespectsMaxConcurrent(t *testing.T) {
+	h := newHarness(t)
+	sub := newAsyncRunner(t, h, &blockingProvider{}, nil, "sess-limit")
+	ctx := context.Background()
+
+	first, err := sub.RunTasks(ctx, []tools.DelegateTaskInput{{Goal: "block one", Async: true}})
+	if err != nil {
+		t.Fatalf("first RunTasks: %v", err)
+	}
+	if first[0].JobID == "" {
+		t.Fatalf("first async job did not start: %+v", first[0])
+	}
+
+	second, err := sub.RunTasks(ctx, []tools.DelegateTaskInput{{Goal: "block two", Async: true}})
+	if err != nil {
+		t.Fatalf("second RunTasks: %v", err)
+	}
+	if second[0].JobID != "" || !strings.Contains(second[0].Err, "max_concurrent") {
+		t.Fatalf("second async job = %+v, want a max_concurrent refusal", second[0])
+	}
+
+	// Cancelling the first job releases its slot once its goroutine exits.
+	if !sub.AgentJobs().Cancel(first[0].JobID) {
+		t.Fatal("cancel of the first job failed")
+	}
+	sub.AgentJobs().Wait()
+	third, err := sub.RunTasks(ctx, []tools.DelegateTaskInput{{Goal: "block three", Async: true}})
+	if err != nil {
+		t.Fatalf("third RunTasks: %v", err)
+	}
+	if third[0].JobID == "" {
+		t.Fatalf("slot was not released after cancel: %+v", third[0])
+	}
+	sub.AgentJobs().Cancel(third[0].JobID)
+	sub.AgentJobs().Wait()
 }

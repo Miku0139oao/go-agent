@@ -43,23 +43,55 @@ func (j *asyncJob) drainSteer() []string {
 }
 
 // AsyncAgentManager tracks background subagent jobs. Job history lives in
-// state.db; this type only holds cancellation and steering handles.
+// state.db; this type only holds cancellation, steering and concurrency
+// bookkeeping.
 type AsyncAgentManager struct {
 	store *store.Store
 	// sessionID scopes job history to the owning session, so agent_manage in
 	// one chat can never list or read another chat's delegated work. Nil or
 	// empty keeps the unscoped whole-store behavior.
 	sessionID func() string
+	// max bounds concurrently running background jobs (subagent.max_concurrent);
+	// zero leaves them unbounded.
+	max int
 
-	mu   sync.Mutex
-	live map[string]*asyncJob
-	wg   sync.WaitGroup
+	mu     sync.Mutex
+	live   map[string]*asyncJob
+	active int
+	wg     sync.WaitGroup
 }
 
 // newAsyncAgentManager creates a manager backed by st, scoped to the session
-// returned by sessionID (nil for an unscoped manager).
-func newAsyncAgentManager(st *store.Store, sessionID func() string) *AsyncAgentManager {
-	return &AsyncAgentManager{store: st, sessionID: sessionID, live: make(map[string]*asyncJob)}
+// returned by sessionID (nil for an unscoped manager), allowing at most
+// maxConcurrent background jobs at once (zero for no bound).
+func newAsyncAgentManager(st *store.Store, sessionID func() string, maxConcurrent int) *AsyncAgentManager {
+	return &AsyncAgentManager{
+		store:     st,
+		sessionID: sessionID,
+		max:       maxConcurrent,
+		live:      make(map[string]*asyncJob),
+	}
+}
+
+// tryStart reserves one background-job slot. It reports the configured bound
+// and whether a slot was free.
+func (m *AsyncAgentManager) tryStart() (max int, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.max > 0 && m.active >= m.max {
+		return m.max, false
+	}
+	m.active++
+	return m.max, true
+}
+
+// releaseSlot frees a slot reserved by tryStart.
+func (m *AsyncAgentManager) releaseSlot() {
+	m.mu.Lock()
+	if m.active > 0 {
+		m.active--
+	}
+	m.mu.Unlock()
 }
 
 // owner returns the session jobs are scoped to, or "" when unscoped.

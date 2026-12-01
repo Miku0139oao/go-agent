@@ -102,7 +102,7 @@ func NewSubagentRunner(cfg SubagentConfig, currentDepth int) *SubagentRunner {
 	r := &SubagentRunner{cfg: cfg, currentDepth: currentDepth}
 	r.async = cfg.AsyncManager
 	if r.async == nil && cfg.Store != nil {
-		r.async = newAsyncAgentManager(cfg.Store, cfg.SessionID)
+		r.async = newAsyncAgentManager(cfg.Store, cfg.SessionID, cfg.MaxConcurrent)
 	}
 	return r
 }
@@ -208,10 +208,19 @@ func (r *SubagentRunner) startAsync(ctx context.Context, task tools.DelegateTask
 		out.Duration = time.Since(start)
 		return out
 	}
+	// Background children consume the same max_concurrent budget as synchronous
+	// ones: without a bound, a loop of async delegations could start unlimited
+	// concurrent model calls.
+	if maxJobs, ok := r.async.tryStart(); !ok {
+		out.Err = fmt.Sprintf("async delegation: %d background subagents already running (subagent.max_concurrent); wait for one to finish or cancel it with agent_manage", maxJobs)
+		out.Duration = time.Since(start)
+		return out
+	}
 
 	jobID := newAgentTaskID()
 	workDir, prepared, ok := r.prepareWorktree(ctx, task, jobID, index)
 	if !ok {
+		r.async.releaseSlot()
 		prepared.Duration = time.Since(start)
 		return prepared
 	}
@@ -230,6 +239,7 @@ func (r *SubagentRunner) startAsync(ctx context.Context, task tools.DelegateTask
 		Worktree:  out.Worktree,
 	}
 	if err := r.cfg.Store.CreateSubagentJob(ctx, job); err != nil {
+		r.async.releaseSlot()
 		out.Err = "async delegation: " + err.Error()
 		out.JobID, out.Status = "", ""
 		out.Duration = time.Since(start)
@@ -247,6 +257,7 @@ func (r *SubagentRunner) startAsync(ctx context.Context, task tools.DelegateTask
 	go func() {
 		defer r.async.wg.Done()
 		defer r.async.release(jobID)
+		defer r.async.releaseSlot()
 		defer cancel()
 
 		result := r.runPrepared(jobCtx, task, index, workDir, prepared, taskRegistry, live.drainSteer, time.Now())
