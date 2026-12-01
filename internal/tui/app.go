@@ -261,6 +261,17 @@ type Model struct {
 	// completion menu (slash commands, @ references, model picker)
 	menu         *menuState
 	recentModels []modelChoice
+	// argDismissed holds the composer text for which an argument completion
+	// was just accepted or dismissed; the panel stays closed until it changes.
+	argDismissed string
+
+	// /resume completion cache: the session table is read asynchronously and
+	// the last 100 rows are reused for a few seconds of typing.
+	sessionCache   []*store.Session
+	sessionCacheAt time.Time
+	sessionLoading bool
+	sessionErr     error
+	curSessionID   string
 
 	// images attached to the next turn (Alt+V pastes from the clipboard)
 	pendingImages []llm.ImagePart
@@ -289,9 +300,11 @@ type Model struct {
 	curProvider string
 	curModel    string
 	effortLevel string
-	// windowTokens is the context window for the session's provider/model,
-	// resolved once in refreshStats for the same reason.
-	windowTokens int
+	// windowTokens is the context window for the session's provider/model and
+	// compressThreshold the effective compression trigger, both resolved in
+	// refreshStats for the same reason.
+	windowTokens      int
+	compressThreshold float64
 	// contextTokens is the provider-reported prompt size of the most recent
 	// model call (live context occupancy), unlike the cumulative session
 	// totals.
@@ -343,7 +356,8 @@ func NewModel(ctx context.Context, opts Options) *Model {
 	)
 	m.input.KeyMap = keyMap
 	m.applyComposerStyles()
-	_ = m.input.Focus()
+	m.syncComposerPlaceholder()
+	m.syncComposerFocus()
 
 	m.refreshStats()
 	m.rerender()
@@ -480,6 +494,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.approvalQueue = m.approvalQueue[1:]
 			m.pendingApproval = &next
 		}
+		m.syncComposerFocus()
 		m.rerender()
 		return m, m.waitApproval()
 
@@ -503,6 +518,17 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.toast = ""
 			m.rerender()
 		}
+		return m, nil
+
+	case sessionsMsg:
+		m.sessionLoading = false
+		m.sessionCacheAt = msg.at
+		m.sessionErr = msg.err
+		if msg.err == nil {
+			m.sessionCache = msg.sessions
+		}
+		m.refreshMenu()
+		m.rerender()
 		return m, nil
 
 	case pasteImageMsg:
@@ -538,7 +564,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		refCmd := m.refreshContextCompletion()
 		m.refreshMenu()
 		m.rerender()
-		return m, tea.Batch(cmd, refCmd)
+		return m, tea.Batch(cmd, refCmd, m.maybeLoadSessions())
 
 	case refIndexMsg:
 		m.refIndexing = false
@@ -566,6 +592,7 @@ func (m *Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.showKeys {
 		m.showKeys = false
+		m.syncComposerFocus()
 		m.rerender()
 		return m, nil
 	}
@@ -632,6 +659,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if m.showKeys {
 				m.menu = nil
 			}
+			m.syncComposerFocus()
 			m.rerender()
 		}
 		return m, nil
@@ -639,6 +667,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.showKeys {
 		if stroke == "esc" || stroke == "q" || stroke == "enter" {
 			m.showKeys = false
+			m.syncComposerFocus()
 			m.rerender()
 		}
 		return m, nil
@@ -759,7 +788,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		refCmd := m.refreshContextCompletion()
 		m.refreshMenu()
 		m.rerender()
-		return m, refCmd
+		return m, tea.Batch(refCmd, m.maybeLoadSessions())
 
 	case "pgup", "pgdown":
 		m.viewport, _ = m.viewport.Update(msg)
@@ -771,7 +800,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			refCmd := m.refreshContextCompletion()
 			m.refreshMenu()
 			m.rerender()
-			return m, refCmd
+			return m, tea.Batch(refCmd, m.maybeLoadSessions())
 		}
 
 	case "down":
@@ -779,7 +808,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			refCmd := m.refreshContextCompletion()
 			m.refreshMenu()
 			m.rerender()
-			return m, refCmd
+			return m, tea.Batch(refCmd, m.maybeLoadSessions())
 		}
 	}
 
@@ -788,7 +817,7 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	refCmd := m.refreshContextCompletion()
 	m.refreshMenu()
 	m.rerender()
-	return m, tea.Batch(cmd, refCmd)
+	return m, tea.Batch(cmd, refCmd, m.maybeLoadSessions())
 }
 
 // handleScrollbackKey drives the block selection, block actions and, while a
@@ -1002,14 +1031,36 @@ func (m *Model) openFullscreen(raw bool) {
 	m.fullscreen = true
 	m.raw = raw
 	m.follow = false
+	m.syncComposerFocus()
 	m.rerender()
 }
 
 func (m *Model) exitFullscreen() {
 	m.fullscreen = false
 	m.raw = false
+	m.syncComposerFocus()
 	m.rerender()
 	m.ensureSelectionVisible()
+}
+
+// syncComposerFocus blurs the composer while a modal owns the keyboard and
+// restores it when the modal closes, so a textarea caret never blinks behind
+// an approval card, the shortcuts sheet or a fullscreen block.
+func (m *Model) syncComposerFocus() {
+	if m.showKeys || m.pendingApproval != nil || m.fullscreen {
+		m.input.Blur()
+		return
+	}
+	_ = m.input.Focus()
+}
+
+// syncComposerPlaceholder tells the composer what Enter will do right now.
+func (m *Model) syncComposerPlaceholder() {
+	if m.busy {
+		m.input.Placeholder = "Type to steer the running turn — Esc stops it"
+		return
+	}
+	m.input.Placeholder = "Ask anything — Enter sends, Shift+Enter adds a line"
 }
 
 func (m *Model) copySelected() tea.Cmd {
@@ -1164,6 +1215,7 @@ func (m *Model) startTurn(prompt string, expand bool, images []llm.ImagePart) te
 	runner := m.sess.Runner
 	ctx, cancel := context.WithCancel(m.baseCtx)
 	m.busy = true
+	m.syncComposerPlaceholder()
 	m.interrupted = false
 	m.sawError = false
 	m.cancelTurn = cancel
@@ -1212,6 +1264,7 @@ func (m *Model) startTurn(prompt string, expand bool, images []llm.ImagePart) te
 // finishTurn settles the UI state after a turn.
 func (m *Model) finishTurn(msg turnDoneMsg) {
 	m.busy = false
+	m.syncComposerPlaceholder()
 	m.phase = phaseIdle
 	m.streamDirty = false
 	m.streamFlushPending = false
@@ -1479,9 +1532,9 @@ func (m *Model) refreshStats() {
 	m.curProvider = provider
 	m.curModel = modelName
 	m.effortLevel = level
-	if cfg := m.sess.Opts.Config; cfg != nil {
-		m.windowTokens = cfg.ContextWindowFor(provider, modelName)
-	}
+	m.curSessionID = runner.SessionID()
+	m.windowTokens = runner.ContextWindow()
+	m.compressThreshold = runner.CompressThreshold()
 	ctx, cancel := context.WithTimeout(m.baseCtx, 3*time.Second)
 	defer cancel()
 	if stats, err := runner.Stats(ctx); err == nil {
@@ -1534,7 +1587,9 @@ func (m *Model) executeSlash(line string) tea.Cmd {
 		ctx := m.baseCtx
 		m.slashPending = true
 		if name == "compress" {
-			m.appendNotice("compressing context…")
+			if len(strings.Fields(line)) == 1 {
+				m.appendNotice("compressing context…")
+			}
 		} else {
 			m.appendNotice("running goal loop…")
 		}
@@ -1791,6 +1846,7 @@ func (m *Model) resolveApproval(decision tools.ApprovalDecision) {
 		m.approvalQueue = m.approvalQueue[1:]
 		m.pendingApproval = &next
 	}
+	m.syncComposerFocus()
 	m.rerender()
 }
 

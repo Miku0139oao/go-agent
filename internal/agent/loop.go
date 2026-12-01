@@ -193,6 +193,13 @@ type SessionRunner struct {
 	compressNoProgress   int
 	compressTripped      bool
 
+	// Per-runner overrides set from the TUI (/compress <ratio>,
+	// /model <model> <window>). Zero means "use the configuration". They are
+	// intentionally runner-local: the loaded *config.Config is shared by every
+	// runner in the process and must not be mutated for one chat.
+	compressThresholdOverride float64
+	contextWindowOverride     int
+
 	// steerMu guards pendingSteer. It is deliberately separate from mu: a turn
 	// holds mu for its whole duration, while Steer must be callable at any time
 	// (that is the point of steering).
@@ -1535,6 +1542,67 @@ func (r *SessionRunner) SetReasoningEffort(level string) error {
 	return nil
 }
 
+// SetContextWindowOverride pins this runner's context window in tokens,
+// overriding the configuration's model lookup. Zero clears the override so the
+// next model's configured window applies.
+func (r *SessionRunner) SetContextWindowOverride(tokens int) error {
+	if tokens < 0 {
+		return fmt.Errorf("agent: context window must be positive, got %d", tokens)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.contextWindowOverride = tokens
+	return nil
+}
+
+// ContextWindow returns the runner's effective context window in tokens.
+func (r *SessionRunner) ContextWindow() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.contextWindowLocked()
+}
+
+// contextWindowLocked resolves the effective window; the caller holds r.mu or
+// is inside the turn loop.
+func (r *SessionRunner) contextWindowLocked() int {
+	if r.contextWindowOverride > 0 {
+		return r.contextWindowOverride
+	}
+	return r.cfg.Config.ContextWindowFor(r.providerName, r.modelName)
+}
+
+// SetCompressThreshold sets this runner's compression trigger ratio in (0, 1].
+// It never writes the shared configuration.
+func (r *SessionRunner) SetCompressThreshold(ratio float64) error {
+	if ratio <= 0 || ratio > 1 {
+		return fmt.Errorf("agent: compress threshold must be in (0, 1], got %v", ratio)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.compressThresholdOverride = ratio
+	return nil
+}
+
+// CompressThreshold returns the runner's effective compression trigger ratio.
+func (r *SessionRunner) CompressThreshold() float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.compressThresholdLocked()
+}
+
+// compressThresholdLocked resolves the effective threshold; the caller holds
+// r.mu or is inside the turn loop.
+func (r *SessionRunner) compressThresholdLocked() float64 {
+	if r.compressThresholdOverride > 0 {
+		return r.compressThresholdOverride
+	}
+	threshold := r.cfg.Config.CompressThreshold
+	if threshold <= 0 {
+		threshold = defaultCompressAt
+	}
+	return threshold
+}
+
 // UndoLastTurn removes the newest active turn (the latest user prompt and every
 // message that followed it) from the session. It returns the removed prompt
 // and the number of message rows deleted.
@@ -1751,12 +1819,8 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 	if r.compressTripped || time.Now().Before(r.compressCooldown) || r.compressTurnAttempts >= maxCompressionAttemptsPerTurn {
 		return nil
 	}
-	cfg := r.cfg.Config
-	window := cfg.ContextWindowFor(r.providerName, r.modelName)
-	threshold := cfg.CompressThreshold
-	if threshold <= 0 {
-		threshold = defaultCompressAt
-	}
+	window := r.contextWindowLocked()
+	threshold := r.compressThresholdLocked()
 	limit := float64(window) * threshold
 
 	msgs, err := r.cfg.Store.GetActiveMessages(ctx, r.session.ID)

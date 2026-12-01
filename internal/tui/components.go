@@ -953,17 +953,26 @@ func (m *Model) footerHints() []keyHint {
 			{"j/k", "select"}, {"Enter", "fold"}, {"y", "copy"},
 			{"f", "fullscreen"}, {"r", "raw"}, {"Tab", "prompt"},
 		}
-	case m.busy:
-		return []keyHint{
-			{"Esc", "stop"}, {"Ctrl+C", "cancel"}, {"Tab", "scrollback"},
-			{"Shift+Tab", "mode"}, {"Ctrl+.", "shortcuts"}, {"Ctrl+O", "tools"},
-		}
 	case m.menu != nil:
+		// Completion is open: completing is the primary action even while a
+		// turn runs (the composer stays usable for steering).
 		hints := []keyHint{{"↑/↓", "navigate"}, {"Enter", "select"}, {"Tab", "complete"}, {"Esc", "close"}}
 		if m.menu.kind == menuModel {
 			hints[2] = keyHint{"Ctrl+N", "next"}
 		}
 		return hints
+	case m.busy:
+		return []keyHint{
+			{"Enter", "steer"}, {"Esc", "interrupt"}, {"Tab", "scrollback"},
+			{"Shift+Tab", "mode"}, {"Ctrl+.", "shortcuts"}, {"Ctrl+O", "tools"},
+		}
+	case strings.TrimSpace(m.input.Value()) == "" && len(m.pendingImages) == 0:
+		// Idle empty composer: advertise the entry points rather than keys
+		// that have nothing to act on.
+		return []keyHint{
+			{"Enter", "send"}, {"↑/↓", "history"}, {"/", "commands"}, {"@", "files"},
+			{"Shift+Tab", "mode"}, {"Ctrl+.", "shortcuts"},
+		}
 	default:
 		return []keyHint{
 			{"Enter", "send"}, {"Shift+Enter", "newline"}, {"Tab", "scrollback"},

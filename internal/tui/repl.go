@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -83,12 +84,48 @@ func (s *Session) Active() (*agent.SessionRunner, error) {
 // slash commands
 // ---------------------------------------------------------------------------
 
+// slashArgSource identifies a dynamic argument completion source. Sources are
+// derived from live state (sessions, models, provider capabilities) instead of
+// the literal alternatives embedded in a usage string.
+type slashArgSource int
+
+const (
+	slashArgNone slashArgSource = iota
+	slashArgResume
+	slashArgModel
+	slashArgEffort
+	slashArgCompress
+)
+
+// slashArity says how a command consumes its arguments.
+type slashArity int
+
+const (
+	// slashArityNone takes no arguments.
+	slashArityNone slashArity = iota
+	// slashArityRest consumes one free-form value: the whole remainder after
+	// the command name. The completion menu only opens while the cursor sits
+	// at the end of the line.
+	slashArityRest
+	// slashArityPositional consumes whitespace-separated values; completion
+	// applies to the token under the cursor.
+	slashArityPositional
+)
+
 // slashSpec describes one slash command.
 type slashSpec struct {
 	name    string
 	usage   string
 	summary string
-	run     func(ctx context.Context, s *Session, args []string) (output string, quit bool, err error)
+	// noArgs marks commands whose bare form runs immediately (Enter executes
+	// instead of moving to an argument phase). It is explicit rather than
+	// parsed from usage so optional arguments never delay an execution.
+	noArgs bool
+	// argSource selects a dynamic argument completion source; slashArgNone
+	// falls back to the literal alternatives in usage.
+	argSource slashArgSource
+	argArity  slashArity
+	run       func(ctx context.Context, s *Session, args []string) (output string, quit bool, err error)
 }
 
 // slashRegistry is the single source of truth for the help text, the TUI's
@@ -97,26 +134,26 @@ type slashSpec struct {
 // cycle.
 func slashRegistry() []slashSpec {
 	return []slashSpec{
-		{name: "help", usage: "/help", summary: "show this help", run: slashHelp},
-		{name: "status", usage: "/status", summary: "session, model, token and approval status", run: slashStatus},
+		{name: "help", usage: "/help", summary: "show this help", noArgs: true, run: slashHelp},
+		{name: "status", usage: "/status", summary: "session, model, token and approval status", noArgs: true, run: slashStatus},
 		{name: "steer", usage: "/steer <guidance>", summary: "redirect the running turn (the TUI also steers on any message while busy)", run: slashSteer},
-		{name: "new", usage: "/new", summary: "start a new session", run: slashNew},
-		{name: "model", usage: "/model [provider:]<model>", summary: "switch provider/model", run: slashModel},
-		{name: "compress", usage: "/compress", summary: "compress the conversation history", run: slashCompress},
-		{name: "undo", usage: "/undo", summary: "remove the last turn from the session", run: slashUndo},
+		{name: "new", usage: "/new", summary: "start a new session", noArgs: true, run: slashNew},
+		{name: "model", usage: "/model [provider:]<model> [window] [effort]", summary: "switch model (optionally with a context window and effort)", noArgs: true, argSource: slashArgModel, argArity: slashArityPositional, run: slashModel},
+		{name: "compress", usage: "/compress [ratio]", summary: "compress the history, or set the trigger ratio (0.50–0.90)", noArgs: true, argSource: slashArgCompress, argArity: slashArityRest, run: slashCompress},
+		{name: "undo", usage: "/undo", summary: "remove the last turn from the session", noArgs: true, run: slashUndo},
 		{name: "rollback", usage: "/rollback [turn_id|list]", summary: "restore files to before a turn's edits", run: slashRollback},
-		{name: "retry", usage: "/retry", summary: "run the last prompt again", run: slashRetry},
-		{name: "export", usage: "/export [path]", summary: "export the transcript as Markdown", run: slashExport},
-		{name: "effort", usage: "/effort [off|low|medium|high|xhigh]", summary: "show or set reasoning effort", run: slashEffort},
+		{name: "retry", usage: "/retry", summary: "run the last prompt again", noArgs: true, run: slashRetry},
+		{name: "export", usage: "/export [path]", summary: "export the transcript as Markdown", noArgs: true, run: slashExport},
+		{name: "effort", usage: "/effort [off|low|medium|high|xhigh]", summary: "show or set reasoning effort", argSource: slashArgEffort, argArity: slashArityRest, run: slashEffort},
 		{name: "skills", usage: "/skills [pending|approve|discard] [id|all]", summary: "list skills or review staged skill writes", run: slashSkills},
 		{name: "memory", usage: "/memory [pending|approve|discard] [id|all]", summary: "show curated memory usage or review staged writes", run: slashMemory},
-		{name: "agents", usage: "/agents [list|status <id>|cancel <id>|steer <id> <message>]", summary: "inspect or control background subagent jobs", run: slashAgents},
+		{name: "agents", usage: "/agents [list|status <id>|cancel <id>|steer <id> <message>]", summary: "inspect or control background subagent jobs", noArgs: true, run: slashAgents},
 		{name: "goal", usage: `/goal "<goal>" --verify "<cmd>" [--max-cycles N]`, summary: "run agent/verification cycles until a command passes", run: slashGoal},
 		{name: "yolo", usage: "/yolo [ask|yolo|deny]", summary: "toggle command approval mode", run: slashYolo},
-		{name: "sessions", usage: "/sessions", summary: "list recent sessions", run: slashSessions},
-		{name: "fork", usage: "/fork [seq]", summary: "branch this session at a message seq", run: slashFork},
-		{name: "resume", usage: "/resume <id>", summary: "resume a session by id", run: slashResume},
-		{name: "quit", usage: "/quit", summary: "exit", run: slashQuit},
+		{name: "sessions", usage: "/sessions", summary: "list recent sessions", noArgs: true, run: slashSessions},
+		{name: "fork", usage: "/fork [seq]", summary: "branch this session at a message seq", noArgs: true, run: slashFork},
+		{name: "resume", usage: "/resume <id>", summary: "resume a session by id", argSource: slashArgResume, argArity: slashArityRest, run: slashResume},
+		{name: "quit", usage: "/quit", summary: "exit", noArgs: true, run: slashQuit},
 	}
 }
 
@@ -248,8 +285,9 @@ func slashNew(ctx context.Context, s *Session, _ []string) (string, bool, error)
 }
 
 func slashModel(ctx context.Context, s *Session, args []string) (string, bool, error) {
+	usage := "usage: /model [provider:]<model> [window] [effort]"
 	if len(args) == 0 {
-		return "usage: /model [provider:]<model>", false, nil
+		return usage, false, nil
 	}
 	runner, err := s.Active()
 	if err != nil {
@@ -258,29 +296,105 @@ func slashModel(ctx context.Context, s *Session, args []string) (string, bool, e
 	if s.Opts.SwitchModelFn == nil {
 		return "", false, errors.New("model switching is not configured")
 	}
-	arg := strings.Join(args, " ")
+	arg := strings.TrimSpace(args[0])
 	provider, model := "", arg
 	if head, tail, ok := strings.Cut(arg, ":"); ok && strings.TrimSpace(head) != "" {
 		provider, model = strings.TrimSpace(head), strings.TrimSpace(tail)
 	}
 	model = strings.TrimSpace(model)
 	if model == "" {
-		return "usage: /model [provider:]<model>", false, nil
+		return usage, false, nil
+	}
+	window := 0
+	if len(args) > 1 {
+		parsed, parseErr := parseContextWindow(args[1])
+		if parseErr != nil {
+			return "", false, parseErr
+		}
+		window = parsed
+	}
+	effort := ""
+	if len(args) > 2 {
+		effort = strings.ToLower(strings.TrimSpace(args[2]))
+		if effort == "default" {
+			effort = ""
+		}
+		switch effort {
+		case "", "off", "low", "medium", "high", "xhigh":
+		default:
+			return "", false, fmt.Errorf("invalid effort %q (want off, low, medium, high or xhigh)", args[2])
+		}
+	}
+	if len(args) > 3 {
+		return usage, false, nil
 	}
 	if err := s.Opts.SwitchModelFn(ctx, provider, model); err != nil {
 		return "", false, err
+	}
+	// A window override belongs to the model it was set for; a switch without
+	// one falls back to the new model's configured window.
+	if err := runner.SetContextWindowOverride(window); err != nil {
+		return "", false, err
+	}
+	if len(args) > 2 {
+		if err := runner.SetReasoningEffort(effort); err != nil {
+			return "", false, err
+		}
 	}
 	shownProvider := provider
 	if shownProvider == "" {
 		shownProvider = runner.ProviderName()
 	}
-	return fmt.Sprintf("model → %s/%s", shownProvider, model), false, nil
+	msg := fmt.Sprintf("model → %s/%s", shownProvider, model)
+	if window > 0 {
+		msg += " (window " + shortTokens(window) + ")"
+	}
+	return msg, false, nil
 }
 
-func slashCompress(ctx context.Context, s *Session, _ []string) (string, bool, error) {
+// parseContextWindow accepts "auto" (clear the override), "200k", "1m" or a
+// raw token count of at least 1024.
+func parseContextWindow(token string) (int, error) {
+	t := strings.ToLower(strings.TrimSpace(token))
+	if t == "" {
+		return 0, errors.New("empty context window")
+	}
+	if t == "auto" {
+		return 0, nil
+	}
+	mult := 1
+	switch {
+	case strings.HasSuffix(t, "k"):
+		mult, t = 1_000, strings.TrimSuffix(t, "k")
+	case strings.HasSuffix(t, "m"):
+		mult, t = 1_000_000, strings.TrimSuffix(t, "m")
+	}
+	n, err := strconv.Atoi(strings.ReplaceAll(strings.TrimSpace(t), "_", ""))
+	if err != nil || n <= 0 || n*mult < 1024 || n*mult > 10_000_000 {
+		return 0, fmt.Errorf("invalid context window %q (use auto, 200k, 1m or a token count)", token)
+	}
+	return n * mult, nil
+}
+
+func slashCompress(ctx context.Context, s *Session, args []string) (string, bool, error) {
 	runner, err := s.Active()
 	if err != nil {
 		return "", false, err
+	}
+	if len(args) > 0 {
+		raw := strings.TrimSpace(args[0])
+		raw = strings.TrimSuffix(raw, "%")
+		ratio, parseErr := strconv.ParseFloat(raw, 64)
+		if parseErr != nil {
+			return "", false, fmt.Errorf("invalid compression ratio %q (want 0.5–0.9)", args[0])
+		}
+		if ratio > 1 && ratio <= 100 {
+			ratio /= 100
+		}
+		if err := runner.SetCompressThreshold(ratio); err != nil {
+			return "", false, err
+		}
+		return fmt.Sprintf("compression threshold → %.0f%% of the context window", ratio*100), false, nil
 	}
 	res, err := runner.Compress(ctx, nil)
 	if err != nil {
