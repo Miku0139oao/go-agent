@@ -123,6 +123,21 @@ func SetActiveProfile(baseHome, name string) error {
 	return writeFileAtomic(marker, []byte(name+"\n"))
 }
 
+// ProfileNameFromHome derives the profile name that backs a resolved home
+// directory: <base>/profiles/<name> is <name>; anything else is "default".
+func ProfileNameFromHome(home string) string {
+	clean := filepath.Clean(strings.TrimSpace(home))
+	if clean == "" || clean == "." {
+		return DefaultProfileName
+	}
+	if filepath.Base(filepath.Dir(clean)) == ProfilesDirName {
+		if name := filepath.Base(clean); ValidateProfileName(name) == nil {
+			return name
+		}
+	}
+	return DefaultProfileName
+}
+
 // ResolveProfileHome resolves the profile name and the home directory that
 // backs it. An explicit profile wins over the active one; "default" resolves to
 // baseHome, every other profile to <baseHome>/profiles/<name>.

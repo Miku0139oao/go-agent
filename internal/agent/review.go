@@ -57,6 +57,10 @@ type BackgroundReviewerConfig struct {
 	Memory        *memory.Store
 	SkillsLoader  *skills.Loader
 	SkillsManager *skills.Manager
+	// BeforeCall, when set, can veto a review completion (budget guard).
+	BeforeCall func(context.Context) error
+	// OnUsage, when set, receives the usage of every review completion.
+	OnUsage func(provider, model string, usage llm.Usage)
 }
 
 // BackgroundReviewer runs an isolated post-turn learning review in a
@@ -75,6 +79,9 @@ type BackgroundReviewer struct {
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
+
+	beforeCall func(context.Context) error
+	onUsage    func(provider, model string, usage llm.Usage)
 
 	mu     sync.Mutex
 	busy   bool
@@ -126,6 +133,8 @@ func NewBackgroundReviewer(cfg BackgroundReviewerConfig) *BackgroundReviewer {
 		toolDefs:      sortedToolDefs(registry),
 		baseCtx:       baseCtx,
 		baseCancel:    baseCancel,
+		beforeCall:    cfg.BeforeCall,
+		onUsage:       cfg.OnUsage,
 	}
 }
 
@@ -267,6 +276,11 @@ func (r *BackgroundReviewer) review(ctx context.Context, snippet string) {
 		if ctx.Err() != nil {
 			return
 		}
+		if r.beforeCall != nil {
+			if err := r.beforeCall(ctx); err != nil {
+				return
+			}
+		}
 		resp, err := llm.Collect(ctx, r.provider, llm.ChatRequest{
 			Model:        r.model,
 			SystemPrompt: backgroundReviewPrompt,
@@ -276,6 +290,9 @@ func (r *BackgroundReviewer) review(ctx context.Context, snippet string) {
 		}, nil)
 		if err != nil {
 			return
+		}
+		if r.onUsage != nil {
+			r.onUsage(r.provider.Name(), r.model, resp.Usage)
 		}
 		if len(resp.ToolCalls) == 0 {
 			return

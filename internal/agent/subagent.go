@@ -44,6 +44,8 @@ type SubagentConfig struct {
 	BaseSystemPrompt string
 	BaseRegistry     *tools.Registry
 	DefaultWorkDir   string
+	// OnUsage, when set, receives the usage of every child completion.
+	OnUsage func(provider, model string, usage llm.Usage)
 }
 
 // withDefaults fills unset fields.
@@ -188,6 +190,9 @@ func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInp
 		}, nil)
 		if err != nil {
 			return finalText.String(), iterations, err
+		}
+		if r.cfg.OnUsage != nil {
+			r.cfg.OnUsage(r.cfg.Provider.Name(), r.cfg.Model, resp.Usage)
 		}
 
 		if resp.Content != "" {

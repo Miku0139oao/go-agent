@@ -289,6 +289,24 @@ var schemaStatements = []string{
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_cron_runs_job
 		ON cron_runs(job_id, started_at DESC)`,
+	`CREATE TABLE IF NOT EXISTS usage_ledger (
+		id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+		ts                 DATETIME DEFAULT CURRENT_TIMESTAMP,
+		profile            TEXT NOT NULL DEFAULT 'default',
+		source             TEXT NOT NULL,
+		session_id         TEXT,
+		provider           TEXT NOT NULL,
+		model              TEXT NOT NULL,
+		input_tokens       INTEGER DEFAULT 0,
+		output_tokens      INTEGER DEFAULT 0,
+		cache_read_tokens  INTEGER DEFAULT 0,
+		cache_write_tokens INTEGER DEFAULT 0,
+		estimated_usd      REAL DEFAULT 0
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_usage_ledger_ts
+		ON usage_ledger(ts)`,
+	`CREATE INDEX IF NOT EXISTS idx_usage_ledger_session
+		ON usage_ledger(session_id, ts)`,
 }
 
 // ftsStatements create the FTS5 index. It is an external-content table over

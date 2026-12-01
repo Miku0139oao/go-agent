@@ -118,6 +118,13 @@ type SessionRunner struct {
 	titlePending bool
 	titleWG      sync.WaitGroup
 
+	// profile names the active profile in the usage ledger.
+	profile string
+	// prices is the resolved budget.prices override table.
+	prices map[string]llm.ModelPrice
+	// budgetWarned ensures warn mode notices once per runner.
+	budgetWarned atomic.Bool
+
 	// nudge bookkeeping
 	turnsSinceNudge   int
 	nudgeTurns        int
@@ -168,6 +175,8 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 		r.nudgeTurns = cfg.Config.Memory.NudgeTurns
 	}
 	r.reasoningEffort = strings.ToLower(strings.TrimSpace(cfg.Config.ReasoningEffort))
+	r.profile = config.ProfileNameFromHome(cfg.Paths.Home)
+	r.prices = priceOverridesFromConfig(cfg.Config.Budget.Prices)
 
 	if strings.TrimSpace(resumeSessionID) != "" {
 		sess, err := cfg.Store.GetSession(ctx, resumeSessionID)
@@ -267,6 +276,12 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 			Memory:        cfg.Memory,
 			SkillsLoader:  cfg.SkillsLoader,
 			SkillsManager: cfg.SkillsManager,
+			BeforeCall: func(callCtx context.Context) error {
+				return r.checkBudget(callCtx, nil)
+			},
+			OnUsage: func(provider, model string, usage llm.Usage) {
+				r.recordUsageLedger(context.Background(), "review", provider, model, usage)
+			},
 		})
 	}
 
@@ -822,6 +837,9 @@ func idleTimeoutFrom(cfg RunnerConfig) time.Duration {
 
 // callModel streams one completion and records usage.
 func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink EventSink, result *TurnResult) (*llm.CompletionResponse, error) {
+	if err := r.checkBudget(ctx, sink); err != nil {
+		return nil, err
+	}
 	req := llm.ChatRequest{
 		Model:           r.modelName,
 		SystemPrompt:    r.systemPrompt,
@@ -865,6 +883,7 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink 
 		resp.Usage.InputTokens, resp.Usage.OutputTokens, resp.Usage.CacheReadTokens); err != nil {
 		return nil, fmt.Errorf("agent: record usage: %w", err)
 	}
+	r.recordUsageLedger(ctx, r.cfg.Source, r.providerName, r.modelName, resp.Usage)
 	if n := resp.Usage.InputTokens + resp.Usage.CacheReadTokens; n > 0 {
 		r.lastPromptTokens = n
 	}
@@ -1298,6 +1317,9 @@ func (r *SessionRunner) Compress(ctx context.Context, sink EventSink) (*Compress
 }
 
 func (r *SessionRunner) compress(ctx context.Context, sink EventSink) (*CompressionResult, error) {
+	if err := r.checkBudget(ctx, sink); err != nil {
+		return nil, err
+	}
 	provider := r.cfg.CompressionProvider
 	if provider == nil {
 		provider = r.cfg.SummaryProvider
@@ -1323,6 +1345,7 @@ func (r *SessionRunner) compress(ctx context.Context, sink EventSink) (*Compress
 		return nil, err
 	}
 	if res.CompressedCount > 0 {
+		r.recordUsageLedger(ctx, "compression", provider.Name(), model, res.Usage)
 		emit(sink, Event{
 			Type: EventCompressed,
 			Text: fmt.Sprintf("compressed %d messages into a summary (%d kept)", res.CompressedCount, res.KeptCount),
@@ -1406,6 +1429,9 @@ func (r *SessionRunner) maybeGenerateTitle(ctx context.Context, userMessage, fin
 		defer r.titleWG.Done()
 		titleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
+		if err := r.checkBudget(titleCtx, nil); err != nil {
+			return
+		}
 		resp, err := llm.Collect(titleCtx, provider, llm.ChatRequest{
 			Model:        model,
 			SystemPrompt: titleSystemPrompt,
@@ -1425,6 +1451,7 @@ func (r *SessionRunner) maybeGenerateTitle(ctx context.Context, userMessage, fin
 			r.session.Title = title
 		}
 		_ = r.cfg.Store.AddTokenUsage(titleCtx, sessionID, resp.Usage.InputTokens, resp.Usage.OutputTokens, resp.Usage.CacheReadTokens)
+		r.recordUsageLedger(titleCtx, "title", provider.Name(), model, resp.Usage)
 	}()
 }
 

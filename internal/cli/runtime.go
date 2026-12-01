@@ -35,6 +35,8 @@ type Runtime struct {
 	WorkDir string
 	Cfg     *config.Config
 	Paths   config.Paths
+	// Profile is the active profile name recorded in the usage ledger.
+	Profile string
 
 	Store         *store.Store
 	Memory        *memory.Store
@@ -87,6 +89,42 @@ func (rt *Runtime) WarningsSnapshot() []string {
 	rt.warnMu.Lock()
 	defer rt.warnMu.Unlock()
 	return append([]string(nil), rt.Warnings...)
+}
+
+// modelPrices converts budget.prices for the pricing table.
+func (rt *Runtime) modelPrices() map[string]llm.ModelPrice {
+	if rt.Cfg == nil || len(rt.Cfg.Budget.Prices) == 0 {
+		return nil
+	}
+	out := make(map[string]llm.ModelPrice, len(rt.Cfg.Budget.Prices))
+	for model, p := range rt.Cfg.Budget.Prices {
+		out[strings.ToLower(strings.TrimSpace(model))] = llm.ModelPrice{
+			Input:      p.InputPerMTok,
+			Output:     p.OutputPerMTok,
+			CacheRead:  p.CacheReadPerMTok,
+			CacheWrite: p.CacheWritePerMTok,
+		}
+	}
+	return out
+}
+
+// recordUsage appends one auxiliary API call (subagent and similar) to the
+// usage ledger. Failures are ignored: accounting never breaks the work.
+func (rt *Runtime) recordUsage(source, provider, model string, usage llm.Usage) {
+	if rt.Store == nil {
+		return
+	}
+	_ = rt.Store.RecordUsage(context.Background(), store.UsageEntry{
+		Profile:          rt.Profile,
+		Source:           source,
+		Provider:         provider,
+		Model:            model,
+		InputTokens:      usage.InputTokens,
+		OutputTokens:     usage.OutputTokens,
+		CacheReadTokens:  usage.CacheReadTokens,
+		CacheWriteTokens: usage.CacheCreationTokens,
+		EstimatedUSD:     llm.EstimateCostUSD(provider, model, usage, rt.modelPrices()),
+	})
 }
 
 // RuntimeOptions tunes Runtime construction.
@@ -166,6 +204,7 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		WorkDir:     workDir,
 		Cfg:         cfg,
 		Paths:       paths,
+		Profile:     config.ProfileNameFromHome(home),
 		Store:       st,
 		ExecBackend: execBackend,
 		Memory: memory.New(paths.MemoriesDir,
@@ -526,6 +565,9 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		BaseSystemPrompt: prompt,
 		BaseRegistry:     registry,
 		DefaultWorkDir:   workDir,
+		OnUsage: func(providerName, usedModel string, usage llm.Usage) {
+			rt.recordUsage("subagent", providerName, usedModel, usage)
+		},
 	}, 0)
 	registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
 	return registry, pm, nil

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"go-agent/internal/acp"
+	"go-agent/internal/config"
 	"go-agent/internal/store"
 )
 
@@ -934,5 +935,48 @@ func TestProfileFlagAppliesToConfigAndFailsClosedWhenMissing(t *testing.T) {
 	baseModel := strings.TrimSpace(mustRun(t, home, "", "config", "get", "model"))
 	if baseModel == "guest-only-model" {
 		t.Fatalf("base config mutated by --profile guest config set: %q", baseModel)
+	}
+}
+
+func TestUsageCommand(t *testing.T) {
+	home := t.TempDir()
+	paths := config.NewPaths(home)
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(paths.StateDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &store.Session{Source: "cli", Provider: "openai", Model: "gpt-4o"}
+	if err := st.CreateSession(context.Background(), sess); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []store.UsageEntry{
+		{Profile: "default", Source: "cli", SessionID: sess.ID, Provider: "openai", Model: "gpt-4o",
+			InputTokens: 100, OutputTokens: 10, CacheReadTokens: 50, EstimatedUSD: 0.5},
+		{Profile: "default", Source: "cron", Provider: "openai", Model: "gpt-4o-mini",
+			InputTokens: 20, OutputTokens: 2, EstimatedUSD: 0.1},
+	} {
+		if err := st.RecordUsage(context.Background(), entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	out := mustRun(t, home, "", "usage")
+	for _, want := range []string{"API calls:    2", "Input tokens: 120", "Estimated:    $0.6000", "Cache hit rate:"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("usage output missing %q:\n%s", want, out)
+		}
+	}
+
+	out = mustRun(t, home, "", "usage", "--by-source")
+	for _, want := range []string{"SOURCE", "cli", "cron", "TOTAL"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("usage --by-source missing %q:\n%s", want, out)
+		}
 	}
 }

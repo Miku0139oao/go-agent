@@ -130,7 +130,9 @@ type Config struct {
 	// Auxiliary routes background tasks (compression summaries, session
 	// titles, learning reviews) to cheaper provider/model pairs.
 	Auxiliary AuxiliaryConfig `yaml:"auxiliary"`
-	Gateway   GatewayConfig   `yaml:"gateway"`
+	// Budget enforces daily/session USD spending limits.
+	Budget  BudgetConfig  `yaml:"budget"`
+	Gateway GatewayConfig `yaml:"gateway"`
 	// Retry controls backoff for transient LLM request failures.
 	Retry RetryConfig `yaml:"retry"`
 	// Fallback selects an alternate provider/model when the primary fails.
@@ -279,6 +281,36 @@ type AuxiliaryConfig struct {
 	Review      AuxModelConfig `yaml:"review"`
 }
 
+// Budget on_exceed modes.
+const (
+	// BudgetPause refuses further API calls once a limit is reached.
+	BudgetPause = "pause"
+	// BudgetWarn only warns and keeps working.
+	BudgetWarn = "warn"
+)
+
+// BudgetConfig caps token spending in USD.
+type BudgetConfig struct {
+	// DailyUSDLimit caps spending per local calendar day; 0 disables it.
+	DailyUSDLimit float64 `yaml:"daily_usd_limit"`
+	// SessionUSDLimit caps spending per session; 0 disables it.
+	SessionUSDLimit float64 `yaml:"session_usd_limit"`
+	// OnExceed is "pause" (default) or "warn".
+	OnExceed string `yaml:"on_exceed"`
+	// Prices overrides or supplies model prices (USD per million tokens),
+	// keyed by model prefix.
+	Prices map[string]PriceConfig `yaml:"prices"`
+}
+
+// PriceConfig is a model price in USD per million tokens. Zero cache prices
+// derive from the input price (10% read, 125% write).
+type PriceConfig struct {
+	InputPerMTok      float64 `yaml:"input_per_mtok"`
+	OutputPerMTok     float64 `yaml:"output_per_mtok"`
+	CacheReadPerMTok  float64 `yaml:"cache_read_per_mtok"`
+	CacheWritePerMTok float64 `yaml:"cache_write_per_mtok"`
+}
+
 // IsEnabled reports whether the server should be started. A nil Enabled
 // pointer means "enabled by default".
 func (c MCPServerConfig) IsEnabled() bool {
@@ -321,6 +353,7 @@ func DefaultConfig() *Config {
 		Compression: CompressionConfig{
 			ProtectLastN: DefaultProtectLastN,
 		},
+		Budget: BudgetConfig{OnExceed: BudgetPause},
 		Memory: MemoryConfig{
 			MemoryCharLimit: DefaultMemoryCharLimit,
 			UserCharLimit:   DefaultUserCharLimit,
@@ -440,6 +473,9 @@ func (c *Config) applyDefaults() {
 	if c.Compression.ProtectLastN == 0 {
 		c.Compression.ProtectLastN = d.Compression.ProtectLastN
 	}
+	if strings.TrimSpace(c.Budget.OnExceed) == "" {
+		c.Budget.OnExceed = d.Budget.OnExceed
+	}
 	if c.Memory.MemoryCharLimit == 0 {
 		c.Memory.MemoryCharLimit = d.Memory.MemoryCharLimit
 	}
@@ -535,6 +571,20 @@ func (c *Config) Validate() error {
 	}
 	if c.Compression.ProtectLastN < 0 {
 		return fmt.Errorf("config: compression.protect_last_n must not be negative, got %d", c.Compression.ProtectLastN)
+	}
+	if c.Budget.DailyUSDLimit < 0 || c.Budget.SessionUSDLimit < 0 {
+		return errors.New("config: budget limits must not be negative")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Budget.OnExceed)) {
+	case BudgetPause, BudgetWarn:
+	default:
+		return fmt.Errorf("config: invalid budget.on_exceed %q (want pause or warn)", c.Budget.OnExceed)
+	}
+	for model, price := range c.Budget.Prices {
+		if price.InputPerMTok < 0 || price.OutputPerMTok < 0 ||
+			price.CacheReadPerMTok < 0 || price.CacheWritePerMTok < 0 {
+			return fmt.Errorf("config: budget.prices[%q] must not be negative", model)
+		}
 	}
 	if c.Memory.MemoryCharLimit <= 0 || c.Memory.UserCharLimit <= 0 {
 		return errors.New("config: memory char limits must be positive")

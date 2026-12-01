@@ -137,6 +137,14 @@ claude-haiku-4-5`). Unset fields fall back to the main provider/model
 only produced when `auxiliary.title` is configured; otherwise the title comes
 from the first message with no API call.
 
+Every API call is recorded in `state.db`'s `usage_ledger`; inspect it with
+`./go-agent usage [--month|--by-source]` (tokens, estimated USD, cache hit
+rate). Set `budget.daily_usd_limit` / `budget.session_usd_limit` to enforce a
+spend cap: `budget.on_exceed: pause` (default) refuses further calls with an
+explicit error, `warn` only notices once. Prices for models outside the
+built-in table can be supplied under `budget.prices` (USD per million tokens,
+keyed by model prefix).
+
 ### Sessions and skills
 
 ```sh

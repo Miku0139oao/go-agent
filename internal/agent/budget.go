@@ -1,0 +1,96 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"go-agent/internal/config"
+	"go-agent/internal/llm"
+	"go-agent/internal/store"
+)
+
+// ErrBudgetExceeded reports an API call refused by the budget guard.
+var ErrBudgetExceeded = errors.New("agent: budget exceeded")
+
+// now returns the runner clock.
+func (r *SessionRunner) now() time.Time {
+	if r.cfg.Now != nil {
+		return r.cfg.Now()
+	}
+	return time.Now()
+}
+
+// priceOverridesFromConfig converts budget.prices entries for the pricing
+// table.
+func priceOverridesFromConfig(prices map[string]config.PriceConfig) map[string]llm.ModelPrice {
+	if len(prices) == 0 {
+		return nil
+	}
+	out := make(map[string]llm.ModelPrice, len(prices))
+	for model, p := range prices {
+		out[strings.ToLower(strings.TrimSpace(model))] = llm.ModelPrice{
+			Input:      p.InputPerMTok,
+			Output:     p.OutputPerMTok,
+			CacheRead:  p.CacheReadPerMTok,
+			CacheWrite: p.CacheWritePerMTok,
+		}
+	}
+	return out
+}
+
+// recordUsageLedger appends one API call to usage_ledger. Accounting failures
+// never fail the turn.
+func (r *SessionRunner) recordUsageLedger(ctx context.Context, source, provider, model string, usage llm.Usage) {
+	if r.cfg.Store == nil {
+		return
+	}
+	_ = r.cfg.Store.RecordUsage(ctx, store.UsageEntry{
+		Profile:          r.profile,
+		Source:           source,
+		SessionID:        r.session.ID,
+		Provider:         provider,
+		Model:            model,
+		InputTokens:      usage.InputTokens,
+		OutputTokens:     usage.OutputTokens,
+		CacheReadTokens:  usage.CacheReadTokens,
+		CacheWriteTokens: usage.CacheCreationTokens,
+		EstimatedUSD:     llm.EstimateCostUSD(provider, model, usage, r.prices),
+	})
+}
+
+// checkBudget enforces budget.daily_usd_limit and budget.session_usd_limit
+// before an API call. On "pause" the call is refused with ErrBudgetExceeded;
+// on "warn" a single notice is emitted and work continues.
+func (r *SessionRunner) checkBudget(ctx context.Context, sink EventSink) error {
+	b := r.cfg.Config.Budget
+	if b.DailyUSDLimit <= 0 && b.SessionUSDLimit <= 0 {
+		return nil
+	}
+	now := r.now()
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	var reasons []string
+	if b.DailyUSDLimit > 0 {
+		if spent, err := r.cfg.Store.UsageUSDSince(ctx, dayStart); err == nil && spent >= b.DailyUSDLimit {
+			reasons = append(reasons, fmt.Sprintf("daily budget $%.2f reached ($%.2f spent)", b.DailyUSDLimit, spent))
+		}
+	}
+	if b.SessionUSDLimit > 0 {
+		if spent, err := r.cfg.Store.SessionUsageUSD(ctx, r.session.ID); err == nil && spent >= b.SessionUSDLimit {
+			reasons = append(reasons, fmt.Sprintf("session budget $%.2f reached ($%.2f spent)", b.SessionUSDLimit, spent))
+		}
+	}
+	if len(reasons) == 0 {
+		return nil
+	}
+	msg := "budget exceeded: " + strings.Join(reasons, "; ")
+	if strings.EqualFold(strings.TrimSpace(b.OnExceed), config.BudgetWarn) {
+		if r.budgetWarned.CompareAndSwap(false, true) {
+			emit(sink, Event{Type: EventNotice, Text: msg + " (on_exceed=warn; continuing)"})
+		}
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrBudgetExceeded, msg)
+}

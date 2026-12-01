@@ -1395,6 +1395,10 @@ Effort 控制模型「想多深」。等級越高，越適合難題，但也更�
 | `approval_mode` | `ask` | 見 [第 7 節](#7-安全機制白話解說) |
 | `max_iterations` | `100` | 每個使用者回合最多幾輪工具呼叫；可用 `--max-iterations` 單次覆寫 |
 | `idle_timeout_seconds` | `120` | 模型串流連續多久沒有輸出就中止本回合；負數停用 |
+| `budget.daily_usd_limit` | `0` | 每日（本地時區）花費上限；`0` 不限制 |
+| `budget.session_usd_limit` | `0` | 單一會話花費上限；`0` 不限制 |
+| `budget.on_exceed` | `pause` | 超標行為：`pause` 拒絕後續 API 呼叫，`warn` 只警告一次 |
+| `budget.prices` | `{}` | 自訂模型價格（USD／百萬 token），鍵為模型前綴 |
 | `memory.memory_char_limit` | `2200` | `MEMORY.md` 字數上限 |
 | `memory.user_char_limit` | `1375` | `USER.md` 字數上限 |
 | `memory.nudge_turns` | `10` | 使用工具幾輪後，提醒 Agent 更新記憶 |
@@ -1442,6 +1446,11 @@ auxiliary:
   compression: { provider: "", model: "" }
   title: { provider: "", model: "" }
   review: { provider: "", model: "" }
+budget:
+  daily_usd_limit: 0
+  session_usd_limit: 0
+  on_exceed: pause
+  prices: {}            # 例如 gpt-4o: { input_per_mtok: 2.5, output_per_mtok: 10 }
 approval_mode: ask
 max_iterations: 100
 idle_timeout_seconds: 120
@@ -1693,6 +1702,20 @@ fallback:
 4. 檢查供應商後台的額度與帳單狀態。
 
 ---
+
+### 8-15 用量帳本與費用上限
+
+每一次 LLM 呼叫都會寫入 `state.db` 的 `usage_ledger`（來源、provider、模型、token、估算 USD）。查看：
+
+```bash
+go-agent usage              # 今日
+go-agent usage --month      # 本月
+go-agent usage --by-source  # 依來源（cli/discord/whatsapp/cron/subagent/review/compression/title）
+```
+
+- 費用依內建常見模型價目表估算；其他模型可用 `budget.prices` 以模型前綴自訂（USD／百萬 token）。未知模型費用記為 0。
+- `budget.daily_usd_limit` 與 `budget.session_usd_limit` 會在每次 API 呼叫前檢查；`on_exceed: pause` 直接拒絕並回報原因（gateway 會把錯誤送到聊天、cron 會記錄失敗並可觸發通知），`warn` 只提示一次並繼續。
+- Gateway／Cron 的用量同樣寫入帳本，來源分別是平台名稱與 `cron`。
 
 ## 9. 常見問題排除
 

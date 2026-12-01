@@ -241,6 +241,9 @@ func TestDefaultConfig(t *testing.T) {
 	if !cfg.MCP.Lazy() {
 		t.Fatal("lazy MCP tools should be enabled by default")
 	}
+	if cfg.Budget.OnExceed != BudgetPause || cfg.Budget.DailyUSDLimit != 0 || cfg.Budget.SessionUSDLimit != 0 {
+		t.Fatalf("budget defaults = %+v", cfg.Budget)
+	}
 	if cfg.Memory.MemoryCharLimit != 2200 || cfg.Memory.UserCharLimit != 1375 || cfg.Memory.NudgeTurns != 10 {
 		t.Fatalf("memory defaults = %+v", cfg.Memory)
 	}
@@ -336,6 +339,12 @@ auxiliary:
   compression: { provider: "openai", model: "gpt-4o-mini" }
   title: { model: "gpt-4o-mini" }
   review: { provider: "anthropic", model: "claude-haiku-4-5" }
+budget:
+  daily_usd_limit: 5
+  session_usd_limit: 1.5
+  on_exceed: warn
+  prices:
+    my-model: { input_per_mtok: 1, output_per_mtok: 2 }
 gateway:
   discord:
     enabled: true
@@ -385,6 +394,12 @@ gateway:
 	}
 	if !cfg.Auxiliary.Review.Configured() || cfg.Auxiliary.Review.Provider != "anthropic" {
 		t.Fatalf("auxiliary review = %+v", cfg.Auxiliary.Review)
+	}
+	if cfg.Budget.DailyUSDLimit != 5 || cfg.Budget.SessionUSDLimit != 1.5 || cfg.Budget.OnExceed != BudgetWarn {
+		t.Fatalf("budget = %+v", cfg.Budget)
+	}
+	if price, ok := cfg.Budget.Prices["my-model"]; !ok || price.InputPerMTok != 1 || price.OutputPerMTok != 2 {
+		t.Fatalf("budget prices = %+v", cfg.Budget.Prices)
 	}
 	if !cfg.Gateway.Discord.Enabled || len(cfg.Gateway.Discord.AllowedUserIDs) != 1 {
 		t.Fatalf("gateway = %+v", cfg.Gateway)
@@ -741,6 +756,9 @@ func TestValidate(t *testing.T) {
 		func(c *Config) { c.Web.MaxExtractChars = 0 },
 		func(c *Config) { c.Auxiliary.Title.Provider = "nope" },
 		func(c *Config) { c.Auxiliary.Compression.Provider = "nope" },
+		func(c *Config) { c.Budget.OnExceed = "explode" },
+		func(c *Config) { c.Budget.DailyUSDLimit = -1 },
+		func(c *Config) { c.Budget.Prices = map[string]PriceConfig{"x": {InputPerMTok: -1}} },
 	}
 	for i, mutateFn := range mutate {
 		cfg := DefaultConfig()

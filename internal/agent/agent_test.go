@@ -825,6 +825,8 @@ func TestCompressionFlushesSpanToReviewer(t *testing.T) {
 	if res == nil || res.CompressedCount == 0 {
 		t.Fatalf("compression did not run: %+v", res)
 	}
+	// Let the scheduled flush review run; ShutdownBackground would cancel it.
+	runner.WaitBackground()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = runner.ShutdownBackground(shutdownCtx)
 	cancel()

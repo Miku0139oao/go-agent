@@ -1,0 +1,117 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"go-agent/internal/store"
+)
+
+// newUsageCmd shows the usage ledger recorded in state.db.
+func newUsageCmd() *cobra.Command {
+	var today, month, bySource bool
+	cmd := &cobra.Command{
+		Use:   "usage",
+		Short: "Show token usage and estimated cost",
+		Long: `Show API usage recorded in the local usage ledger.
+
+By default today's usage is shown; --month switches to the current calendar
+month and --by-source breaks the totals down per source (tui, discord,
+whatsapp, cron, subagent, review, compression, title).`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runUsage(cmd, today, month, bySource)
+		},
+	}
+	cmd.Flags().BoolVar(&today, "today", false, "show today's usage (default)")
+	cmd.Flags().BoolVar(&month, "month", false, "show this calendar month's usage")
+	cmd.Flags().BoolVar(&bySource, "by-source", false, "group the totals by source")
+	return cmd
+}
+
+// runUsage prints the requested usage summary.
+func runUsage(cmd *cobra.Command, today, month, bySource bool) error {
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	now := time.Now()
+	since := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	label := "today, " + now.Format("2006-01-02")
+	if month {
+		since = time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
+		label = now.Format("2006-01")
+	} else if today {
+		label = "today, " + now.Format("2006-01-02")
+	}
+	out := cmd.OutOrStdout()
+	ctx := context.Background()
+
+	if bySource {
+		rows, err := st.UsageTotalsBySourceSince(ctx, since)
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			fmt.Fprintf(out, "No API usage recorded for %s.\n", label)
+			return nil
+		}
+		fmt.Fprintf(out, "Usage by source — %s\n\n", label)
+		fmt.Fprintf(out, "%-12s %7s %12s %12s %12s %12s %10s\n",
+			"SOURCE", "CALLS", "INPUT", "OUTPUT", "CACHE-READ", "CACHE-WRITE", "USD")
+		var total store.UsageTotals
+		for _, row := range rows {
+			printUsageRow(out, row.Source, row)
+			total.Calls += row.Calls
+			total.InputTokens += row.InputTokens
+			total.OutputTokens += row.OutputTokens
+			total.CacheReadTokens += row.CacheReadTokens
+			total.CacheWriteTokens += row.CacheWriteTokens
+			total.EstimatedUSD += row.EstimatedUSD
+		}
+		fmt.Fprintf(out, "%-12s", "TOTAL")
+		fmt.Fprintf(out, " %7d %12d %12d %12d %12d %10.4f\n",
+			total.Calls, total.InputTokens, total.OutputTokens, total.CacheReadTokens, total.CacheWriteTokens, total.EstimatedUSD)
+		fmt.Fprintf(out, "\nCache hit rate: %s\n", cacheHitRate(total))
+		return nil
+	}
+
+	totals, err := st.UsageTotalsSince(ctx, since)
+	if err != nil {
+		return err
+	}
+	if totals.Calls == 0 {
+		fmt.Fprintf(out, "No API usage recorded for %s.\n", label)
+		return nil
+	}
+	fmt.Fprintf(out, "Usage — %s\n\n", label)
+	fmt.Fprintf(out, "API calls:    %d\n", totals.Calls)
+	fmt.Fprintf(out, "Input tokens: %d\n", totals.InputTokens)
+	fmt.Fprintf(out, "Output:       %d\n", totals.OutputTokens)
+	fmt.Fprintf(out, "Cache read:   %d\n", totals.CacheReadTokens)
+	fmt.Fprintf(out, "Cache write:  %d\n", totals.CacheWriteTokens)
+	fmt.Fprintf(out, "Estimated:    $%.4f\n", totals.EstimatedUSD)
+	fmt.Fprintf(out, "Cache hit rate: %s\n", cacheHitRate(totals))
+	return nil
+}
+
+// printUsageRow prints one by-source row.
+func printUsageRow(out io.Writer, source string, row store.UsageTotals) {
+	fmt.Fprintf(out, "%-12s %7d %12d %12d %12d %12d %10.4f\n",
+		source, row.Calls, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens, row.EstimatedUSD)
+}
+
+// cacheHitRate renders cache_read / (input + cache_read).
+func cacheHitRate(t store.UsageTotals) string {
+	denom := t.InputTokens + t.CacheReadTokens
+	if denom <= 0 {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.1f%%", float64(t.CacheReadTokens)*100/float64(denom))
+}
