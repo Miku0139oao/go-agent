@@ -543,6 +543,7 @@ deny <id>        # 拒絕
 | `go-agent sessions search "<關鍵字>" [--limit 10]` | 全文搜尋所有歷史訊息 |
 | `go-agent sessions delete <id>` | 刪除會話與其訊息 |
 | `go-agent goal "<目標>" --verify "<指令>" [--max-cycles N]` | 自動修到驗證指令結束碼 0（見 [8-17](#8-17-目標迴圈goal-與-go-agent-goal)） |
+| `go-agent backup [-o <path>]` | 打包設定、記憶、技能與 state.db（排除 .env／auth／whatsapp.db，見 8-23） |
 | `go-agent skills list` | 列出技能 |
 | `go-agent skills view <name> [support-file]` | 查看技能內容或附屬檔案 |
 | `go-agent skills install <owner/repo-or-url>` | 從 GitHub 安裝技能 |
@@ -2064,6 +2065,38 @@ hooks:
 - 事件內容送出前會先套用密鑰遮罩（`[REDACTED]`），過長的 `result`／`error` 會截斷。
 - Webhook 必須是 `https://`；`http://` 只允許 loopback（本機服務）。不會跟隨重新導向，避免被降級成明文。
 - `on_budget_exceed` 每個 session 只觸發一次，避免超支後每次 API 呼叫都洗版。
+
+### 8-23 備份與還原：`go-agent backup`
+
+```bash
+go-agent backup                          # 產生 go-agent-backup-<時間戳>.tar.gz
+go-agent backup -o D:\backups\agent.tar.gz
+```
+
+壓縮檔（`.tar.gz`）內含：
+
+- `config.yaml`（不含 `.env`）、`SOUL.md`
+- `memories/`（`MEMORY.md`、`USER.md` 等）
+- `skills/`
+- `state.db`：以 SQLite `VACUUM INTO` 產生的**一致性快照**，即使 gateway 正在寫入也不會拿到半截資料庫
+- 若存在 `version-override.json` 也會一併打包
+
+刻意**不會**打包：
+
+- `.env`（API Key 等密鑰）
+- `auth/`（Claude／Codex／Gemini／Antigravity 的訂閱 OAuth 憑證）
+- `whatsapp.db`（WhatsApp 裝置身分與配對金鑰）
+- `tmp/`（暫存與溢出的工具輸出）
+
+還原步驟：
+
+```bash
+mkdir /path/to/new-home
+tar -xzf go-agent-backup-20261201-120000.tar.gz -C /path/to/new-home
+GO_AGENT_HOME=/path/to/new-home go-agent config show   # 確認設定
+```
+
+還原後需自行補回 `.env`、以 `go-agent login <provider>` 重新登入訂閱帳號，並重新配對 WhatsApp。若還原到原本的家目錄，請先停止 gateway。
 
 ## 9. 常見問題排除
 

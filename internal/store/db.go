@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +85,28 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("store: migrate %q: %w", dbPath, err)
 	}
 	return s, nil
+}
+
+// BackupTo writes a consistent snapshot of the database to dst using SQLite's
+// VACUUM INTO, which captures one read transaction even while other
+// connections are writing. dst must not exist; its directory must.
+func (s *Store) BackupTo(ctx context.Context, dst string) error {
+	if s == nil || s.db == nil {
+		return errors.New("store: backup: database is not open")
+	}
+	dst = strings.TrimSpace(dst)
+	if dst == "" {
+		return errors.New("store: backup: destination is required")
+	}
+	if _, err := os.Stat(dst); err == nil {
+		return fmt.Errorf("store: backup: destination %s already exists", dst)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("store: backup: stat %s: %w", dst, err)
+	}
+	if _, err := s.db.ExecContext(ctx, "VACUUM INTO ?", dst); err != nil {
+		return fmt.Errorf("store: backup: %w", err)
+	}
+	return nil
 }
 
 // Close releases the underlying database handle. Safe for concurrent and repeated calls.

@@ -185,6 +185,22 @@ including tool calls made by subagents. Webhooks only notify and never veto;
 plain `http` webhooks are accepted for loopback hosts only, and redirects are
 not followed. `on_budget_exceed` fires at most once per session.
 
+### Backup and restore
+
+`go-agent backup` writes a `.tar.gz` containing `config.yaml`, `SOUL.md`,
+`memories/`, `skills/` and a consistent snapshot of `state.db` (taken with
+SQLite's `VACUUM INTO`, so a running gateway cannot produce a torn copy).
+
+```sh
+go-agent backup                          # go-agent-backup-<timestamp>.tar.gz
+go-agent backup -o /backups/agent.tar.gz
+```
+
+Secrets and device state are excluded by design: `.env`, `auth/` (subscription
+OAuth tokens), `whatsapp.db` (WhatsApp pairing) and `tmp/`. After extracting
+the archive into a new home, re-create `.env`, run `go-agent login <provider>`
+for subscription auth, and re-pair WhatsApp.
+
 ### Subscription logins
 
 Claude, ChatGPT (Codex), Gemini and Antigravity subscriptions can be used in
