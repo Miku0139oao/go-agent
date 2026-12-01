@@ -48,6 +48,11 @@ go build -o go-agent ./cmd/agent     # add -ldflags "-s -w" for a smaller binary
 ./go-agent                           # full-screen TUI
 ```
 
+Prebuilt binaries for `linux/amd64`, `linux/arm64`, `windows/amd64` and
+`darwin/arm64` (with `checksums.txt`) are attached to every tagged release;
+pushing a `vX.Y.Z` tag runs GoReleaser through `.github/workflows/release.yml`.
+`go-agent --version` reports the build version.
+
 Manual path: `./go-agent config init` creates `~/.go-agent` (or `$GO_AGENT_HOME`);
 edit `.env` and set `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / ...
 

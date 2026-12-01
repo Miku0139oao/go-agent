@@ -1152,3 +1152,36 @@ func TestWriteApprovalConfig(t *testing.T) {
 		t.Fatalf("write approval config = memory:%v skills:%v", cfg.Memory.WriteApproval, cfg.Skills.WriteApproval)
 	}
 }
+
+func TestRootVersionFlag(t *testing.T) {
+	cmd := NewRootCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--version"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("--version: %v", err)
+	}
+	if got := strings.TrimSpace(out.String()); got != "go-agent version "+BuildVersion {
+		t.Fatalf("version output = %q", got)
+	}
+}
+
+func TestBackupCommand(t *testing.T) {
+	home := t.TempDir()
+	// The command must work before any state.db exists.
+	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte("provider: openai\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "cli-backup.tar.gz")
+	stdout := mustRun(t, home, "", "backup", "-o", out)
+	if !strings.Contains(stdout, "Backup written to") {
+		t.Fatalf("stdout = %q", stdout)
+	}
+	if !strings.Contains(stdout, "Excluded by design") {
+		t.Fatalf("stdout = %q, want the exclusion summary", stdout)
+	}
+	if info, err := os.Stat(out); err != nil || info.Size() == 0 {
+		t.Fatalf("archive missing or empty: %v", err)
+	}
+}

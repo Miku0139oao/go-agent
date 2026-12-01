@@ -36,6 +36,11 @@ type rootFlags struct {
 	maxIterations int
 }
 
+// BuildVersion is the release version, injected at build time with
+// -ldflags "-X go-agent/internal/cli.BuildVersion=vX.Y.Z" (GoReleaser does
+// this); source builds report "dev".
+var BuildVersion = "dev"
+
 // NewRootCmd builds the `go-agent` command tree.
 func NewRootCmd() *cobra.Command {
 	var (
@@ -45,8 +50,9 @@ func NewRootCmd() *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "go-agent",
-		Short: "A lean, pure-Go personal AI agent",
+		Use:     "go-agent",
+		Version: BuildVersion,
+		Short:   "A lean, pure-Go personal AI agent",
 		Long: `go-agent is a lean, pure-Go AI agent with a full-screen terminal UI,
 a streaming plain REPL, headless single-query mode, persistent memory and
 skills, scheduled jobs, MCP tool servers, and WhatsApp/Discord gateways.`,

@@ -2098,6 +2098,23 @@ GO_AGENT_HOME=/path/to/new-home go-agent config show   # 確認設定
 
 還原後需自行補回 `.env`、以 `go-agent login <provider>` 重新登入訂閱帳號，並重新配對 WhatsApp。若還原到原本的家目錄，請先停止 gateway。
 
+### 8-24 版本資訊與自動發布
+
+- `go-agent --version` 顯示版本：原始碼建置顯示 `dev`；GoReleaser 會以
+  `-ldflags "-X go-agent/internal/cli.BuildVersion=vX.Y.Z"` 注入版本。
+- 推送 `vX.Y.Z` tag 會觸發 `.github/workflows/release.yml`：先在 Ubuntu 跑
+  `go test ./...`，再由 GoReleaser 以 `CGO_ENABLED=0` 交叉編譯四個平台
+  （`linux/amd64`、`linux/arm64`、`windows/amd64`、`darwin/arm64`），產生
+  `.tar.gz`（Windows 為 `.zip`）與 `checksums.txt`，附加到 GitHub Release。
+- 發布前想在本機先驗證設定與打包：
+
+  ```bash
+  goreleaser check
+  goreleaser release --snapshot --clean
+  ```
+
+  `dist/` 會出現四平台產物；`--snapshot` 不會建立 Release。
+
 ## 9. 常見問題排除
 
 ### Q1：點 Discord 邀請連結出現 `Integration requires code grant.`
