@@ -111,6 +111,10 @@ type StandardRegistryOpts struct {
 	// tool is omitted.
 	Store            *store.Store
 	ExcludeSessionID func() string
+	// SessionSearcher, when non-nil, upgrades session_search to hybrid
+	// (full-text plus semantic recall). Warn receives its non-fatal problems.
+	SessionSearcher tools.SessionSearcher
+	Warn            func(string)
 	// EnableWeb adds web_search and web_extract (network access).
 	EnableWeb bool
 	// WebMaxExtractChars overrides the default/max character limit for web_extract when > 0.
@@ -193,7 +197,11 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 		r.Register(tools.NewSkillManageTool(opts.SkillsManager))
 	}
 	if opts.Store != nil {
-		r.Register(tools.NewSessionSearchTool(opts.Store, opts.ExcludeSessionID))
+		searchTool := tools.NewSessionSearchTool(opts.Store, opts.ExcludeSessionID)
+		if opts.SessionSearcher != nil {
+			searchTool.SetSearcher(opts.SessionSearcher, opts.Warn)
+		}
+		r.Register(searchTool)
 	}
 	for _, t := range opts.Extra {
 		r.Register(t)

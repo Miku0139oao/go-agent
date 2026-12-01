@@ -55,6 +55,11 @@ const (
 	DefaultSTTModel     = "whisper-1"
 	// DefaultServerListen binds the optional dashboard to loopback only.
 	DefaultServerListen = "127.0.0.1:8069"
+	// Embedding defaults: an OpenAI-compatible /embeddings endpoint, batched
+	// conservatively, fused with full-text results over a bounded vector scan.
+	DefaultEmbeddingsBaseURL   = "https://api.openai.com/v1"
+	DefaultEmbeddingsAPIKeyEnv = "OPENAI_API_KEY"
+	DefaultEmbeddingsModel     = "text-embedding-3-small"
 )
 
 // Authentication modes for the main provider.
@@ -167,6 +172,9 @@ type Config struct {
 	Gateway GatewayConfig `yaml:"gateway"`
 	// STT transcribes voice/audio attachments received through gateways.
 	STT STTConfig `yaml:"stt"`
+	// Embeddings enables semantic recall over session history. Disabled by
+	// default because message text is sent to an external endpoint.
+	Embeddings EmbeddingsConfig `yaml:"embeddings"`
 	// Server configures the optional read-only local dashboard (`go-agent
 	// serve`).
 	Server ServerConfig `yaml:"server"`
@@ -425,6 +433,24 @@ type STTConfig struct {
 	Language string `yaml:"language,omitempty"`
 }
 
+// EmbeddingsConfig enables semantic recall over session history through an
+// OpenAI-compatible /embeddings endpoint. Disabled by default because it sends
+// message text to an external service.
+type EmbeddingsConfig struct {
+	Enabled        bool    `yaml:"enabled"`
+	BaseURL        string  `yaml:"base_url"`
+	APIKeyEnv      string  `yaml:"api_key_env"`
+	Model          string  `yaml:"model"`
+	Dimensions     int     `yaml:"dimensions"` // 0 = provider default
+	TimeoutSecs    int     `yaml:"timeout_seconds"`
+	BatchSize      int     `yaml:"batch_size"` // 1..64
+	TopN           int     `yaml:"top_n"`      // FTS and vector each take top N, 1..200
+	RRFK           int     `yaml:"rrf_k"`      // default 60
+	MaxScan        int     `yaml:"max_scan"`   // vector scan cap, default 5000
+	IndexEverySecs int     `yaml:"index_interval_seconds"`
+	PricePerMTok   float64 `yaml:"price_input_per_mtok"` // 0 = no cost estimate
+}
+
 // ServerConfig configures the optional read-only dashboard served by
 // `go-agent serve`. The default binds loopback only; any other listen address
 // requires a bearer token.
@@ -529,6 +555,18 @@ func DefaultConfig() *Config {
 			APIKeyEnv: DefaultSTTAPIKeyEnv,
 			Model:     DefaultSTTModel,
 		},
+		Embeddings: EmbeddingsConfig{
+			BaseURL:        DefaultEmbeddingsBaseURL,
+			APIKeyEnv:      DefaultEmbeddingsAPIKeyEnv,
+			Model:          DefaultEmbeddingsModel,
+			TimeoutSecs:    5,
+			BatchSize:      32,
+			TopN:           50,
+			RRFK:           60,
+			MaxScan:        5000,
+			IndexEverySecs: 15,
+			PricePerMTok:   0,
+		},
 		Server:  ServerConfig{Listen: DefaultServerListen},
 		Webhook: DefaultWebhookConfig(),
 		Auth:    AuthConfig{Mode: AuthModeAPIKey},
@@ -583,6 +621,7 @@ func (c *Config) registerActiveSecrets() {
 		os.Getenv("TAVILY_API_KEY"),
 		os.Getenv("BRAVE_API_KEY"),
 		os.Getenv(c.Webhook.BearerTokenEnv),
+		os.Getenv(strings.TrimSpace(c.Embeddings.APIKeyEnv)),
 	} {
 		redact.RegisterSecret(strings.TrimSpace(secret))
 	}
@@ -669,6 +708,35 @@ func (c *Config) applyDefaults() {
 		c.STT.Model = d.STT.Model
 	}
 	c.STT.Language = strings.TrimSpace(c.STT.Language)
+	// Embeddings: Enabled, Dimensions and PricePerMTok treat zero as a legal
+	// value, so only the scheduling and sizing fields fall back to defaults.
+	if strings.TrimSpace(c.Embeddings.BaseURL) == "" {
+		c.Embeddings.BaseURL = d.Embeddings.BaseURL
+	}
+	if strings.TrimSpace(c.Embeddings.APIKeyEnv) == "" {
+		c.Embeddings.APIKeyEnv = d.Embeddings.APIKeyEnv
+	}
+	if strings.TrimSpace(c.Embeddings.Model) == "" {
+		c.Embeddings.Model = d.Embeddings.Model
+	}
+	if c.Embeddings.TimeoutSecs == 0 {
+		c.Embeddings.TimeoutSecs = d.Embeddings.TimeoutSecs
+	}
+	if c.Embeddings.BatchSize == 0 {
+		c.Embeddings.BatchSize = d.Embeddings.BatchSize
+	}
+	if c.Embeddings.TopN == 0 {
+		c.Embeddings.TopN = d.Embeddings.TopN
+	}
+	if c.Embeddings.RRFK == 0 {
+		c.Embeddings.RRFK = d.Embeddings.RRFK
+	}
+	if c.Embeddings.MaxScan == 0 {
+		c.Embeddings.MaxScan = d.Embeddings.MaxScan
+	}
+	if c.Embeddings.IndexEverySecs == 0 {
+		c.Embeddings.IndexEverySecs = d.Embeddings.IndexEverySecs
+	}
 	if strings.TrimSpace(c.Server.Listen) == "" {
 		c.Server.Listen = d.Server.Listen
 	}
@@ -839,6 +907,43 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(c.STT.Model) == "" {
 			return errors.New("config: stt.model must not be empty when stt is enabled")
 		}
+	}
+	if c.Embeddings.Enabled {
+		base := strings.TrimSpace(c.Embeddings.BaseURL)
+		u, err := url.Parse(base)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("config: invalid embeddings.base_url %q", c.Embeddings.BaseURL)
+		}
+		if strings.TrimSpace(c.Embeddings.APIKeyEnv) == "" {
+			return errors.New("config: embeddings.api_key_env must not be empty when embeddings are enabled")
+		}
+		if strings.TrimSpace(c.Embeddings.Model) == "" {
+			return errors.New("config: embeddings.model must not be empty when embeddings are enabled")
+		}
+	}
+	if c.Embeddings.Dimensions < 0 {
+		return fmt.Errorf("config: embeddings.dimensions must not be negative, got %d", c.Embeddings.Dimensions)
+	}
+	if c.Embeddings.BatchSize < 1 || c.Embeddings.BatchSize > 64 {
+		return fmt.Errorf("config: embeddings.batch_size must be in 1..64, got %d", c.Embeddings.BatchSize)
+	}
+	if c.Embeddings.TopN < 1 || c.Embeddings.TopN > 200 {
+		return fmt.Errorf("config: embeddings.top_n must be in 1..200, got %d", c.Embeddings.TopN)
+	}
+	if c.Embeddings.RRFK <= 0 {
+		return fmt.Errorf("config: embeddings.rrf_k must be positive, got %d", c.Embeddings.RRFK)
+	}
+	if c.Embeddings.MaxScan < 1 || c.Embeddings.MaxScan > 200000 {
+		return fmt.Errorf("config: embeddings.max_scan must be in 1..200000, got %d", c.Embeddings.MaxScan)
+	}
+	if c.Embeddings.TimeoutSecs <= 0 {
+		return fmt.Errorf("config: embeddings.timeout_seconds must be positive, got %d", c.Embeddings.TimeoutSecs)
+	}
+	if c.Embeddings.IndexEverySecs <= 0 {
+		return fmt.Errorf("config: embeddings.index_interval_seconds must be positive, got %d", c.Embeddings.IndexEverySecs)
+	}
+	if c.Embeddings.PricePerMTok < 0 {
+		return fmt.Errorf("config: embeddings.price_input_per_mtok must not be negative, got %v", c.Embeddings.PricePerMTok)
 	}
 	if err := c.Server.validate(); err != nil {
 		return err
@@ -1035,6 +1140,10 @@ func DefaultYAML() string {
 	b.WriteString("# to loopback; a non-loopback address requires bearer_token_env. Each hook\n")
 	b.WriteString("# authenticates requests with HMAC-SHA256 using the secret named by its\n")
 	b.WriteString("# secret_env variable; secrets belong in .env, never here.\n\n")
+	b.WriteString("# embeddings enables semantic recall over session history (Hybrid search\n")
+	b.WriteString("# in session_search) through an OpenAI-compatible /embeddings endpoint.\n")
+	b.WriteString("# It is disabled by default: enabling it sends message text to that\n")
+	b.WriteString("# external endpoint and incurs embedding cost on your API key.\n\n")
 	b.Write(data)
 	return b.String()
 }

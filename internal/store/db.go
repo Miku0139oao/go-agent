@@ -430,6 +430,14 @@ var schemaStatements = []string{
 		ON webhook_runs(hook_name, received_at DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_webhook_runs_received
 		ON webhook_runs(received_at DESC)`,
+	`CREATE TABLE IF NOT EXISTS message_embeddings (
+		message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+		model      TEXT NOT NULL,
+		dim        INTEGER NOT NULL,
+		vector     BLOB NOT NULL,
+		updated_at DATETIME NOT NULL
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_message_embeddings_model ON message_embeddings(model)`,
 }
 
 // ftsStatements create the FTS5 index. It is an external-content table over

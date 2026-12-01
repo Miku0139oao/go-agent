@@ -110,6 +110,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		WorkingDir:      rt.WorkDir,
 		ExtraTools:      rt.ExtraTools(),
 		Hooks:           rt.Hooks,
+		SessionSearcher: rt.SessionSearcher(),
 		ProviderFactory: rt.ProviderFor,
 		Backend:         rt.ExecBackend,
 	})
