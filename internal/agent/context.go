@@ -67,7 +67,10 @@ func localContextMessage(sessionID, rel, content string) *store.Message {
 // already carries. Injected messages that compression has since removed from
 // the active history are re-injected (once, from the file's current content),
 // because a resumed session would otherwise lose the project context it
-// started with. Compressed copies count as known, not as present.
+// started with. Compressed copies count as known by their path only after a
+// successful re-injection: a deleted file or a failed write leaves the
+// directory unregistered, so a later read can still inject a lower-priority
+// sibling (AGENTS.md after .go-agent.md) or retry the write.
 func (r *SessionRunner) restoreInjectedContexts(ctx context.Context) {
 	root, ok := workspaceRoot(r.cfg.WorkingDir)
 	if !ok {
@@ -84,17 +87,25 @@ func (r *SessionRunner) restoreInjectedContexts(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		path := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
-		r.injectedContexts[path] = true
 		if m.IsCompressed {
 			missing = append(missing, rel)
 			continue
 		}
+		path := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
+		r.injectedContexts[path] = true
 		active[path] = true
 	}
-	// Root-to-leaf order keeps the most specific instructions last, matching
-	// the order a live injection would have produced.
-	sort.Strings(missing)
+	// Root-to-leaf means ancestor directories before their descendants, so the
+	// most specific instructions come last. Sorting whole paths is not the same
+	// thing: "pkg/2024/AGENTS.md" sorts before "pkg/AGENTS.md" byte-wise and
+	// would invert precedence, so shallower paths go first.
+	sort.Slice(missing, func(i, j int) bool {
+		di, dj := strings.Count(missing[i], "/"), strings.Count(missing[j], "/")
+		if di != dj {
+			return di < dj
+		}
+		return missing[i] < missing[j]
+	})
 	for _, rel := range missing {
 		path := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
 		if active[path] {
@@ -107,6 +118,7 @@ func (r *SessionRunner) restoreInjectedContexts(ctx context.Context) {
 		if err := r.cfg.Store.AppendMessage(ctx, localContextMessage(r.session.ID, rel, content)); err != nil {
 			continue
 		}
+		r.injectedContexts[path] = true
 		active[path] = true
 	}
 }

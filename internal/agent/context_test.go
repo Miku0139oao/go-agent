@@ -361,12 +361,13 @@ func TestResumeReinjectsCompressedLocalContext(t *testing.T) {
 }
 
 // TestResumeDoesNotReinjectDeletedLocalContext verifies a removed instruction
-// file is not resurrected on resume: there is nothing to read, so no message
-// is restored, and the directory is still remembered as injected.
+// file is not resurrected on resume and does not shadow a lower-priority
+// sibling: with .go-agent.md gone, the directory stays unregistered so a later
+// read still injects the present AGENTS.md.
 func TestResumeDoesNotReinjectDeletedLocalContext(t *testing.T) {
 	h := newHarness(t)
 	pkg := filepath.Join(h.workDir, "pkg")
-	writeContextFile(t, pkg, "AGENTS.md", "Use tabs in pkg.")
+	writeContextFile(t, pkg, ".go-agent.md", "Old rules.")
 	writeContextFile(t, pkg, "main.go", "package main\n")
 
 	registry := tools.NewRegistry()
@@ -397,11 +398,16 @@ func TestResumeDoesNotReinjectDeletedLocalContext(t *testing.T) {
 	if _, err := h.store.CompressMessages(context.Background(), runner.SessionID(), []int64{injected.ID}, "summary", 0); err != nil {
 		t.Fatalf("CompressMessages: %v", err)
 	}
-	if err := os.Remove(filepath.Join(pkg, "AGENTS.md")); err != nil {
-		t.Fatalf("remove AGENTS.md: %v", err)
+	if err := os.Remove(filepath.Join(pkg, ".go-agent.md")); err != nil {
+		t.Fatalf("remove .go-agent.md: %v", err)
 	}
+	writeContextFile(t, pkg, "AGENTS.md", "New rules.")
 
-	resumed, err := NewSessionRunner(context.Background(), h.cfg(&mockProvider{}, registry), runner.SessionID())
+	second := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", readFileCall("r2", "pkg/main.go")),
+		textReply("done again"),
+	}}
+	resumed, err := NewSessionRunner(context.Background(), h.cfg(second, registry), runner.SessionID())
 	if err != nil {
 		t.Fatalf("resume: %v", err)
 	}
@@ -414,7 +420,86 @@ func TestResumeDoesNotReinjectDeletedLocalContext(t *testing.T) {
 			t.Fatalf("deleted instruction file was re-injected: %q", m.Content)
 		}
 	}
-	if !resumed.injectedContexts[filepath.Join(pkg, "AGENTS.md")] {
-		t.Fatal("resume forgot the injected directory, so a later read could inject a stale copy")
+	if resumed.injectedContexts[filepath.Join(pkg, ".go-agent.md")] {
+		t.Fatal("resume registered a deleted instruction file, which would shadow a present sibling")
+	}
+
+	// The sibling that does exist must still reach the model after resume.
+	if _, err := resumed.RunTurn(context.Background(), "read it again", nil); err != nil {
+		t.Fatalf("RunTurn after resume: %v", err)
+	}
+	msgs, err = h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetActiveMessages after read: %v", err)
+	}
+	var restored []*store.Message
+	for _, m := range msgs {
+		if isLocalContextMessage(m) {
+			restored = append(restored, m)
+		}
+	}
+	if len(restored) != 1 || !strings.Contains(restored[0].Content, "New rules.") {
+		t.Fatalf("sibling AGENTS.md was not injected after resume: %d message(s)", len(restored))
+	}
+}
+
+// TestResumeRestoresNestedInstructionsRootToLeaf verifies that re-injected
+// parent and child instructions keep the live root-to-leaf order, so the more
+// specific child rules come last. A plain path sort would put "2024/…" before
+// "AGENTS.md" and invert precedence.
+func TestResumeRestoresNestedInstructionsRootToLeaf(t *testing.T) {
+	h := newHarness(t)
+	pkg := filepath.Join(h.workDir, "pkg")
+	child := filepath.Join(pkg, "2024")
+	writeContextFile(t, pkg, "AGENTS.md", "PARENT rules")
+	writeContextFile(t, child, "AGENTS.md", "CHILD rules")
+	writeContextFile(t, child, "x.go", "package x\n")
+
+	registry := tools.NewRegistry()
+	registry.Register(tools.NewReadFileTool(h.workDir))
+
+	first := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", readFileCall("r1", "pkg/2024/x.go")),
+		textReply("done"),
+	}}
+	runner := h.newRunner(first, registry)
+	if _, err := runner.RunTurn(context.Background(), "read pkg/2024/x.go", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	msgs, err := h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetActiveMessages: %v", err)
+	}
+	var ids []int64
+	for _, m := range msgs {
+		if isLocalContextMessage(m) {
+			ids = append(ids, m.ID)
+		}
+	}
+	if len(ids) != 2 {
+		t.Fatalf("live injection produced %d messages, want 2", len(ids))
+	}
+	if _, err := h.store.CompressMessages(context.Background(), runner.SessionID(), ids, "summary", 0); err != nil {
+		t.Fatalf("CompressMessages: %v", err)
+	}
+
+	if _, err := NewSessionRunner(context.Background(), h.cfg(&mockProvider{}, registry), runner.SessionID()); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	msgs, err = h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetActiveMessages after resume: %v", err)
+	}
+	var restored []string
+	for _, m := range msgs {
+		if isLocalContextMessage(m) {
+			restored = append(restored, m.Content)
+		}
+	}
+	if len(restored) != 2 {
+		t.Fatalf("restored %d instruction messages, want 2", len(restored))
+	}
+	if !strings.Contains(restored[0], "PARENT rules") || !strings.Contains(restored[1], "CHILD rules") {
+		t.Fatalf("restore order is not root-to-leaf: %q then %q", restored[0], restored[1])
 	}
 }

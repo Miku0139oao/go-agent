@@ -1056,8 +1056,11 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink 
 		resp.Usage.InputTokens, resp.Usage.OutputTokens, resp.Usage.CacheReadTokens); err != nil {
 		return nil, fmt.Errorf("agent: record usage: %w", err)
 	}
-	r.recordUsageLedger(ctx, r.cfg.Source, r.providerName, r.modelName, resp.Usage)
-	if n := llm.EffectivePromptTokens(r.providerName, resp.Usage); n > 0 {
+	// A fallback provider that took over reports its own usage encoding;
+	// price and measure the call by the adapter that actually served it.
+	servedProvider, servedModel := resp.Usage.Serving(r.providerName, r.modelName)
+	r.recordUsageLedger(ctx, r.cfg.Source, servedProvider, servedModel, resp.Usage)
+	if n := llm.EffectivePromptTokens(servedProvider, resp.Usage); n > 0 {
 		r.lastPromptTokens = n
 	}
 	return resp, nil
@@ -1070,12 +1073,15 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, sink 
 // provider reasoning blocks (such as Anthropic signed thinking) within a turn.
 //
 // Every assistant tool_calls entry is rendered with a matching tool result
-// immediately after it. Results are matched by call ID across the whole active
-// history (a repaired result may sit out of position), extra rows for an
-// already-answered call are dropped, and a call with no stored result gets an
-// explicit lost-result placeholder that is persisted best effort. Without this,
-// a tool result the store failed to persist would leave an orphaned tool_call
-// and every later request in the session would fail validation.
+// immediately after it. A result row pairs with the most recent preceding
+// call carrying the same ID — some providers (Gemini, Antigravity) number
+// calls per response, so IDs repeat across rounds and a global ID lookup
+// would pair a later round's result with an earlier round's call. Extra rows
+// for an already-answered call are dropped, and a call with no stored result
+// gets an explicit lost-result placeholder that is persisted best effort.
+// Without this, a tool result the store failed to persist would leave an
+// orphaned tool_call and every later request in the session would fail
+// validation.
 func (r *SessionRunner) wireMessages(
 	ctx context.Context,
 	nudge bool,
@@ -1088,20 +1094,58 @@ func (r *SessionRunner) wireMessages(
 		return nil, fmt.Errorf("agent: load history: %w", err)
 	}
 
-	// Index tool results by call ID so each answer can be emitted directly
-	// after the assistant that issued the call, never where the row sorts.
-	answers := make(map[string]*store.Message)
+	// Pair tool results with calls in history order. Each call gets its own
+	// slot, so reused call IDs across assistant messages stay distinct; the
+	// pairing is positional (the most recent matching call wins), which is the
+	// same rule the providers themselves apply to function responses.
+	type wireAssistant struct {
+		msg     *store.Message
+		calls   []llm.ToolCall
+		answers []*store.Message
+	}
+	type callSlot struct {
+		assistant *wireAssistant
+		call      int
+	}
+	assistants := make(map[*store.Message]*wireAssistant)
+	pending := make(map[string][]*callSlot)
+	paired := make(map[int64]bool)    // result rows rendered next to their call
+	answered := make(map[string]bool) // call IDs that received at least one result
+
 	for _, m := range active {
-		if m.Role == "tool" && m.ToolCallID != "" {
-			if _, ok := answers[m.ToolCallID]; !ok {
-				answers[m.ToolCallID] = m
+		switch m.Role {
+		case "assistant":
+			var calls []llm.ToolCall
+			if strings.TrimSpace(m.ToolCallsJSON) != "" {
+				if err := json.Unmarshal([]byte(m.ToolCallsJSON), &calls); err != nil {
+					return nil, fmt.Errorf("agent: decode stored tool calls: %w", err)
+				}
 			}
+			w := &wireAssistant{msg: m, calls: calls, answers: make([]*store.Message, len(calls))}
+			assistants[m] = w
+			for i, call := range calls {
+				if call.ID == "" {
+					continue
+				}
+				pending[call.ID] = append(pending[call.ID], &callSlot{assistant: w, call: i})
+			}
+		case "tool":
+			if m.ToolCallID == "" {
+				continue
+			}
+			stack := pending[m.ToolCallID]
+			if len(stack) == 0 {
+				continue // true orphan or extra duplicate of an answered call
+			}
+			slot := stack[len(stack)-1]
+			pending[m.ToolCallID] = stack[:len(stack)-1]
+			slot.assistant.answers[slot.call] = m
+			paired[m.ID] = true
+			answered[m.ToolCallID] = true
 		}
 	}
-	claimed := make(map[string]bool) // call IDs answered in the wire
-	rendered := make(map[int64]bool) // result rows emitted next to their call
-	var lost []*store.Message        // placeholder rows to persist
 
+	var lost []*store.Message // placeholder rows to persist
 	out := make([]llm.Message, 0, len(active))
 	lastUser := -1
 	for _, m := range active {
@@ -1112,13 +1156,11 @@ func (r *SessionRunner) wireMessages(
 				Content: "[Previous conversation summary]\n" + m.Content,
 			})
 		case "tool":
-			if m.ToolCallID != "" {
-				if chosen, ok := answers[m.ToolCallID]; ok && chosen != m {
-					continue // extra row for an already-answered call
-				}
-				if rendered[m.ID] {
-					continue // already emitted next to its assistant
-				}
+			if paired[m.ID] {
+				continue // already emitted next to its assistant
+			}
+			if m.ToolCallID != "" && answered[m.ToolCallID] {
+				continue // extra row for a call that has its result
 			}
 			out = append(out, llm.Message{
 				Role:       llm.RoleTool,
@@ -1127,33 +1169,24 @@ func (r *SessionRunner) wireMessages(
 				ToolName:   m.ToolName,
 			})
 		case "assistant":
-			var calls []llm.ToolCall
-			if strings.TrimSpace(m.ToolCallsJSON) != "" {
-				if err := json.Unmarshal([]byte(m.ToolCallsJSON), &calls); err != nil {
-					return nil, fmt.Errorf("agent: decode stored tool calls: %w", err)
-				}
-			}
+			w := assistants[m]
 			out = append(out, llm.Message{
 				Role:           llm.RoleAssistant,
 				Content:        m.Content,
 				ThinkingBlocks: turnThinking[m.ID],
-				ToolCalls:      calls,
+				ToolCalls:      w.calls,
 			})
-			for _, call := range calls {
-				if call.ID == "" || claimed[call.ID] {
+			for i, call := range w.calls {
+				if answer := w.answers[i]; answer != nil {
+					out = append(out, llm.Message{
+						Role:       llm.RoleTool,
+						Content:    answer.Content,
+						ToolCallID: answer.ToolCallID,
+						ToolName:   answer.ToolName,
+					})
 					continue
 				}
-				claimed[call.ID] = true
-				if answer, ok := answers[call.ID]; ok {
-					if !rendered[answer.ID] {
-						out = append(out, llm.Message{
-							Role:       llm.RoleTool,
-							Content:    answer.Content,
-							ToolCallID: answer.ToolCallID,
-							ToolName:   answer.ToolName,
-						})
-						rendered[answer.ID] = true
-					}
+				if call.ID == "" {
 					continue
 				}
 				out = append(out, llm.Message{

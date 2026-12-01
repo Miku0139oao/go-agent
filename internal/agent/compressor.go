@@ -123,8 +123,18 @@ func SelectCompressionSpan(msgs []*store.Message, headKeep, tailKeep int) (middl
 		if owner < 0 {
 			break // orphaned result: leaving it in the tail is harmless
 		}
-		if owner <= start {
-			break // the group's head is already inside the span; keep the rest protected
+		if owner < start {
+			break // the group's head is kept in the head; its results stay with it
+		}
+		if owner == start {
+			// The span already contains the assistant that issued this
+			// result, so cutting here would summarize away the tool_use while
+			// leaving its tool_result active — providers reject that payload.
+			// Pull the whole result run into the span instead.
+			for end < len(msgs) && isToolResult(msgs[end]) && owningAssistant(msgs, end) >= start {
+				end++
+			}
+			break
 		}
 		end = owner
 	}

@@ -118,11 +118,14 @@ func (rt *Runtime) modelPrices() map[string]llm.ModelPrice {
 
 // recordUsage appends one auxiliary API call (subagent and similar) to the
 // usage ledger, attributed to the session that incurred it so the session USD
-// limit counts it. Failures are ignored: accounting never breaks the work.
+// limit counts it. A usage stamped by a fallback provider is recorded (and
+// priced) under the adapter that actually served it. Failures are ignored:
+// accounting never breaks the work.
 func (rt *Runtime) recordUsage(source, sessionID, provider, model string, usage llm.Usage) {
 	if rt.Store == nil {
 		return
 	}
+	provider, model = usage.Serving(provider, model)
 	_ = rt.Store.RecordUsage(context.Background(), store.UsageEntry{
 		Profile:          rt.Profile,
 		Source:           source,

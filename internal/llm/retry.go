@@ -234,7 +234,9 @@ func (p *ResilientProvider) run(ctx context.Context, req ChatRequest, out chan<-
 // streamAttempt performs one stream against provider, forwarding every
 // non-error event to out. It reports whether any event was forwarded before
 // the failure (the caller already saw output) and the first error encountered:
-// a setup error from Stream or the first EventError.
+// a setup error from Stream or the first EventError. Usage events are stamped
+// with the provider and model that actually served the request, so a fallback
+// that took over is priced and accounted with its own usage encoding.
 func streamAttempt(ctx context.Context, provider Provider, req ChatRequest, out chan<- StreamEvent) (committed bool, err error) {
 	ch, err := provider.Stream(ctx, req)
 	if err != nil {
@@ -246,6 +248,12 @@ func streamAttempt(ctx context.Context, provider Provider, req ChatRequest, out 
 				ev.Err = fmt.Errorf("llm: stream error")
 			}
 			return committed, ev.Err
+		}
+		if ev.Type == EventUsage && ev.Usage != nil {
+			served := *ev.Usage
+			served.Provider = provider.Name()
+			served.Model = req.Model
+			ev.Usage = &served
 		}
 		if !sendEvent(ctx, out, ev) {
 			return committed, ctx.Err()

@@ -649,3 +649,69 @@ func TestResilientContextCancelDuringBackoff(t *testing.T) {
 		t.Errorf("Collect took %v after cancellation, want it to abort immediately", elapsed)
 	}
 }
+
+// TestResilientProviderAttributesServedUsage pins that a stream served by the
+// fallback stamps the usage with the fallback's provider and model. The token
+// encoding follows the serving adapter (Anthropic reports input_tokens
+// exclusive of cache reads), so pricing must use the stamp: a custom
+// OpenAI-schema primary falling back to Anthropic would otherwise subtract
+// cache reads from an input total that never contained them.
+func TestResilientProviderAttributesServedUsage(t *testing.T) {
+	primary := newFakeProvider("custom", func(context.Context, ChatRequest) (<-chan StreamEvent, error) {
+		return nil, statusErr(http.StatusBadGateway)
+	})
+	fallbackUsage := Usage{InputTokens: 800, CacheReadTokens: 300, OutputTokens: 50}
+	fallback := newFakeProvider("anthropic", func(_ context.Context, _ ChatRequest) (<-chan StreamEvent, error) {
+		return eventStream(
+			StreamEvent{Type: EventUsage, Usage: &fallbackUsage},
+			StreamEvent{Type: EventDone, FinishReason: "stop"},
+		), nil
+	})
+	p := NewResilientProvider(ResilientConfig{
+		Primary:       primary,
+		Fallback:      fallback,
+		FallbackModel: "claude-sonnet-4-5",
+		Policy:        RetryPolicy{MaxRetries: 0, Sleep: noSleep, Jitter: noJitter},
+	})
+
+	resp, err := Collect(context.Background(), p, ChatRequest{Model: "gpt-4o"}, nil)
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if resp.Usage.Provider != "anthropic" || resp.Usage.Model != "claude-sonnet-4-5" {
+		t.Fatalf("served usage attribution = %q/%q, want anthropic/claude-sonnet-4-5",
+			resp.Usage.Provider, resp.Usage.Model)
+	}
+	provider, model := resp.Usage.Serving("custom", "gpt-4o")
+	if provider != "anthropic" || model != "claude-sonnet-4-5" {
+		t.Fatalf("Serving() = %q/%q, want the fallback attribution", provider, model)
+	}
+	// cache reads bill on top of the exclusive input total, not out of it.
+	want := (800*3.0 + 300*0.3 + 50*15.0) / 1_000_000
+	if got := EstimateCostUSD(provider, model, resp.Usage, nil); got != want {
+		t.Fatalf("estimated cost = %v, want %v (exclusive Anthropic billing)", got, want)
+	}
+}
+
+// TestResilientProviderAttributesPrimaryUsage pins that the primary path is
+// stamped too, so a session resumed with stale provider names still prices by
+// the adapter that actually ran.
+func TestResilientProviderAttributesPrimaryUsage(t *testing.T) {
+	primaryUsage := Usage{InputTokens: 1000, CacheReadTokens: 400}
+	primary := newFakeProvider("openai", func(_ context.Context, _ ChatRequest) (<-chan StreamEvent, error) {
+		return eventStream(
+			StreamEvent{Type: EventUsage, Usage: &primaryUsage},
+			StreamEvent{Type: EventDone, FinishReason: "stop"},
+		), nil
+	})
+	p := NewResilientProvider(ResilientConfig{Primary: primary, Policy: RetryPolicy{MaxRetries: 0}})
+
+	resp, err := Collect(context.Background(), p, ChatRequest{Model: "gpt-4o"}, nil)
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if resp.Usage.Provider != "openai" || resp.Usage.Model != "gpt-4o" {
+		t.Fatalf("primary usage attribution = %q/%q, want openai/gpt-4o",
+			resp.Usage.Provider, resp.Usage.Model)
+	}
+}

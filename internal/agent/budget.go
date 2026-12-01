@@ -44,11 +44,13 @@ func PriceOverrides(prices map[string]config.PriceConfig) map[string]llm.ModelPr
 }
 
 // recordUsageLedger appends one API call to usage_ledger. Accounting failures
-// never fail the turn.
+// never fail the turn. A usage stamped by a fallback provider is recorded (and
+// priced) under the adapter that actually served it.
 func (r *SessionRunner) recordUsageLedger(ctx context.Context, source, provider, model string, usage llm.Usage) {
 	if r.cfg.Store == nil {
 		return
 	}
+	provider, model = usage.Serving(provider, model)
 	_ = r.cfg.Store.RecordUsage(ctx, store.UsageEntry{
 		Profile:          r.profile,
 		Source:           source,

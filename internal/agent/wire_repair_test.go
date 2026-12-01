@@ -244,3 +244,90 @@ func TestWireMessagesNudgeFollowsRepair(t *testing.T) {
 		}
 	}
 }
+
+// TestWireMessagesPairsReusedCallIDsByPosition pins the provider-reused-ID
+// case: Gemini and Antigravity number tool calls per response
+// ("gemini-call-1" every round), so a global ID lookup would pair the second
+// round's result with the first round's call, drop the second result, and
+// leave its tool_use dangling. Pairing is positional and per call slot.
+func TestWireMessagesPairsReusedCallIDsByPosition(t *testing.T) {
+	h := newHarness(t)
+	runner := h.newRunner(&mockProvider{}, tools.NewRegistry())
+	sid := runner.SessionID()
+
+	call := `[{"id":"gemini-call-1","name":"echo","arguments":"{}"}]`
+	appendStored(t, h, sid, "user", "round one", "", "", "")
+	appendStored(t, h, sid, "assistant", "", "", "", call)
+	appendStored(t, h, sid, "tool", "echo:first", "gemini-call-1", "echo", "")
+	appendStored(t, h, sid, "user", "round two", "", "", "")
+	appendStored(t, h, sid, "assistant", "", "", "", call)
+	appendStored(t, h, sid, "tool", "echo:second", "gemini-call-1", "echo", "")
+
+	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil)
+	if err != nil {
+		t.Fatalf("wireMessages: %v", err)
+	}
+	var got []string
+	for _, m := range wire {
+		switch m.Role {
+		case llm.RoleAssistant:
+			got = append(got, "assistant:"+m.ToolCalls[0].ID)
+		case llm.RoleTool:
+			got = append(got, "tool:"+m.ToolCallID+"="+m.Content)
+		case llm.RoleUser:
+			got = append(got, "user:"+m.Content)
+		}
+	}
+	want := []string{
+		"user:round one",
+		"assistant:gemini-call-1",
+		"tool:gemini-call-1=echo:first",
+		"user:round two",
+		"assistant:gemini-call-1",
+		"tool:gemini-call-1=echo:second",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("wire = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("wire[%d] = %q, want %q (full: %v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+// TestWireMessagesReusedIDsWithLostFirstRound keeps the rounds independent
+// when the first round's result was lost: the second round's real result must
+// stay with its own call, and only the first round gets a placeholder.
+func TestWireMessagesReusedIDsWithLostFirstRound(t *testing.T) {
+	h := newHarness(t)
+	runner := h.newRunner(&mockProvider{}, tools.NewRegistry())
+	sid := runner.SessionID()
+
+	call := `[{"id":"gemini-call-1","name":"echo","arguments":"{}"}]`
+	appendStored(t, h, sid, "user", "round one", "", "", "")
+	appendStored(t, h, sid, "assistant", "", "", "", call)
+	appendStored(t, h, sid, "user", "round two", "", "", "")
+	appendStored(t, h, sid, "assistant", "", "", "", call)
+	appendStored(t, h, sid, "tool", "echo:second", "gemini-call-1", "echo", "")
+
+	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil)
+	if err != nil {
+		t.Fatalf("wireMessages: %v", err)
+	}
+	var tools []llm.Message
+	for _, m := range wire {
+		if m.Role == llm.RoleTool {
+			tools = append(tools, m)
+		}
+	}
+	if len(tools) != 2 {
+		t.Fatalf("tool messages = %d, want 2", len(tools))
+	}
+	if tools[0].Content != lostToolResultContent {
+		t.Fatalf("first round result = %q, want the lost-result placeholder", tools[0].Content)
+	}
+	if tools[1].Content != "echo:second" {
+		t.Fatalf("second round result = %q, want the real result of its own call", tools[1].Content)
+	}
+}

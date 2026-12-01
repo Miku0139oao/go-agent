@@ -62,6 +62,25 @@ type Usage struct {
 	OutputTokens        int `json:"output_tokens"`
 	CacheReadTokens     int `json:"cache_read_tokens"`
 	CacheCreationTokens int `json:"cache_creation_tokens"`
+	// Provider and Model attribute the usage to the adapter that actually
+	// served the request when it differs from the caller's configured pair —
+	// a fallback provider that took over after retries. The encoding of the
+	// token fields follows that adapter, so pricing and context accounting
+	// must read these first. Empty means the caller's configured pair.
+	Provider string `json:"-"`
+	Model    string `json:"-"`
+}
+
+// Serving returns the provider and model that actually produced this usage:
+// the adapter attribution when present, else the caller's configured pair.
+func (u Usage) Serving(provider, model string) (string, string) {
+	if u.Provider != "" {
+		provider = u.Provider
+	}
+	if u.Model != "" {
+		model = u.Model
+	}
+	return provider, model
 }
 
 // ChatRequest is a provider-neutral streaming chat request.
