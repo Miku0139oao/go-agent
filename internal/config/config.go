@@ -126,8 +126,11 @@ type Config struct {
 	// MCPServers declares external MCP servers keyed by name.
 	MCPServers map[string]MCPServerConfig `yaml:"mcp_servers"`
 	// MCP tunes how discovered MCP tools are exposed to the model.
-	MCP     MCPConfig     `yaml:"mcp"`
-	Gateway GatewayConfig `yaml:"gateway"`
+	MCP MCPConfig `yaml:"mcp"`
+	// Auxiliary routes background tasks (compression summaries, session
+	// titles, learning reviews) to cheaper provider/model pairs.
+	Auxiliary AuxiliaryConfig `yaml:"auxiliary"`
+	Gateway   GatewayConfig   `yaml:"gateway"`
 	// Retry controls backoff for transient LLM request failures.
 	Retry RetryConfig `yaml:"retry"`
 	// Fallback selects an alternate provider/model when the primary fails.
@@ -254,6 +257,26 @@ type MCPConfig struct {
 // Lazy reports whether lazy MCP tool exposure is enabled (the default).
 func (c MCPConfig) Lazy() bool {
 	return c.LazyTools == nil || *c.LazyTools
+}
+
+// AuxModelConfig overrides the provider and/or model for one auxiliary task.
+// Empty fields fall back to the main provider/model; compression additionally
+// falls back to summary_model.
+type AuxModelConfig struct {
+	Provider string `yaml:"provider,omitempty"`
+	Model    string `yaml:"model,omitempty"`
+}
+
+// Configured reports whether either field is set.
+func (c AuxModelConfig) Configured() bool {
+	return strings.TrimSpace(c.Provider) != "" || strings.TrimSpace(c.Model) != ""
+}
+
+// AuxiliaryConfig routes background tasks to cheaper models.
+type AuxiliaryConfig struct {
+	Compression AuxModelConfig `yaml:"compression"`
+	Title       AuxModelConfig `yaml:"title"`
+	Review      AuxModelConfig `yaml:"review"`
 }
 
 // IsEnabled reports whether the server should be started. A nil Enabled
@@ -543,6 +566,17 @@ func (c *Config) Validate() error {
 	if provider := strings.TrimSpace(c.Fallback.Provider); provider != "" {
 		if _, ok := knownProviders[strings.ToLower(provider)]; !ok {
 			return fmt.Errorf("config: invalid fallback.provider %q", c.Fallback.Provider)
+		}
+	}
+	for role, aux := range map[string]AuxModelConfig{
+		"compression": c.Auxiliary.Compression,
+		"title":       c.Auxiliary.Title,
+		"review":      c.Auxiliary.Review,
+	} {
+		if provider := strings.TrimSpace(aux.Provider); provider != "" {
+			if _, ok := knownProviders[strings.ToLower(provider)]; !ok {
+				return fmt.Errorf("config: invalid auxiliary.%s.provider %q", role, aux.Provider)
+			}
 		}
 	}
 	switch strings.ToLower(strings.TrimSpace(c.ReasoningEffort)) {

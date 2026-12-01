@@ -332,6 +332,10 @@ mcp_servers:
     exclude: ["delete_*"]
 mcp:
   lazy_tools: false
+auxiliary:
+  compression: { provider: "openai", model: "gpt-4o-mini" }
+  title: { model: "gpt-4o-mini" }
+  review: { provider: "anthropic", model: "claude-haiku-4-5" }
 gateway:
   discord:
     enabled: true
@@ -372,6 +376,15 @@ gateway:
 	}
 	if cfg.MCP.Lazy() {
 		t.Fatal("mcp.lazy_tools: false was not honoured")
+	}
+	if cfg.Auxiliary.Compression.Provider != "openai" || cfg.Auxiliary.Compression.Model != "gpt-4o-mini" {
+		t.Fatalf("auxiliary compression = %+v", cfg.Auxiliary.Compression)
+	}
+	if cfg.Auxiliary.Title.Provider != "" || cfg.Auxiliary.Title.Model != "gpt-4o-mini" {
+		t.Fatalf("auxiliary title = %+v", cfg.Auxiliary.Title)
+	}
+	if !cfg.Auxiliary.Review.Configured() || cfg.Auxiliary.Review.Provider != "anthropic" {
+		t.Fatalf("auxiliary review = %+v", cfg.Auxiliary.Review)
 	}
 	if !cfg.Gateway.Discord.Enabled || len(cfg.Gateway.Discord.AllowedUserIDs) != 1 {
 		t.Fatalf("gateway = %+v", cfg.Gateway)
@@ -726,6 +739,8 @@ func TestValidate(t *testing.T) {
 		func(c *Config) { c.Subagent.MaxDepth = -1 },
 		func(c *Config) { c.Subagent.MaxIterations = 0 },
 		func(c *Config) { c.Web.MaxExtractChars = 0 },
+		func(c *Config) { c.Auxiliary.Title.Provider = "nope" },
+		func(c *Config) { c.Auxiliary.Compression.Provider = "nope" },
 	}
 	for i, mutateFn := range mutate {
 		cfg := DefaultConfig()

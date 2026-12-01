@@ -128,6 +128,14 @@ retry with backoff; when retries run out an optional
 Credentials in tool output, logs, web extractions and `/export` become
 `[REDACTED]`.
 
+Background work can use cheaper models: `auxiliary.compression`,
+`auxiliary.title` and `auxiliary.review` each accept a `{provider, model}`
+pair (for example `./go-agent config set auxiliary.review.model
+claude-haiku-4-5`). Unset fields fall back to the main provider/model
+(compression also honors `summary_model`). A model-generated session title is
+only produced when `auxiliary.title` is configured; otherwise the title comes
+from the first message with no API call.
+
 ### Sessions and skills
 
 ```sh

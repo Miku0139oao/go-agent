@@ -59,10 +59,19 @@ type RunnerConfig struct {
 	SkillsManager   *skills.Manager
 	Provider        llm.Provider
 	SummaryProvider llm.Provider
-	Registry        *tools.Registry
-	WorkingDir      string
-	Source          string
-	ExternalChatID  string
+
+	// Auxiliary role overrides. Nil/empty falls back to Provider/SummaryProvider
+	// (compression) or Provider (title, review).
+	CompressionProvider llm.Provider
+	CompressionModel    string
+	TitleProvider       llm.Provider
+	TitleModel          string
+	ReviewProvider      llm.Provider
+	ReviewModel         string
+	Registry            *tools.Registry
+	WorkingDir          string
+	Source              string
+	ExternalChatID      string
 
 	// Guard optionally gates terminal commands.
 	Guard *tools.CommandGuard
@@ -105,6 +114,11 @@ type SessionRunner struct {
 	reasoningEffort string
 	// reviewer runs the optional background learning pass after a turn.
 	reviewer *BackgroundReviewer
+
+	// titlePending marks a first turn whose deterministic title may be
+	// upgraded by the auxiliary title model; titleWG bounds that call.
+	titlePending bool
+	titleWG      sync.WaitGroup
 
 	// nudge bookkeeping
 	turnsSinceNudge   int
@@ -231,10 +245,25 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 	// The background reviewer is optional and isolated: it learns through the
 	// memory and skill tools only, never through the session's registry.
 	if cfg.Config.Memory.BackgroundReview && (cfg.Memory != nil || cfg.SkillsManager != nil) {
+		reviewProvider := cfg.Provider
+		reviewSummary := cfg.SummaryProvider
 		reviewModel := firstNonEmpty(cfg.Config.SummaryModel, r.modelName)
+		if cfg.ReviewProvider != nil || strings.TrimSpace(cfg.ReviewModel) != "" {
+			// The review role is configured explicitly: honor it exactly and do
+			// not let the summary provider silently take over.
+			if cfg.ReviewProvider != nil {
+				reviewProvider = cfg.ReviewProvider
+			}
+			reviewSummary = nil
+			if m := strings.TrimSpace(cfg.ReviewModel); m != "" {
+				reviewModel = m
+			} else {
+				reviewModel = r.modelName
+			}
+		}
 		r.reviewer = NewBackgroundReviewer(BackgroundReviewerConfig{
-			Provider:        cfg.Provider,
-			SummaryProvider: cfg.SummaryProvider,
+			Provider:        reviewProvider,
+			SummaryProvider: reviewSummary,
 			Model:           reviewModel,
 			// Leave MaxTokens unset so BackgroundReviewer uses its compact default cap.
 			Memory:        cfg.Memory,
@@ -376,6 +405,9 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 			if err := r.cfg.Store.UpdateSession(ctx, r.session.ID, title, "", ""); err == nil {
 				r.session.Title = title
 			}
+			if r.titleRoleConfigured() {
+				r.titlePending = true
+			}
 		}
 	}
 
@@ -469,6 +501,7 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 				continue
 			}
 			r.finishTurn(usedTools)
+			r.maybeGenerateTitle(ctx, userMessage, resp.Content)
 			emit(sink, Event{Type: EventDone, Text: resp.Content})
 			r.maybeScheduleReview(ctx, userMessage, resp.Content, result.ToolCallsExecuted)
 			return result, nil
@@ -1091,10 +1124,21 @@ func (r *SessionRunner) WaitBackground() {
 // ShutdownBackground cancels any in-flight background review pass and waits
 // until it exits or ctx expires.
 func (r *SessionRunner) ShutdownBackground(ctx context.Context) error {
+	var errs []error
 	if r.reviewer != nil {
-		return r.reviewer.Shutdown(ctx)
+		errs = append(errs, r.reviewer.Shutdown(ctx))
 	}
-	return nil
+	done := make(chan struct{})
+	go func() {
+		r.titleWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		errs = append(errs, ctx.Err())
+	}
+	return errors.Join(errs...)
 }
 
 // maybeScheduleReview starts an optional background learning pass after a
@@ -1256,13 +1300,19 @@ func (r *SessionRunner) Compress(ctx context.Context, sink EventSink) (*Compress
 }
 
 func (r *SessionRunner) compress(ctx context.Context, sink EventSink) (*CompressionResult, error) {
-	provider := r.cfg.SummaryProvider
+	provider := r.cfg.CompressionProvider
+	if provider == nil {
+		provider = r.cfg.SummaryProvider
+	}
 	if provider == nil {
 		provider = r.provider
 	}
 	model := r.modelName
 	if strings.TrimSpace(r.cfg.Config.SummaryModel) != "" {
 		model = r.cfg.Config.SummaryModel
+	}
+	if m := strings.TrimSpace(r.cfg.CompressionModel); m != "" {
+		model = m
 	}
 
 	r.flushMemoryBeforeCompression(ctx)
@@ -1313,6 +1363,86 @@ func (r *SessionRunner) flushMemoryBeforeCompression(ctx context.Context) {
 		return
 	}
 	r.reviewer.ScheduleFlush("History about to be compressed into a summary:\n\n" + renderCompressionTranscript(middle))
+}
+
+// titleSystemPrompt instructs the auxiliary title model.
+const titleSystemPrompt = `You name conversations. Reply with a single short title of at most 60 characters: ` +
+	`concrete, imperative or descriptive, no quotes, no trailing period, no explanation.`
+
+// titleRoleConfigured reports whether an auxiliary title model is configured.
+func (r *SessionRunner) titleRoleConfigured() bool {
+	return r.cfg.TitleProvider != nil || strings.TrimSpace(r.cfg.TitleModel) != ""
+}
+
+// maybeGenerateTitle upgrades the deterministic first-message title with a
+// one-shot auxiliary-model title. It never blocks the turn: the call runs in
+// the background and ShutdownBackground waits for it.
+func (r *SessionRunner) maybeGenerateTitle(ctx context.Context, userMessage, finalText string) {
+	if !r.titlePending || !r.titleRoleConfigured() {
+		return
+	}
+	r.titlePending = false
+	provider := r.cfg.TitleProvider
+	if provider == nil {
+		provider = r.provider
+	}
+	if provider == nil {
+		return
+	}
+	model := strings.TrimSpace(r.cfg.TitleModel)
+	if model == "" {
+		model = r.modelName
+	}
+
+	prompt := strings.TrimSpace(userMessage)
+	if prompt == "" {
+		prompt = "The user attached an image."
+	}
+	if final := strings.TrimSpace(finalText); final != "" {
+		prompt += "\n\nAssistant reply started with:\n" + clipRunes(final, 800)
+	}
+
+	sessionID := r.session.ID
+	r.titleWG.Add(1)
+	go func() {
+		defer r.titleWG.Done()
+		titleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		resp, err := llm.Collect(titleCtx, provider, llm.ChatRequest{
+			Model:        model,
+			SystemPrompt: titleSystemPrompt,
+			Messages:     []llm.Message{{Role: llm.RoleUser, Content: prompt}},
+			MaxTokens:    40,
+		}, nil)
+		if err != nil {
+			return
+		}
+		title := cleanGeneratedTitle(resp.Content)
+		if title == "" {
+			return
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if err := r.cfg.Store.UpdateSession(titleCtx, sessionID, title, "", ""); err == nil {
+			r.session.Title = title
+		}
+		_ = r.cfg.Store.AddTokenUsage(titleCtx, sessionID, resp.Usage.InputTokens, resp.Usage.OutputTokens, resp.Usage.CacheReadTokens)
+	}()
+}
+
+// cleanGeneratedTitle normalizes a model-produced title to one short line.
+func cleanGeneratedTitle(raw string) string {
+	line := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	line = strings.Trim(line, "\"'“”‘’")
+	line = strings.Join(strings.Fields(line), " ")
+	line = strings.TrimSuffix(line, ".")
+	if line == "" {
+		return ""
+	}
+	return clipRunes(line, maxTitleRunes)
 }
 
 // makeTitle derives a session title from the first user message.

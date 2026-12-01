@@ -851,6 +851,144 @@ func TestCompressionFlushesSpanToReviewer(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// auxiliary model routing
+// ---------------------------------------------------------------------------
+
+func TestCompressionUsesAuxiliaryProvider(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	main := &mockProvider{}
+	aux := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		func(req llm.ChatRequest) *llm.CompletionResponse {
+			if req.Model != "tiny-compress" {
+				t.Errorf("compression model = %q, want tiny-compress", req.Model)
+			}
+			return &llm.CompletionResponse{Content: "## Decisions\n- x", Usage: llm.Usage{InputTokens: 5, OutputTokens: 5}}
+		},
+	}}
+	cfg := h.cfg(main, nil)
+	cfg.CompressionProvider = aux
+	cfg.CompressionModel = "tiny-compress"
+	runner, err := NewSessionRunner(ctx, cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+	for i := 0; i < 20; i++ {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		if err := h.store.AppendMessage(ctx, &store.Message{SessionID: runner.SessionID(), Role: role, Content: fmt.Sprintf("filler %d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := runner.Compress(ctx, nil)
+	if err != nil {
+		t.Fatalf("Compress: %v", err)
+	}
+	if res == nil || res.CompressedCount == 0 {
+		t.Fatalf("compression did not run: %+v", res)
+	}
+	if got := aux.requestCount(); got != 1 {
+		t.Fatalf("auxiliary provider calls = %d, want 1", got)
+	}
+	if got := main.requestCount(); got != 0 {
+		t.Fatalf("main provider calls = %d, want 0", got)
+	}
+}
+
+func TestTitleGeneratedByAuxiliaryModel(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	main := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply("all done"),
+	}}
+	title := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		func(req llm.ChatRequest) *llm.CompletionResponse {
+			if req.Model != "tiny-title" {
+				t.Errorf("title model = %q, want tiny-title", req.Model)
+			}
+			return &llm.CompletionResponse{Content: `"Fix the parser bug"`, Usage: llm.Usage{InputTokens: 3, OutputTokens: 3}}
+		},
+	}}
+	cfg := h.cfg(main, nil)
+	cfg.TitleProvider = title
+	cfg.TitleModel = "tiny-title"
+	runner, err := NewSessionRunner(ctx, cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+
+	if _, err := runner.RunTurn(ctx, "please fix the parser", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runner.ShutdownBackground(shutdownCtx); err != nil {
+		t.Fatalf("ShutdownBackground: %v", err)
+	}
+	sess, err := h.store.GetSession(ctx, runner.SessionID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Title != "Fix the parser bug" {
+		t.Fatalf("title = %q, want the generated title", sess.Title)
+	}
+	if got := title.requestCount(); got != 1 {
+		t.Fatalf("title provider calls = %d, want 1", got)
+	}
+}
+
+func TestReviewUsesAuxiliaryProvider(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	reg := tools.NewRegistry()
+	reg.Register(&echoTool{name: "echo", saw: new(atomic.Int32)})
+	main := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", toolCall("c1", "echo", `{"value":"x"}`)),
+		textReply("done"),
+	}}
+	review := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		func(req llm.ChatRequest) *llm.CompletionResponse {
+			if req.Model != "tiny-review" {
+				t.Errorf("review model = %q, want tiny-review", req.Model)
+			}
+			if req.SystemPrompt != backgroundReviewPrompt {
+				t.Errorf("review system prompt is not the reviewer prompt")
+			}
+			return textReply("NOOP")(req)
+		},
+	}}
+	cfg := h.cfg(main, reg)
+	cfg.Config.Memory.BackgroundReview = true
+	cfg.ReviewProvider = review
+	cfg.ReviewModel = "tiny-review"
+	runner, err := NewSessionRunner(ctx, cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+	if _, err := runner.RunTurn(ctx, "use the echo tool", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	runner.WaitBackground()
+	if got := review.requestCount(); got != 1 {
+		t.Fatalf("review provider calls = %d, want 1", got)
+	}
+	main.mu.Lock()
+	mainRequests := append([]llm.ChatRequest(nil), main.requests...)
+	main.mu.Unlock()
+	for _, req := range mainRequests {
+		if req.SystemPrompt == backgroundReviewPrompt {
+			t.Fatal("review ran on the main provider despite the review override")
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
 // memory nudge
 // ---------------------------------------------------------------------------
 

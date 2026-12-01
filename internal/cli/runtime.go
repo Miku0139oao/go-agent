@@ -45,6 +45,16 @@ type Runtime struct {
 	Provider        llm.Provider
 	SummaryProvider llm.Provider
 
+	// Auxiliary role overrides. A nil provider means "use the main provider";
+	// an empty model means "use the main model" (compression: summary_model
+	// first when set).
+	CompressionProvider llm.Provider
+	CompressionModel    string
+	TitleProvider       llm.Provider
+	TitleModel          string
+	ReviewProvider      llm.Provider
+	ReviewModel         string
+
 	// ExecBackend routes terminal/run_go execution. It is nil in local mode and
 	// a Docker backend when sandbox.backend is "docker".
 	ExecBackend tools.ExecBackend
@@ -177,11 +187,54 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 			rt.SummaryProvider = nil
 		}
 	}
+	rt.resolveAuxiliary()
 
 	if !opts.SkipMCP {
 		rt.connectMCP(ctx)
 	}
 	return rt, nil
+}
+
+// resolveAuxiliary builds the per-role provider overrides. A role that names
+// the main provider (or none) reuses rt.Provider, so /model switches keep
+// working; only a genuinely different provider kind gets its own client.
+// Provider construction failures fall back to the main provider with a
+// warning rather than failing startup.
+func (rt *Runtime) resolveAuxiliary() {
+	aux := rt.Cfg.Auxiliary
+	rt.CompressionModel = strings.TrimSpace(aux.Compression.Model)
+	rt.TitleModel = strings.TrimSpace(aux.Title.Model)
+	rt.ReviewModel = strings.TrimSpace(aux.Review.Model)
+
+	if p, err := rt.auxProviderFor("compression", aux.Compression); err != nil {
+		rt.addWarning(err.Error())
+	} else {
+		rt.CompressionProvider = p
+	}
+	if p, err := rt.auxProviderFor("title", aux.Title); err != nil {
+		rt.addWarning(err.Error())
+	} else {
+		rt.TitleProvider = p
+	}
+	if p, err := rt.auxProviderFor("review", aux.Review); err != nil {
+		rt.addWarning(err.Error())
+	} else {
+		rt.ReviewProvider = p
+	}
+}
+
+// auxProviderFor returns a dedicated provider when the role names a provider
+// kind different from the main one; nil means "reuse the main provider".
+func (rt *Runtime) auxProviderFor(role string, aux config.AuxModelConfig) (llm.Provider, error) {
+	kind := strings.ToLower(strings.TrimSpace(aux.Provider))
+	if kind == "" || kind == strings.ToLower(strings.TrimSpace(rt.Cfg.Provider)) {
+		return nil, nil
+	}
+	p, err := rt.newProvider(kind)
+	if err != nil {
+		return nil, fmt.Errorf("auxiliary %s provider %q unavailable; using the main provider: %w", role, aux.Provider, err)
+	}
+	return p, nil
 }
 
 // newProvider builds a provider for providerKind and wraps it with the
@@ -584,12 +637,19 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		SkillsManager:   rt.SkillsManager,
 		Provider:        provider,
 		SummaryProvider: rt.SummaryProvider,
-		Registry:        registry,
-		WorkingDir:      workDir,
-		Source:          source,
-		ExternalChatID:  opts.ExternalChatID,
-		Guard:           guard,
-		Backend:         rt.ExecBackend,
+
+		CompressionProvider: rt.CompressionProvider,
+		CompressionModel:    rt.CompressionModel,
+		TitleProvider:       rt.TitleProvider,
+		TitleModel:          rt.TitleModel,
+		ReviewProvider:      rt.ReviewProvider,
+		ReviewModel:         rt.ReviewModel,
+		Registry:            registry,
+		WorkingDir:          workDir,
+		Source:              source,
+		ExternalChatID:      opts.ExternalChatID,
+		Guard:               guard,
+		Backend:             rt.ExecBackend,
 	}, opts.ResumeID)
 	if err != nil {
 		rt.releaseProcessManager(pm)
