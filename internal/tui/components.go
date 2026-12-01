@@ -697,7 +697,7 @@ func (m *Model) footerHints() []keyHint {
 	case m.showKeys:
 		return []keyHint{{"Esc", "close"}}
 	case m.pendingApproval != nil:
-		return []keyHint{{"y", "allow once"}, {"a", "allow session"}, {"n", "deny"}}
+		return []keyHint{{"y", "allow once"}, {"a", "allow session"}, {"Y", "always approve"}, {"n", "deny"}}
 	case m.fullscreen:
 		return []keyHint{{"j/k", "scroll"}, {"y", "copy"}, {"r", "raw"}, {"Tab", "prompt"}, {"Esc", "close"}}
 	case m.focus == focusScrollback:
@@ -745,6 +745,31 @@ func (m *Model) approvalView() string {
 	for _, commandLine := range wrapText(req.Command, width-4) {
 		lines = append(lines, "  "+commandLine)
 	}
+	if detail := strings.TrimSpace(req.Detail); detail != "" {
+		// The full script behind the summary. The card cannot scroll, so cap
+		// the rendered rows and say how many were left out.
+		lines = append(lines, "", m.pal.faint.Render("detail"))
+		var detailLines []string
+		for _, sourceLine := range strings.Split(detail, "\n") {
+			if sourceLine == "" {
+				detailLines = append(detailLines, "")
+				continue
+			}
+			detailLines = append(detailLines, wrapText(sourceLine, width-4)...)
+		}
+		const maxDetailLines = 14
+		extra := 0
+		if len(detailLines) > maxDetailLines {
+			extra = len(detailLines) - maxDetailLines
+			detailLines = detailLines[:maxDetailLines]
+		}
+		for _, detailLine := range detailLines {
+			lines = append(lines, "  "+detailLine)
+		}
+		if extra > 0 {
+			lines = append(lines, "  "+m.pal.faint.Render(fmt.Sprintf("… (+%d lines)", extra)))
+		}
+	}
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
 		lines = append(lines, "", m.pal.warn.Render("risk  "+reason))
 	}
@@ -754,7 +779,8 @@ func (m *Model) approvalView() string {
 	lines = append(lines, "",
 		m.pal.ok.Render("y")+m.pal.muted.Render(" allow once   ")+
 			m.pal.accent.Render("a")+m.pal.muted.Render(" allow session   ")+
-			m.pal.errStyle.Render("n / esc")+m.pal.muted.Render(" deny"))
+			m.pal.errStyle.Render("n / esc")+m.pal.muted.Render(" deny"),
+		m.pal.warn.Render("Y")+m.pal.muted.Render(" always approve (yolo — no more prompts)"))
 	return m.pal.box.Width(width).Render(strings.Join(lines, "\n"))
 }
 

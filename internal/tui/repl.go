@@ -754,10 +754,24 @@ type promptApprovalHandler struct {
 
 func (h *promptApprovalHandler) RequestApproval(ctx context.Context, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
 	fmt.Fprintf(h.out, "\n  ⚠ approval required: %s\n", req.Command)
+	if detail := strings.TrimSpace(req.Detail); detail != "" {
+		const maxLines = 20
+		detailLines := strings.Split(detail, "\n")
+		shown := detailLines
+		if len(shown) > maxLines {
+			shown = shown[:maxLines]
+		}
+		for _, line := range shown {
+			fmt.Fprintf(h.out, "    %s\n", line)
+		}
+		if extra := len(detailLines) - len(shown); extra > 0 {
+			fmt.Fprintf(h.out, "    … (+%d lines)\n", extra)
+		}
+	}
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
 		fmt.Fprintf(h.out, "    risk: %s\n", reason)
 	}
-	fmt.Fprint(h.out, "    [y] allow once  [a] allow session  [N] deny: ")
+	fmt.Fprint(h.out, "    [y] allow once  [a] allow session  [A] always approve  [N] deny: ")
 
 	var line string
 	if h.lines != nil {
@@ -777,11 +791,19 @@ func (h *promptApprovalHandler) RequestApproval(ctx context.Context, req tools.A
 			return tools.DecisionDeny, nil
 		}
 	}
-	switch strings.ToLower(strings.TrimSpace(line)) {
+	// Uppercase A is deliberate and enables yolo for this chat/process; keep
+	// it distinguishable from lowercase a (session) before case folding.
+	answer := strings.TrimSpace(line)
+	if answer == "A" {
+		return tools.DecisionAllowAlways, nil
+	}
+	switch strings.ToLower(answer) {
 	case "y", "yes":
 		return tools.DecisionAllowOnce, nil
 	case "a", "always":
 		return tools.DecisionAllowSession, nil
+	case "yolo":
+		return tools.DecisionAllowAlways, nil
 	default:
 		return tools.DecisionDeny, nil
 	}

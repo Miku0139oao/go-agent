@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Miku0139oao/go-agent/internal/redact"
 	"github.com/Miku0139oao/go-agent/internal/stt"
@@ -404,12 +405,15 @@ func (b *ApprovalBroker) generateID() string {
 }
 
 // approvalReplyVerbs maps the first word of a typed reply to its decision.
+// "always" keeps its historical meaning (this command for the session);
+// "yolo" is the button form of /yolo and disables future prompts.
 var approvalReplyVerbs = map[string]tools.ApprovalDecision{
 	"approve": tools.DecisionAllowOnce,
 	"yes":     tools.DecisionAllowOnce,
 	"allow":   tools.DecisionAllowOnce,
 	"always":  tools.DecisionAllowSession,
 	"session": tools.DecisionAllowSession,
+	"yolo":    tools.DecisionAllowAlways,
 	"deny":    tools.DecisionDeny,
 	"no":      tools.DecisionDeny,
 }
@@ -422,7 +426,7 @@ func trimReplyToken(token string) string {
 // validDecision reports whether d is a decision the broker understands.
 func validDecision(d tools.ApprovalDecision) bool {
 	switch d {
-	case tools.DecisionAllowOnce, tools.DecisionAllowSession, tools.DecisionDeny:
+	case tools.DecisionAllowOnce, tools.DecisionAllowSession, tools.DecisionAllowAlways, tools.DecisionDeny:
 		return true
 	}
 	return false
@@ -443,14 +447,17 @@ func approvalDecisionReply(d tools.ApprovalDecision) string {
 		return "Approved."
 	case tools.DecisionAllowSession:
 		return "Approved for this session."
+	case tools.DecisionAllowAlways:
+		return "Approval mode set to yolo — future commands run without asking."
 	default:
 		return "Denied."
 	}
 }
 
 // formatApprovalPrompt renders the text shown next to a pending approval.
-// Command/reason/dir values are redacted and bounded so the shortID footer is
-// never truncated away on platforms with message-length caps (such as Discord).
+// Command/reason/dir/detail values are redacted and bounded so the shortID
+// footer is never truncated away on platforms with message-length caps (such
+// as Discord). Detail carries the full script behind a short summary.
 func formatApprovalPrompt(req tools.ApprovalRequest, shortID string) string {
 	clip := func(s string, maxRunes int) string {
 		s = redact.Redact(strings.TrimSpace(s))
@@ -460,11 +467,19 @@ func formatApprovalPrompt(req tools.ApprovalRequest, shortID string) string {
 		}
 		return s
 	}
+	const maxPromptRunes = 1900 // Discord caps a message at 2000 units
+	detail := strings.TrimSpace(req.Detail)
+	cmdLimit := 1200
+	if detail != "" {
+		// The detail is what the reviewer needs; keep the summary short.
+		cmdLimit = 200
+	}
+
 	var b strings.Builder
 	b.WriteString("Approval required [")
 	b.WriteString(shortID)
 	b.WriteString("]\n")
-	if cmd := clip(req.Command, 1200); cmd != "" {
+	if cmd := clip(req.Command, cmdLimit); cmd != "" {
 		b.WriteString("Command: ")
 		b.WriteString(cmd)
 		b.WriteString("\n")
@@ -479,9 +494,23 @@ func formatApprovalPrompt(req tools.ApprovalRequest, shortID string) string {
 		b.WriteString(dir)
 		b.WriteString("\n")
 	}
+	if detail != "" {
+		budget := maxPromptRunes - utf8.RuneCountInString(b.String()) - len("Detail:\n")
+		if budget > 1100 {
+			budget = 1100
+		}
+		if budget < 200 {
+			budget = 200
+		}
+		b.WriteString("Detail:\n")
+		b.WriteString(clip(detail, budget))
+		b.WriteString("\n")
+	}
 	b.WriteString("Reply: approve ")
 	b.WriteString(shortID)
 	b.WriteString(" | always ")
+	b.WriteString(shortID)
+	b.WriteString(" | yolo ")
 	b.WriteString(shortID)
 	b.WriteString(" | deny ")
 	b.WriteString(shortID)

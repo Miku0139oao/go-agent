@@ -1323,3 +1323,49 @@ func TestProcessLogsAreRedacted(t *testing.T) {
 		t.Fatalf("missing redaction marker:\n%s", logs)
 	}
 }
+
+func TestCommandGuardAllowAlwaysEnablesYolo(t *testing.T) {
+	ctx := context.Background()
+	h := &recordingHandler{decision: DecisionAllowAlways}
+	g := NewCommandGuard(ApprovalAsk, h)
+	if err := g.Check(ctx, "git reset --hard HEAD", "/repo"); err != nil {
+		t.Fatalf("allow-always refused the command: %v", err)
+	}
+	if g.Mode() != ApprovalYOLO {
+		t.Fatalf("mode = %q, want yolo", g.Mode())
+	}
+	// Every later command runs without asking, dangerous or not.
+	for _, cmd := range []string{"git reset --hard HEAD", "rm -rf /tmp/other", "echo hi"} {
+		if err := g.Check(ctx, cmd, "/repo"); err != nil {
+			t.Fatalf("yolo refused %q: %v", cmd, err)
+		}
+	}
+	if h.calls() != 1 {
+		t.Fatalf("handler calls = %d, want 1", h.calls())
+	}
+}
+
+func TestCheckClassifiedKeyedDetailCarriesDetail(t *testing.T) {
+	h := &recordingHandler{decision: DecisionDeny}
+	g := NewCommandGuard(ApprovalAskAll, h)
+	err := g.CheckClassifiedKeyedDetail(context.Background(), "run_go:key", "run_go: package main",
+		"package main\n\nfunc main() { println(\"hi\") }", "/tmp", true, "test classification")
+	if err == nil {
+		t.Fatal("expected denial")
+	}
+	if strings.Contains(err.Error(), "println") {
+		t.Fatalf("denial error leaked the detail: %v", err)
+	}
+	if !strings.Contains(err.Error(), "run_go: package main") {
+		t.Fatalf("denial error lost the short command: %v", err)
+	}
+	h.mu.Lock()
+	req := h.requests[0]
+	h.mu.Unlock()
+	if req.Command != "run_go: package main" {
+		t.Fatalf("request command = %q", req.Command)
+	}
+	if !strings.Contains(req.Detail, `println("hi")`) {
+		t.Fatalf("request detail = %q", req.Detail)
+	}
+}

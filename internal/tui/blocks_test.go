@@ -290,3 +290,42 @@ func TestTranscriptLinesFitWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestModelApprovalShowsDetailAndAlwaysApprove(t *testing.T) {
+	m := newBlockModel(t)
+	reply := make(chan tools.ApprovalDecision, 1)
+	m.pendingApproval = &approvalRequest{
+		req: tools.ApprovalRequest{
+			ID:         "approval-1",
+			Command:    "run_go: package main",
+			Reason:     "writes files",
+			WorkingDir: "/work",
+			Detail:     "package main\n\nfunc main() { println(\"hi\") }\n",
+		},
+		reply: reply,
+	}
+	m.rerender()
+
+	view := viewContent(m)
+	for _, want := range []string{"package main", `println("hi")`, "always approve"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("approval card missing %q:\n%s", want, view)
+		}
+	}
+
+	_, _ = m.Update(keyPress("Y"))
+	select {
+	case decision := <-reply:
+		if decision != tools.DecisionAllowAlways {
+			t.Fatalf("decision = %q, want allow-always", decision)
+		}
+	default:
+		t.Fatal("Y did not answer the approval request")
+	}
+	if m.pendingApproval != nil {
+		t.Fatal("approval modal stayed open")
+	}
+	if len(m.items) == 0 || !strings.Contains(m.items[len(m.items)-1].text, "yolo") {
+		t.Fatalf("last notice does not confirm yolo: %+v", m.items)
+	}
+}

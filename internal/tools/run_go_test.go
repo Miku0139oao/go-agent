@@ -371,3 +371,33 @@ func TestRunGoApprovalKeyDoesNotCollideOnPackageMain(t *testing.T) {
 		t.Fatalf("distinct scriptB sharing 'package main' line bypassed approval (prompts=%d, want 2)", prompts)
 	}
 }
+
+func TestRunGoApprovalDetailShowsSource(t *testing.T) {
+	var captured ApprovalRequest
+	handler := ApprovalFunc(func(_ context.Context, req ApprovalRequest) (ApprovalDecision, error) {
+		captured = req
+		return DecisionDeny, nil
+	})
+	tool := NewRunGoTool(t.TempDir(), NewCommandGuard(ApprovalAskAll, handler))
+
+	code := "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"hello world\") }\n"
+	_, err := executeRunGo(t, tool, map[string]any{"code": code, "args": []string{"--verbose"}})
+	if err == nil {
+		t.Fatal("expected denial")
+	}
+	if captured.Command != "run_go: package main" {
+		t.Fatalf("request command = %q, want the short summary", captured.Command)
+	}
+	if !strings.Contains(captured.Detail, `fmt.Println("hello world")`) {
+		t.Fatalf("request detail is missing the source: %q", captured.Detail)
+	}
+	if !strings.Contains(captured.Detail, "--verbose") {
+		t.Fatalf("request detail is missing the args: %q", captured.Detail)
+	}
+	if strings.Contains(err.Error(), "fmt.Println") {
+		t.Fatalf("denial error leaked the full source: %v", err)
+	}
+	if !strings.Contains(err.Error(), "run_go: package main") {
+		t.Fatalf("denial error lost the short command: %v", err)
+	}
+}

@@ -43,6 +43,7 @@ const (
 	approvalCustomIDPrefix = "approval:"
 	approvalActionOnce     = "once"
 	approvalActionSession  = "session"
+	approvalActionAlways   = "always"
 	approvalActionDeny     = "deny"
 )
 
@@ -979,6 +980,7 @@ func approvalButtons(shortID string) []discord.InteractiveComponent {
 	return []discord.InteractiveComponent{
 		discord.NewSuccessButton("Approve Once", customID(approvalActionOnce)),
 		discord.NewPrimaryButton("Allow Session", customID(approvalActionSession)),
+		discord.NewSecondaryButton("Always Approve", customID(approvalActionAlways)),
 		discord.NewDangerButton("Deny", customID(approvalActionDeny)),
 	}
 }
@@ -1003,6 +1005,8 @@ func approvalActionDecision(action string) (tools.ApprovalDecision, bool) {
 		return tools.DecisionAllowOnce, true
 	case approvalActionSession:
 		return tools.DecisionAllowSession, true
+	case approvalActionAlways:
+		return tools.DecisionAllowAlways, true
 	case approvalActionDeny:
 		return tools.DecisionDeny, true
 	}
@@ -1019,6 +1023,8 @@ func approvalOutcomeText(d tools.ApprovalDecision, matched bool) string {
 		return "approved once."
 	case tools.DecisionAllowSession:
 		return "allowed for this session."
+	case tools.DecisionAllowAlways:
+		return "approval mode set to yolo — future commands run without asking."
 	default:
 		return "denied."
 	}

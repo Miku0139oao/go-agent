@@ -298,7 +298,13 @@ func (t *RunGoTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 		// sharing the first line ("package main") can never collide.
 		sum := sha256.Sum256([]byte(dir + "\x00" + args.Code))
 		cacheKey := "run_go:" + hex.EncodeToString(sum[:])
-		if err := t.guard.CheckClassifiedKeyed(ctx, cacheKey, "run_go: "+codeSummary(args.Code), dir, dangerous, reason); err != nil {
+		// The prompt shows the script itself; codeSummary alone is always
+		// "package main" and tells the reviewer nothing.
+		detail := args.Code
+		if len(args.Args) > 0 {
+			detail = "args: " + strings.Join(args.Args, " ") + "\n\n" + detail
+		}
+		if err := t.guard.CheckClassifiedKeyedDetail(ctx, cacheKey, "run_go: "+codeSummary(args.Code), detail, dir, dangerous, reason); err != nil {
 			return "", err
 		}
 	}

@@ -543,10 +543,14 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	if m.pendingApproval != nil {
 		switch stroke {
-		case "y", "Y":
+		case "y":
 			m.resolveApproval(tools.DecisionAllowOnce)
 		case "a", "A":
 			m.resolveApproval(tools.DecisionAllowSession)
+		case "Y":
+			// Shift+Y is the button form of /yolo: every future command runs
+			// without asking (the guard is this chat's guard).
+			m.resolveApproval(tools.DecisionAllowAlways)
 		case "n", "N", "esc", "ctrl+c":
 			m.resolveApproval(tools.DecisionDeny)
 		}
@@ -1519,6 +1523,8 @@ func (m *Model) resolveApproval(decision tools.ApprovalDecision) {
 		label = "allowed once"
 	case tools.DecisionAllowSession:
 		label = "allowed for this session"
+	case tools.DecisionAllowAlways:
+		label = "yolo enabled — future commands run without asking"
 	}
 	m.appendNotice("approval: " + label)
 	if len(m.approvalQueue) > 0 {

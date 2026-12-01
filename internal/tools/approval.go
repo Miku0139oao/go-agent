@@ -35,6 +35,9 @@ const (
 	// DecisionAllowSession allows this exact command for the rest of the
 	// process session without asking again.
 	DecisionAllowSession ApprovalDecision = "allow-session"
+	// DecisionAllowAlways switches the guard to ApprovalYOLO: this and every
+	// later command run without asking. It is the button form of /yolo.
+	DecisionAllowAlways ApprovalDecision = "allow-always"
 	// DecisionDeny refuses the command.
 	DecisionDeny ApprovalDecision = "deny"
 )
@@ -45,6 +48,9 @@ type ApprovalRequest struct {
 	Command    string
 	Reason     string
 	WorkingDir string
+	// Detail is display-only content for the prompt (for run_go, the full
+	// source and arguments). It never appears in refusal errors or cache keys.
+	Detail string
 }
 
 // ApprovalHandler asks a human (or policy) whether a command may run.
@@ -241,12 +247,12 @@ func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error 
 		if handler == nil {
 			return fmt.Errorf("command refused: %s is classified as dangerous (%s) and no approval handler is configured", cmd, reason)
 		}
-		return g.prompt(ctx, handler, id, cacheKey, cmd, workingDir, dangerous, reason)
+		return g.prompt(ctx, handler, id, cacheKey, cmd, "", workingDir, dangerous, reason)
 	case ApprovalAskAll:
 		if handler == nil {
 			return fmt.Errorf("command refused: approval mode %q requires an approval handler for every command, but none is configured", mode)
 		}
-		return g.prompt(ctx, handler, id, cacheKey, cmd, workingDir, dangerous, reason)
+		return g.prompt(ctx, handler, id, cacheKey, cmd, "", workingDir, dangerous, reason)
 	default:
 		return fmt.Errorf("command refused: unknown approval mode %q", mode)
 	}
@@ -262,6 +268,17 @@ func (g *CommandGuard) CheckClassified(ctx context.Context, cmd, workingDir stri
 // (for example a SHA-256 of full script source + workingDir) for session
 // allowlist lookups/inserts, keeping displayCmd concise for user prompts.
 func (g *CommandGuard) CheckClassifiedKeyed(ctx context.Context, cacheKey, displayCmd, workingDir string, dangerous bool, reason string) error {
+	return g.checkClassified(ctx, cacheKey, displayCmd, "", workingDir, dangerous, reason)
+}
+
+// CheckClassifiedKeyedDetail behaves like CheckClassifiedKeyed and carries
+// detail (display-only, e.g. the full script behind a summary) into the
+// approval request.
+func (g *CommandGuard) CheckClassifiedKeyedDetail(ctx context.Context, cacheKey, displayCmd, detail, workingDir string, dangerous bool, reason string) error {
+	return g.checkClassified(ctx, cacheKey, displayCmd, detail, workingDir, dangerous, reason)
+}
+
+func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd, detail, workingDir string, dangerous bool, reason string) error {
 	if strings.TrimSpace(displayCmd) == "" {
 		return errors.New("refusing to run an empty command")
 	}
@@ -305,12 +322,12 @@ func (g *CommandGuard) CheckClassifiedKeyed(ctx context.Context, cacheKey, displ
 		if handler == nil {
 			return fmt.Errorf("command refused: %s is classified as dangerous (%s) and no approval handler is configured", displayCmd, reason)
 		}
-		return g.prompt(ctx, handler, id, cacheKey, displayCmd, workingDir, dangerous, reason)
+		return g.prompt(ctx, handler, id, cacheKey, displayCmd, detail, workingDir, dangerous, reason)
 	case ApprovalAskAll:
 		if handler == nil {
 			return fmt.Errorf("command refused: approval mode %q requires an approval handler for every command, but none is configured", mode)
 		}
-		return g.prompt(ctx, handler, id, cacheKey, displayCmd, workingDir, dangerous, reason)
+		return g.prompt(ctx, handler, id, cacheKey, displayCmd, detail, workingDir, dangerous, reason)
 	default:
 		return fmt.Errorf("command refused: unknown approval mode %q", mode)
 	}
@@ -318,12 +335,13 @@ func (g *CommandGuard) CheckClassifiedKeyed(ctx context.Context, cacheKey, displ
 
 // prompt asks handler about cmd and applies the returned decision. A return of
 // nil means the command may run.
-func (g *CommandGuard) prompt(ctx context.Context, handler ApprovalHandler, id, cacheKey, cmd, workingDir string, dangerous bool, reason string) error {
+func (g *CommandGuard) prompt(ctx context.Context, handler ApprovalHandler, id, cacheKey, cmd, detail, workingDir string, dangerous bool, reason string) error {
 	decision, err := handler.RequestApproval(ctx, ApprovalRequest{
 		ID:         id,
 		Command:    cmd,
 		Reason:     reason,
 		WorkingDir: workingDir,
+		Detail:     detail,
 	})
 	if err != nil {
 		return fmt.Errorf("approval request for %s failed: %w", cmd, err)
@@ -333,6 +351,11 @@ func (g *CommandGuard) prompt(ctx context.Context, handler ApprovalHandler, id, 
 		return nil
 	case DecisionAllowSession:
 		g.AllowSession(cacheKey)
+		return nil
+	case DecisionAllowAlways:
+		// The button form of /yolo: future commands in this guard (the chat,
+		// in gateway deployments) run without asking.
+		g.SetMode(ApprovalYOLO)
 		return nil
 	case DecisionDeny:
 		if dangerous {

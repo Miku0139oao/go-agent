@@ -225,6 +225,7 @@ func TestApprovalBrokerResolveFlow(t *testing.T) {
 		{"approve once", "approve", tools.DecisionAllowOnce, "Approved."},
 		{"yes is approve", "yes", tools.DecisionAllowOnce, "Approved."},
 		{"allow session", "always", tools.DecisionAllowSession, "Approved for this session."},
+		{"yolo enables always", "yolo", tools.DecisionAllowAlways, "Approval mode set to yolo — future commands run without asking."},
 		{"deny", "no", tools.DecisionDeny, "Denied."},
 	}
 	for _, tc := range cases {
@@ -666,8 +667,8 @@ func TestDiscordMentionDetectionAndStripping(t *testing.T) {
 
 func TestApprovalButtonCustomIDs(t *testing.T) {
 	row := approvalButtons("ab12cd")
-	if len(row) != 3 {
-		t.Fatalf("want 3 buttons, got %d", len(row))
+	if len(row) != 4 {
+		t.Fatalf("want 4 buttons, got %d", len(row))
 	}
 	want := []struct {
 		id    string
@@ -675,6 +676,7 @@ func TestApprovalButtonCustomIDs(t *testing.T) {
 	}{
 		{"approval:ab12cd:once", discord.ButtonStyleSuccess},
 		{"approval:ab12cd:session", discord.ButtonStylePrimary},
+		{"approval:ab12cd:always", discord.ButtonStyleSecondary},
 		{"approval:ab12cd:deny", discord.ButtonStyleDanger},
 	}
 	for i, w := range want {
@@ -698,6 +700,12 @@ func TestApprovalButtonCustomIDs(t *testing.T) {
 	if d, ok := approvalActionDecision(action); !ok || d != tools.DecisionAllowSession {
 		t.Fatalf("action session -> %q, %v", d, ok)
 	}
+	if d, ok := approvalActionDecision(approvalActionAlways); !ok || d != tools.DecisionAllowAlways {
+		t.Fatalf("action always -> %q, %v", d, ok)
+	}
+	if got := approvalOutcomeText(tools.DecisionAllowAlways, true); !strings.Contains(got, "yolo") {
+		t.Fatalf("always outcome text = %q", got)
+	}
 	for _, bad := range []string{"approval:ab12cd", "approval::once", "approval:ab12cd:", "other:ab12cd:once", ""} {
 		if _, _, ok := parseApprovalCustomID(bad); ok {
 			t.Fatalf("custom ID %q should be rejected", bad)
@@ -705,6 +713,33 @@ func TestApprovalButtonCustomIDs(t *testing.T) {
 	}
 	if _, ok := approvalActionDecision("explode"); ok {
 		t.Fatal("unknown action must be rejected")
+	}
+}
+
+func TestApprovalPromptShowsDetailAndYoloFooter(t *testing.T) {
+	detail := "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"hello\") }\n"
+	prompt := formatApprovalPrompt(tools.ApprovalRequest{
+		ID:      "approval-1",
+		Command: "run_go: package main",
+		Detail:  detail,
+	}, "ab12cd")
+	for _, want := range []string{"Detail:", "fmt.Println", "approve ab12cd", "always ab12cd", "yolo ab12cd", "deny ab12cd"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+
+	// A huge detail stays inside the 2000-unit Discord cap and never eats the
+	// footer.
+	huge := formatApprovalPrompt(tools.ApprovalRequest{
+		Command: "run_go: package main",
+		Detail:  strings.Repeat("x", 5000),
+	}, "ab12cd")
+	if n := utf8.RuneCountInString(huge); n > 2000 {
+		t.Fatalf("prompt is %d runes, want <= 2000", n)
+	}
+	if !strings.HasSuffix(huge, "deny ab12cd") {
+		t.Fatalf("footer truncated:\n%s", huge)
 	}
 }
 
