@@ -521,3 +521,52 @@ func (s *stopSignal) done() <-chan struct{} {
 func errNilFunc(kind string) error {
 	return fmt.Errorf("%s: nil message handler", kind)
 }
+
+// MediaKind classifies an outbound attachment. Images render inline on the
+// platforms that support them; files arrive as documents.
+type MediaKind string
+
+const (
+	// MediaKindImage sends the attachment as a platform image message.
+	MediaKindImage MediaKind = "image"
+	// MediaKindFile sends the attachment as a document.
+	MediaKindFile MediaKind = "file"
+)
+
+// OutboundMedia is one file the agent sends back to the chat that asked for
+// it. Data is capped by MaxOutboundMediaBytes before it is read.
+type OutboundMedia struct {
+	Filename string
+	MIMEType string
+	Caption  string
+	Data     []byte
+	Kind     MediaKind
+}
+
+const (
+	// MaxOutboundMediaBytes is the hard cap for one outbound attachment. No
+	// adapter may accept more.
+	MaxOutboundMediaBytes = 16 * 1024 * 1024
+	// DefaultMediaSendTimeout bounds one send_media upload when the turn
+	// context carries no deadline.
+	DefaultMediaSendTimeout = 90 * time.Second
+	// maxMediaCaptionRunes bounds the caption attached to one attachment.
+	maxMediaCaptionRunes = 1000
+	// maxMediaFilenameRunes bounds the sanitized attachment filename.
+	maxMediaFilenameRunes = 100
+)
+
+// MediaAdapter is an optional adapter capability: sending one local file to a
+// chat. The router registers the send_media tool only for adapters that
+// implement it.
+type MediaAdapter interface {
+	// SendMedia delivers one attachment to target.
+	SendMedia(ctx context.Context, target Target, media OutboundMedia) error
+}
+
+// MediaLimitAdapter is an optional adapter capability: per-kind attachment
+// size limits. A non-positive limit falls back to MaxOutboundMediaBytes.
+type MediaLimitAdapter interface {
+	// MaxMediaBytes reports the platform's byte limit for kind.
+	MaxMediaBytes(kind MediaKind) int64
+}

@@ -720,6 +720,7 @@ Discord adapter 採用現代化的 [`disgoorg/disgo`](https://github.com/disgoor
 | 文字審批 | 也可回覆 `approve <id>`／`always <id>`／`deny <id>`；60 秒未回覆視同拒絕 |
 | 圖片 | 支援 PNG／JPEG／WebP／GIF；每則訊息最多 4 張、每張上限 5 MiB，只從 Discord CDN 下載 |
 | 其他附件 | 文件、壓縮檔、語音等非圖片附件不會送給模型 |
+| 回傳檔案 | Agent 可用 `send_media` 把工作目錄內的圖片或文件送回同一聊天室；單檔上限 8 MiB，不需審批 |
 | Slash 指令 | 見 [3-3](#3-3-聊天軟體裡的-slash-指令discordwhatsapp) |
 
 > 同一個聊天室的訊息會排隊依序處理；不同聊天室可以並行。
@@ -798,8 +799,21 @@ WhatsApp 一樣是 **deny by default**。你有兩種安全用法：
 | 圖片 | 支援 PNG／JPEG／WebP／GIF（單張上限 5 MiB）；圖片說明文字（caption）會一起送給模型 |
 | 語音／貼圖／文件 | 不會解析內容；沒有文字也沒有可用圖片就忽略 |
 | 已讀／輸入中 | 會顯示 composing 狀態 |
+| 回傳檔案 | Agent 可用 `send_media` 送回工作目錄內的檔案；圖片上限 5 MiB、文件上限 16 MiB，可附 caption |
 | 危險指令審批 | 以文字回覆：`approve <id>`／`always <id>`／`deny <id>`；60 秒未回覆視同拒絕 |
 | Slash 指令 | 見 [3-3](#3-3-聊天軟體裡的-slash-指令discordwhatsapp) |
+
+### 讓 Bot 回傳檔案（send_media）
+
+在 Discord 或 WhatsApp 聊天室裡，直接自然地下指令即可，例如「把剛剛產生的 chart.png 傳給我」、「做完 CSV 後傳回來」。
+
+- 只會讀取**工作目錄內**的檔案；`..`、指向工作目錄外的絕對路徑與 symlink 一律拒絕。
+- 一次一個檔案。PNG／JPEG／WebP 會自動當圖片傳送；其他類型（CSV、PDF、patch、壓縮檔……）以文件傳送，也可用 `as=file`／`as=image` 指定。
+- 大小上限：Discord 一律 8 MiB；WhatsApp 圖片 5 MiB、文件 16 MiB。超過時工具會回報實際大小、上限與建議（例如改用 `as=file`）。
+- 敏感檔名會被拒絕：`.git/`、`.ssh/`、`.aws/`、`.gnupg/` 內的檔案、`.env*`、`id_rsa` 等金鑰（含 `.pub`）、`.pem`／`.key`／`.p12`／`.pfx`／`.kdbx`、`credentials.json`、`mcp_tokens.json`、`whatsapp.db`、`.netrc`、`.git-credentials` 等。
+- 不需人工審批；檔案只會回到目前這段對話，模型無法指定其他聊天室。
+- 副代理（`delegate_task` 的子代理）沒有 `send_media`。
+- 注意：這是名稱黑名單，先把敏感檔複製或改名再送出仍可繞過；請勿把密鑰放在工作目錄。
 
 ### 重新配對或換帳號
 
@@ -1117,6 +1131,8 @@ Plain REPL 會問 `[y] allow once  [a] allow session  [N] deny`。
 Discord 的規則再強調一次：**User ID 必須在白名單**；伺服器頻道還需要 **@Bot** 或頻道在白名單；私訊只需要 User ID。其他 Bot 一律忽略。
 
 WhatsApp 的規則：只處理白名單號碼，或（開啟 `allow_self_chat` 時）你自己的「傳訊息給自己」聊天室。
+
+白名單只決定「誰能下指令」。`send_media` 只會把檔案回傳到目前這段聊天室，但群組聊天中的提示注入仍可能要求 Agent 傳送工作目錄內的檔案——請勿在工作目錄放密鑰，並留意不信任的群組成員。
 
 ### 7-3 密鑰處理與自動遮罩
 

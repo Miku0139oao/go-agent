@@ -213,6 +213,59 @@ func (r *Router) Adapter(name string) (Adapter, bool) {
 	return a, ok
 }
 
+// supportsMedia reports whether platform's adapter can send attachments.
+func (r *Router) supportsMedia(platform string) bool {
+	adapter, ok := r.Adapter(platform)
+	if !ok {
+		return false
+	}
+	_, ok = adapter.(MediaAdapter)
+	return ok
+}
+
+// mediaToolFor returns the chat-bound send_media tool, or nil when the
+// adapter cannot send media.
+func (r *Router) mediaToolFor(ch *chatState) tools.Tool {
+	adapter, ok := r.Adapter(ch.platform)
+	if !ok {
+		return nil
+	}
+	media, ok := adapter.(MediaAdapter)
+	if !ok {
+		return nil
+	}
+	return newSendMediaTool(sendMediaConfig{
+		workDir: r.cfg.WorkingDir,
+		limit: func(kind MediaKind) int64 {
+			if lim, ok := adapter.(MediaLimitAdapter); ok {
+				if n := lim.MaxMediaBytes(kind); n > 0 {
+					return n
+				}
+			}
+			return MaxOutboundMediaBytes
+		},
+		send: func(ctx context.Context, m OutboundMedia) error {
+			target := ch.currentTarget()
+			if strings.TrimSpace(target.Platform) == "" {
+				target.Platform = ch.platform
+			}
+			if strings.TrimSpace(target.ChatID) == "" {
+				target.ChatID = ch.chatID
+			}
+			if target.Platform != ch.platform || target.ChatID != ch.chatID {
+				return fmt.Errorf("send_media: bound to %s/%s, refusing %s/%s",
+					ch.platform, ch.chatID, target.Platform, target.ChatID)
+			}
+			if err := media.SendMedia(ctx, target, m); err != nil {
+				return err
+			}
+			r.logf("gateway: sent media %q (%d bytes, %s) to %s/%s",
+				m.Filename, len(m.Data), m.MIMEType, target.Platform, target.ChatID)
+			return nil
+		},
+	})
+}
+
 // Start starts every registered adapter concurrently and blocks until ctx is
 // cancelled, Stop is called, or an adapter fails to start. It then stops all
 // adapters gracefully. A normal shutdown returns nil; a fatal adapter error is
@@ -1023,7 +1076,7 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 		ExternalChatID:      ch.chatID,
 	}
 	var agentJobs *agent.AsyncAgentManager
-	if len(r.cfg.ExtraTools) > 0 {
+	if len(r.cfg.ExtraTools) > 0 || r.supportsMedia(ch.platform) {
 		runnerCfg.Registry, agentJobs, err = r.buildRegistry(ch, provider, model, func() string {
 			holderMu.Lock()
 			defer holderMu.Unlock()
@@ -1074,6 +1127,11 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		Extra:              r.cfg.ExtraTools,
 		MaxConcurrent:      cfg.Subagent.MaxConcurrent,
 	})
+	// The chat-bound media tool must be present even when subagents are
+	// disabled (MaxDepth <= 0 returns early below), so register it first.
+	if tool := r.mediaToolFor(ch); tool != nil {
+		registry.Register(tool)
+	}
 	if cfg.Subagent.MaxDepth <= 0 {
 		return registry, nil, nil
 	}

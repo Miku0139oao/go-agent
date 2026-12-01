@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -534,6 +535,48 @@ func (a *DiscordAdapter) SendTyping(ctx context.Context, target Target) error {
 		return err
 	}
 	return client.Rest.SendTyping(channelID, rest.WithCtx(nonNilCtx(ctx)))
+}
+
+// discordMaxMediaBytes is Discord's per-attachment upload limit. Non-boosted
+// guilds allow 8 MiB for every file type.
+const discordMaxMediaBytes = 8 * 1024 * 1024
+
+var (
+	_ MediaAdapter      = (*DiscordAdapter)(nil)
+	_ MediaLimitAdapter = (*DiscordAdapter)(nil)
+)
+
+// MaxMediaBytes implements MediaLimitAdapter. Discord uses the same limit for
+// images and documents.
+func (a *DiscordAdapter) MaxMediaBytes(kind MediaKind) int64 { return discordMaxMediaBytes }
+
+// SendMedia implements MediaAdapter: it uploads one attachment to the channel
+// as a multipart message.
+func (a *DiscordAdapter) SendMedia(ctx context.Context, target Target, media OutboundMedia) error {
+	client := a.client()
+	if client == nil {
+		return errors.New("discord: not started")
+	}
+	if len(media.Data) > discordMaxMediaBytes {
+		return fmt.Errorf("discord: file is %s, over the %s limit",
+			humanBytes(int64(len(media.Data))), humanBytes(discordMaxMediaBytes))
+	}
+	channelID, err := parseChannelID(target.ChatID)
+	if err != nil {
+		return err
+	}
+	if _, err := client.Rest.CreateMessage(channelID, buildDiscordMediaMessage(media), rest.WithCtx(nonNilCtx(ctx))); err != nil {
+		return fmt.Errorf("discord: send media to %s: %w", target.ChatID, err)
+	}
+	return nil
+}
+
+// buildDiscordMediaMessage builds the upload carrying one attachment. The
+// caption is clipped to fit one Discord message; an empty caption is fine.
+func buildDiscordMediaMessage(media OutboundMedia) discord.MessageCreate {
+	return discord.NewMessageCreate().
+		WithContent(clipMediaCaption(media.Caption, 1900)).
+		WithFiles(&discord.File{Name: media.Filename, Reader: bytes.NewReader(media.Data)})
 }
 
 // EditableAdapter is implemented by DiscordAdapter for live progress edits.

@@ -593,6 +593,99 @@ func (a *WhatsAppAdapter) SendTyping(ctx context.Context, target Target) error {
 	return client.SendChatPresence(ctx, jid, types.ChatPresenceComposing, types.ChatPresenceMediaText)
 }
 
+// WhatsApp outbound attachment limits.
+const (
+	// maxWhatsAppImageBytes is WhatsApp's image upload limit.
+	maxWhatsAppImageBytes = 5 * 1024 * 1024
+	// maxWhatsAppFileBytes is WhatsApp's document upload limit.
+	maxWhatsAppFileBytes = 16 * 1024 * 1024
+)
+
+var (
+	_ MediaAdapter      = (*WhatsAppAdapter)(nil)
+	_ MediaLimitAdapter = (*WhatsAppAdapter)(nil)
+)
+
+// MaxMediaBytes implements MediaLimitAdapter.
+func (a *WhatsAppAdapter) MaxMediaBytes(kind MediaKind) int64 {
+	if kind == MediaKindImage {
+		return maxWhatsAppImageBytes
+	}
+	return maxWhatsAppFileBytes
+}
+
+// SendMedia implements MediaAdapter: it uploads the file to WhatsApp's media
+// servers and sends it as an image or document message, remembering the
+// message IDs so the self-chat echo is dropped.
+func (a *WhatsAppAdapter) SendMedia(ctx context.Context, target Target, media OutboundMedia) error {
+	a.mu.Lock()
+	client := a.client
+	a.mu.Unlock()
+	if client == nil {
+		return errors.New("whatsapp: not started")
+	}
+	jid, err := parseChatJID(target.ChatID)
+	if err != nil {
+		return fmt.Errorf("whatsapp: %w", err)
+	}
+	if media.Kind == MediaKindImage && len(media.Data) > maxWhatsAppImageBytes {
+		return fmt.Errorf("whatsapp: image is %s, over the %s image limit; send it with as=file",
+			humanBytes(int64(len(media.Data))), humanBytes(maxWhatsAppImageBytes))
+	}
+
+	appInfo := whatsmeow.MediaDocument
+	if media.Kind == MediaKindImage {
+		appInfo = whatsmeow.MediaImage
+	}
+	up, err := client.Upload(ctx, media.Data, appInfo)
+	if err != nil {
+		return fmt.Errorf("whatsapp: upload media: %w", err)
+	}
+
+	msg := buildWhatsAppMediaMessage(media, up)
+	// Pre-generate and record the message ID before sending so a fast
+	// self-chat echo cannot race ahead of recordSentID (see SendText).
+	msgID := client.GenerateMessageID()
+	a.recordSentID(string(msgID))
+	sendResp, err := client.SendMessage(ctx, jid, msg, whatsmeow.SendRequestExtra{ID: msgID})
+	if err != nil {
+		return fmt.Errorf("whatsapp: send media to %s: %w", jid.String(), err)
+	}
+	if sendResp.ID != "" && sendResp.ID != msgID {
+		a.recordSentID(string(sendResp.ID))
+	}
+	return nil
+}
+
+// buildWhatsAppMediaMessage converts an upload response into the protobuf
+// message sent to the chat.
+func buildWhatsAppMediaMessage(media OutboundMedia, up whatsmeow.UploadResponse) *waE2E.Message {
+	if media.Kind == MediaKindImage {
+		return &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			URL:           proto.String(up.URL),
+			DirectPath:    proto.String(up.DirectPath),
+			MediaKey:      up.MediaKey,
+			FileSHA256:    up.FileSHA256,
+			FileEncSHA256: up.FileEncSHA256,
+			FileLength:    proto.Uint64(up.FileLength),
+			Mimetype:      proto.String(media.MIMEType),
+			Caption:       optionalString(media.Caption),
+		}}
+	}
+	return &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
+		URL:           proto.String(up.URL),
+		DirectPath:    proto.String(up.DirectPath),
+		MediaKey:      up.MediaKey,
+		FileSHA256:    up.FileSHA256,
+		FileEncSHA256: up.FileEncSHA256,
+		FileLength:    proto.Uint64(up.FileLength),
+		Mimetype:      proto.String(media.MIMEType),
+		FileName:      proto.String(media.Filename),
+		Title:         proto.String(media.Filename),
+		Caption:       optionalString(media.Caption),
+	}}
+}
+
 // RequestApproval sends an approval prompt and waits for a typed reply.
 func (a *WhatsAppAdapter) RequestApproval(ctx context.Context, target Target, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
 	broker := a.broker

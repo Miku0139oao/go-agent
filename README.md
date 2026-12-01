@@ -40,7 +40,9 @@ binary runs on Windows, Linux and macOS.
   (`disgoorg/disgo`, live-edited progress, native approval buttons), plus a
   cron scheduler that delivers results to either chat and a `service install`
   command (systemd/launchd/Scheduled Task) with 15s graceful shutdown. Optional
-  Whisper-compatible STT turns voice messages into `[語音轉錄]` text.
+  Whisper-compatible STT turns voice messages into `[語音轉錄]` text. Gateway
+  sessions can send generated files from the working directory back to the
+  same chat with the `send_media` tool (images or documents).
 
 ## Quick start
 
