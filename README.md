@@ -174,6 +174,35 @@ explicit error, `warn` only notices once. Prices for models outside the
 built-in table can be supplied under `budget.prices` (USD per million tokens,
 keyed by model prefix).
 
+### Semantic recall
+
+`embeddings` adds semantic recall on top of full-text search: `session_search`
+fuses FTS5 hits with nearest-neighbor hits over message embeddings using
+reciprocal rank fusion, so a paraphrase with no keyword overlap can still find
+the conversation where it happened. A background indexer embeds new
+user/assistant/summary messages every `embeddings.index_interval_seconds`;
+`./go-agent sessions reindex [--limit N] [--reset]` backfills existing history
+and `--reset` drops rows from a previous model. Embedding spend is recorded in
+`usage_ledger` under source `embeddings` and respects `budget.daily_usd_limit`.
+
+```sh
+./go-agent config set embeddings.enabled true
+./go-agent config set embeddings.base_url https://api.openai.com/v1
+./go-agent config set embeddings.api_key_env OPENAI_API_KEY
+./go-agent config set embeddings.model text-embedding-3-small
+./go-agent sessions reindex
+```
+
+It is **disabled by default** because enabling it sends message text to the
+configured endpoint and bills that API key. Any endpoint failure — offline,
+timeout, bad credentials, dimension changes — degrades `session_search` to the
+previous pure-FTS behavior with a single warning, and the tool description and
+output stay identical while it is off. The vector scan is bounded by
+`embeddings.max_scan` (default 5000 newest messages); an index larger than that
+warns once and ranks only the scanned window. With `embeddings.dimensions: 0`
+the provider picks the width; if it ever changes width for the same model, run
+`./go-agent sessions reindex --reset`.
+
 ### Lifecycle hooks
 
 `hooks` runs an external command or an HTTPS webhook when a lifecycle event

@@ -1053,7 +1053,7 @@ Agent 會使用 `session_search`（預設回傳 8 筆，最多 25 筆；預設�
 ./go-agent sessions delete <session-id>
 ```
 
-搜尋範圍包含終端機、Discord、WhatsApp、Cron 產生的所有會話。
+搜尋範圍包含終端機、Discord、WhatsApp、Cron 產生的所有會話。想讓「換句話說」也搜得到，可另外啟用語意召回（見 [8-26](#8-26-語意記憶召回)）；未啟用時就是純關鍵字搜尋。
 
 ### 6-4 專案規則檔：`.go-agent.md`、`AGENTS.md`、`CLAUDE.md`
 
@@ -1551,6 +1551,18 @@ Effort 控制模型「想多深」。等級越高，越適合難題，但也更�
 | `stt.api_key_env` | `OPENAI_API_KEY` | 轉錄服務金鑰所在的環境變數 |
 | `stt.model` | `whisper-1` | 轉錄模型（Groq 用 `whisper-large-v3`） |
 | `stt.language` | 空 | ISO-639-1 提示，例如 `zh`；空表示自動偵測 |
+| `embeddings.enabled` | `false` | 啟用語意記憶召回（Hybrid `session_search`，見 [8-26](#8-26-語意記憶召回)）；啟用後訊息文字會送到外部端點 |
+| `embeddings.base_url` | `https://api.openai.com/v1` | OpenAI 相容 `/embeddings` 端點（可填完整 `.../embeddings`） |
+| `embeddings.api_key_env` | `OPENAI_API_KEY` | 嵌入服務金鑰所在的環境變數（金鑰只放 `.env`） |
+| `embeddings.model` | `text-embedding-3-small` | 嵌入模型 |
+| `embeddings.dimensions` | `0` | 要求 provider 回傳的向量維度；`0` = 用 provider 預設。改成非 0 值會自動重嵌舊訊息 |
+| `embeddings.timeout_seconds` | `5` | 查詢端單次嵌入呼叫與向量臂的逾時（秒） |
+| `embeddings.batch_size` | `32` | 每次 HTTP 請求送入的訊息數（1–64） |
+| `embeddings.top_n` | `50` | FTS 與向量各取前 N 筆再融合（1–200） |
+| `embeddings.rrf_k` | `60` | RRF 融合參數 `k`（`1/(k+rank)`） |
+| `embeddings.max_scan` | `5000` | 向量掃描上限（最多掃最新 N 則，1–200000）；超過時警告一次 |
+| `embeddings.index_interval_seconds` | `15` | 背景索引器輪詢間隔（秒） |
+| `embeddings.price_input_per_mtok` | `0` | 嵌入價格（USD／百萬 input token）；`0` = 不估價，但仍記 token |
 | `webhook.enabled` | `false` | `gateway start` 時一併啟動入站 webhook 端點（見 [8-11b](#8-11b-外部-webhook-觸發)） |
 | `webhook.listen` | `127.0.0.1:8787` | 端點位址；綁非 loopback 位址時必須設 `bearer_token_env` |
 | `webhook.bearer_token_env` | 空 | 額外要求的 Bearer token 所在環境變數（HMAC 之外的選填第二道鎖） |
@@ -1654,6 +1666,20 @@ stt:
   api_key_env: OPENAI_API_KEY
   model: whisper-1
   language: ""                # 例如 zh；空 = 自動偵測
+
+embeddings:                   # 語意記憶召回（見 8-26）
+  enabled: false              # 啟用後訊息文字會送到下面這個外部端點
+  base_url: https://api.openai.com/v1
+  api_key_env: OPENAI_API_KEY
+  model: text-embedding-3-small
+  dimensions: 0               # 0 = provider 預設；改值會自動重嵌
+  timeout_seconds: 5
+  batch_size: 32              # 1–64
+  top_n: 50                   # 1–200
+  rrf_k: 60
+  max_scan: 5000              # 向量掃描上限（最新 N 則）
+  index_interval_seconds: 15
+  price_input_per_mtok: 0     # 0 = 不估價（仍記 token）
 
 server:
   listen: "127.0.0.1:8069"    # 唯讀儀表板（見 8-25）；預設只綁 loopback
@@ -2297,6 +2323,52 @@ GO_AGENT_HOME=/path/to/new-home go-agent config show   # 確認設定
   `.env`），啟動後每個請求都要帶 `Authorization: Bearer <token>`；否則
   `config set` 與 `serve` 都會直接拒絕。
 - 回應帶有嚴格 CSP 與 `no-store`，頁面不載入任何外部資源。
+
+### 8-26 語意記憶召回
+
+`session_search` 預設是關鍵字全文搜尋（FTS5）：你問「quarkledger 索引」它找得到，但換句話說「那個資料表變慢的問題」就可能完全命中不了。啟用 `embeddings` 後，`session_search` 會同時做語意向量檢索，並用 RRF（Reciprocal Rank Fusion）把兩路結果融合——即使查詢字面上一個關鍵字都沒有，也能撈回語意相近的舊對話。
+
+```bash
+# 1. 選一個 OpenAI 相容的 /embeddings 端點與模型
+./go-agent config set embeddings.base_url https://api.openai.com/v1
+./go-agent config set embeddings.model text-embedding-3-small
+./go-agent config set embeddings.api_key_env OPENAI_API_KEY   # 金鑰放 .env
+
+# 2. 啟用
+./go-agent config set embeddings.enabled true
+
+# 3. 把既有歷史補上索引（可重複執行，已索引的不會重送）
+./go-agent sessions reindex
+
+# 只想補一部分、或換過模型後重建：
+./go-agent sessions reindex --limit 1000
+./go-agent sessions reindex --reset     # 先清掉其他模型留下的向量
+```
+
+之後新訊息會由背景索引器每 `embeddings.index_interval_seconds` 秒（預設 15）自動補嵌，不需要手動維護。
+
+**會送出什麼、花多少錢**
+
+- 只有 `user`、`assistant`、`summary` 三種角色的訊息會被嵌入；`tool` 輸出與 `system` 注入不送。每則內容截斷在 6000 字元（不切斷 UTF-8）。
+- **啟用後訊息文字會送到 `embeddings.base_url` 指定的外部端點**——介意隱私就選本機端點（如 Ollama／LM Studio 的 OpenAI 相容介面），或維持關閉。
+- 嵌入用量以 `embeddings` 為來源記進 `state.db` 的 `usage_ledger`，`./go-agent usage --by-source` 看得到 token；設了 `embeddings.price_input_per_mtok` 才會估算 USD。
+- 背景索引每批之前會檢查 `budget.daily_usd_limit`：當日額度用完就暫停索引（查詢端的單次嵌入仍照做，成本可忽略）。這是刻意的設計——對話用的預算熔斷只在模型呼叫前檢查，索引器必須自己看額度。
+
+**離線與失敗的降級行為**
+
+- 端點斷線、逾時（預設 5 秒）、金鑰錯誤、維度不符：`session_search` 一律退回純 FTS，行為與未啟用時相同；同一個問題只警告一次，之後 5 分鐘內不再嘗試向量路徑，避免每次搜尋都卡一輪逾時。
+- 索引器遇到嵌入失敗會停在原地、下一輪重試；同一則訊息連續失敗 3 次就跳過它（`reindex` 會回報跳過的數量），不會讓一則壞訊息永久卡住整個索引。
+- 查詢向量只在 `max_scan`（預設 5000）則最新訊息內暴力比對；歷史超過這個量會警告一次「vector arm truncated」，較舊的訊息只能靠 FTS 命中。資料量大時可調高，但單一 SQLite 連線會被掃描佔住，不建議無限放大。
+- 換模型時舊向量會自動重嵌（每則訊息只保留一列）。若 `dimensions` 設為 `0`（provider 預設）又遇到 provider 對同一模型改變維度，執行一次 `./go-agent sessions reindex --reset`。
+
+**驗證是否生效**
+
+```bash
+./go-agent sessions reindex            # 應顯示 indexed N message(s)
+./go-agent config show | grep -A3 embeddings
+```
+
+在對話中請模型用 `session_search` 以不同措辭找舊事；工具描述在啟用時會多一句「When semantic recall is enabled it also matches paraphrases.」，看到它代表混合搜尋已接上。
 
 ## 9. 常見問題排除
 
