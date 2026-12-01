@@ -71,6 +71,13 @@ type DiscordAdapter struct {
 	started     bool
 	wg          sync.WaitGroup
 	transcriber stt.Transcriber
+
+	// orderMu guards orders, the per-channel arrival FIFO. Tickets are taken
+	// synchronously on disgo's gateway read loop, before the per-message
+	// goroutine exists, so attachment downloads finishing out of order cannot
+	// reorder same-channel messages.
+	orderMu sync.Mutex
+	orders  map[string]*chatFIFO
 }
 
 // NewDiscordAdapter creates the adapter. It does not connect; Start does. The
@@ -213,6 +220,11 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 			closeCancel()
 		}
 		a.wg.Wait()
+		// Every stamped ticket has been released by now; the next run starts
+		// with a clean per-channel queue.
+		a.orderMu.Lock()
+		a.orders = nil
+		a.orderMu.Unlock()
 	}()
 
 	if err := client.OpenGateway(runCtx); err != nil {
@@ -285,18 +297,77 @@ func (a *DiscordAdapter) onMessageCreate(e *events.MessageCreate) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// Stamp the message's position in its channel here, synchronously on
+	// disgo's gateway read loop: the per-message goroutine below may finish an
+	// attachment download after a later message's and must not overtake it.
+	// handleMessageOrdered releases the ticket when it dispatches or drops the
+	// message.
+	var (
+		order  *chatFIFO
+		ticket uint64
+	)
+	if e != nil {
+		channelID := e.ChannelID
+		if channelID == 0 {
+			channelID = e.Message.ChannelID
+		}
+		if channelID != 0 {
+			order = a.channelOrder(channelID.String())
+			ticket = order.take()
+		}
+	}
 	if !started {
-		a.handleMessage(ctx, e)
+		a.handleMessageOrdered(ctx, e, order, ticket)
 		return
 	}
 	go func() {
 		defer a.wg.Done()
-		a.handleMessage(ctx, e)
+		a.handleMessageOrdered(ctx, e, order, ticket)
 	}()
 }
 
-// handleMessage applies the allowlist and dispatches one message.
+// channelOrder returns the arrival FIFO for one Discord channel.
+func (a *DiscordAdapter) channelOrder(channel string) *chatFIFO {
+	a.orderMu.Lock()
+	defer a.orderMu.Unlock()
+	if a.orders == nil {
+		a.orders = make(map[string]*chatFIFO)
+	}
+	order := a.orders[channel]
+	if order == nil {
+		order = &chatFIFO{}
+		a.orders[channel] = order
+	}
+	return order
+}
+
+// handleMessage applies the allowlist and dispatches one message without
+// arrival ordering. It exists for direct callers (tests); live messages go
+// through handleMessageOrdered with a ticket from onMessageCreate.
 func (a *DiscordAdapter) handleMessage(ctx context.Context, e *events.MessageCreate) {
+	a.handleMessageOrdered(ctx, e, nil, 0)
+}
+
+// handleMessageOrdered dispatches one message holding its channel-FIFO ticket:
+// the router callback runs only when the ticket is next in line, so
+// same-channel messages dispatch in send order even though their attachment
+// downloads finish out of order. Every early return skips the ticket, and a
+// dispatched message releases it as soon as the callback returns.
+func (a *DiscordAdapter) handleMessageOrdered(ctx context.Context, e *events.MessageCreate, order *chatFIFO, ticket uint64) {
+	released := order == nil
+	defer func() {
+		if !released {
+			order.skip(ticket)
+		}
+	}()
+	dispatch := func(cb func(context.Context, IncomingMessage), msg IncomingMessage) {
+		if order != nil {
+			order.wait(ticket)
+			released = true
+			defer order.done(ticket)
+		}
+		cb(ctx, msg)
+	}
 	if e == nil {
 		return
 	}
@@ -361,7 +432,7 @@ func (a *DiscordAdapter) handleMessage(ctx context.Context, e *events.MessageCre
 		timestamp = time.Now()
 	}
 
-	cb(ctx, IncomingMessage{
+	dispatch(cb, IncomingMessage{
 		ID:          msg.ID.String(),
 		Target:      target,
 		Text:        text,
