@@ -15,11 +15,18 @@ import (
 // "interval" or "once"; ScheduleExpr is the corresponding expression
 // (cron spec, duration such as "15m", or RFC3339 timestamp).
 type CronJob struct {
-	ID               string     `json:"id"`
-	Name             string     `json:"name"`
-	ScheduleType     string     `json:"schedule_type"`
-	ScheduleExpr     string     `json:"schedule_expr"`
-	Prompt           string     `json:"prompt"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	ScheduleType string `json:"schedule_type"`
+	ScheduleExpr string `json:"schedule_expr"`
+	Prompt       string `json:"prompt"`
+	// PreCheck is an optional shell command run before the agent is woken. Exit
+	// code 0 means "nothing to report": the run is recorded as skipped and the
+	// model is never called. A non-zero exit wakes the agent.
+	PreCheck string `json:"pre_check,omitempty"`
+	// Script, when set, makes this a script-only job: the command runs directly
+	// (no LLM) and its output is delivered unless it is empty or [SILENT].
+	Script           string     `json:"script,omitempty"`
 	DeliveryPlatform string     `json:"delivery_platform,omitempty"`
 	DeliveryTarget   string     `json:"delivery_target,omitempty"`
 	AllowDangerous   bool       `json:"allow_dangerous"`
@@ -42,6 +49,7 @@ type CronRun struct {
 }
 
 const cronJobColumns = `id, name, schedule_type, schedule_expr, prompt,
+	COALESCE(pre_check, ''), COALESCE(script, ''),
 	COALESCE(delivery_platform, ''), COALESCE(delivery_target, ''),
 	COALESCE(allow_dangerous, 0), COALESCE(enabled, 1),
 	next_run_at, last_run_at,
@@ -58,6 +66,7 @@ func scanCronJob(sc rowScanner) (*CronJob, error) {
 	)
 	if err := sc.Scan(
 		&job.ID, &job.Name, &job.ScheduleType, &job.ScheduleExpr, &job.Prompt,
+		&job.PreCheck, &job.Script,
 		&job.DeliveryPlatform, &job.DeliveryTarget,
 		&job.AllowDangerous, &job.Enabled,
 		&nextRunAt, &lastRunAt,
@@ -108,11 +117,12 @@ func (s *Store) CreateCronJob(ctx context.Context, job *CronJob) error {
 	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO cron_jobs (
-			id, name, schedule_type, schedule_expr, prompt,
+			id, name, schedule_type, schedule_expr, prompt, pre_check, script,
 			delivery_platform, delivery_target, allow_dangerous, enabled,
 			next_run_at, last_run_at, last_status, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.ID, job.Name, job.ScheduleType, job.ScheduleExpr, job.Prompt,
+		job.PreCheck, job.Script,
 		job.DeliveryPlatform, job.DeliveryTarget,
 		boolToInt(job.AllowDangerous), boolToInt(job.Enabled),
 		formatDBTimePtr(job.NextRunAt), formatDBTimePtr(job.LastRunAt),

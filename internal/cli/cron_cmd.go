@@ -19,6 +19,8 @@ type cronAddOptions struct {
 	schedule        string
 	once            bool
 	prompt          string
+	preCheck        string
+	script          string
 	deliverPlatform string
 	deliverTarget   string
 	allowDangerous  bool
@@ -52,7 +54,11 @@ func newCronCmd() *cobra.Command {
 	addCmd.Flags().StringVar(&addOpts.schedule, "schedule", "",
 		`5-field cron expression or @descriptor (e.g. "0 9 * * *", "@hourly"), or RFC3339 for --once`)
 	addCmd.Flags().BoolVar(&addOpts.once, "once", false, "run once at the given RFC3339 timestamp")
-	addCmd.Flags().StringVar(&addOpts.prompt, "prompt", "", "prompt the agent runs when the job fires (required)")
+	addCmd.Flags().StringVar(&addOpts.prompt, "prompt", "", "prompt the agent runs when the job fires (required unless --script is set)")
+	addCmd.Flags().StringVar(&addOpts.preCheck, "pre-check", "",
+		"shell command run before the agent; exit 0 skips the model, non-zero wakes it")
+	addCmd.Flags().StringVar(&addOpts.script, "script", "",
+		"shell command run instead of the agent (script-only job)")
 	addCmd.Flags().StringVar(&addOpts.deliverPlatform, "deliver-platform", "", "deliver results to whatsapp or discord")
 	addCmd.Flags().StringVar(&addOpts.deliverTarget, "deliver-target", "", "chat/channel ID for delivery")
 	addCmd.Flags().BoolVar(&addOpts.allowDangerous, "allow-dangerous", false,
@@ -143,6 +149,8 @@ func runCronList(cmd *cobra.Command) error {
 func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	name := strings.TrimSpace(opts.name)
 	prompt := strings.TrimSpace(opts.prompt)
+	preCheck := strings.TrimSpace(opts.preCheck)
+	script := strings.TrimSpace(opts.script)
 	schedule := strings.TrimSpace(opts.schedule)
 	platform := strings.ToLower(strings.TrimSpace(opts.deliverPlatform))
 	target := strings.TrimSpace(opts.deliverTarget)
@@ -150,8 +158,10 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	switch {
 	case name == "":
 		return errors.New("cron add: --name is required")
-	case prompt == "":
-		return errors.New("cron add: --prompt is required")
+	case prompt == "" && script == "":
+		return errors.New("cron add: --prompt is required unless --script is set")
+	case prompt != "" && script != "":
+		return errors.New("cron add: use either --prompt (agent job) or --script (script-only job), not both")
 	case schedule == "":
 		return errors.New("cron add: --schedule is required")
 	}
@@ -182,6 +192,8 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 		ScheduleType:     scheduleType,
 		ScheduleExpr:     schedule,
 		Prompt:           prompt,
+		PreCheck:         preCheck,
+		Script:           script,
 		DeliveryPlatform: platform,
 		DeliveryTarget:   target,
 		AllowDangerous:   opts.allowDangerous,
@@ -199,6 +211,11 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	fmt.Fprintf(out, "  next run: %s\n", nextRunAt.Local().Format(time.RFC3339))
 	if platform != "" {
 		fmt.Fprintf(out, "  delivery: %s/%s\n", platform, target)
+	}
+	if script != "" {
+		fmt.Fprintf(out, "  mode:     script (%s)\n", script)
+	} else if preCheck != "" {
+		fmt.Fprintf(out, "  pre-check: %s\n", preCheck)
 	}
 	return nil
 }

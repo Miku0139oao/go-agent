@@ -149,6 +149,11 @@ prompt injection and credential access, and refuses on warnings unless
 ./go-agent cron add --name "morning brief" \
   --schedule "0 9 * * *" --prompt "Summarize overnight changes in the repo" \
   --deliver-platform discord --deliver-target <channel-id>
+./go-agent cron add --name "disk check" --schedule "*/30 * * * *" \
+  --script "df -h | tail -1"                     # script-only, zero LLM cost
+./go-agent cron add --name "site watch" --schedule "*/10 * * * *" \
+  --pre-check "curl -fsS https://example.com/health" \
+  --prompt "Check the site logs and report what changed" --deliver-platform discord --deliver-target <channel-id>
 ./go-agent cron list
 ./go-agent cron run <id>          # execute now
 ./go-agent cron history <id> --limit 10
@@ -159,6 +164,19 @@ Schedules are 5-field cron expressions or `@hourly`, `@daily`, `@every 5m`;
 `--once` takes an RFC3339 timestamp. Jobs run with `deny-dangerous` unless
 created with `--allow-dangerous`; the model can manage them via
 `cronjob_manage`.
+
+Two zero-token gates keep routine monitoring quiet:
+
+- `--pre-check <command>` runs before the model. Exit code 0 means "nothing to
+  report": the run is recorded as `skipped` and the model is never called. A
+  non-zero exit wakes the agent.
+- `--script <command>` runs a command instead of the agent. Its output is
+  delivered as the result, unless it is empty or contains the `[SILENT]`
+  sentinel.
+
+Agent jobs can also end with `[SILENT]` (as the whole reply or its own first or
+last line) to record a successful run without posting to chat. `[SILENT]` in
+the middle of a report is treated as ordinary content and delivered.
 
 ## MCP servers
 

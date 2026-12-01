@@ -39,7 +39,10 @@ func (t *ManageTool) Description() string {
 		"e.g. \"0 9 * * *\", or a descriptor such as @hourly, @daily, @every 5m. " +
 		"A once job uses an RFC3339 timestamp, e.g. \"2026-03-01T09:00:00Z\". " +
 		"When a job fires its prompt is run by the agent; if delivery_platform (whatsapp or discord) " +
-		"and delivery_target are set, the result is delivered to that chat."
+		"and delivery_target are set, the result is delivered to that chat. " +
+		"Set pre_check to a shell command to skip the model without any token cost when it exits 0 " +
+		"(non-zero wakes the agent). Set script instead of prompt to run a command only, with no LLM. " +
+		"A job result of [SILENT] suppresses delivery."
 }
 
 // ParametersSchema implements tools.Tool.
@@ -71,7 +74,15 @@ func (t *ManageTool) ParametersSchema() map[string]any {
 			},
 			"prompt": map[string]any{
 				"type":        "string",
-				"description": "Instructions the agent runs when the job fires.",
+				"description": "Instructions the agent runs when the job fires. Required unless script is set. Include [SILENT] instructions if the job should stay quiet when there is nothing to report.",
+			},
+			"pre_check": map[string]any{
+				"type":        "string",
+				"description": "Optional shell command run before the agent. Exit code 0 skips the model run (zero token cost); non-zero wakes the agent.",
+			},
+			"script": map[string]any{
+				"type":        "string",
+				"description": "Optional shell command run instead of the agent (script-only job). Its output is delivered unless empty or [SILENT]; a non-zero exit records an error.",
 			},
 			"delivery_platform": map[string]any{
 				"type":        "string",
@@ -103,6 +114,8 @@ type manageArgs struct {
 	ScheduleType     string `json:"schedule_type"`
 	ScheduleExpr     string `json:"schedule_expr"`
 	Prompt           string `json:"prompt"`
+	PreCheck         string `json:"pre_check"`
+	Script           string `json:"script"`
 	DeliveryPlatform string `json:"delivery_platform"`
 	DeliveryTarget   string `json:"delivery_target"`
 	AllowDangerous   bool   `json:"allow_dangerous"`
@@ -179,8 +192,13 @@ func (t *ManageTool) create(ctx context.Context, args *manageArgs) (string, erro
 		return "", errors.New("cronjob_manage: name is required to create a job")
 	}
 	prompt := strings.TrimSpace(args.Prompt)
-	if prompt == "" {
-		return "", errors.New("cronjob_manage: prompt is required to create a job")
+	preCheck := strings.TrimSpace(args.PreCheck)
+	script := strings.TrimSpace(args.Script)
+	if prompt == "" && script == "" {
+		return "", errors.New("cronjob_manage: prompt is required unless script is set")
+	}
+	if script != "" && prompt != "" {
+		return "", errors.New("cronjob_manage: set either prompt (agent job) or script (script-only job), not both")
 	}
 
 	scheduleType := strings.ToLower(strings.TrimSpace(args.ScheduleType))
@@ -218,6 +236,8 @@ func (t *ManageTool) create(ctx context.Context, args *manageArgs) (string, erro
 		ScheduleType:     scheduleType,
 		ScheduleExpr:     scheduleExpr,
 		Prompt:           prompt,
+		PreCheck:         preCheck,
+		Script:           script,
 		DeliveryPlatform: platform,
 		DeliveryTarget:   target,
 		AllowDangerous:   args.AllowDangerous,

@@ -421,6 +421,15 @@ func TestCronAddListPauseResumeRemove(t *testing.T) {
 	if !strings.Contains(list, id) || !strings.Contains(list, "nightly") {
 		t.Fatalf("cron list output:\n%s", list)
 	}
+
+	// Script-only jobs need no prompt and store no LLM cost.
+	scriptOut := mustRun(t, home, "", "cron", "add",
+		"--name", "disk", "--schedule", "@hourly", "--script", "echo ok",
+		"--pre-check", "test -f /tmp/flag")
+	if !strings.Contains(scriptOut, "disk") || !strings.Contains(scriptOut, "echo ok") {
+		t.Fatalf("script-only cron add output:\n%s", scriptOut)
+	}
+	scriptID := cronID(t, scriptOut)
 	if line := findLine(list, id); !strings.Contains(line, "yes") {
 		t.Fatalf("cron list should show the job enabled: %q", line)
 	}
@@ -436,6 +445,7 @@ func TestCronAddListPauseResumeRemove(t *testing.T) {
 	}
 
 	mustRun(t, home, "", "cron", "remove", id)
+	mustRun(t, home, "", "cron", "remove", scriptID)
 	if list := mustRun(t, home, "", "cron", "list"); !strings.Contains(list, "no cron jobs") {
 		t.Fatalf("cron list after remove:\n%s", list)
 	}
@@ -443,6 +453,10 @@ func TestCronAddListPauseResumeRemove(t *testing.T) {
 	// Validation errors.
 	if _, _, err := runCLI(t, home, "", "cron", "add", "--name", "x", "--schedule", "@hourly"); err == nil {
 		t.Fatal("cron add without --prompt succeeded, want error")
+	}
+	if _, _, err := runCLI(t, home, "", "cron", "add",
+		"--name", "x", "--schedule", "@hourly", "--prompt", "p", "--script", "echo x"); err == nil {
+		t.Fatal("cron add with both --prompt and --script succeeded, want error")
 	}
 	if _, _, err := runCLI(t, home, "", "cron", "add",
 		"--name", "x", "--schedule", "@hourly", "--prompt", "p",

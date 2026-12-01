@@ -200,6 +200,13 @@ type Scheduler struct {
 	// NowFunc supplies the current time. Defaults to time.Now. Set it before
 	// starting the scheduler to make run timing deterministic in tests.
 	NowFunc func() time.Time
+	// RunCommand executes a job's pre_check or script command and reports its
+	// combined output and exit code. Optional; nil uses the platform shell with
+	// CommandTimeout.
+	RunCommand func(ctx context.Context, job *store.CronJob, command string) (output string, exitCode int, err error)
+	// CommandTimeout bounds one pre_check or script command. Defaults to
+	// DefaultCommandTimeout when <= 0.
+	CommandTimeout time.Duration
 	// Logger receives non-fatal errors. Defaults to the standard logger.
 	Logger *log.Logger
 
@@ -382,11 +389,15 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		Status:    "ok",
 	}
 
-	output, execErr := s.Exec(ctx, job)
+	output, skipped, silent, execErr := s.executeJob(ctx, job)
 	if summary := truncateSummary(output, s.outputLimit()); summary != "" {
 		run.OutputSummary = summary
 	}
-	if execErr != nil {
+	switch {
+	case skipped:
+		run.Status = "skipped"
+		run.OutputSummary = "pre-check exited 0; the agent was not woken"
+	case execErr != nil:
 		run.Status = "error"
 		run.Error = execErr.Error()
 	}
@@ -423,7 +434,7 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		}
 	}
 
-	if s.Deliver != nil &&
+	if !skipped && !silent && s.Deliver != nil &&
 		strings.TrimSpace(job.DeliveryPlatform) != "" &&
 		strings.TrimSpace(job.DeliveryTarget) != "" {
 		message := FormatDeliveryMessage(job, run)
@@ -434,4 +445,50 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 	}
 
 	return run, nil
+}
+
+// executeJob applies a job's zero-LLM gates. Script jobs run directly; jobs
+// with a pre_check command wake the agent only when that command exits
+// non-zero. silent reports that delivery should be suppressed ([SILENT] or an
+// empty script result); skipped reports that the pre-check decided there is
+// nothing to do.
+func (s *Scheduler) executeJob(ctx context.Context, job *store.CronJob) (output string, skipped, silent bool, err error) {
+	if command := strings.TrimSpace(job.Script); command != "" {
+		out, code, runErr := s.runCommand(ctx, job, command)
+		if runErr != nil {
+			return out, false, false, fmt.Errorf("script: %w", runErr)
+		}
+		if code != 0 {
+			return out, false, false, fmt.Errorf("script exited with code %d", code)
+		}
+		if strings.TrimSpace(out) == "" || IsSilentResponse(out) {
+			return out, false, true, nil
+		}
+		return out, false, false, nil
+	}
+
+	if command := strings.TrimSpace(job.PreCheck); command != "" {
+		out, code, runErr := s.runCommand(ctx, job, command)
+		if runErr != nil {
+			return out, false, false, fmt.Errorf("pre_check: %w", runErr)
+		}
+		if code == 0 {
+			s.logf("cron: job %s pre_check exited 0; skipping agent run", job.ID)
+			return out, true, false, nil
+		}
+		s.logf("cron: job %s pre_check exited %d; waking agent", job.ID, code)
+	}
+
+	out, execErr := s.Exec(ctx, job)
+	if execErr == nil && IsSilentResponse(out) {
+		return out, false, true, nil
+	}
+	return out, false, false, execErr
+}
+
+func (s *Scheduler) runCommand(ctx context.Context, job *store.CronJob, command string) (string, int, error) {
+	if s.RunCommand != nil {
+		return s.RunCommand(ctx, job, command)
+	}
+	return runShellCommand(ctx, command, s.CommandTimeout)
 }

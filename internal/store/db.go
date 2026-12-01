@@ -150,6 +150,22 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("schema: %w", err)
 		}
 	}
+	// Additive migrations for databases created by older versions. New columns
+	// are always nullable/defaulted so the ALTER is safe to run once.
+	for _, col := range []struct{ table, name, ddl string }{
+		{"cron_jobs", "pre_check", `ALTER TABLE cron_jobs ADD COLUMN pre_check TEXT DEFAULT ''`},
+		{"cron_jobs", "script", `ALTER TABLE cron_jobs ADD COLUMN script TEXT DEFAULT ''`},
+	} {
+		exists, err := columnExists(ctx, tx, col.table, col.name)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return fmt.Errorf("migrate %s.%s: %w", col.table, col.name, err)
+			}
+		}
+	}
 
 	ftsExisted, err := tableExists(ctx, tx, "messages_fts")
 	if err != nil {
@@ -179,6 +195,32 @@ func tableExists(ctx context.Context, tx *sql.Tx, name string) (bool, error) {
 		return false, err
 	}
 	return n > 0, nil
+}
+
+// columnExists reports whether table already has a column named name.
+func columnExists(ctx context.Context, tx *sql.Tx, table, name string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			cid        int
+			colName    string
+			colType    string
+			notNull    int
+			defaultV   sql.NullString
+			primaryKey int
+		)
+		if err := rows.Scan(&cid, &colName, &colType, &notNull, &defaultV, &primaryKey); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(colName, name) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // schemaStatements are the base tables and indexes.
@@ -223,6 +265,8 @@ var schemaStatements = []string{
 		schedule_type     TEXT NOT NULL,
 		schedule_expr     TEXT NOT NULL,
 		prompt            TEXT NOT NULL,
+		pre_check         TEXT DEFAULT '',
+		script            TEXT DEFAULT '',
 		delivery_platform TEXT DEFAULT '',
 		delivery_target   TEXT DEFAULT '',
 		allow_dangerous   INTEGER DEFAULT 0,
