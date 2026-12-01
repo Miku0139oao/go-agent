@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go-agent/internal/redact"
+	"go-agent/internal/stt"
 	"go-agent/internal/tools"
 )
 
@@ -35,11 +36,23 @@ const (
 	MaxImageBytesPerFile = 5 * 1024 * 1024
 	// MaxImagesPerMessage caps how many images one message may carry.
 	MaxImagesPerMessage = 4
+	// MaxAudioBytesPerFile rejects one audio attachment bigger than 16 MiB.
+	MaxAudioBytesPerFile = 16 * 1024 * 1024
+	// MaxAudioPerMessage caps how many audio attachments are transcribed.
+	MaxAudioPerMessage = 2
 )
 
 // ImageAttachment is one downloaded image from an incoming message.
 // MIMEType is always normalized by NormalizeImageMIME.
 type ImageAttachment struct {
+	MIMEType string
+	Data     []byte
+	Filename string
+}
+
+// AudioAttachment is one downloaded voice/audio attachment awaiting
+// transcription.
+type AudioAttachment struct {
 	MIMEType string
 	Data     []byte
 	Filename string
@@ -89,6 +102,49 @@ func IsSupportedImageMIME(mime string) bool {
 		return true
 	}
 	return false
+}
+
+// NormalizeAudioMIME lowercases an audio MIME type and strips parameters such
+// as "; codecs=opus".
+func NormalizeAudioMIME(mime string) string {
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if i := strings.IndexByte(mime, ';'); i >= 0 {
+		mime = strings.TrimSpace(mime[:i])
+	}
+	return mime
+}
+
+// IsSupportedAudioMIME reports whether mime is an audio type voice
+// transcription should attempt.
+func IsSupportedAudioMIME(mime string) bool {
+	switch NormalizeAudioMIME(mime) {
+	case "audio/ogg", "audio/opus", "audio/mpeg", "audio/mp3", "audio/mp4",
+		"audio/m4a", "audio/x-m4a", "audio/wav", "audio/x-wav", "audio/wave",
+		"audio/webm", "audio/flac", "audio/x-flac", "audio/amr":
+		return true
+	}
+	return false
+}
+
+// TranscribeAudioNote transcribes one audio attachment and returns it as a
+// "[語音轉錄] ..." block. It returns "" when no transcriber is configured or
+// transcription fails; warnf (optional) receives the failure.
+func TranscribeAudioNote(ctx context.Context, transcriber stt.Transcriber, audio AudioAttachment, warnf func(string, ...any)) string {
+	if transcriber == nil || len(audio.Data) == 0 {
+		return ""
+	}
+	text, err := transcriber.Transcribe(ctx, audio.Data, audio.MIMEType)
+	if err != nil {
+		if warnf != nil {
+			warnf("stt: transcribe: %v", err)
+		}
+		return ""
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	return "[語音轉錄] " + text
 }
 
 // Adapter is one messaging platform integration.

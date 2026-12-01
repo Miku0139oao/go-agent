@@ -517,6 +517,8 @@ deny <id>        # 拒絕
 ```
 
 > 聊天軟體的 `/export` 會直接把 Markdown 貼回聊天室；想存成檔案請在終端機使用 `/export 檔名.md`。`/undo`、`/retry` 在兩邊行為一致。
+>
+> 收到語音訊息時，若啟用 `stt.enabled`，會先自動轉錄成 `[語音轉錄] ...` 再交給 Agent（見 [8-19](#8-19-語音訊息自動轉文字stt)）。
 
 ### 3-4 常用 CLI 子指令
 
@@ -1485,6 +1487,11 @@ Effort 控制模型「想多深」。等級越高，越適合難題，但也更�
 | `fallback.model` | 空 | 備援模型；**留空即停用備援** |
 | `fallback.base_url` | 空 | 備援端點（選填） |
 | `fallback.api_key_env` | 空 | 備援金鑰所在的環境變數（選填） |
+| `stt.enabled` | `false` | 收到 WhatsApp／Discord 語音訊息時自動轉文字（見 [8-19](#8-19-語音訊息自動轉文字stt)） |
+| `stt.base_url` | `https://api.openai.com/v1` | Whisper 相容端點（Groq：`https://api.groq.com/openai/v1`） |
+| `stt.api_key_env` | `OPENAI_API_KEY` | 轉錄服務金鑰所在的環境變數 |
+| `stt.model` | `whisper-1` | 轉錄模型（Groq 用 `whisper-large-v3`） |
+| `stt.language` | 空 | ISO-639-1 提示，例如 `zh`；空表示自動偵測 |
 
 ### 8-8 `config.yaml` 完整範例
 
@@ -1572,6 +1579,13 @@ gateway:
     token_env: DISCORD_BOT_TOKEN
     allowed_user_ids: []
     allowed_channel_ids: []
+
+stt:
+  enabled: false
+  base_url: https://api.openai.com/v1
+  api_key_env: OPENAI_API_KEY
+  model: whisper-1
+  language: ""                # 例如 zh；空 = 自動偵測
 ```
 
 > 修改 `config.yaml` 後直接重新啟動即可；用 `config set` 修改則會先驗證再原子寫入。
@@ -1896,6 +1910,28 @@ Agent 的 `write_file` 與 `patch` 工具在**實際改動檔案前**，會把�
 - 還原成功後該回合的快照會刪除；若有檔案還原失敗，快照會保留，修正問題後可再試一次。
 - 快照目錄為 0700、內容檔為 0600；處理過機密檔案的會話仍建議定期清理 `<home>/checkpoints/`。
 - 這個機制只涵蓋 `write_file` / `patch` 工具；透過終端機指令（例如 `git`、`sed`、`gofmt`）造成的檔案變更不在快照範圍。
+
+### 8-19 語音訊息自動轉文字（STT）
+
+啟用後，WhatsApp 語音訊息（`.ogg`／opus）與 Discord 語音附件會先送到 Whisper 相容端點轉錄，再以 `[語音轉錄] ...` 的形式送進 Agent，就像你打了一段文字。
+
+```bash
+# OpenAI Whisper
+./go-agent config set stt.enabled true
+./go-agent config set stt.language zh          # 選填；空 = 自動偵測
+# 金鑰預設讀 OPENAI_API_KEY（可用 stt.api_key_env 指定其他變數）
+
+# 或 Groq Whisper（速度快、價格低）
+./go-agent config set stt.base_url https://api.groq.com/openai/v1
+./go-agent config set stt.model whisper-large-v3
+./go-agent config set stt.api_key_env GROQ_API_KEY
+```
+
+- 端點只需與 OpenAI `/audio/transcriptions` 相容；請求以 `multipart/form-data` 直接送到 `stt.base_url`（若已是完整端點則不重複拼接）。
+- 只處理 `audio/*` 附件；單檔上限 16 MiB，一則訊息最多轉錄 2 個音訊附件。
+- 轉錄失敗不會擋住其他內容：該段語音會被忽略，gateway 日誌會留下警告；沒有任何文字與附件的訊息不會送進 Agent。
+- 音訊只在記憶體中處理，不寫入 `state.db`；轉錄文字會像一般訊息一樣進入會話紀錄。
+- 目前只有 `gateway start` 的 WhatsApp／Discord 路徑會轉錄；終端機 `-q` 不支援音訊檔。
 
 ## 9. 常見問題排除
 

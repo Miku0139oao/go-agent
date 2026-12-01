@@ -36,7 +36,8 @@ binary runs on Windows, Linux and macOS.
   and automatic `[REDACTED]` secret masking in tool output and exports.
 - **Gateways & automation** — WhatsApp (whatsmeow, QR pairing) and Discord
   (`disgoorg/disgo`, live-edited progress, native approval buttons), plus a
-  cron scheduler that delivers results to either chat.
+  cron scheduler that delivers results to either chat. Optional
+  Whisper-compatible STT turns voice messages into `[語音轉錄]` text.
 
 ## Quick start
 
@@ -323,6 +324,14 @@ include `/stop`, `/new`, `/status`, `/model`, `/effort`, `/undo`, `/retry`,
 `/export`, `/compress`, `/skills`, `/memory`, `/yolo` and `/help`. Cron jobs
 with `--deliver-platform` and `--deliver-target` push results through the
 running gateway.
+
+Voice messages can be transcribed automatically: set `stt.enabled: true` and
+point `stt.base_url` / `stt.model` at an OpenAI-Whisper compatible endpoint
+(OpenAI `whisper-1`, or Groq `https://api.groq.com/openai/v1` with
+`whisper-large-v3`). WhatsApp voice notes and Discord audio attachments then
+reach the agent as `[語音轉錄] ...` text; the key comes from `stt.api_key_env`
+(`OPENAI_API_KEY` by default). Audio is processed in memory only. `stt.language`
+optionally pins the language (e.g. `zh`).
 
 ## Architecture
 

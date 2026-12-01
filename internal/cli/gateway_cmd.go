@@ -12,6 +12,7 @@ import (
 	"go-agent/internal/config"
 	"go-agent/internal/cron"
 	"go-agent/internal/gateway"
+	"go-agent/internal/stt"
 )
 
 func newGatewayCmd() *cobra.Command {
@@ -75,6 +76,10 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 	printWarnings(cmd, rt.WarningsSnapshot())
 
 	cfg := rt.Cfg
+	transcriber, err := buildTranscriber(cfg, rt.Paths.EnvFile)
+	if err != nil {
+		return err
+	}
 	waEnabled := cfg.Gateway.WhatsApp.Enabled
 	discordEnabled := cfg.Gateway.Discord.Enabled
 	if !waEnabled && !discordEnabled && !cronOnly {
@@ -103,7 +108,9 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 	})
 
 	if waEnabled {
-		router.RegisterAdapter(gateway.NewWhatsAppAdapter(cfg.Gateway.WhatsApp, rt.Paths.WhatsAppDB))
+		adapter := gateway.NewWhatsAppAdapter(cfg.Gateway.WhatsApp, rt.Paths.WhatsAppDB)
+		adapter.SetTranscriber(transcriber)
+		router.RegisterAdapter(adapter)
 	}
 	if discordEnabled {
 		envName := strings.TrimSpace(cfg.Gateway.Discord.TokenEnv)
@@ -115,7 +122,9 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 			return fmt.Errorf("gateway: discord is enabled but %s is empty; add it to %s",
 				envName, rt.Paths.EnvFile)
 		}
-		router.RegisterAdapter(gateway.NewDiscordAdapter(cfg.Gateway.Discord, token))
+		adapter := gateway.NewDiscordAdapter(cfg.Gateway.Discord, token)
+		adapter.SetTranscriber(transcriber)
+		router.RegisterAdapter(adapter)
 	}
 
 	scheduler := cron.NewScheduler(rt.Store, MakeCronJobExecutor(rt), router.Deliver, 0)
@@ -249,4 +258,30 @@ func runGatewayStatus(cmd *cobra.Command) error {
 	fmt.Fprintf(out, "  token env:          %s (%s)\n", envName, tokenState)
 	fmt.Fprintf(out, "Cron jobs: %d enabled / %d total\n", len(enabledJobs), len(allJobs))
 	return nil
+}
+
+// buildTranscriber builds the gateway speech-to-text client when stt.enabled
+// is set. It returns nil (and no error) when transcription is disabled.
+func buildTranscriber(cfg *config.Config, envFile string) (stt.Transcriber, error) {
+	if cfg == nil || !cfg.STT.Enabled {
+		return nil, nil
+	}
+	envName := strings.TrimSpace(cfg.STT.APIKeyEnv)
+	if envName == "" {
+		envName = config.DefaultSTTAPIKeyEnv
+	}
+	apiKey := strings.TrimSpace(os.Getenv(envName))
+	if apiKey == "" {
+		return nil, fmt.Errorf("gateway: stt is enabled but %s is empty; add it to %s", envName, envFile)
+	}
+	client, err := stt.New(stt.Config{
+		BaseURL:  cfg.STT.BaseURL,
+		APIKey:   apiKey,
+		Model:    cfg.STT.Model,
+		Language: cfg.STT.Language,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
 }

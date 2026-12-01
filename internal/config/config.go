@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -45,6 +46,11 @@ const (
 	DefaultRetryMaxRetries       = 3
 	DefaultRetryInitialBackoffMs = 500
 	DefaultRetryMaxBackoffMs     = 15000
+	// DefaultSTTBaseURL points at the OpenAI transcription endpoint; Groq is
+	// https://api.groq.com/openai/v1 (model whisper-large-v3).
+	DefaultSTTBaseURL   = "https://api.openai.com/v1"
+	DefaultSTTAPIKeyEnv = "OPENAI_API_KEY"
+	DefaultSTTModel     = "whisper-1"
 )
 
 // Approval modes understood by the command guard:
@@ -133,6 +139,8 @@ type Config struct {
 	// Budget enforces daily/session USD spending limits.
 	Budget  BudgetConfig  `yaml:"budget"`
 	Gateway GatewayConfig `yaml:"gateway"`
+	// STT transcribes voice/audio attachments received through gateways.
+	STT STTConfig `yaml:"stt"`
 	// Retry controls backoff for transient LLM request failures.
 	Retry RetryConfig `yaml:"retry"`
 	// Fallback selects an alternate provider/model when the primary fails.
@@ -363,6 +371,22 @@ type DiscordConfig struct {
 	AllowedChannelIDs []string `yaml:"allowed_channel_ids"`
 }
 
+// STTConfig configures speech-to-text for voice messages received through
+// WhatsApp and Discord. The endpoint must be OpenAI-Whisper compatible.
+type STTConfig struct {
+	// Enabled turns transcription of incoming voice/audio attachments on.
+	Enabled bool `yaml:"enabled"`
+	// BaseURL is the API root (OpenAI, Groq, or a compatible server) or the
+	// full /audio/transcriptions endpoint.
+	BaseURL string `yaml:"base_url,omitempty"`
+	// APIKeyEnv names the environment variable holding the API key.
+	APIKeyEnv string `yaml:"api_key_env,omitempty"`
+	// Model is the transcription model, e.g. whisper-1 or whisper-large-v3.
+	Model string `yaml:"model,omitempty"`
+	// Language is an optional ISO-639-1 hint such as "zh".
+	Language string `yaml:"language,omitempty"`
+}
+
 // DefaultConfig returns a fully populated configuration.
 func DefaultConfig() *Config {
 	return &Config{
@@ -406,6 +430,11 @@ func DefaultConfig() *Config {
 		MCPServers: map[string]MCPServerConfig{},
 		Gateway: GatewayConfig{
 			Discord: DiscordConfig{TokenEnv: DefaultDiscordTokenEnv},
+		},
+		STT: STTConfig{
+			BaseURL:   DefaultSTTBaseURL,
+			APIKeyEnv: DefaultSTTAPIKeyEnv,
+			Model:     DefaultSTTModel,
 		},
 		Retry: RetryConfig{
 			MaxRetries:       DefaultRetryMaxRetries,
@@ -530,6 +559,16 @@ func (c *Config) applyDefaults() {
 	if strings.TrimSpace(c.Gateway.Discord.TokenEnv) == "" {
 		c.Gateway.Discord.TokenEnv = d.Gateway.Discord.TokenEnv
 	}
+	if strings.TrimSpace(c.STT.BaseURL) == "" {
+		c.STT.BaseURL = d.STT.BaseURL
+	}
+	if strings.TrimSpace(c.STT.APIKeyEnv) == "" {
+		c.STT.APIKeyEnv = d.STT.APIKeyEnv
+	}
+	if strings.TrimSpace(c.STT.Model) == "" {
+		c.STT.Model = d.STT.Model
+	}
+	c.STT.Language = strings.TrimSpace(c.STT.Language)
 	// A zero backoff is never meaningful, so those fields fall back to the
 	// defaults. MaxRetries is deliberately not defaulted here: zero disables
 	// retries and must stay distinguishable from an unset field. Load starts
@@ -678,6 +717,19 @@ func (c *Config) Validate() error {
 	}
 	if c.Sandbox.PIDsLimit < 0 {
 		return fmt.Errorf("config: sandbox.pids_limit must not be negative, got %d", c.Sandbox.PIDsLimit)
+	}
+	if c.STT.Enabled {
+		base := strings.TrimSpace(c.STT.BaseURL)
+		u, err := url.Parse(base)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("config: invalid stt.base_url %q", c.STT.BaseURL)
+		}
+		if strings.TrimSpace(c.STT.APIKeyEnv) == "" {
+			return errors.New("config: stt.api_key_env must not be empty when stt is enabled")
+		}
+		if strings.TrimSpace(c.STT.Model) == "" {
+			return errors.New("config: stt.model must not be empty when stt is enabled")
+		}
 	}
 	return nil
 }

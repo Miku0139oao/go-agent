@@ -22,6 +22,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"go-agent/internal/config"
+	"go-agent/internal/stt"
 	"go-agent/internal/tools"
 )
 
@@ -160,13 +161,16 @@ type WhatsAppAdapter struct {
 	allowed []allowedJID
 	logger  waLog.Logger
 
-	mu        sync.Mutex
-	client    *whatsmeow.Client
-	ownJID    types.JID
-	onMessage func(context.Context, IncomingMessage)
-	stop      *stopSignal
-	stopRun   context.CancelFunc
-	started   bool
+	mu          sync.Mutex
+	client      *whatsmeow.Client
+	ownJID      types.JID
+	onMessage   func(context.Context, IncomingMessage)
+	stop        *stopSignal
+	stopRun     context.CancelFunc
+	started     bool
+	transcriber stt.Transcriber
+	// audioDownload overrides client.Download for tests.
+	audioDownload func(ctx context.Context, msg *waE2E.AudioMessage) ([]byte, error)
 
 	sentMu  sync.Mutex
 	sentIDs map[string]struct{}
@@ -199,6 +203,14 @@ func (a *WhatsAppAdapter) SetApprovalBroker(b *ApprovalBroker) {
 	if b != nil {
 		a.broker = b
 	}
+}
+
+// SetTranscriber enables voice-message transcription. A nil transcriber leaves
+// audio messages ignored.
+func (a *WhatsAppAdapter) SetTranscriber(t stt.Transcriber) {
+	a.mu.Lock()
+	a.transcriber = t
+	a.mu.Unlock()
 }
 
 // Broker exposes the approval broker.
@@ -347,6 +359,15 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 			text = caption
 		}
 		images = a.downloadWhatsAppImage(ctx, evt.Message.GetImageMessage(), mimeType)
+	}
+	if audioMIME, ok := eligibleWhatsAppAudio(evt.Message); ok {
+		if note := a.transcribeWhatsAppAudio(ctx, evt.Message.GetAudioMessage(), audioMIME); note != "" {
+			if strings.TrimSpace(text) == "" {
+				text = note
+			} else {
+				text = strings.TrimSpace(text) + "\n\n" + note
+			}
+		}
 	}
 	if strings.TrimSpace(text) == "" && len(images) == 0 {
 		return
@@ -627,6 +648,66 @@ func (a *WhatsAppAdapter) downloadWhatsAppImage(ctx context.Context, img *waE2E.
 		return nil
 	}
 	return []ImageAttachment{{MIMEType: mimeType, Data: data}}
+}
+
+// eligibleWhatsAppAudio reports whether msg carries a transcribable audio
+// attachment (voice notes arrive as audio/ogg; codecs=opus).
+func eligibleWhatsAppAudio(msg *waE2E.Message) (mimeType string, ok bool) {
+	audio := msg.GetAudioMessage()
+	if audio == nil {
+		return "", false
+	}
+	mimeType = NormalizeAudioMIME(audio.GetMimetype())
+	if mimeType == "" {
+		mimeType = "audio/ogg"
+	}
+	if !IsSupportedAudioMIME(mimeType) {
+		return "", false
+	}
+	if audio.GetFileLength() > MaxAudioBytesPerFile {
+		return "", false
+	}
+	return mimeType, true
+}
+
+// transcribeWhatsAppAudio downloads and transcribes one voice message. It
+// returns "" when transcription is unavailable or fails.
+func (a *WhatsAppAdapter) transcribeWhatsAppAudio(ctx context.Context, audio *waE2E.AudioMessage, mimeType string) string {
+	if audio == nil {
+		return ""
+	}
+	a.mu.Lock()
+	transcriber := a.transcriber
+	download := a.audioDownload
+	client := a.client
+	a.mu.Unlock()
+	if transcriber == nil {
+		return ""
+	}
+	var (
+		data []byte
+		err  error
+	)
+	switch {
+	case download != nil:
+		data, err = download(ctx, audio)
+	case client != nil:
+		data, err = client.Download(ctx, audio)
+	default:
+		return ""
+	}
+	if err != nil {
+		a.warnf("whatsapp: download audio: %v", err)
+		return ""
+	}
+	if len(data) == 0 {
+		return ""
+	}
+	if len(data) > MaxAudioBytesPerFile {
+		a.warnf("whatsapp: audio exceeds %d bytes; skipped", MaxAudioBytesPerFile)
+		return ""
+	}
+	return TranscribeAudioNote(ctx, transcriber, AudioAttachment{MIMEType: mimeType, Data: data}, a.warnf)
 }
 
 // warnf logs a non-fatal diagnostic when a logger is configured.

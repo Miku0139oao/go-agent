@@ -21,6 +21,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 
 	"go-agent/internal/config"
+	"go-agent/internal/stt"
 	"go-agent/internal/tools"
 )
 
@@ -59,15 +60,16 @@ type DiscordAdapter struct {
 	// production.
 	allowAnyImageHostForTest bool
 
-	mu        sync.Mutex
-	dc        *bot.Client
-	botUserID string
-	onMessage func(context.Context, IncomingMessage)
-	runCtx    context.Context
-	stopRun   context.CancelFunc
-	stop      *stopSignal
-	started   bool
-	wg        sync.WaitGroup
+	mu          sync.Mutex
+	dc          *bot.Client
+	botUserID   string
+	onMessage   func(context.Context, IncomingMessage)
+	runCtx      context.Context
+	stopRun     context.CancelFunc
+	stop        *stopSignal
+	started     bool
+	wg          sync.WaitGroup
+	transcriber stt.Transcriber
 }
 
 // NewDiscordAdapter creates the adapter. It does not connect; Start does. The
@@ -104,6 +106,14 @@ func (a *DiscordAdapter) SetApprovalBroker(b *ApprovalBroker) {
 	if b != nil {
 		a.broker = b
 	}
+}
+
+// SetTranscriber enables voice-message transcription. A nil transcriber leaves
+// audio attachments ignored.
+func (a *DiscordAdapter) SetTranscriber(t stt.Transcriber) {
+	a.mu.Lock()
+	a.transcriber = t
+	a.mu.Unlock()
 }
 
 // Broker exposes the approval broker.
@@ -316,12 +326,21 @@ func (a *DiscordAdapter) handleMessage(ctx context.Context, e *events.MessageCre
 		return
 	}
 
-	// Attachments are fetched before dispatch so the agent sees the image data
-	// with the message. A message carrying only an image (or only a bare
-	// mention) is still delivered.
+	// Attachments are fetched before dispatch so the agent sees the image and
+	// voice data with the message. A message carrying only an attachment (or
+	// only a bare mention) is still delivered.
 	images := a.extractImages(ctx, msg.Attachments)
-	if strings.TrimSpace(text) == "" && len(images) == 0 {
+	audioNotes := a.transcribeAudio(ctx, msg.Attachments)
+	if strings.TrimSpace(text) == "" && len(images) == 0 && len(audioNotes) == 0 {
 		return
+	}
+	if len(audioNotes) > 0 {
+		transcripts := strings.Join(audioNotes, "\n\n")
+		if strings.TrimSpace(text) == "" {
+			text = transcripts
+		} else {
+			text = strings.TrimSpace(text) + "\n\n" + transcripts
+		}
 	}
 
 	userID := author.ID.String()
@@ -640,7 +659,7 @@ func (a *DiscordAdapter) imageURLAllowed(raw string) bool {
 	return false
 }
 
-// downloadImage fetches one attachment. The size cap is enforced on the
+// downloadImage fetches one image attachment. The size cap is enforced on the
 // declared size before the request and on the bytes actually read, so a lying
 // Content-Length cannot exceed it.
 func (a *DiscordAdapter) downloadImage(ctx context.Context, att *discord.Attachment) (*ImageAttachment, error) {
@@ -648,11 +667,24 @@ func (a *DiscordAdapter) downloadImage(ctx context.Context, att *discord.Attachm
 	if mimeType == "" {
 		return nil, errors.New("discord: not a supported image")
 	}
-	if att.Size > MaxImageBytesPerFile {
-		return nil, errors.New("discord: image too large")
+	data, err := a.downloadAttachment(ctx, att, MaxImageBytesPerFile)
+	if err != nil {
+		return nil, err
+	}
+	return &ImageAttachment{
+		MIMEType: mimeType,
+		Data:     data,
+		Filename: strings.TrimSpace(att.Filename),
+	}, nil
+}
+
+// downloadAttachment fetches one Discord CDN attachment within maxBytes.
+func (a *DiscordAdapter) downloadAttachment(ctx context.Context, att *discord.Attachment, maxBytes int64) ([]byte, error) {
+	if int64(att.Size) > maxBytes {
+		return nil, errors.New("discord: attachment too large")
 	}
 	if !a.imageURLAllowed(att.URL) {
-		return nil, errors.New("discord: untrusted image URL")
+		return nil, errors.New("discord: untrusted attachment URL")
 	}
 
 	client := a.httpClient
@@ -661,31 +693,27 @@ func (a *DiscordAdapter) downloadImage(ctx context.Context, att *discord.Attachm
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(att.URL), nil)
 	if err != nil {
-		return nil, fmt.Errorf("discord: build image request: %w", err)
+		return nil, fmt.Errorf("discord: build attachment request: %w", err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("discord: fetch image: %w", err)
+		return nil, fmt.Errorf("discord: fetch attachment: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("discord: fetch image: status %d", resp.StatusCode)
+		return nil, fmt.Errorf("discord: fetch attachment: status %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxImageBytesPerFile+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("discord: read image: %w", err)
+		return nil, fmt.Errorf("discord: read attachment: %w", err)
 	}
-	if len(data) > MaxImageBytesPerFile {
-		return nil, errors.New("discord: image too large")
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("discord: attachment too large")
 	}
 	if len(data) == 0 {
-		return nil, errors.New("discord: empty image")
+		return nil, errors.New("discord: empty attachment")
 	}
-	return &ImageAttachment{
-		MIMEType: mimeType,
-		Data:     data,
-		Filename: strings.TrimSpace(att.Filename),
-	}, nil
+	return data, nil
 }
 
 // extractImages downloads up to MaxImagesPerMessage supported image
@@ -710,6 +738,73 @@ func (a *DiscordAdapter) extractImages(ctx context.Context, atts []discord.Attac
 		return nil
 	}
 	return images
+}
+
+// audioAttachmentMIME returns the normalized MIME type of att when it is a
+// supported audio attachment, falling back to the filename extension.
+func audioAttachmentMIME(att *discord.Attachment) string {
+	if att == nil {
+		return ""
+	}
+	contentType := ""
+	if att.ContentType != nil {
+		contentType = *att.ContentType
+	}
+	if mime := NormalizeAudioMIME(contentType); IsSupportedAudioMIME(mime) {
+		return mime
+	}
+	switch strings.ToLower(path.Ext(att.Filename)) {
+	case ".ogg", ".oga", ".opus":
+		return "audio/ogg"
+	case ".mp3":
+		return "audio/mpeg"
+	case ".m4a":
+		return "audio/mp4"
+	case ".wav":
+		return "audio/wav"
+	case ".webm":
+		return "audio/webm"
+	case ".flac":
+		return "audio/flac"
+	case ".amr":
+		return "audio/amr"
+	}
+	return ""
+}
+
+// transcribeAudio downloads up to MaxAudioPerMessage audio attachments and
+// returns their "[語音轉錄] ..." blocks. It is a no-op without a transcriber,
+// and failures never block the message.
+func (a *DiscordAdapter) transcribeAudio(ctx context.Context, atts []discord.Attachment) []string {
+	a.mu.Lock()
+	transcriber := a.transcriber
+	a.mu.Unlock()
+	if transcriber == nil {
+		return nil
+	}
+	var notes []string
+	for i := range atts {
+		if len(notes) >= MaxAudioPerMessage {
+			break
+		}
+		mimeType := audioAttachmentMIME(&atts[i])
+		if mimeType == "" {
+			continue
+		}
+		data, err := a.downloadAttachment(ctx, &atts[i], MaxAudioBytesPerFile)
+		if err != nil {
+			continue
+		}
+		note := TranscribeAudioNote(ctx, transcriber, AudioAttachment{
+			MIMEType: mimeType,
+			Data:     data,
+			Filename: strings.TrimSpace(atts[i].Filename),
+		}, nil)
+		if note != "" {
+			notes = append(notes, note)
+		}
+	}
+	return notes
 }
 
 // RequestApproval sends an approval prompt with native buttons and waits for a
