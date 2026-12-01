@@ -273,6 +273,12 @@ func (l *loopbackServer) wait(ctx context.Context, wantState string, timeout tim
 	}
 	select {
 	case res := <-l.result:
+		// Drain the in-flight callback response before tearing the listener
+		// down; an immediate Close can truncate the confirmation page and
+		// surface as EOF on the client.
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_ = server.Shutdown(shutdownCtx)
+		cancel()
 		return res, nil
 	case <-waitCtx.Done():
 		if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
