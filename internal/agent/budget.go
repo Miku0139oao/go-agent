@@ -71,15 +71,29 @@ func CheckSpendBudget(ctx context.Context, st *store.Store, b config.BudgetConfi
 	if st == nil || (b.DailyUSDLimit <= 0 && b.SessionUSDLimit <= 0) {
 		return false, ""
 	}
+	if ctx.Err() != nil {
+		// The turn is already being canceled and the pending model call will
+		// fail with that error; a ledger read failing for the same reason must
+		// not be reported as a budget breach.
+		return false, ""
+	}
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	var reasons []string
 	if b.DailyUSDLimit > 0 {
-		if spent, err := st.UsageUSDSince(ctx, dayStart); err == nil && spent >= b.DailyUSDLimit {
+		switch spent, err := st.UsageUSDSince(ctx, dayStart); {
+		case err != nil:
+			// Fail closed: a hard cap that silently stops enforcing itself
+			// whenever the ledger cannot be read is not a hard cap.
+			reasons = append(reasons, fmt.Sprintf("daily budget check failed (%v)", err))
+		case spent >= b.DailyUSDLimit:
 			reasons = append(reasons, fmt.Sprintf("daily budget $%.2f reached ($%.2f spent)", b.DailyUSDLimit, spent))
 		}
 	}
 	if b.SessionUSDLimit > 0 && strings.TrimSpace(sessionID) != "" {
-		if spent, err := st.SessionUsageUSD(ctx, sessionID); err == nil && spent >= b.SessionUSDLimit {
+		switch spent, err := st.SessionUsageUSD(ctx, sessionID); {
+		case err != nil:
+			reasons = append(reasons, fmt.Sprintf("session budget check failed (%v)", err))
+		case spent >= b.SessionUSDLimit:
 			reasons = append(reasons, fmt.Sprintf("session budget $%.2f reached ($%.2f spent)", b.SessionUSDLimit, spent))
 		}
 	}

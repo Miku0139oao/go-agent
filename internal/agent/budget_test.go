@@ -185,3 +185,42 @@ func TestSubagentBudgetWarnContinues(t *testing.T) {
 		t.Fatalf("provider calls = %d, want 1", got)
 	}
 }
+
+// TestCheckSpendBudgetFailsClosed pins the guard: when the ledger cannot be
+// read, the hard cap must refuse spending instead of silently disabling
+// itself, and the reason must say why.
+func TestCheckSpendBudgetFailsClosed(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	b := config.BudgetConfig{DailyUSDLimit: 1, SessionUSDLimit: 1}
+	exceeded, msg := CheckSpendBudget(context.Background(), st, b, "sess-x", time.Now())
+	if !exceeded {
+		t.Fatal("CheckSpendBudget() = not exceeded with an unreadable ledger, want fail-closed")
+	}
+	if !strings.Contains(msg, "check failed") {
+		t.Fatalf("msg = %q, want a check-failed reason", msg)
+	}
+}
+
+// TestCheckSpendBudgetSkipsCanceledContext keeps a canceled turn reporting as
+// canceled: the pending call fails with ctx.Err(), not a false budget breach.
+func TestCheckSpendBudgetSkipsCanceledContext(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	b := config.BudgetConfig{DailyUSDLimit: 1, SessionUSDLimit: 1}
+	if exceeded, msg := CheckSpendBudget(ctx, st, b, "sess-y", time.Now()); exceeded {
+		t.Fatalf("CheckSpendBudget with canceled ctx = exceeded (%q), want skipped", msg)
+	}
+}
