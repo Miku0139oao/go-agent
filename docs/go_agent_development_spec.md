@@ -182,3 +182,29 @@
 2. **第二批（讓背景自動化真正省錢好用）**：`2.1` → `2.2` → `3.3`
 3. **第三批（強化開發工作流與擴充性）**：`3.1` → `3.2` → `2.3` → `4.2`
 4. **第四批（24/7 掛機與正式發布）**：`4.1` → `4.3` → `3.4` → `4.4`
+
+---
+
+## 使用者補充需求（2026-12-01）
+
+以下為使用者於 2026-12-01 補充的效能缺口分析。與上列規格重疊處以原規格為準；差異與優先序如下。
+
+### A. TTFT 插隊項（`1.2` 完成後、`1.3` 之前）
+
+1. **MCP 啟動非阻塞與 Lazy Schema（補充 3.2）**：`internal/mcp/manager.go` 的 `ConnectAll` 目前同步循序連線並探索所有 server，會拖慢啟動與首字延遲。要求：啟動時背景並行連線，工具就緒前不阻塞會話；`ServerConfig` 支援 `include`/`exclude` glob；lazy schema（以 `mcp_search`／`mcp_describe` 按需展開工具定義）；session 斷線自動重連。OAuth 2.1 PKCE（`mcp_tokens.json` 0600）仍留在第三批。
+2. **輔助低延遲模型路由（提前 3.4）**：目前只有 `summary_model`。壓縮摘要、會話標題與背景審查應可各自覆寫為輕量模型，直接降低壓縮觸發時的體感卡頓。其餘 3.4 項目（OpenAI Responses API、原生 Gemini）維持原排程。
+
+### B. 原排程中須包含的差異
+
+3. **子代理不得阻塞主迴圈（3.1）**：`internal/agent/subagent.go` 以 errgroup 內部並行，但 `g.Wait()` 仍讓呼叫端等待最慢者，且所有 `runOne` 共用同一 `WorkingDir`。要求：`worktree_isolation` 與 `async` 模式（背景執行、狀態寫入 `state.db`、可查詢／取消／steer），主代理不被阻塞。
+4. **Cron 時區與退避重試（2.1）**：`scheduler.go` 目前固定以 UTC 計算 `sched.Next`，`cron_jobs` 無 `timezone` 欄、失敗無重試。落地 2.1 時必須包含 per-job IANA `timezone`，以及 1m→5m→15m（最多 3 次）退避重試與通知去重。
+
+### C. 現況對照（已核實）
+
+- `internal/tools` 與 `internal/gateway` 已有 32KB head+tail 截斷，缺 spill-to-disk（併入 1.3）。
+- `/rollback` 目前不存在（4.2）。
+- 語音 STT 目前不存在（4.1）。
+
+### D. 調整後執行順序
+
+`1.1` → `1.2` → **A1（MCP 非阻塞／lazy／重連）** → **A2（輔助模型路由）** → `1.3` → `1.4` → `2.1` → `2.2` → `3.3` → `3.1` → `3.2`（含 OAuth） → `2.3` → `4.2` → `4.1` → `4.3` → `3.4`（其餘） → `4.4`
