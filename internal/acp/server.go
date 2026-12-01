@@ -257,6 +257,8 @@ func (s *Server) dispatchRequest(ctx context.Context, msg RPCMessage) {
 		s.handleSetMode(msg)
 	case "session/set_model":
 		s.handleSetModel(ctx, msg)
+	case "session/steer":
+		s.handleSteer(msg)
 	case "session/prompt":
 		// Defensive: not reached through handleRequest.
 		s.startPrompt(ctx, msg)
@@ -449,6 +451,31 @@ func (s *Server) handleCancelRequest(msg RPCMessage) {
 	}
 	s.cancelSession(p.SessionID)
 	s.sendResult(msg.ID, struct{}{})
+}
+
+// handleSteer delivers mid-turn guidance without cancelling the prompt. The
+// session may queue it when no prompt is active; the next prompt then sees it.
+func (s *Server) handleSteer(msg RPCMessage) {
+	var p SessionSteerParams
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.sendError(msg.ID, ErrCodeInvalidParams, "invalid session/steer params: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(p.Text) == "" {
+		s.sendError(msg.ID, ErrCodeInvalidParams, "session/steer: text is required")
+		return
+	}
+	st := s.lookupSession(p.SessionID)
+	if st == nil {
+		s.sendError(msg.ID, ErrCodeInvalidParams, fmt.Sprintf("unknown session %q", p.SessionID))
+		return
+	}
+	steerer, ok := st.sess.(SteerProvider)
+	if !ok || !steerer.Steer(p.Text) {
+		s.sendError(msg.ID, ErrCodeInvalidRequest, "session "+p.SessionID+" does not accept steering")
+		return
+	}
+	s.sendResult(msg.ID, map[string]string{"status": "queued"})
 }
 
 func (s *Server) handleSetMode(msg RPCMessage) {

@@ -26,9 +26,10 @@ const (
 	DefaultTypingInterval = 5 * time.Second
 
 	// DefaultStreamEditInterval is the minimum spacing between edits of one
-	// live progress message, so a fast stream cannot exhaust Discord's edit
-	// rate limit.
-	DefaultStreamEditInterval = 800 * time.Millisecond
+	// live progress message. Discord rate-limits message edits per channel
+	// (roughly five per five seconds); 1.5s keeps a long turn comfortably under
+	// that budget, and failed edits additionally trigger an exponential backoff.
+	DefaultStreamEditInterval = 1500 * time.Millisecond
 
 	// liveEditMaxRunes bounds one live-edited message. Edits replace the whole
 	// body, so it matches the Discord chunk budget.
@@ -52,6 +53,7 @@ const (
 // helpText is the reply for /help.
 const helpText = `Available commands:
 /stop — cancel the active turn
+/steer <guidance> — redirect the active turn without restarting it
 /new or /reset — start a fresh session
 /status — session, model, token, approval and effort info
 /compress — compress conversation history now
@@ -139,10 +141,12 @@ type chatState struct {
 	targetMu sync.Mutex
 	target   Target
 
-	// cancelMu guards only activeCancel. It is deliberately separate from mu
-	// so /stop never blocks behind an in-flight turn.
+	// cancelMu guards activeCancel and activeRunner. It is deliberately
+	// separate from mu so /stop and /steer never block behind an in-flight
+	// turn.
 	cancelMu     sync.Mutex
 	activeCancel context.CancelFunc
+	activeRunner *agent.SessionRunner
 }
 
 // NewRouter creates a router. A nil Config falls back to the defaults, and a
@@ -365,6 +369,8 @@ func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingM
 		} else {
 			r.reply(ctx, adapter, msg.Target, "No active turn to stop.")
 		}
+	case "/steer":
+		r.commandSteer(ctx, adapter, msg, ch, args)
 	case "/new", "/reset":
 		r.reply(ctx, adapter, msg.Target, r.commandNew(ctx, ch, msg.Target))
 	case "/status":
@@ -394,6 +400,22 @@ func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingM
 	}
 }
 
+// commandSteer injects guidance into the active turn without cancelling it.
+// When no turn is running, the text becomes an ordinary prompt, so guidance is
+// never silently dropped.
+func (r *Router) commandSteer(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, args string) {
+	text := strings.TrimSpace(args)
+	if text == "" {
+		r.reply(ctx, adapter, msg.Target, "Usage: /steer <guidance for the active turn>")
+		return
+	}
+	if ch.steerActive(text) {
+		r.reply(ctx, adapter, msg.Target, "Steering the active turn.")
+		return
+	}
+	r.runTurn(ctx, adapter, msg, ch, text)
+}
+
 // runTurn executes one agent turn for a chat. The whole turn, including the
 // reply, runs under ch.mu, so messages in the same chat queue up while other
 // chats proceed independently.
@@ -417,7 +439,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 	ch.setTarget(msg.Target)
 
 	turnCtx, cancel := context.WithCancel(ctx)
-	ch.beginTurn(cancel)
+	ch.beginTurn(runner, cancel)
 	defer func() {
 		cancel()
 		ch.endTurn()
@@ -549,7 +571,11 @@ type liveTurn struct {
 	streamed  strings.Builder
 	lastBody  string
 	lastEdit  time.Time
-	closed    bool
+	// backoff grows after a failed edit (typically a platform rate limit) and
+	// decays on the next success, so a throttled adapter is retried less and
+	// less aggressively instead of hammering the same bucket.
+	backoff time.Duration
+	closed  bool
 
 	kick     chan struct{}
 	done     chan struct{}
@@ -661,7 +687,7 @@ func (l *liveTurn) run() {
 		}
 
 		l.mu.Lock()
-		wait := l.interval - l.now().Sub(l.lastEdit)
+		wait := l.interval + l.backoff - l.now().Sub(l.lastEdit)
 		closed := l.closed
 		l.mu.Unlock()
 		if closed {
@@ -703,8 +729,25 @@ func (l *liveTurn) publish() {
 	if err := l.editable.EditText(editCtx, l.target, messageID, body); err == nil {
 		l.mu.Lock()
 		l.lastBody = body
+		l.backoff = 0
 		l.mu.Unlock()
+		return
 	}
+	l.mu.Lock()
+	// Exponential backoff on failure: start at 3s and cap at 30s. Resetting
+	// lastEdit makes the next attempt wait at least interval+backoff even when
+	// events keep arriving.
+	l.lastEdit = l.now()
+	switch {
+	case l.backoff == 0:
+		l.backoff = 3 * time.Second
+	case l.backoff < 30*time.Second:
+		l.backoff *= 2
+		if l.backoff > 30*time.Second {
+			l.backoff = 30 * time.Second
+		}
+	}
+	l.mu.Unlock()
 }
 
 // renderLocked builds the current live view, redacted and clipped to one
@@ -1478,18 +1521,32 @@ func (c *chatState) currentTarget() Target {
 	return c.target
 }
 
-// beginTurn records the cancel func of an in-flight turn.
-func (c *chatState) beginTurn(cancel context.CancelFunc) {
+// beginTurn records the runner and cancel func of an in-flight turn.
+func (c *chatState) beginTurn(runner *agent.SessionRunner, cancel context.CancelFunc) {
 	c.cancelMu.Lock()
 	defer c.cancelMu.Unlock()
+	c.activeRunner = runner
 	c.activeCancel = cancel
 }
 
-// endTurn clears the in-flight turn's cancel func.
+// endTurn clears the in-flight turn state.
 func (c *chatState) endTurn() {
 	c.cancelMu.Lock()
 	defer c.cancelMu.Unlock()
+	c.activeRunner = nil
 	c.activeCancel = nil
+}
+
+// steerActive queues guidance for the in-flight turn. It reports false when no
+// turn is running (or the runner rejected the text).
+func (c *chatState) steerActive(text string) bool {
+	c.cancelMu.Lock()
+	runner := c.activeRunner
+	c.cancelMu.Unlock()
+	if runner == nil {
+		return false
+	}
+	return runner.Steer(text)
 }
 
 // stopActive cancels the in-flight turn, reporting whether one was active.

@@ -302,6 +302,13 @@ type SessionSetModelParams struct {
 	ModelID   string `json:"modelId"`
 }
 
+// SessionSteerParams is the session/steer request payload. Steer does not
+// cancel the active prompt: the text reaches the model at its next step.
+type SessionSteerParams struct {
+	SessionID string `json:"sessionId"`
+	Text      string `json:"text"`
+}
+
 // ---------------------------------------------------------------------------
 // prompt content
 // ---------------------------------------------------------------------------
@@ -628,6 +635,12 @@ type Session interface {
 // advertised.
 type ModeProvider interface {
 	Modes() []SessionMode
+}
+
+// SteerProvider is an optional Session extension that accepts mid-turn
+// guidance. A session without it refuses session/steer.
+type SteerProvider interface {
+	Steer(text string) bool
 }
 
 // Backend creates sessions for the ACP server.

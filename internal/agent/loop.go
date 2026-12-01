@@ -21,14 +21,25 @@ import (
 
 // Defaults used when RunnerConfig leaves a field unset.
 const (
-	defaultMaxIterations = 25
+	defaultMaxIterations = 100
 	defaultContextWindow = 128000
-	defaultCompressAt    = 0.75
+	defaultCompressAt    = 0.7
 	// maxTitleRunes bounds the auto-generated session title.
 	maxTitleRunes = 60
 	// summarizeToolOutputCap bounds tool output stored in the transcript.
 	summarizeToolOutputCap = 60 * 1024
+	// defaultStallRepeats is how many consecutive identical tool-call batches
+	// count as a stall. A model that repeats the exact same calls with the same
+	// arguments is looping, not making progress; aborting is cheaper than
+	// running out the iteration budget.
+	defaultStallRepeats = 5
 )
+
+// steerMessagePrefix marks a mid-turn steering message in the persisted
+// transcript and on the wire. It is a standalone user message (never smeared
+// onto a tool result) so assistant(tool_calls) → tool → user stays a legal
+// sequence for every provider.
+const steerMessagePrefix = "[Steering message — the user sent this mid-turn to redirect you. It takes precedence over earlier guidance for the rest of this turn.]\n"
 
 // memoryNudge is appended to the in-flight user message — never to stored
 // history or the frozen system prompt — to prompt durable learning.
@@ -95,6 +106,12 @@ type SessionRunner struct {
 	// lastPromptTokens is the provider-reported prompt size of the most recent
 	// call, used alongside EstimateTokens to trigger compression.
 	lastPromptTokens int
+
+	// steerMu guards pendingSteer. It is deliberately separate from mu: a turn
+	// holds mu for its whole duration, while Steer must be callable at any time
+	// (that is the point of steering).
+	steerMu      sync.Mutex
+	pendingSteer []string
 }
 
 // NewSessionRunner creates a runner for a new session, or resumes the session
@@ -385,9 +402,22 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 
 	usedTools := false
 	turnThinking := make(map[int64][]llm.ThinkingBlock)
+	lastBatchSig := ""
+	repeatedBatches := 0
+	// A steer that never reaches the model (the turn was cancelled, or it landed
+	// just as the final answer was produced) is still persisted before returning,
+	// so the next turn sees it as an ordinary user message instead of losing it.
+	defer r.flushLeftoverSteer()
 	for iter := 0; iter < r.maxIterations; iter++ {
 		if err := ctx.Err(); err != nil {
 			return result, err
+		}
+
+		// Deliver any steer queued since the previous model call (for example
+		// while the previous request was streaming). It lands after the newest
+		// tool result and before this request.
+		if err := r.deliverPendingSteer(ctx); err != nil {
+			return nil, fmt.Errorf("agent: persist steering message: %w", err)
 		}
 
 		msgs, err := r.wireMessages(ctx, nudge, userMsg.ID, images, turnThinking)
@@ -424,12 +454,35 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 		}
 
 		if len(resp.ToolCalls) == 0 {
+			if r.hasPendingSteer() {
+				// A steer arrived while the model was writing its final answer.
+				// Deliver it and let the model respond instead of ending here.
+				continue
+			}
 			r.finishTurn(usedTools)
 			emit(sink, Event{Type: EventDone, Text: resp.Content})
 			r.maybeScheduleReview(ctx, userMessage, resp.Content, result.ToolCallsExecuted)
 			return result, nil
 		}
 		usedTools = true
+
+		// Stall detection: the exact same tool batch repeated without any other
+		// progress is a loop, not work. Abort early with a clear error instead of
+		// burning the remaining iteration budget.
+		if sig := toolBatchSignature(resp.ToolCalls); sig != "" {
+			if sig == lastBatchSig {
+				repeatedBatches++
+			} else {
+				lastBatchSig, repeatedBatches = sig, 1
+			}
+			if repeatedBatches >= defaultStallRepeats {
+				r.finishTurn(usedTools)
+				err := fmt.Errorf("agent: aborted after %d identical tool-call rounds without progress (possible loop)", repeatedBatches)
+				emit(sink, Event{Type: EventError, Err: err})
+				return result, err
+			}
+		}
+
 		outs := r.executeToolCalls(ctx, resp.ToolCalls, sink)
 		result.ToolCallsExecuted += len(outs)
 
@@ -459,6 +512,12 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 			return result, err
 		}
 
+		// Deliver a steer sent during tool execution before the (possibly slow)
+		// compression pass, so it reaches the next request promptly.
+		if err := r.deliverPendingSteer(ctx); err != nil {
+			return nil, fmt.Errorf("agent: persist steering message: %w", err)
+		}
+
 		// Re-check compression between iterations: tool output can be large.
 		if err := r.maybeCompress(ctx, sink, result); err != nil {
 			return nil, err
@@ -469,6 +528,127 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	err := fmt.Errorf("agent: reached max iterations (%d) without a final answer", r.maxIterations)
 	emit(sink, Event{Type: EventError, Err: err})
 	return result, err
+}
+
+// Steer queues mid-turn guidance for the running turn. It is delivered to the
+// model as a standalone user message after the newest tool result (or before
+// the next request when no tool batch is pending), and it is persisted in the
+// session transcript so a later turn still sees it. Steer never takes the turn
+// mutex, so it returns immediately even while a model call is streaming.
+//
+// It reports false when text is empty. A steer sent while no turn is running
+// stays queued and is delivered at the start of the next turn.
+func (r *SessionRunner) Steer(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	r.steerMu.Lock()
+	r.pendingSteer = append(r.pendingSteer, text)
+	r.steerMu.Unlock()
+	return true
+}
+
+// PendingSteer reports how many steering messages are queued but not yet
+// delivered to the model.
+func (r *SessionRunner) PendingSteer() int {
+	r.steerMu.Lock()
+	defer r.steerMu.Unlock()
+	return len(r.pendingSteer)
+}
+
+func (r *SessionRunner) hasPendingSteer() bool {
+	r.steerMu.Lock()
+	defer r.steerMu.Unlock()
+	return len(r.pendingSteer) > 0
+}
+
+func (r *SessionRunner) takePendingSteer() []string {
+	r.steerMu.Lock()
+	defer r.steerMu.Unlock()
+	if len(r.pendingSteer) == 0 {
+		return nil
+	}
+	out := r.pendingSteer
+	r.pendingSteer = nil
+	return out
+}
+
+func (r *SessionRunner) requeueSteer(texts ...string) {
+	if len(texts) == 0 {
+		return
+	}
+	r.steerMu.Lock()
+	r.pendingSteer = append(append([]string(nil), texts...), r.pendingSteer...)
+	r.steerMu.Unlock()
+}
+
+// deliverPendingSteer persists every queued steer as a user message. On a
+// persistence failure the undelivered texts are put back at the front of the
+// queue so the next attempt preserves their order.
+func (r *SessionRunner) deliverPendingSteer(ctx context.Context) error {
+	texts := r.takePendingSteer()
+	for i, text := range texts {
+		if err := r.persistSteer(ctx, text); err != nil {
+			r.requeueSteer(texts[i:]...)
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *SessionRunner) persistSteer(ctx context.Context, text string) error {
+	msg := &store.Message{
+		SessionID: r.session.ID,
+		Role:      "user",
+		Content:   steerMessagePrefix + text,
+	}
+	if err := r.cfg.Store.AppendMessage(ctx, msg); err != nil {
+		return fmt.Errorf("append steering message: %w", err)
+	}
+	return nil
+}
+
+// flushLeftoverSteer persists steers that arrived after the last model call.
+// It uses a detached context because the turn is already ending, possibly
+// because it was cancelled.
+func (r *SessionRunner) flushLeftoverSteer() {
+	texts := r.takePendingSteer()
+	if len(texts) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for i, text := range texts {
+		if err := r.persistSteer(ctx, text); err != nil {
+			r.requeueSteer(texts[i:]...)
+			return
+		}
+	}
+}
+
+// toolBatchSignature renders the identity of one tool-call batch for stall
+// detection. Arguments are canonicalized so formatting differences do not hide
+// an otherwise identical repeat.
+func toolBatchSignature(calls []llm.ToolCall) string {
+	if len(calls) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, call := range calls {
+		args := strings.TrimSpace(call.Arguments)
+		var v any
+		if err := json.Unmarshal([]byte(args), &v); err == nil {
+			if compact, err := json.Marshal(v); err == nil {
+				args = string(compact)
+			}
+		}
+		b.WriteString(call.Name)
+		b.WriteByte(0)
+		b.WriteString(args)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 // finishTurn advances the nudge bookkeeping after a turn.

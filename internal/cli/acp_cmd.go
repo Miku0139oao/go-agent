@@ -239,6 +239,11 @@ func (s *acpSession) Modes() []acp.SessionMode {
 	}
 }
 
+// Steer queues mid-turn guidance for the running prompt (acp.SteerProvider).
+func (s *acpSession) Steer(text string) bool {
+	return s.runner.Steer(text)
+}
+
 // RunPrompt runs one turn, forwarding streaming events to sink.
 func (s *acpSession) RunPrompt(ctx context.Context, in acp.PromptInput, sink func(acp.TurnEvent)) error {
 	images := make([]llm.ImagePart, 0, len(in.Images))

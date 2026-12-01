@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,6 +196,9 @@ type editableMockAdapter struct {
 	edits      []editCall
 	nextID     int
 	failCreate bool
+	// failEdits makes the next N EditText calls fail, simulating a platform
+	// rate limit.
+	failEdits int
 }
 
 func newEditableMockAdapter(name string) *editableMockAdapter {
@@ -217,7 +221,17 @@ func (a *editableMockAdapter) EditText(_ context.Context, target Target, message
 	a.editMu.Lock()
 	defer a.editMu.Unlock()
 	a.edits = append(a.edits, editCall{MessageID: messageID, Text: text})
+	if a.failEdits > 0 {
+		a.failEdits--
+		return errors.New("editable mock: edit rate limited")
+	}
 	return nil
+}
+
+func (a *editableMockAdapter) setFailEdits(n int) {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	a.failEdits = n
 }
 
 func (a *editableMockAdapter) setFailCreate(fail bool) {
@@ -1317,6 +1331,110 @@ func TestRouterLiveProgressStreamsToolStatus(t *testing.T) {
 		if strings.Contains(text, "final answer") {
 			t.Fatalf("final answer was also sent as a plain message: %q", text)
 		}
+	}
+}
+
+func TestRouterSteerCommandRedirectsActiveTurn(t *testing.T) {
+	f := newRouterFixture(t)
+	adapter := newMockAdapter("discord")
+	router := f.makeRouter(adapter)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	var calls atomic.Int32
+	f.provider.setFn(func(ctx context.Context, _ llm.ChatRequest) (*llm.CompletionResponse, error) {
+		if calls.Add(1) == 1 {
+			startOnce.Do(func() { close(started) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &llm.CompletionResponse{Content: "first answer"}, nil
+		}
+		return &llm.CompletionResponse{Content: "steered answer"}, nil
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendMessage(t, router, adapter, "chat-steer", "user-1", "start working")
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first model call never started")
+	}
+
+	// /steer must be handled while the turn holds the chat mutex.
+	router.HandleMessage(context.Background(), adapter, IncomingMessage{
+		ID:     "msg-steer",
+		Target: Target{Platform: "discord", ChatID: "chat-steer", UserID: "user-1"},
+		Text:   "/steer focus on tests",
+		IsDM:   true,
+	})
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn did not finish after steering")
+	}
+
+	requests := f.provider.snapshotRequests()
+	if len(requests) < 2 {
+		t.Fatalf("model calls = %d, want at least 2", len(requests))
+	}
+	msgs := requests[1].Messages
+	last := msgs[len(msgs)-1]
+	if last.Role != llm.RoleUser || !strings.Contains(last.Content, "focus on tests") {
+		t.Fatalf("second request did not carry the steering message: %+v", last)
+	}
+	texts := adapter.sentTexts()
+	joined := strings.Join(texts, "\n")
+	if !strings.Contains(joined, "Steering the active turn.") {
+		t.Fatalf("steer acknowledgement missing: %q", texts)
+	}
+	if !strings.Contains(joined, "steered answer") {
+		t.Fatalf("final steered answer missing: %q", texts)
+	}
+}
+
+func TestLiveTurnEditFailureBacksOff(t *testing.T) {
+	adapter := newEditableMockAdapter("discord")
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, time.Millisecond)
+	live.begin(context.Background())
+	adapter.setFailEdits(100)
+
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		live.handle(agent.Event{Type: agent.EventTextDelta, Text: "token "})
+		time.Sleep(2 * time.Millisecond)
+	}
+	edits := adapter.editCalls()
+	live.stopWorker()
+	if len(edits) != 1 {
+		t.Fatalf("edit attempts = %d, want 1 (backoff must stop hammering)", len(edits))
+	}
+	live.mu.Lock()
+	backoff := live.backoff
+	live.mu.Unlock()
+	if backoff < 3*time.Second {
+		t.Fatalf("backoff = %v, want at least 3s after a failed edit", backoff)
+	}
+
+	// A successful edit clears the backoff again.
+	adapter.setFailEdits(0)
+	live.mu.Lock()
+	live.closed = false
+	live.lastBody = ""
+	live.mu.Unlock()
+	live.publish()
+	live.mu.Lock()
+	backoff = live.backoff
+	live.mu.Unlock()
+	if backoff != 0 {
+		t.Fatalf("backoff after success = %v, want 0", backoff)
 	}
 }
 

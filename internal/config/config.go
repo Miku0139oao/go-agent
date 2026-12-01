@@ -17,13 +17,16 @@ import (
 
 // Defaults applied by DefaultConfig and by Load when a field is unset.
 const (
-	DefaultProvider              = "openai"
-	DefaultModel                 = "gpt-4o"
-	DefaultContextWindow         = 128000
-	DefaultMaxTokens             = 8192
-	DefaultCompressThreshold     = 0.75
-	DefaultApprovalMode          = "ask"
-	DefaultMaxIterations         = 25
+	DefaultProvider          = "openai"
+	DefaultModel             = "gpt-4o"
+	DefaultContextWindow     = 128000
+	DefaultMaxTokens         = 8192
+	DefaultCompressThreshold = 0.7
+	DefaultApprovalMode      = "ask"
+	// DefaultMaxIterations bounds one turn's ReAct iterations. It is deliberately
+	// generous: stalling is detected separately (see agent.defaultStallRepeats),
+	// so a low cap would truncate legitimate multi-file work mid-way.
+	DefaultMaxIterations         = 100
 	DefaultMemoryCharLimit       = 2200
 	DefaultUserCharLimit         = 1375
 	DefaultNudgeTurns            = 10

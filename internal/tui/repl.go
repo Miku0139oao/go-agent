@@ -93,6 +93,7 @@ func slashRegistry() []slashSpec {
 	return []slashSpec{
 		{name: "help", usage: "/help", summary: "show this help", run: slashHelp},
 		{name: "status", usage: "/status", summary: "session, model, token and approval status", run: slashStatus},
+		{name: "steer", usage: "/steer <guidance>", summary: "redirect the running turn (the TUI also steers on any message while busy)", run: slashSteer},
 		{name: "new", usage: "/new", summary: "start a new session", run: slashNew},
 		{name: "model", usage: "/model [provider:]<model>", summary: "switch provider/model", run: slashModel},
 		{name: "compress", usage: "/compress", summary: "compress the conversation history", run: slashCompress},
@@ -194,6 +195,25 @@ func slashStatus(ctx context.Context, s *Session, _ []string) (string, bool, err
 		formatCount(stats.InputTokens), formatCount(stats.OutputTokens), cache)
 	fmt.Fprintf(&b, "approval  %s", approvalModeLabel(guardMode(s.Opts.Guard)))
 	return b.String(), false, nil
+}
+
+// slashSteer queues guidance for the running turn. The TUI intercepts /steer
+// so it can deliver guidance even while its own submit path is busy; reaching
+// this handler from the plain REPL means no turn is running, and the guidance
+// becomes the next turn's first user message.
+func slashSteer(_ context.Context, s *Session, args []string) (string, bool, error) {
+	text := strings.TrimSpace(strings.Join(args, " "))
+	if text == "" {
+		return "usage: /steer <guidance for the active turn>", false, nil
+	}
+	runner, err := s.Active()
+	if err != nil {
+		return "", false, err
+	}
+	if !runner.Steer(text) {
+		return "steering message was empty", false, nil
+	}
+	return "steering message queued — it reaches the model at the next step", false, nil
 }
 
 func slashNew(ctx context.Context, s *Session, _ []string) (string, bool, error) {

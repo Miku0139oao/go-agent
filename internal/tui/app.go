@@ -385,16 +385,29 @@ func (m *Model) submit() tea.Cmd {
 	if value == "" {
 		return nil
 	}
-	if m.busy || m.slashPending {
+	if m.slashPending {
 		m.appendNotice("still working — wait for the current operation to finish")
 		m.rerender()
 		return nil
+	}
+	if m.busy {
+		return m.submitWhileBusy(value)
 	}
 
 	m.input.Reset()
 
 	if strings.HasPrefix(value, "/") {
-		return m.executeSlash(value)
+		// /steer with no active turn is simply the next prompt.
+		if slashName(value) == "steer" {
+			value = strings.TrimSpace(strings.TrimPrefix(value, strings.Fields(value)[0]))
+			if value == "" {
+				m.appendNotice("usage: /steer <guidance for the active turn>")
+				m.rerender()
+				return nil
+			}
+		} else {
+			return m.executeSlash(value)
+		}
 	}
 	if m.sess.Runner == nil {
 		m.appendNotice("no active session — use /new or /resume first")
@@ -411,6 +424,37 @@ func (m *Model) submit() tea.Cmd {
 	m.activeThinking = nil
 	m.rerender() // clear the composer and show the message immediately
 	return m.startTurn(value)
+}
+
+// submitWhileBusy turns composer input into steering for the running turn
+// instead of rejecting it. A plain message steers; /steer works too; other
+// slash commands need the turn to finish first.
+func (m *Model) submitWhileBusy(value string) tea.Cmd {
+	if strings.HasPrefix(value, "/") {
+		if slashName(value) != "steer" {
+			m.appendNotice("a turn is running — use /steer <guidance> or wait for it to finish")
+			m.rerender()
+			return nil
+		}
+		value = strings.TrimSpace(strings.TrimPrefix(value, strings.Fields(value)[0]))
+		if value == "" {
+			m.appendNotice("usage: /steer <guidance for the active turn>")
+			m.rerender()
+			return nil
+		}
+	}
+	if m.sess.Runner == nil || !m.sess.Runner.Steer(value) {
+		m.appendNotice("could not steer — the turn already finished or is shutting down")
+		m.rerender()
+		return nil
+	}
+	m.input.Reset()
+	m.history = append(m.history, value)
+	m.histIndex = len(m.history)
+	m.appendNotice("↳ steering the active turn: " + clipLine(value, 100))
+	m.follow = true
+	m.rerender()
+	return nil
 }
 
 // startTurn launches one agent turn in a goroutine, streaming events into the

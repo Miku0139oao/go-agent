@@ -226,10 +226,10 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.ContextWindow != 128000 || cfg.MaxTokens != 8192 {
 		t.Fatalf("context/max tokens = %d/%d", cfg.ContextWindow, cfg.MaxTokens)
 	}
-	if cfg.CompressThreshold != 0.75 {
+	if cfg.CompressThreshold != 0.7 {
 		t.Fatalf("compress threshold = %v", cfg.CompressThreshold)
 	}
-	if cfg.ApprovalMode != "ask" || cfg.MaxIterations != 25 {
+	if cfg.ApprovalMode != "ask" || cfg.MaxIterations != 100 {
 		t.Fatalf("approval/max iterations = %q/%d", cfg.ApprovalMode, cfg.MaxIterations)
 	}
 	if cfg.Memory.MemoryCharLimit != 2200 || cfg.Memory.UserCharLimit != 1375 || cfg.Memory.NudgeTurns != 10 {
