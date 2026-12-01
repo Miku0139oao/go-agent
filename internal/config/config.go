@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -52,6 +53,8 @@ const (
 	DefaultSTTBaseURL   = "https://api.openai.com/v1"
 	DefaultSTTAPIKeyEnv = "OPENAI_API_KEY"
 	DefaultSTTModel     = "whisper-1"
+	// DefaultServerListen binds the optional dashboard to loopback only.
+	DefaultServerListen = "127.0.0.1:8069"
 )
 
 // Authentication modes for the main provider.
@@ -164,6 +167,9 @@ type Config struct {
 	Gateway GatewayConfig `yaml:"gateway"`
 	// STT transcribes voice/audio attachments received through gateways.
 	STT STTConfig `yaml:"stt"`
+	// Server configures the optional read-only local dashboard (`go-agent
+	// serve`).
+	Server ServerConfig `yaml:"server"`
 	// Auth selects how the main provider authenticates: an API key (default)
 	// or a subscription OAuth login stored under <home>/auth/.
 	Auth AuthConfig `yaml:"auth"`
@@ -416,6 +422,52 @@ type STTConfig struct {
 	Language string `yaml:"language,omitempty"`
 }
 
+// ServerConfig configures the optional read-only dashboard served by
+// `go-agent serve`. The default binds loopback only; any other listen address
+// requires a bearer token.
+type ServerConfig struct {
+	// Listen is the TCP address the dashboard binds, e.g. "127.0.0.1:8069".
+	Listen string `yaml:"listen"`
+	// BearerTokenEnv names the environment variable holding the bearer token.
+	// It is required when Listen is not a loopback address; the token value
+	// itself never belongs in config.yaml.
+	BearerTokenEnv string `yaml:"bearer_token_env,omitempty"`
+}
+
+// IsLoopbackListen reports whether a host:port listen address binds only the
+// loopback interface. An empty host (":8069") binds every interface and is
+// therefore not loopback.
+func IsLoopbackListen(listen string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(listen))
+	if err != nil || host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// validate checks the dashboard listen address and its auth requirement.
+func (s ServerConfig) validate() error {
+	listen := strings.TrimSpace(s.Listen)
+	if listen == "" {
+		return errors.New("config: server.listen must not be empty")
+	}
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return fmt.Errorf("config: invalid server.listen %q (want host:port): %w", listen, err)
+	}
+	if _, err := strconv.Atoi(port); err != nil {
+		return fmt.Errorf("config: invalid server.listen port %q", port)
+	}
+	if !IsLoopbackListen(listen) && strings.TrimSpace(s.BearerTokenEnv) == "" {
+		return fmt.Errorf("config: server.listen %q is not loopback; set server.bearer_token_env so the dashboard requires a bearer token", listen)
+	}
+	return nil
+}
+
 // AuthConfig selects the main provider's authentication mode.
 type AuthConfig struct {
 	// Mode is "api_key" (default) or "subscription".
@@ -474,7 +526,8 @@ func DefaultConfig() *Config {
 			APIKeyEnv: DefaultSTTAPIKeyEnv,
 			Model:     DefaultSTTModel,
 		},
-		Auth: AuthConfig{Mode: AuthModeAPIKey},
+		Server: ServerConfig{Listen: DefaultServerListen},
+		Auth:   AuthConfig{Mode: AuthModeAPIKey},
 		Retry: RetryConfig{
 			MaxRetries:       DefaultRetryMaxRetries,
 			InitialBackoffMs: DefaultRetryInitialBackoffMs,
@@ -608,6 +661,9 @@ func (c *Config) applyDefaults() {
 		c.STT.Model = d.STT.Model
 	}
 	c.STT.Language = strings.TrimSpace(c.STT.Language)
+	if strings.TrimSpace(c.Server.Listen) == "" {
+		c.Server.Listen = d.Server.Listen
+	}
 	if strings.TrimSpace(c.Auth.Mode) == "" {
 		c.Auth.Mode = d.Auth.Mode
 	}
@@ -774,6 +830,9 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(c.STT.Model) == "" {
 			return errors.New("config: stt.model must not be empty when stt is enabled")
 		}
+	}
+	if err := c.Server.validate(); err != nil {
+		return err
 	}
 	switch strings.ToLower(strings.TrimSpace(c.Auth.Mode)) {
 	case "", AuthModeAPIKey:
@@ -956,6 +1015,9 @@ func DefaultYAML() string {
 	b.WriteString("# Set fallback.model to enable it; leave it empty to disable fallback.\n")
 	b.WriteString("# fallback.api_key_env names the environment variable holding its key;\n")
 	b.WriteString("# when empty, the fallback provider's conventional variable is used.\n\n")
+	b.WriteString("# server configures the optional read-only dashboard (`go-agent serve`).\n")
+	b.WriteString("# listen defaults to loopback; a non-loopback address requires\n")
+	b.WriteString("# bearer_token_env, naming the environment variable that holds the token.\n\n")
 	b.Write(data)
 	return b.String()
 }

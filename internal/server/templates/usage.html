@@ -1,0 +1,40 @@
+{{template "head" .}}
+<h1>Usage</h1>
+<h2>Today</h2>
+<div class="grid">
+  <div class="stat"><div class="label">API calls</div><div class="value">{{num .Today.Calls}}</div></div>
+  <div class="stat"><div class="label">Input tokens</div><div class="value">{{num .Today.InputTokens}}</div></div>
+  <div class="stat"><div class="label">Output tokens</div><div class="value">{{num .Today.OutputTokens}}</div></div>
+  <div class="stat"><div class="label">Cache hit rate</div><div class="value">{{pct .Today.CacheReadTokens .Today.InputTokens}}</div></div>
+  <div class="stat"><div class="label">Estimated spend</div><div class="value">{{usd .Today.EstimatedUSD}}</div></div>
+</div>
+
+<h2>{{.MonthKey}} by source</h2>
+<div class="grid">
+  <div class="stat"><div class="label">API calls</div><div class="value">{{num .Month.Calls}}</div></div>
+  <div class="stat"><div class="label">Input tokens</div><div class="value">{{num .Month.InputTokens}}</div></div>
+  <div class="stat"><div class="label">Output tokens</div><div class="value">{{num .Month.OutputTokens}}</div></div>
+  <div class="stat"><div class="label">Estimated spend</div><div class="value">{{usd .Month.EstimatedUSD}}</div></div>
+</div>
+{{if .BySource}}
+<table>
+  <thead><tr><th>Source</th><th>Calls</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Hit rate</th><th>USD</th></tr></thead>
+  <tbody>
+  {{range .BySource}}
+    <tr>
+      <td><span class="pill">{{.Source}}</span></td>
+      <td>{{num .Calls}}</td>
+      <td>{{num .InputTokens}}</td>
+      <td>{{num .OutputTokens}}</td>
+      <td>{{num .CacheReadTokens}}</td>
+      <td>{{num .CacheWriteTokens}}</td>
+      <td>{{pct .CacheReadTokens .InputTokens}}</td>
+      <td>{{usd .EstimatedUSD}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<div class="card muted">No API usage recorded this month.</div>
+{{end}}
+{{template "foot" .}}

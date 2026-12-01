@@ -1135,3 +1135,48 @@ func TestHooksYAMLRoundTrip(t *testing.T) {
 		t.Fatalf("on_budget_exceed = %+v", cfg.Hooks.OnBudgetExceed)
 	}
 }
+
+func TestIsLoopbackListen(t *testing.T) {
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"127.0.0.1:8069", true},
+		{"localhost:8069", true},
+		{"[::1]:8069", true},
+		{"0.0.0.0:8069", false},
+		{":8069", false},
+		{"192.168.1.5:8069", false},
+		{"127.0.0.1", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := IsLoopbackListen(tc.addr); got != tc.want {
+			t.Errorf("IsLoopbackListen(%q) = %v, want %v", tc.addr, got, tc.want)
+		}
+	}
+}
+
+func TestServerConfigValidate(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Server.Listen != DefaultServerListen {
+		t.Fatalf("default server.listen = %q", cfg.Server.Listen)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("default server config: %v", err)
+	}
+
+	cfg.Server.Listen = "0.0.0.0:8069"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "bearer_token_env") {
+		t.Fatalf("non-loopback without token = %v, want a bearer_token_env error", err)
+	}
+	cfg.Server.BearerTokenEnv = "GO_AGENT_SERVER_TOKEN"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("non-loopback with token env: %v", err)
+	}
+
+	cfg.Server.Listen = "not-an-address"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("invalid server.listen was accepted")
+	}
+}

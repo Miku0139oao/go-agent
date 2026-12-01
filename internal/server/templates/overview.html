@@ -1,0 +1,52 @@
+{{template "head" .}}
+<h1>Overview</h1>
+<div class="grid">
+  <div class="stat"><div class="label">Recent sessions</div><div class="value">{{len .Sessions}}</div></div>
+  <div class="stat"><div class="label">Cron jobs</div><div class="value">{{len .Jobs}}</div></div>
+  <div class="stat"><div class="label">API calls today</div><div class="value">{{num .UsageToday.Calls}}</div></div>
+  <div class="stat"><div class="label">Spend today</div><div class="value">{{usd .UsageToday.EstimatedUSD}}</div></div>
+</div>
+
+<h2>Recent sessions</h2>
+{{if .Sessions}}
+<table>
+  <thead><tr><th>Updated</th><th>Source</th><th>Title</th><th>Model</th><th>Tokens in / out</th></tr></thead>
+  <tbody>
+  {{range .Sessions}}
+    <tr>
+      <td class="muted">{{ts .UpdatedAt}}</td>
+      <td><span class="pill">{{.Source}}</span></td>
+      <td><a href="/sessions/view?id={{.ID}}">{{if .Title}}{{.Title}}{{else}}<span class="muted">(untitled)</span>{{end}}</a></td>
+      <td class="mono">{{.Model}}</td>
+      <td>{{num .InputTokens}} / {{num .OutputTokens}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<div class="card muted">No sessions recorded yet.</div>
+{{end}}
+
+<h2>Cron jobs</h2>
+{{if .Jobs}}
+<table>
+  <thead><tr><th>Name</th><th>Schedule</th><th>State</th><th>Last run</th><th>Next run</th></tr></thead>
+  <tbody>
+  {{range .Jobs}}
+    <tr>
+      <td>{{.Name}}</td>
+      <td class="mono">{{.ScheduleType}} {{.ScheduleExpr}}{{if .Timezone}} <span class="muted">({{.Timezone}})</span>{{end}}</td>
+      <td>
+        {{if .Enabled}}<span class="pill">enabled</span>{{else}}<span class="pill muted">disabled</span>{{end}}
+        {{with .LastStatus}}<span class="pill {{statusClass .}}">{{.}}</span>{{end}}
+      </td>
+      <td class="muted">{{tsp .LastRunAt}}</td>
+      <td class="muted">{{tsp .NextRunAt}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<div class="card muted">No cron jobs. Create one with <code>go-agent cron add</code>.</div>
+{{end}}
+{{template "foot" .}}

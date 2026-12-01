@@ -1223,3 +1223,24 @@ func TestWhatsAppVersionCommand(t *testing.T) {
 		t.Fatalf("override file still present after --clear: %v", err)
 	}
 }
+
+func TestServeRefusesNonLoopbackWithoutToken(t *testing.T) {
+	home := t.TempDir()
+	mustRun(t, home, "", "config", "init")
+	// A --listen override to a non-loopback address must be refused before
+	// anything binds.
+	_, _, err := runCLI(t, home, "", "serve", "--listen", "0.0.0.0:8069")
+	if err == nil || !strings.Contains(err.Error(), "not loopback") {
+		t.Fatalf("serve --listen 0.0.0.0:8069 = %v, want a not-loopback error", err)
+	}
+	// The same holds when config.yaml itself sets a non-loopback address
+	// (config set validates eagerly, so write the file directly).
+	if werr := os.WriteFile(filepath.Join(home, "config.yaml"),
+		[]byte("provider: openai\nmodel: gpt-4o\nserver:\n  listen: \"0.0.0.0:8069\"\n"), 0o600); werr != nil {
+		t.Fatal(werr)
+	}
+	_, _, err = runCLI(t, home, "", "serve")
+	if err == nil || !strings.Contains(err.Error(), "bearer_token_env") {
+		t.Fatalf("serve with non-loopback server.listen = %v, want a bearer_token_env error", err)
+	}
+}

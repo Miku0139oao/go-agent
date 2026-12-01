@@ -1,0 +1,25 @@
+{{template "head" .}}
+<h1>{{if .Session.Title}}{{.Session.Title}}{{else}}Untitled session{{end}}</h1>
+<div class="card">
+  <div class="grid">
+    <div><span class="muted">ID</span><br><span class="mono">{{.Session.ID}}</span></div>
+    <div><span class="muted">Source</span><br>{{.Session.Source}}</div>
+    <div><span class="muted">Model</span><br><span class="mono">{{.Session.Provider}} / {{.Session.Model}}</span></div>
+    <div><span class="muted">Created</span><br>{{ts .Session.CreatedAt}}</div>
+    <div><span class="muted">Updated</span><br>{{ts .Session.UpdatedAt}}</div>
+    <div><span class="muted">Tokens in / out</span><br>{{num .Session.InputTokens}} / {{num .Session.OutputTokens}}</div>
+  </div>
+</div>
+
+<h2>Messages</h2>
+{{if .More}}<p class="muted">Showing the last 200 messages; {{.More}} earlier messages are hidden.</p>{{end}}
+{{range .Messages}}
+<div class="msg">
+  <div class="role {{.Role}}">#{{.Seq}} · {{.Role}}{{if .ToolName}} · {{.ToolName}}{{end}} · {{ts .CreatedAt}}</div>
+  <pre>{{content .Content}}</pre>
+</div>
+{{else}}
+<div class="card muted">This session has no visible messages.</div>
+{{end}}
+<p class="pager"><a href="/sessions">← All sessions</a></p>
+{{template "foot" .}}

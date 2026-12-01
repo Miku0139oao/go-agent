@@ -1,0 +1,25 @@
+{{template "head" .}}
+<h1>Sessions</h1>
+{{if .Sessions}}
+<table>
+  <thead><tr><th>Updated</th><th>Source</th><th>Title</th><th>Provider / model</th><th>Tokens in / out</th></tr></thead>
+  <tbody>
+  {{range .Sessions}}
+    <tr>
+      <td class="muted">{{ts .UpdatedAt}}</td>
+      <td><span class="pill">{{.Source}}</span></td>
+      <td><a href="/sessions/view?id={{.ID}}">{{if .Title}}{{.Title}}{{else}}<span class="muted">(untitled)</span>{{end}}</a></td>
+      <td class="mono">{{.Provider}} / {{.Model}}</td>
+      <td>{{num .InputTokens}} / {{num .OutputTokens}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+<div class="pager">
+  {{if gt .Offset 0}}<a href="/sessions?offset={{.PrevOff}}">← Newer</a>{{end}}
+  {{if ge (len .Sessions) 50}}<a href="/sessions?offset={{.NextOff}}">Older →</a>{{end}}
+</div>
+{{else}}
+<div class="card muted">No sessions recorded yet.</div>
+{{end}}
+{{template "foot" .}}

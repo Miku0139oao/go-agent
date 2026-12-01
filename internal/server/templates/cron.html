@@ -1,0 +1,32 @@
+{{template "head" .}}
+<h1>Cron</h1>
+{{range .Jobs}}
+<div class="card" style="margin-bottom:16px">
+  <strong>{{.Job.Name}}</strong>
+  {{if .Job.Enabled}}<span class="pill">enabled</span>{{else}}<span class="pill muted">disabled</span>{{end}}
+  {{with .Job.LastStatus}}<span class="pill {{statusClass .}}">{{.}}</span>{{end}}
+  <div class="muted" style="margin:6px 0">
+    <span class="mono">{{.Job.ScheduleType}} {{.Job.ScheduleExpr}}</span>{{if .Job.Timezone}} · {{.Job.Timezone}}{{end}}
+    · last run {{tsp .Job.LastRunAt}} · next run {{tsp .Job.NextRunAt}}
+  </div>
+  {{if .Runs}}
+  <table>
+    <thead><tr><th>Started</th><th>Status</th><th>Summary / error</th></tr></thead>
+    <tbody>
+    {{range .Runs}}
+      <tr>
+        <td class="muted">{{ts .StartedAt}}</td>
+        <td><span class="pill {{statusClass .Status}}">{{.Status}}</span></td>
+        <td>{{if .Error}}{{.Error}}{{else}}{{.OutputSummary}}{{end}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  {{else}}
+  <div class="muted">No runs recorded yet.</div>
+  {{end}}
+</div>
+{{else}}
+<div class="card muted">No cron jobs. Create one with <code>go-agent cron add</code>.</div>
+{{end}}
+{{template "foot" .}}

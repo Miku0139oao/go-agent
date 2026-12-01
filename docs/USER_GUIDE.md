@@ -551,6 +551,7 @@ deny <id>        # 拒絕
 | `go-agent cron …` | 管理定時任務（見 [8-11](#8-11-cron-定時任務)） |
 | `go-agent gateway …` | 啟動聊天 gateway 與排程器（見第 4、5 節） |
 | `go-agent whatsapp version [--latest\|--set V\|--clear]` | 查看／指定 WhatsApp 用戶端版本（見第 5 節「版本過舊」） |
+| `go-agent serve [--listen addr]` | 啟動唯讀本機儀表板（見 8-25） |
 
 設定值是「點號路徑」，字串陣列用逗號分隔：
 
@@ -1622,6 +1623,10 @@ stt:
   api_key_env: OPENAI_API_KEY
   model: whisper-1
   language: ""                # 例如 zh；空 = 自動偵測
+
+server:
+  listen: "127.0.0.1:8069"    # 唯讀儀表板（見 8-25）；預設只綁 loopback
+  bearer_token_env: ""        # 綁非 loopback 位址時必填，指向存 token 的環境變數
 ```
 
 > 修改 `config.yaml` 後直接重新啟動即可；用 `config set` 修改則會先驗證再原子寫入。
@@ -2135,6 +2140,30 @@ GO_AGENT_HOME=/path/to/new-home go-agent config show   # 確認設定
   ```
 
   `dist/` 會出現四平台產物；`--snapshot` 不會建立 Release。
+
+### 8-25 唯讀本機儀表板：`go-agent serve`
+
+`go-agent serve` 會用內嵌的極簡網頁提供目前家目錄的唯讀檢視：
+
+| 頁面 | 內容 |
+|---|---|
+| Overview | 最近會話、Cron 任務狀態、今日用量 |
+| Sessions | 會話清單與分頁；點進去可看訊息（工具輸出過長會截斷） |
+| Cron | 每個任務的排程、上次／下次執行與最近 5 次執行結果 |
+| Usage | 今日與本月 token、快取命中率、估算花費，並依來源分組 |
+| Memory | `memories/` 下的檔案清單與內容 |
+
+```bash
+./go-agent serve                       # 預設 http://127.0.0.1:8069
+./go-agent config set server.listen 127.0.0.1:9100
+```
+
+- 儀表板只讀取 `state.db` 與記憶檔，**不會寫入任何資料**，也沒有聊天端點。
+- 預設 `server.listen` 只綁 loopback。若要綁其他介面（例如 `0.0.0.0:8069`），
+  必須設定 `server.bearer_token_env`，指向存放 token 的環境變數（token 放
+  `.env`），啟動後每個請求都要帶 `Authorization: Bearer <token>`；否則
+  `config set` 與 `serve` 都會直接拒絕。
+- 回應帶有嚴格 CSP 與 `no-store`，頁面不載入任何外部資源。
 
 ## 9. 常見問題排除
 

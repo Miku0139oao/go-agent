@@ -1,0 +1,23 @@
+{{template "head" .}}
+<h1>Memory</h1>
+{{if .Files}}
+<table>
+  <thead><tr><th>File</th><th>Size</th><th>Modified</th></tr></thead>
+  <tbody>
+  {{range .Files}}
+    <tr>
+      <td><a href="/memory?f={{.Name}}">{{.Name}}</a></td>
+      <td class="muted">{{size .Size}}</td>
+      <td class="muted">{{ts .ModTime}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}
+<div class="card muted">No memory files yet. The agent writes them to <code>{{.Home}}/memories</code>.</div>
+{{end}}
+{{if .Selected}}
+<h2>{{.Selected}}</h2>
+<pre>{{.Content}}</pre>
+{{end}}
+{{template "foot" .}}

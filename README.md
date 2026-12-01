@@ -419,6 +419,8 @@ One process serves both adapters plus the cron scheduler:
 ./go-agent gateway status            # adapters, allowlists, cron count
 ./go-agent service install           # run at login, restart after a crash
 ./go-agent service status
+./go-agent service uninstall
+```
 
 If WhatsApp closes the connection with a 405 ("client outdated"), the gateway
 fetches the latest web client version, saves it to
@@ -430,7 +432,6 @@ reconnects once. Manage the version yourself with:
 ./go-agent whatsapp version --latest           # ask web.whatsapp.com
 ./go-agent whatsapp version --set 2.3000.1023  # pin a version
 ./go-agent whatsapp version --clear            # back to the built-in version
-./go-agent service uninstall
 ```
 
 `service install` registers the gateway as a per-user login service — a
@@ -456,6 +457,22 @@ point `stt.base_url` / `stt.model` at an OpenAI-Whisper compatible endpoint
 reach the agent as `[語音轉錄] ...` text; the key comes from `stt.api_key_env`
 (`OPENAI_API_KEY` by default). Audio is processed in memory only. `stt.language`
 optionally pins the language (e.g. `zh`).
+
+## Read-only dashboard
+
+`go-agent serve` serves a small read-only page for the current home directory:
+recent sessions and their messages, cron run history, usage statistics and the
+memory files. It reads `state.db` and never writes; there is no chat endpoint.
+
+```sh
+./go-agent serve                       # http://127.0.0.1:8069
+./go-agent config set server.listen 127.0.0.1:9100
+```
+
+The default `server.listen` is loopback only. Binding another interface (for
+example `0.0.0.0:8069`) is refused unless `server.bearer_token_env` names an
+environment variable that holds a token; every request must then send
+`Authorization: Bearer <token>`. The token itself belongs in `.env`.
 
 ## Architecture
 
