@@ -122,6 +122,12 @@ func (a *mockAdapter) Stop(_ context.Context) error {
 	return nil
 }
 
+// selfStop ends the adapter's Start loop as a platform-side disconnect would,
+// without going through Router.Stop.
+func (a *mockAdapter) selfStop() {
+	a.stopOnce.Do(func() { close(a.stopCh) })
+}
+
 func (a *mockAdapter) setDecision(d tools.ApprovalDecision) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1157,6 +1163,36 @@ func TestRouterStartFailsOnAdapterError(t *testing.T) {
 	}
 	if !f.adapter.isStopped() {
 		t.Fatal("failing adapter was not stopped")
+	}
+}
+
+// An adapter that stops on its own while the router is running (a logged-out
+// session, an unrecoverable reconnect failure) must surface as a fatal error,
+// not leave the process alive with that platform silently dead forever.
+func TestRouterStartFailsWhenAdapterSelfStops(t *testing.T) {
+	f := newRouterFixture(t)
+	done := make(chan error, 1)
+	go func() { done <- f.router.Start(context.Background()) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !f.adapter.isStarted() {
+		if time.Now().After(deadline) {
+			t.Fatal("adapter did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	f.adapter.selfStop()
+
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "stopped unexpectedly") {
+			t.Fatalf("Start error = %v, want an unexpected-stop error", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start kept blocking after the adapter stopped on its own")
+	}
+	if !f.adapter.isStopped() {
+		t.Fatal("self-stopped adapter was not shut down")
 	}
 }
 

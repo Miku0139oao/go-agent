@@ -328,12 +328,21 @@ func (r *Router) Start(ctx context.Context) error {
 				}()
 			})
 			// A nil return or a context error is the normal way Stop ends an
-			// adapter; only a genuine failure is fatal.
-			if err != nil && runCtx.Err() == nil {
-				select {
-				case errCh <- fmt.Errorf("gateway: adapter %s: %w", a.Name(), err):
-				default:
-				}
+			// adapter; only a genuine failure is fatal. But an adapter that
+			// returns while the router is still running has stopped on its
+			// own (a logged-out WhatsApp session, an unrecoverable reconnect
+			// failure): reporting nothing would leave the process alive with
+			// that platform permanently dead, so surface it as a fatal error
+			// unless a shutdown is already in progress.
+			if runCtx.Err() != nil {
+				return
+			}
+			if err == nil {
+				err = errors.New("stopped unexpectedly")
+			}
+			select {
+			case errCh <- fmt.Errorf("gateway: adapter %s: %w", a.Name(), err):
+			default:
 			}
 		}(a)
 	}
