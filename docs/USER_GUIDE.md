@@ -72,6 +72,7 @@
 ├── skills/           你自己、Agent 或 `skills install` 安裝的技能
 ├── tmp/              工具輸出的暫存檔（超過 16 KB 或 200 行會分流至此）
 ├── checkpoints/      每次檔案修改前的快照（`/rollback` 用；單檔上限 5 MB）
+├── service/          Windows 排程工作的定義檔（`service install` 才有）
 ├── active_profile    目前預設的 Profile（切換過才有）
 └── profiles/
     └── work/         另一個完全隔離的 go-agent 家目錄
@@ -687,7 +688,9 @@ https://discord.com/oauth2/authorize?client_id=<APP_ID>&permissions=68608&scope=
 - 已啟用的 WhatsApp adapter（如果有）
 - Cron 排程器（永遠啟動）
 
-啟動時會印出白名單數量、Cron 任務數與審批模式。按 `Ctrl+C` 關閉。
+啟動時會印出白名單數量、Cron 任務數與審批模式。按一次 `Ctrl+C` 即可關閉：gateway 會先停止接收新訊息，最多等 15 秒讓進行中的回覆、工具與資料庫寫入完成，然後才結束。
+
+> 想讓 gateway 開機自動啟動、崩潰後自動重啟，可安裝成系統服務：`go-agent service install`（見 [8-20](#8-20-常駐服務開機自啟與優雅關機)）。
 
 測試方式：
 
@@ -1933,6 +1936,38 @@ Agent 的 `write_file` 與 `patch` 工具在**實際改動檔案前**，會把�
 - 音訊只在記憶體中處理，不寫入 `state.db`；轉錄文字會像一般訊息一樣進入會話紀錄。
 - 目前只有 `gateway start` 的 WhatsApp／Discord 路徑會轉錄；終端機 `-q` 不支援音訊檔。
 
+### 8-20 常駐服務：開機自啟與優雅關機
+
+長期掛機時，與其開著一個終端機視窗，不如把 gateway 註冊成登入後自動啟動的服務：
+
+```bash
+go-agent service install     # 安裝、註冊並立即啟動
+go-agent service status      # 是否已安裝、是否正在執行
+go-agent service uninstall   # 停止並移除（可重複執行）
+```
+
+`install` 會依平台產生對應定義，並使用**目前這支執行檔的絕對路徑**與目前家目錄（寫入 `GO_AGENT_HOME`），所以搬家或換家目錄後要重新執行一次 `install`：
+
+| 平台 | 產生的定義 | 行為與日誌 |
+|---|---|---|
+| Linux | `~/.config/systemd/user/go-agent.service`（或 `$XDG_CONFIG_HOME` 下） | `systemctl --user enable --now`；`Restart=on-failure`；`TimeoutStopSec=25`；日誌 `journalctl --user -u go-agent -f` |
+| macOS | `~/Library/LaunchAgents/com.go-agent.gateway.plist` | `launchctl load -w`；`KeepAlive` 只在非正常結束時重啟；日誌 `log stream --predicate 'process == "go-agent"'` |
+| Windows | Scheduled Task `go-agent-gateway`，定義檔在 `<home>/service/`（`.xml` + `.cmd` 啟動器） | 使用者登入時啟動；崩潰後每 1 分鐘重試，最多 3 次；不設執行時限 |
+
+- 重複 `install` 會直接覆寫舊定義（重新載入或 `/F` 覆蓋），不會產生第二份。
+- Windows 的工作以「使用者登入」為觸發條件；若要在未登入時就執行，需自行用服務帳號建立。`<home>/service/` 內的檔案不含金鑰，但仍屬私人設定，備份時一併處理即可。
+- Linux 若沒有可用的 per-user systemd session，`enable` 會失敗並提示；headless 機器先執行一次 `loginctl enable-linger $USER`。
+
+**優雅關機（SIGINT／SIGTERM）**：`gateway start` 收到 `Ctrl+C` 或系統終止訊號時，會先拒絕新訊息，等待進行中的 Agent 回覆、工具呼叫與其資料庫交易完成（最多 **15 秒**），逾時才取消剩餘工作並停止 adapter。systemd unit 的 `TimeoutStopSec=25` 比 15 秒長，避免關機時被 SIGKILL 打斷寫入。
+
+**SQLite 強韌性**：所有連線固定套用 `busy_timeout=5000`（鎖住時最多等 5 秒）與 `foreign_keys=ON`。檔案型資料庫會嘗試啟用 WAL；若檔案系統不支援（常見於容器掛載的 virtiofs、NFS 或唯讀掛載），會自動降級為 `journal_mode=DELETE`，並在啟動時印出警告：
+
+```text
+warning: store: WAL journaling unavailable for …; using journal_mode=delete
+```
+
+功能不受影響，只是多程序同時寫入時的等待較明顯；看到這行不需處理，除非你預期該路徑支援 WAL。
+
 ## 9. 常見問題排除
 
 ### Q1：點 Discord 邀請連結出現 `Integration requires code grant.`
@@ -2201,6 +2236,11 @@ go-agent gateway whatsapp-login
 go-agent gateway start
 go-agent gateway start --cron-only
 go-agent gateway status
+
+# 常駐服務（開機自啟、崩潰自動重啟）
+go-agent service install
+go-agent service status
+go-agent service uninstall
 
 # 多環境
 go-agent --home D:\agent-home ...

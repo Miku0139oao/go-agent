@@ -1680,3 +1680,90 @@ func TestRouterYoloModes(t *testing.T) {
 		t.Fatalf("invalid /yolo reply = %q", got)
 	}
 }
+
+func TestRouterStartDrainsInFlightTurnOnCancel(t *testing.T) {
+	f := newRouterFixture(t)
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	f.provider.setFn(func(ctx context.Context, _ llm.ChatRequest) (*llm.CompletionResponse, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return &llm.CompletionResponse{Content: "drained reply"}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- f.router.Start(ctx) }()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !f.adapter.isStarted() {
+		if time.Now().After(deadline) {
+			t.Fatal("adapter did not start")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	callback := f.adapter.callback()
+	if callback == nil {
+		t.Fatal("adapter received no message callback")
+	}
+	callback(context.Background(), IncomingMessage{
+		ID:        "msg-drain",
+		Target:    Target{Platform: "discord", ChatID: "chat-drain", UserID: "user-1"},
+		Text:      "slow turn",
+		IsDM:      true,
+		Timestamp: time.Now(),
+	})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn never reached the model")
+	}
+
+	// Cancelling the Start context must not abort the in-flight turn: the
+	// router drains it before stopping the adapters.
+	cancel()
+	select {
+	case err := <-done:
+		t.Fatalf("Start returned before the in-flight turn finished: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not return after the turn was released")
+	}
+	if got := f.adapter.lastText(); !strings.Contains(got, "drained reply") {
+		t.Fatalf("reply not delivered after drain: %q", f.adapter.sentTexts())
+	}
+	if !f.adapter.isStopped() {
+		t.Fatal("adapter was not stopped")
+	}
+}
+
+func TestRouterStopRefusesNewMessages(t *testing.T) {
+	f := newRouterFixture(t)
+	if err := f.router.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	f.send("chat-after-stop", "hello?")
+	time.Sleep(50 * time.Millisecond)
+	if msgs := f.adapter.sentTexts(); len(msgs) != 0 {
+		t.Fatalf("messages handled after Stop: %q", msgs)
+	}
+	if n := len(f.provider.snapshotRequests()); n != 0 {
+		t.Fatalf("provider called %d times after Stop", n)
+	}
+}

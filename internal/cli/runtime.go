@@ -213,6 +213,9 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		SkillsLoader: newSkillsLoader(cfg, paths),
 		MCP:          mcp.NewManager(),
 	}
+	for _, warning := range st.Warnings() {
+		rt.addWarning(warning)
+	}
 	rt.SkillsManager = skills.NewManager(paths.SkillsDir, rt.SkillsLoader)
 	// Record curator metadata for skills the agent creates or deletes through
 	// skill_manage. User installs are recorded by the skills CLI.

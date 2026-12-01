@@ -36,7 +36,8 @@ binary runs on Windows, Linux and macOS.
   and automatic `[REDACTED]` secret masking in tool output and exports.
 - **Gateways & automation** — WhatsApp (whatsmeow, QR pairing) and Discord
   (`disgoorg/disgo`, live-edited progress, native approval buttons), plus a
-  cron scheduler that delivers results to either chat. Optional
+  cron scheduler that delivers results to either chat and a `service install`
+  command (systemd/launchd/Scheduled Task) with 15s graceful shutdown. Optional
   Whisper-compatible STT turns voice messages into `[語音轉錄]` text.
 
 ## Quick start
@@ -74,6 +75,7 @@ state.db      sessions, messages, cron jobs      profiles/   isolated profile ho
 whatsapp.db   paired WhatsApp device keys        SOUL.md     agent personality
 tmp/          spilled tool output (over 16 KB or 200 lines)
 checkpoints/  per-turn file snapshots for /rollback
+service/      generated Windows Scheduled Task definition (service install)
 ```
 
 Secrets belong in `.env`, never in `config.yaml`.
@@ -315,7 +317,18 @@ One process serves both adapters plus the cron scheduler:
 ./go-agent gateway start             # both adapters + cron
 ./go-agent gateway start --cron-only # scheduler only
 ./go-agent gateway status            # adapters, allowlists, cron count
+./go-agent service install           # run at login, restart after a crash
+./go-agent service status
+./go-agent service uninstall
 ```
+
+`service install` registers the gateway as a per-user login service — a
+systemd `--user` unit on Linux, a LaunchAgent on macOS, or a Scheduled Task on
+Windows — then starts it. Shutdown is graceful: on SIGINT/SIGTERM the gateway
+refuses new messages, waits up to 15s for in-flight turns and their DB writes,
+then stops. SQLite connections use `busy_timeout=5000` and `foreign_keys=ON`;
+when WAL cannot be enabled (NFS, virtiofs, read-only mounts) it falls back to
+`journal_mode=DELETE` and prints a startup warning.
 
 Allowlists are **deny by default**. Dangerous commands prompt in the chat
 (native buttons on Discord, `approve <id>` / `always <id>` / `deny <id>` on
@@ -345,6 +358,7 @@ internal/acp       ACP v1 stdio server for editor integrations
 internal/{memory,skills,redact}   curated memory, skill loader/installer, masking
 internal/tools     files, terminal, Docker sandbox, run_go, web, session search
 internal/{mcp,cron,gateway}       MCP client, scheduler, WhatsApp/Discord (disgo)
+internal/service   systemd/launchd/Scheduled Task install for the gateway
 internal/tui       TUI, plain REPL, single-query runner, slash commands
 ```
 

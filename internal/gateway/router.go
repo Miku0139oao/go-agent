@@ -125,7 +125,15 @@ type Router struct {
 
 	runMu     sync.Mutex
 	runCancel context.CancelFunc
-	msgWG     sync.WaitGroup
+	// workCancel cancels the router-owned context that message turns run
+	// under. It is separate from runCancel so stopping adapters (no new
+	// messages) does not abort turns that are already running during a
+	// graceful drain.
+	workCancel context.CancelFunc
+	msgWG      sync.WaitGroup
+	// msgMu guards msgClosed, which refuses new messages once shutdown began.
+	msgMu     sync.Mutex
+	msgClosed bool
 }
 
 // chatState is one platform chat's conversation state.
@@ -216,35 +224,48 @@ func (r *Router) Start(ctx context.Context) error {
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
+	// Turns run under a separate context so cancelling the adapters during a
+	// shutdown stops new messages without aborting work already in flight.
+	workCtx, workCancel := context.WithCancel(context.WithoutCancel(ctx))
 	r.runMu.Lock()
 	if r.runCancel != nil {
 		r.runMu.Unlock()
 		cancel()
+		workCancel()
 		return errors.New("gateway: router is already running")
 	}
 	r.runCancel = cancel
+	r.workCancel = workCancel
 	r.runMu.Unlock()
+	r.msgMu.Lock()
+	r.msgClosed = false
+	r.msgMu.Unlock()
 	defer func() {
 		r.runMu.Lock()
 		r.runCancel = nil
+		r.workCancel = nil
 		r.runMu.Unlock()
 		cancel()
+		workCancel()
 	}()
 
 	errCh := make(chan error, len(adapters))
 	for _, a := range adapters {
 		go func(a Adapter) {
-			err := a.Start(runCtx, func(mctx context.Context, msg IncomingMessage) {
-				if mctx == nil {
-					mctx = runCtx
-				}
+			err := a.Start(runCtx, func(_ context.Context, msg IncomingMessage) {
 				// Dispatch asynchronously so adapters with single-threaded
 				// event loops (such as whatsmeow or disgo) never stall on
 				// long-running agent turns, approval replies, or /stop.
+				r.msgMu.Lock()
+				if r.msgClosed {
+					r.msgMu.Unlock()
+					return
+				}
 				r.msgWG.Add(1)
+				r.msgMu.Unlock()
 				go func() {
 					defer r.msgWG.Done()
-					r.HandleMessage(mctx, a, msg)
+					r.HandleMessage(workCtx, a, msg)
 				}()
 			})
 			// A nil return or a context error is the normal way Stop ends an
@@ -263,9 +284,39 @@ func (r *Router) Start(ctx context.Context) error {
 		r.stopWithin(stopTimeout)
 		return err
 	case <-runCtx.Done():
-		r.stopWithin(stopTimeout)
+		r.drainAndStop(stopTimeout)
 		return nil
 	}
+}
+
+// drainAndStop refuses new messages and waits for in-flight turns to finish
+// (bounded by timeout) before cancelling whatever remains and stopping the
+// adapters. The 15-second budget covers tool calls and their DB writes.
+func (r *Router) drainAndStop(timeout time.Duration) {
+	if timeout <= 0 {
+		timeout = stopTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	r.msgMu.Lock()
+	r.msgClosed = true
+	r.msgMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		r.msgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		r.logf("gateway: in-flight messages did not finish within %s; cancelling them", timeout)
+	}
+
+	remaining := time.Until(deadline)
+	if remaining < time.Second {
+		remaining = time.Second
+	}
+	r.stopWithin(remaining)
 }
 
 // Stop cancels any active turns and stops every registered adapter. It is safe
@@ -274,12 +325,20 @@ func (r *Router) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	r.msgMu.Lock()
+	r.msgClosed = true
+	r.msgMu.Unlock()
 	r.runMu.Lock()
 	cancel := r.runCancel
+	workCancel := r.workCancel
 	r.runCancel = nil
+	r.workCancel = nil
 	r.runMu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if workCancel != nil {
+		workCancel()
 	}
 	r.stopChatTurns(ctx)
 
@@ -335,6 +394,12 @@ func (r *Router) Deliver(ctx context.Context, platform, targetChatID, message st
 // here; everything else becomes an agent turn.
 func (r *Router) HandleMessage(ctx context.Context, adapter Adapter, msg IncomingMessage) {
 	if adapter == nil {
+		return
+	}
+	r.msgMu.Lock()
+	closed := r.msgClosed
+	r.msgMu.Unlock()
+	if closed {
 		return
 	}
 	if ctx == nil {

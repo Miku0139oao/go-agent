@@ -39,12 +39,20 @@ type Store struct {
 	path      string
 	closeOnce sync.Once
 	closeErr  error
+	// warnings records non-fatal problems detected while opening the
+	// database (such as a WAL fallback). It is written only during Open and
+	// read-only afterwards.
+	warnings []string
+	// journalModeQuery runs one PRAGMA journal_mode statement. It is a field
+	// so tests can simulate filesystems and SQLite builds that refuse WAL.
+	journalModeQuery func(ctx context.Context, pragma string) (string, error)
 }
 
 // Open opens (or creates) the SQLite database at dbPath and runs the idempotent
 // schema migrations. The special paths ":memory:" and "" create a private
-// in-memory database. WAL journaling is requested for file-backed databases and
-// silently falls back to the rollback journal when the filesystem refuses it.
+// in-memory database. WAL journaling is requested for file-backed databases
+// and falls back to the rollback journal when the filesystem refuses it; the
+// fallback is reported through Warnings.
 func Open(dbPath string) (*Store, error) {
 	dsn := buildDSN(dbPath)
 	db, err := sql.Open(driverName, dsn)
@@ -63,6 +71,11 @@ func Open(dbPath string) (*Store, error) {
 	}
 
 	s := &Store{db: db, path: dbPath}
+	s.journalModeQuery = func(ctx context.Context, pragma string) (string, error) {
+		var mode string
+		err := s.db.QueryRowContext(ctx, pragma).Scan(&mode)
+		return mode, err
+	}
 	if !isMemoryPath(dbPath) {
 		s.configureJournalMode(ctx)
 	}
@@ -95,6 +108,15 @@ func (s *Store) Path() string {
 	return s.path
 }
 
+// Warnings returns non-fatal problems recorded while opening the database,
+// such as a WAL journal-mode fallback. The slice is a copy.
+func (s *Store) Warnings() []string {
+	if s == nil {
+		return nil
+	}
+	return append([]string(nil), s.warnings...)
+}
+
 // isMemoryPath reports whether dbPath denotes an SQLite in-memory database.
 func isMemoryPath(dbPath string) bool {
 	p := strings.TrimSpace(dbPath)
@@ -123,17 +145,39 @@ func buildDSN(dbPath string) string {
 	return base + "?" + dsnPragmas
 }
 
-// configureJournalMode requests WAL journaling, falling back to the default
-// rollback journal. Failures are ignored: a read-only or network filesystem
-// may not support WAL, and the database still works without it.
+// configureJournalMode requests WAL journaling, falling back to the rollback
+// journal when the filesystem or SQLite build refuses it. Failures are
+// non-fatal, but a fallback is recorded as a startup warning so operators
+// know why concurrent access may be slower.
 func (s *Store) configureJournalMode(ctx context.Context) {
-	var mode string
-	if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err == nil &&
-		strings.EqualFold(mode, "wal") {
-		return
+	query := s.journalModeQuery
+	if query == nil {
+		query = func(ctx context.Context, pragma string) (string, error) {
+			var mode string
+			err := s.db.QueryRowContext(ctx, pragma).Scan(&mode)
+			return mode, err
+		}
 	}
+	var detail string
+	mode, err := query(ctx, "PRAGMA journal_mode=WAL")
+	switch {
+	case err == nil && strings.EqualFold(strings.TrimSpace(mode), "wal"):
+		return
+	case err != nil:
+		detail = err.Error()
+	default:
+		detail = "SQLite kept journal_mode=" + strings.TrimSpace(mode)
+	}
+
 	var fallback string
-	_ = s.db.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&fallback)
+	if m, ferr := query(ctx, "PRAGMA journal_mode=DELETE"); ferr == nil && strings.TrimSpace(m) != "" {
+		fallback = strings.ToLower(strings.TrimSpace(m))
+	} else {
+		fallback = "unknown"
+	}
+	s.warnings = append(s.warnings, fmt.Sprintf(
+		"store: WAL journaling unavailable for %s (%s); using journal_mode=%s",
+		s.path, detail, fallback))
 }
 
 // migrate creates the schema. Everything is IF NOT EXISTS so it is safe to run
