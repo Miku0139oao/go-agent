@@ -115,7 +115,7 @@ func TestCompressionAfterLostResultRepairKeepsWireValid(t *testing.T) {
 	}
 	summarizer := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
 		func(llm.ChatRequest) *llm.CompletionResponse {
-			return &llm.CompletionResponse{Content: "summary", Usage: llm.Usage{InputTokens: 10, OutputTokens: 5}}
+			return &llm.CompletionResponse{Content: "## Decisions\n- summary of prior work", Usage: llm.Usage{InputTokens: 10, OutputTokens: 5}}
 		},
 	}}
 	res, err := CompressSession(ctx, h.store, summarizer, "mock-1", sid, CompressionConfig{})

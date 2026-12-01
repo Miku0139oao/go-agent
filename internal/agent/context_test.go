@@ -204,8 +204,10 @@ func TestSelectCompressionSpanKeepsLocalContext(t *testing.T) {
 		{ID: 5, Seq: 5, Role: "assistant", Content: "sure"},
 	}
 	ids, middle, summarySeq := SelectCompressionSpan(msgs, 1, 1)
-	if len(ids) != 2 || ids[0] != 2 || ids[1] != 4 {
-		t.Fatalf("compressed ids = %v, want [2 4]", ids)
+	// The tail is anchored to the most recent real user message ("more"), so
+	// it holds messages 4-5; only message 2 stays compressible.
+	if len(ids) != 1 || ids[0] != 2 {
+		t.Fatalf("compressed ids = %v, want [2]", ids)
 	}
 	if summarySeq != 2 {
 		t.Fatalf("summary seq = %d, want 2 (first compressed message)", summarySeq)

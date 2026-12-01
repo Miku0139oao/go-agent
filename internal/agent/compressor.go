@@ -185,6 +185,14 @@ func SelectCompressionSpan(msgs []*store.Message, headKeep, tailKeep int) (middl
 		end = owner
 	}
 
+	// Anchor the cut to the most recent real user message: when a turn runs
+	// many tool batches, the fixed tail can otherwise push the user's request
+	// (and everything after it) into the summarized middle, leaving the model
+	// with only a second-hand description of what it is being asked to do.
+	if ui := lastUserMessageIndex(msgs); ui >= start && ui < end {
+		end = ui
+	}
+
 	if start < 0 {
 		start = 0
 	}
@@ -218,6 +226,22 @@ func SelectCompressionSpan(msgs []*store.Message, headKeep, tailKeep int) (middl
 // isToolResult reports whether m is a tool-result message.
 func isToolResult(m *store.Message) bool {
 	return m != nil && m.Role == "tool"
+}
+
+// isUserTurn reports whether m is a real (non-summary) user message.
+func isUserTurn(m *store.Message) bool {
+	return m != nil && m.Role == "user"
+}
+
+// lastUserMessageIndex returns the index of the most recent real user message,
+// or -1.
+func lastUserMessageIndex(msgs []*store.Message) int {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if isUserTurn(msgs[i]) {
+			return i
+		}
+	}
+	return -1
 }
 
 // isAssistantWithToolCalls reports whether m is an assistant message that
@@ -315,8 +339,8 @@ func CompressSession(ctx context.Context, st *store.Store, provider llm.Provider
 	}
 
 	summary := strings.TrimSpace(resp.Content)
-	if summary == "" {
-		return nil, errors.New("agent: compress: summarizer returned an empty summary")
+	if err := validateSummary(summary, resp.FinishReason); err != nil {
+		return nil, fmt.Errorf("agent: compress: %w", err)
 	}
 
 	if _, err := st.CompressMessages(ctx, sessionID, ids, summary, summarySeq); err != nil {
@@ -371,6 +395,36 @@ func renderCompressionTranscript(msgs []*store.Message) string {
 		b.WriteString("\n")
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// validateSummary rejects summaries that cannot safely replace real history:
+// empty text, refusal-style replies, and output cut off at the summarizer's
+// token limit. A truncated summary compounds its losses with every later
+// compression, so it is treated as a failed pass and the original messages
+// stay uncompressed.
+func validateSummary(summary string, finishReason string) error {
+	if llm.IsTruncatedFinish(finishReason) {
+		return fmt.Errorf("summarizer output was cut off at the token limit (finish_reason=%s)", finishReason)
+	}
+	text := strings.TrimSpace(summary)
+	if text == "" {
+		return errors.New("summarizer returned an empty summary")
+	}
+	lower := strings.ToLower(text)
+	for _, refusal := range []string{
+		"i can't help", "i cannot help", "i can't assist", "i cannot assist",
+		"i'm unable to", "i am unable to", "unable to summarize", "cannot summarize",
+	} {
+		if strings.HasPrefix(lower, refusal) && !strings.Contains(text, "## ") {
+			return fmt.Errorf("summarizer refused the task: %q", clipRunes(text, 120))
+		}
+	}
+	// The prompt mandates stable section headings; a reply without any of
+	// them is a miss we should not commit as history.
+	if !strings.Contains(text, "## ") {
+		return fmt.Errorf("summarizer reply lacks the required sections: %q", clipRunes(text, 120))
+	}
+	return nil
 }
 
 // clipRunes truncates s to at most n runes.
