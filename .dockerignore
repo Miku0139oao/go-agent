@@ -1,0 +1,14 @@
+.git
+.github
+.claude
+.scratch-verify
+dist
+bin
+*.exe
+go-agent
+docs
+assets
+scripts
+install.sh
+install.ps1
+README.md
