@@ -424,7 +424,8 @@ func (m *Model) fullscreenLines() []string {
 	lines := []string{m.pal.faint.Render(header)}
 	lines = append(lines, "")
 	lines = append(lines, body...)
-	if m.raw {
+	// Raw mode is a text view; tool blocks always show their full output.
+	if m.raw && b.kind != blockTool {
 		lines = append(lines, "", m.pal.faint.Render("(raw)"))
 	}
 	return lines
