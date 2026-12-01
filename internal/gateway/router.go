@@ -184,6 +184,9 @@ type chatFIFO struct {
 	next    uint64
 	serving uint64
 	skipped map[uint64]struct{}
+	// waiters counts goroutines parked in wait; tests use it to prove a
+	// skip/done broadcast actually woke a blocked ticket.
+	waiters int
 }
 
 // take issues the next arrival ticket.
@@ -203,6 +206,10 @@ func (f *chatFIFO) take() uint64 {
 func (f *chatFIFO) wait(t uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if t != f.serving {
+		f.waiters++
+		defer func() { f.waiters-- }()
+	}
 	for t != f.serving {
 		f.cond.Wait()
 	}

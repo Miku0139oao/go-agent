@@ -138,3 +138,68 @@ func TestDiscordDroppedMessageReleasesTicket(t *testing.T) {
 		t.Fatalf("dispatched = %v, want [hello]", got)
 	}
 }
+
+// TestDiscordSlashCommandBypassesChannelOrder pins that /stop is not queued
+// behind an earlier message's attachment work: the router answers commands
+// immediately and skips its own arrival slot, and the adapter must do the same.
+func TestDiscordSlashCommandBypassesChannelOrder(t *testing.T) {
+	started := make(chan struct{}, 1)
+	releaseCh := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCh) }) }
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-releaseCh
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(testPNG)
+	}))
+	defer srv.Close()
+
+	a := NewDiscordAdapter(config.DiscordConfig{AllowedUserIDs: []string{"42"}}, "token")
+	a.botUserID = "999"
+	a.allowAnyImageHostForTest = true
+	a.httpClient = srv.Client()
+	a.started = true
+	a.runCtx = context.Background()
+
+	var mu sync.Mutex
+	var got []string
+	a.onMessage = func(_ context.Context, m IncomingMessage) {
+		mu.Lock()
+		got = append(got, m.Text)
+		mu.Unlock()
+	}
+	defer a.wg.Wait()
+	defer release()
+
+	mime := "image/png"
+	a.onMessageCreate(discordEvent(1, 7777, 42, "first", discord.Attachment{
+		URL: srv.URL + "/slow.png", Filename: "slow.png",
+		ContentType: &mime, Size: len(testPNG),
+	}))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("attachment download never started")
+	}
+	a.onMessageCreate(discordEvent(2, 7777, 42, "/stop"))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		sawStop := len(got) > 0 && got[0] == "/stop"
+		mu.Unlock()
+		if sawStop {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slash command queued behind the download: %v", got)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	release()
+}

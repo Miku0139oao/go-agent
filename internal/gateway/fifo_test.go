@@ -149,3 +149,40 @@ func TestTryParseTextReplyWithoutPendingApproval(t *testing.T) {
 		}
 	}
 }
+
+// TestChatFIFOSkipWakesParkedWaiter pins that skip is the call that advances
+// serving to a parked ticket and must broadcast: a dropped message (or a slash
+// command) releases its slot and wakes the next waiter.
+func TestChatFIFOSkipWakesParkedWaiter(t *testing.T) {
+	var f chatFIFO
+	t0 := f.take()
+	t1 := f.take()
+
+	proceeded := make(chan struct{})
+	go func() {
+		f.wait(t1)
+		close(proceeded)
+	}()
+
+	// Wait until the goroutine is parked inside wait.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f.mu.Lock()
+		parked := f.waiters
+		f.mu.Unlock()
+		if parked > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("waiter never parked")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	f.skip(t0)
+	select {
+	case <-proceeded:
+	case <-time.After(2 * time.Second):
+		t.Fatal("skip did not wake the parked waiter")
+	}
+}

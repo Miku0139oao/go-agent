@@ -311,7 +311,11 @@ func (a *DiscordAdapter) onMessageCreate(e *events.MessageCreate) {
 		if channelID == 0 {
 			channelID = e.Message.ChannelID
 		}
-		if channelID != 0 {
+		// Commands such as /stop answer immediately and never need send
+		// order; queuing one behind an earlier message's attachment work
+		// would delay cancellation. The router skips its own arrival slot for
+		// the same reason.
+		if channelID != 0 && !isDiscordSlashCommand(a.stripMention(e.Message.Content)) {
 			order = a.channelOrder(channelID.String())
 			ticket = order.take()
 		}
@@ -324,6 +328,12 @@ func (a *DiscordAdapter) onMessageCreate(e *events.MessageCreate) {
 		defer a.wg.Done()
 		a.handleMessageOrdered(ctx, e, order, ticket)
 	}()
+}
+
+// isDiscordSlashCommand reports whether the stripped message text is a
+// command the router answers immediately (for example /stop).
+func isDiscordSlashCommand(text string) bool {
+	return strings.HasPrefix(strings.TrimSpace(text), "/")
 }
 
 // channelOrder returns the arrival FIFO for one Discord channel.
