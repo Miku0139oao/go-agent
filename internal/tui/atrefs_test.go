@@ -683,12 +683,20 @@ func TestModelContextRefCompletion(t *testing.T) {
 	}
 
 	_, _ = m.Update(keyPress("tab"))
-	if got := m.input.Value(); got != "read @notes/" {
+	if got := m.input.Value(); got != "read @notes/ " {
 		t.Fatalf("after first tab = %q", got)
 	}
+	if m.menu != nil {
+		t.Fatalf("accepting a directory outside dir mode must dismiss the menu")
+	}
 
-	// Drill down: Tab again accepts the first child of the directory.
+	// Drill down: a query ending with '/' keeps the menu open on the children.
+	m.input.SetValue("read @notes/")
 	runRefIndexCmd(t, m, m.refreshContextCompletion())
+	m.refreshMenu()
+	if m.menu == nil || m.menu.kind != menuAt {
+		t.Fatalf("dir-mode query did not open the reference menu")
+	}
 	_, _ = m.Update(keyPress("tab"))
 	got := strings.TrimSpace(m.input.Value())
 	if got != "read @notes/one.txt" && got != "read @notes/two.txt" {

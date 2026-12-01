@@ -26,11 +26,11 @@ const (
 )
 
 // maxRows is the item window per menu, matching the reference (8 slash
-// suggestions, 6 completion rows, 8 model rows).
+// suggestions, 8 @ file-search rows, 8 model rows).
 func (k menuKind) maxRows() int {
 	switch k {
 	case menuAt:
-		return 6
+		return 8
 	case menuModel:
 		return 8
 	default:
@@ -45,11 +45,15 @@ type menuItem struct {
 	// value replaces the composer token when the item is accepted (slash and
 	// @-reference menus).
 	value string
-	// noArgs marks slash commands that run without arguments, so accepting
-	// them can send immediately.
-	noArgs bool
-	// noSpace suppresses the trailing space after an @ completion, so
-	// accepting a directory keeps drilling into it.
+	// takesArgs marks slash commands that declare arguments (required or with
+	// suggested values), so accepting them moves to the argument phase instead
+	// of executing immediately.
+	takesArgs bool
+	// argChoice marks a slash argument suggestion rather than a command.
+	argChoice bool
+	// noSpace suppresses the trailing space after an @ completion, used when
+	// accepting a directory in dir mode (the query ends with '/') so the menu
+	// keeps drilling into it.
 	noSpace bool
 
 	// model menu payload
@@ -65,6 +69,8 @@ type menuState struct {
 	top        int
 	sig        string
 	tokenStart int
+	// tokenEnd is the byte offset just past the token being completed.
+	tokenEnd int
 }
 
 type modelChoice struct{ provider, model string }
@@ -112,15 +118,32 @@ func (m *Model) menuRows() int {
 	return rows
 }
 
-// menuTopRule draws the panel's top border with the item count at the right,
-// the way the reference chrome does.
-func (m *Model) menuTopRule(width, count int) string {
-	hint := fmt.Sprintf("%d", count)
+// menuTopRule draws the panel's top border with a right-aligned count hint,
+// the way the reference chrome does: one total for slash commands, matched/
+// total for the @ file search.
+func (m *Model) menuTopRule(width int, hint string) string {
 	if width > ansi.StringWidth(hint)+2 {
 		return m.pal.border.Render(strings.Repeat("─", width-ansi.StringWidth(hint)-1)) +
 			m.pal.faint.Render(hint) + " "
 	}
 	return m.pal.border.Render(strings.Repeat("─", width))
+}
+
+// menuCountHint renders the top-rule count: "k" for slash, "k/n" (or "1k+/n")
+// for the @ file search.
+func (m *Model) menuCountHint() string {
+	if m.menu == nil {
+		return ""
+	}
+	count := len(m.menu.items)
+	if m.menu.kind == menuAt && m.refIdx != nil {
+		total := len(m.refIdx.candidates)
+		if count >= 1000 {
+			return fmt.Sprintf("1k+/%d", total)
+		}
+		return fmt.Sprintf("%d/%d", count, total)
+	}
+	return fmt.Sprintf("%d", count)
 }
 
 // menuRow renders one item: selection marker, label column, dim description,
@@ -205,7 +228,7 @@ func (m *Model) menuLines() []string {
 	}
 
 	lines := make([]string, 0, rows+2)
-	lines = append(lines, m.menuTopRule(width, len(items)))
+	lines = append(lines, m.menuTopRule(width, m.menuCountHint()))
 	thumb := 0
 	if scrollbar {
 		thumb = m.menu.top * (rows - 1) / (len(items) - rows)
@@ -237,10 +260,10 @@ func (m *Model) overlayLines() []string {
 	return nil
 }
 
-// setMenu reconciles the open menu with a freshly computed item list. The
-// selection sticks to the same label across filter changes, mirroring the
-// reference dropdown; a different menu kind starts from the top.
-func (m *Model) setMenu(kind menuKind, items []menuItem, tokenStart int) {
+// setMenu reconciles the open menu with a freshly computed item list. A change
+// in the item set means the query changed, and like both reference dropdowns
+// the selection resets to the first row; a stable set keeps it.
+func (m *Model) setMenu(kind menuKind, items []menuItem, tokenStart, tokenEnd int) {
 	if len(items) == 0 {
 		m.menu = nil
 		return
@@ -248,26 +271,16 @@ func (m *Model) setMenu(kind menuKind, items []menuItem, tokenStart int) {
 	sig := menuSignature(kind, items)
 	switch {
 	case m.menu == nil || m.menu.kind != kind:
-		m.menu = &menuState{kind: kind, selected: 0, top: 0, sig: sig, items: items, tokenStart: tokenStart}
+		m.menu = &menuState{kind: kind, selected: 0, top: 0, sig: sig, items: items, tokenStart: tokenStart, tokenEnd: tokenEnd}
 	default:
 		if m.menu.sig != sig {
-			prev := ""
-			if m.menu.selected >= 0 && m.menu.selected < len(m.menu.items) {
-				prev = m.menu.items[m.menu.selected].label
-			}
-			selected := 0
-			for i := range items {
-				if items[i].label == prev {
-					selected = i
-					break
-				}
-			}
-			m.menu.selected = selected
+			m.menu.selected = 0
 			m.menu.top = 0
 			m.menu.sig = sig
 			m.menu.items = items
 		}
 		m.menu.tokenStart = tokenStart
+		m.menu.tokenEnd = tokenEnd
 	}
 	if m.menu.selected >= len(items) {
 		m.menu.selected = len(items) - 1
@@ -302,18 +315,26 @@ func (m *Model) refreshMenu() {
 		items := make([]menuItem, 0, len(specs))
 		for _, spec := range specs {
 			items = append(items, menuItem{
-				label:  "/" + spec.name,
-				desc:   spec.summary,
-				value:  "/" + spec.name + " ",
-				noArgs: !strings.Contains(spec.usage, "<"),
+				label:     "/" + spec.name,
+				desc:      spec.summary,
+				value:     "/" + spec.name + " ",
+				takesArgs: slashTakesArgs(spec),
 			})
 		}
-		m.setMenu(menuSlash, items, 0)
+		m.setMenu(menuSlash, items, 0, 0)
 		return
 	}
-	if m.refActive {
-		start, _, _, ok := completionToken(m.input.Value())
+	if items, start, end, ok := m.slashArgMenu(); ok {
+		m.setMenu(menuSlash, items, start, end)
+		return
+	}
+	if m.refActive && !m.completionSuppressed() {
+		tok, ok := completionTokenAt(m.input.Value(), m.composerCursor())
 		if ok && len(m.refHints) > 0 {
+			// Dir mode: the reference drills into a directory only when the
+			// typed query already ends with '/'; otherwise accepting a dir
+			// inserts the path plus a space and dismisses the dropdown.
+			drill := !tok.Quoted && strings.HasSuffix(tok.Query, "/")
 			items := make([]menuItem, 0, len(m.refHints))
 			for _, cand := range m.refHints {
 				desc := ""
@@ -324,31 +345,180 @@ func (m *Model) refreshMenu() {
 					label:   "@" + cand.Path,
 					desc:    desc,
 					value:   formatRefToken(cand),
-					noSpace: cand.IsDir,
+					noSpace: cand.IsDir && drill,
 				})
 			}
-			m.setMenu(menuAt, items, start)
+			m.setMenu(menuAt, items, tok.Start, tok.End)
 			return
 		}
 	}
 	m.menu = nil
 }
 
-// moveMenu walks the selection, clamped at both ends.
+// slashTakesArgs reports whether accepting the command must move to the
+// argument phase instead of running it. Commands with enumerated choices
+// (/effort, /yolo, ...) always enter the phase; commands whose required
+// arguments have no suggestions (/resume, /steer) complete to "/name " and
+// leave the dropdown closed.
+func slashTakesArgs(spec slashSpec) bool {
+	return len(slashArgChoices(spec)) > 0
+}
+
+// slashArgChoices returns the literal argument values a command advertises in
+// its usage string: the alternatives of the first bracketed group that
+// contains '|' and no placeholders.
+func slashArgChoices(spec slashSpec) []string {
+	open := strings.Index(spec.usage, "[")
+	close := strings.LastIndex(spec.usage, "]")
+	if open < 0 || close <= open {
+		return nil
+	}
+	group := spec.usage[open+1 : close]
+	if !strings.Contains(group, "|") {
+		return nil
+	}
+	var out []string
+	for _, alt := range strings.Split(group, "|") {
+		alt = strings.TrimSpace(alt)
+		if alt == "" || strings.ContainsAny(alt, "<>") || strings.ContainsAny(alt, " \t") {
+			continue
+		}
+		out = append(out, alt)
+	}
+	return out
+}
+
+// slashArgMenu derives the argument-completion menu for the command being
+// typed: the token under the cursor is fuzzy-matched against the command's
+// advertised choices.
+func (m *Model) slashArgMenu() (items []menuItem, tokenStart, tokenEnd int, ok bool) {
+	value := m.input.Value()
+	if !strings.HasPrefix(value, "/") || strings.ContainsAny(value, "\n") {
+		return nil, 0, 0, false
+	}
+	space := strings.IndexAny(value, " \t")
+	if space < 0 {
+		return nil, 0, 0, false
+	}
+	name := strings.ToLower(value[1:space])
+	var spec slashSpec
+	found := false
+	for _, candidate := range slashRegistry() {
+		if candidate.name == name {
+			spec, found = candidate, true
+			break
+		}
+	}
+	if !found {
+		return nil, 0, 0, false
+	}
+	choices := slashArgChoices(spec)
+	if len(choices) == 0 {
+		return nil, 0, 0, false
+	}
+
+	cursor := m.composerCursor()
+	start := space + 1
+	for i := space + 1; i < cursor; i++ {
+		if value[i] == ' ' || value[i] == '\t' {
+			start = i + 1
+		}
+	}
+	end := cursor
+	for end < len(value) && value[end] != ' ' && value[end] != '\t' && value[end] != '\n' {
+		end++
+	}
+	cur := strings.ToLower(value[start:cursor])
+	for _, choice := range choices {
+		if _, match := fuzzyScore(strings.ToLower(choice), cur); !match {
+			continue
+		}
+		items = append(items, menuItem{label: choice, desc: "", value: choice + " ", argChoice: true})
+	}
+	if len(items) == 0 {
+		return nil, 0, 0, false
+	}
+	return items, start, end, true
+}
+
+// fuzzyScore matches query against candidate (both pre-lowered) as a
+// subsequence, the way the reference's nucleo matcher does. Prefix matches
+// score highest; among subsequences, earlier and more contiguous matches rank
+// higher. ok is false when query is not a subsequence of candidate.
+func fuzzyScore(candidate, query string) (int, bool) {
+	if query == "" {
+		return 0, true
+	}
+	if strings.HasPrefix(candidate, query) {
+		return 10000 - len(candidate), true
+	}
+	q := []rune(query)
+	c := []rune(candidate)
+	score := 0
+	ci := 0
+	prev := -2
+	for _, qr := range q {
+		found := false
+		for ; ci < len(c); ci++ {
+			if c[ci] != qr {
+				continue
+			}
+			if ci == prev+1 {
+				score += 10
+			} else {
+				score -= ci - prev - 3
+			}
+			prev = ci
+			ci++
+			found = true
+			break
+		}
+		if !found {
+			return 0, false
+		}
+	}
+	return score - len(c), true
+}
+
+// moveMenu walks the selection. Single-step moves wrap around like the
+// reference arrow keys; paging clamps at the ends.
 func (m *Model) moveMenu(delta int) {
 	if m.menu == nil || len(m.menu.items) == 0 {
 		return
 	}
+	n := len(m.menu.items)
 	selected := m.menu.selected + delta
-	if selected < 0 {
-		selected = 0
-	}
-	if selected >= len(m.menu.items) {
-		selected = len(m.menu.items) - 1
+	if delta == 1 || delta == -1 {
+		selected = ((selected % n) + n) % n
+	} else {
+		if selected < 0 {
+			selected = 0
+		}
+		if selected >= n {
+			selected = n - 1
+		}
 	}
 	m.menu.selected = selected
 	m.menu.scrollToSelection(m.menuRows())
 	m.rerender()
+}
+
+// menuRowAt maps a terminal cell to the menu item row drawn there, or -1 when
+// the point is outside the open menu's item area.
+func (m *Model) menuRowAt(x, y int) int {
+	rows := m.menuRows()
+	if m.menu == nil || rows <= 0 || x < 0 || x >= m.width {
+		return -1
+	}
+	top := m.layout.jumpY - rows
+	if y < top || y >= top+rows {
+		return -1
+	}
+	idx := m.menu.top + (y - top)
+	if idx < 0 || idx >= len(m.menu.items) {
+		return -1
+	}
+	return idx
 }
 
 // menuKey consumes a key that belongs to an open menu. It returns a command
@@ -361,19 +531,28 @@ func (m *Model) menuKey(stroke string) tea.Cmd {
 		return nil
 	}
 	switch stroke {
-	case "up", "ctrl+p":
+	case "up", "ctrl+p", "ctrl+k":
 		m.moveMenu(-1)
-	case "down", "ctrl+n":
+	case "down", "ctrl+n", "ctrl+j":
 		m.moveMenu(1)
-	case "pgup":
+	case "pgup", "ctrl+u":
 		m.moveMenu(-rows)
-	case "pgdown":
+	case "pgdown", "ctrl+d":
 		m.moveMenu(rows)
 	case "tab":
 		return m.acceptMenu(false)
 	case "enter":
 		return m.acceptMenu(true)
+	case "right":
+		return m.acceptAt(false)
+	case ":", "shift+;", "ctrl+l":
+		return m.acceptMenu(false)
 	case "esc":
+		if m.menu.kind == menuAt {
+			// Esc cancels the @ completion context: Tab immediately after it
+			// must not complete the token it dismissed.
+			m.suppressRefAt = m.input.Value()
+		}
 		m.menu = nil
 		m.rerender()
 	}
@@ -383,6 +562,19 @@ func (m *Model) menuKey(stroke string) tea.Cmd {
 // acceptMenu applies the selected item. run distinguishes Enter (true) from
 // Tab (false, completion only, never executes).
 func (m *Model) acceptMenu(run bool) tea.Cmd {
+	return m.acceptSelected(run, false, true)
+}
+
+// acceptAt accepts the selected @ result without a trailing space and without
+// re-opening the menu (the reference's Right key).
+func (m *Model) acceptAt(run bool) tea.Cmd {
+	return m.acceptSelected(run, true, false)
+}
+
+// acceptSelected applies the highlighted row. suppressSpace forces the @
+// acceptance to omit its trailing space; reopen re-derives the menu after an
+// @ acceptance.
+func (m *Model) acceptSelected(run, suppressSpace, reopen bool) tea.Cmd {
 	if m.menu == nil || len(m.menu.items) == 0 {
 		return nil
 	}
@@ -394,37 +586,55 @@ func (m *Model) acceptMenu(run bool) tea.Cmd {
 
 	switch m.menu.kind {
 	case menuSlash:
+		if it.argChoice {
+			value := m.input.Value()
+			start, end := m.menu.tokenStart, m.menu.tokenEnd
+			if start < 0 || start > len(value) {
+				start = len(value)
+			}
+			if end < start || end > len(value) {
+				end = len(value)
+			}
+			m.input.SetValue(value[:start] + it.value + value[end:])
+			m.menu = nil
+			m.refreshMenu()
+			m.rerender()
+			return nil
+		}
 		typed := strings.TrimSpace(m.input.Value())
-		m.menu = nil
-		if run && typed == it.label {
+		// Enter executes only an exactly typed command that needs no
+		// arguments; anything else is just completed into the composer.
+		if run && typed == it.label && !it.takesArgs {
 			m.input.SetValue(it.label)
+			m.menu = nil
 			return m.submit()
 		}
 		m.input.SetValue(it.value)
 		refCmd := m.refreshContextCompletion()
-		if run && it.noArgs {
-			return tea.Batch(m.submit(), refCmd)
-		}
-		// Tab, or a command that takes arguments: complete the text and let
-		// the user keep typing.
-		m.refreshMenu()
+		m.menu = nil
+		m.refreshMenu() // opens the argument phase when the command has choices
 		m.rerender()
 		return refCmd
 
 	case menuAt:
-		start := m.menu.tokenStart
+		start, end := m.menu.tokenStart, m.menu.tokenEnd
 		value := m.input.Value()
 		if start < 0 || start > len(value) {
 			start = len(value)
 		}
+		if end < start || end > len(value) {
+			end = len(value)
+		}
 		suffix := " "
-		if it.noSpace {
+		if it.noSpace || suppressSpace {
 			suffix = ""
 		}
-		m.input.SetValue(value[:start] + it.value + suffix)
+		m.input.SetValue(value[:start] + it.value + suffix + value[end:])
 		m.menu = nil
 		refCmd := m.refreshContextCompletion()
-		m.refreshMenu()
+		if reopen {
+			m.refreshMenu()
+		}
 		m.rerender()
 		return refCmd
 
@@ -436,7 +646,7 @@ func (m *Model) acceptMenu(run bool) tea.Cmd {
 
 // openModelMenu shows the /model picker.
 func (m *Model) openModelMenu() {
-	m.setMenu(menuModel, m.modelMenuItems(), 0)
+	m.setMenu(menuModel, m.modelMenuItems(), 0, 0)
 }
 
 // modelMenuItems lists the current model, the configured fallback and

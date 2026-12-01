@@ -5,6 +5,7 @@ import (
 	"image/color"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -621,20 +622,35 @@ func (m *Model) jumpView() string {
 }
 
 // slashMatches returns the commands matching the current composer input, or
-// nil when the input is not a bare slash token. A trailing space ends the
-// token, so a completed command stops matching.
+// nil when the input is not a bare slash token. Matching is fuzzy: prefix
+// matches rank first, then subsequence matches (/stus → /status), like the
+// reference's nucleo matcher. A trailing space ends the token, so a completed
+// command stops matching.
 func (m *Model) slashMatches() []slashSpec {
 	value := m.input.Value()
 	if !strings.HasPrefix(value, "/") || strings.ContainsAny(value, " \t\n") {
 		return nil
 	}
-	prefix := strings.ToLower(value)
-	registry := slashRegistry()
-	var out []slashSpec
-	for _, spec := range registry {
-		if strings.HasPrefix("/"+spec.name, prefix) {
-			out = append(out, spec)
+	query := strings.ToLower(strings.TrimPrefix(value, "/"))
+	type hit struct {
+		spec  slashSpec
+		score int
+	}
+	var hits []hit
+	for _, spec := range slashRegistry() {
+		if score, ok := fuzzyScore(strings.ToLower(spec.name), query); ok {
+			hits = append(hits, hit{spec: spec, score: score})
 		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return hits[i].spec.name < hits[j].spec.name
+	})
+	out := make([]slashSpec, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, h.spec)
 	}
 	return out
 }

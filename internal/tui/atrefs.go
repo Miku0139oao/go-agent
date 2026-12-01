@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
@@ -156,56 +157,104 @@ func scanQuotedRef(message string, start int) (contextRef, int, bool) {
 // completion token
 // ---------------------------------------------------------------------------
 
-// completionToken reports the @ token under the cursor when the composer ends
-// with one. start is the byte offset of '@'; query is the unquoted text after
-// it; quoted reports an @"..." form; ok is false when the text does not end in
-// a completable @ token. Only the composer's last token is considered, and
-// only while the cursor sits at the end of the value.
-func completionToken(value string) (start int, query string, quoted bool, ok bool) {
-	if value == "" || isRefSpace(value[len(value)-1]) {
-		return 0, "", false, false
+// atToken is one completable @ reference under the composer cursor.
+type atToken struct {
+	// Start is the byte offset of '@'; End is the byte offset just past the
+	// token (whitespace, comma, semicolon or end of value).
+	Start, End int
+	// Query is the text typed between '@' and the cursor (unquoted).
+	Query string
+	// Quoted reports the @"..." form.
+	Quoted bool
+}
+
+// completionTokenAt reports the @ token containing cursor, mirroring the
+// reference file-search context: the rightmost '@' before the cursor starts a
+// token unless the character immediately before it is alphanumeric or '_',
+// the token ends at whitespace, ',' or ';', and the cursor must sit inside
+// the token. Only the composer's last token is considered.
+func completionTokenAt(value string, cursor int) (atToken, bool) {
+	if cursor < 0 {
+		cursor = 0
 	}
-	start = -1
-	for i := 0; i < len(value); i++ {
-		if value[i] != '@' {
-			continue
-		}
-		if i > 0 && !isRefSpace(value[i-1]) {
-			continue
-		}
-		start = i
+	if cursor > len(value) {
+		cursor = len(value)
 	}
+	start := strings.LastIndex(value[:cursor], "@")
 	if start < 0 {
-		return 0, "", false, false
+		return atToken{}, false
 	}
-	rest := value[start+1:]
-	if rest == "" {
-		return start, "", false, true
-	}
-	if rest[0] == '"' {
-		var b strings.Builder
-		for j := 1; j < len(rest); j++ {
-			c := rest[j]
-			if c == '\\' && j+1 < len(rest) && (rest[j+1] == '"' || rest[j+1] == '\\') {
-				b.WriteByte(rest[j+1])
-				j++
-				continue
-			}
-			if c == '"' {
-				if j != len(rest)-1 {
-					return 0, "", false, false // junk after the closing quote
-				}
-				return start, b.String(), true, true
-			}
-			b.WriteByte(c)
+	if start > 0 {
+		prev, _ := utf8.DecodeLastRuneInString(value[:start])
+		if prev == '_' || unicode.IsLetter(prev) || unicode.IsDigit(prev) {
+			return atToken{}, false
 		}
-		// Still typing inside the quotes; the token runs to the end.
-		return start, b.String(), true, true
 	}
-	if strings.ContainsAny(rest, " \t\n\r") {
-		return 0, "", false, false
+	// The token ends at the closing quote for @"..." forms, otherwise at the
+	// first whitespace, ',' or ';'.
+	end := len(value)
+	if start+1 < len(value) && value[start+1] == '"' {
+		if close := strings.IndexByte(value[start+2:], '"'); close >= 0 {
+			end = start + 2 + close + 1
+		}
+	} else {
+		for j := start + 1; j < len(value); j++ {
+			switch value[j] {
+			case ' ', '\t', '\n', '\r', ',', ';':
+				end = j
+			}
+			if end != len(value) {
+				break
+			}
+		}
 	}
-	return start, rest, false, true
+	if cursor > end {
+		return atToken{}, false // the cursor is past the token
+	}
+	rest := value[start+1 : end]
+	if strings.HasPrefix(rest, `"`) {
+		closeRel := strings.IndexByte(rest[1:], '"')
+		queryEnd := cursor
+		if closeRel >= 0 {
+			// A closed quote must be the token's last character.
+			if closeRel+2 != len(rest) {
+				return atToken{}, false
+			}
+			if closeAbs := start + 2 + closeRel; queryEnd > closeAbs {
+				queryEnd = closeAbs
+			}
+		}
+		inner := strings.TrimPrefix(value[start+1:queryEnd], `"`)
+		return atToken{Start: start, End: end, Query: unescapeQuotedRef(inner), Quoted: true}, true
+	}
+	if strings.Contains(value[start+1:cursor], `"`) {
+		return atToken{}, false
+	}
+	return atToken{Start: start, End: end, Query: value[start+1 : cursor]}, true
+}
+
+// completionToken reports the trailing @ token when the cursor is at the end
+// of the composer.
+func completionToken(value string) (start int, query string, quoted bool, ok bool) {
+	tok, ok := completionTokenAt(value, len(value))
+	return tok.Start, tok.Query, tok.Quoted, ok
+}
+
+// unescapeQuotedRef reverses escapeQuotedRef.
+func unescapeQuotedRef(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // ---------------------------------------------------------------------------
@@ -288,10 +337,13 @@ func buildRefIndex(workDir string, maxWalk int) *refIndex {
 }
 
 // match ranks candidates against query (case-insensitive): full path prefix,
-// then basename prefix, then path-segment prefix, then substring; ties break
-// on path length and then lexicographic order. The fixed @diff candidate comes
-// first when it prefix-matches. The directory equal to the query is excluded so
-// repeated Tab drills down instead of re-inserting the same token.
+// then basename prefix, then path-segment prefix, then substring, then fuzzy
+// subsequence (scored by compactness); ties break on path length and then
+// lexicographic order. A leading '!' selects hidden mode: dotfiles become
+// visible, matching the reference, and the '!' is not part of the query. The
+// fixed @diff candidate comes first when it prefix-matches. The directory
+// equal to the query is excluded so repeated Tab drills down instead of
+// re-inserting the same token.
 func (idx *refIndex) match(query string, max int) []refCandidate {
 	if idx == nil {
 		return nil
@@ -300,6 +352,10 @@ func (idx *refIndex) match(query string, max int) []refCandidate {
 		max = maxRefCandidates
 	}
 	q := strings.ToLower(strings.TrimSpace(query))
+	hiddenMode := strings.HasPrefix(q, "!")
+	if hiddenMode {
+		q = strings.TrimPrefix(q, "!")
+	}
 	var out []refCandidate
 	if strings.HasPrefix("diff", q) && !strings.Contains(q, "/") {
 		out = append(out, refCandidate{Path: "diff"})
@@ -308,20 +364,24 @@ func (idx *refIndex) match(query string, max int) []refCandidate {
 	// When the query already names the directory (trailing slash), drop the
 	// directory itself so repeated Tab drills down instead of re-inserting the
 	// same token.
-	self := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(query)), "/")
-	excludeSelf := strings.HasSuffix(strings.TrimSpace(query), "/") && self != ""
+	self := strings.TrimSuffix(q, "/")
+	excludeSelf := strings.HasSuffix(q, "/") && self != ""
 	type scored struct {
 		cand  refCandidate
 		tier  int
+		score int
 		lower string
 	}
 	scoredList := make([]scored, 0, len(idx.candidates))
 	for _, cand := range idx.candidates {
+		if !hiddenMode && refPathHidden(cand.Path) {
+			continue
+		}
 		lower := strings.ToLower(cand.Path)
 		if excludeSelf && cand.IsDir && strings.TrimSuffix(lower, "/") == self {
 			continue
 		}
-		tier := -1
+		tier, score := -1, 0
 		switch {
 		case q == "":
 			tier = 0
@@ -333,16 +393,25 @@ func (idx *refIndex) match(query string, max int) []refCandidate {
 			tier = 2
 		case strings.Contains(lower, q):
 			tier = 3
+		default:
+			if s, ok := fuzzyScore(strings.ToLower(refBasename(cand)), q); ok {
+				tier, score = 4, s
+			} else if s, ok := fuzzyScore(lower, q); ok {
+				tier, score = 5, s
+			}
 		}
 		if tier < 0 {
 			continue
 		}
-		scoredList = append(scoredList, scored{cand: cand, tier: tier, lower: lower})
+		scoredList = append(scoredList, scored{cand: cand, tier: tier, score: score, lower: lower})
 	}
 	sort.SliceStable(scoredList, func(i, j int) bool {
 		a, b := scoredList[i], scoredList[j]
 		if a.tier != b.tier {
 			return a.tier < b.tier
+		}
+		if a.score != b.score {
+			return a.score > b.score
 		}
 		if len(a.lower) != len(b.lower) {
 			return len(a.lower) < len(b.lower)
@@ -359,6 +428,16 @@ func (idx *refIndex) match(query string, max int) []refCandidate {
 		out = out[:max]
 	}
 	return out
+}
+
+// refPathHidden reports whether any path segment starts with a dot.
+func refPathHidden(p string) bool {
+	for _, segment := range strings.Split(strings.TrimSuffix(p, "/"), "/") {
+		if strings.HasPrefix(segment, ".") {
+			return true
+		}
+	}
+	return false
 }
 
 // refBasename returns the final path segment, keeping the directory slash.
@@ -1000,7 +1079,7 @@ func (m *Model) refreshContextCompletion() tea.Cmd {
 		m.refHints = nil
 		return nil
 	}
-	_, query, _, ok := completionToken(value)
+	tok, ok := completionTokenAt(value, m.composerCursor())
 	if !ok {
 		m.refActive = false
 		m.refHints = nil
@@ -1008,7 +1087,7 @@ func (m *Model) refreshContextCompletion() tea.Cmd {
 	}
 	m.refActive = true
 	if m.refIdx != nil {
-		m.refHints = m.refIdx.match(query, maxRefCandidates)
+		m.refHints = m.refIdx.match(tok.Query, maxRefCandidates)
 		return nil
 	}
 	if m.refIndexing {
@@ -1025,18 +1104,21 @@ func (m *Model) refreshContextCompletion() tea.Cmd {
 	}
 }
 
-// completeContextRef replaces the trailing @ token with the top candidate. It
-// reports whether anything was inserted.
+// completeContextRef replaces the @ token at the cursor with the top
+// candidate. It reports whether anything was inserted.
 func (m *Model) completeContextRef() bool {
-	start, query, _, ok := completionToken(m.input.Value())
-	if !ok || m.refIdx == nil {
-		return false
-	}
-	matches := m.refIdx.match(query, maxRefCandidates)
-	if len(matches) == 0 {
+	if m.completionSuppressed() {
 		return false
 	}
 	value := m.input.Value()
-	m.input.SetValue(value[:start] + formatRefToken(matches[0]))
+	tok, ok := completionTokenAt(value, m.composerCursor())
+	if !ok || m.refIdx == nil {
+		return false
+	}
+	matches := m.refIdx.match(tok.Query, maxRefCandidates)
+	if len(matches) == 0 {
+		return false
+	}
+	m.input.SetValue(value[:tok.Start] + formatRefToken(matches[0]) + value[tok.End:])
 	return true
 }

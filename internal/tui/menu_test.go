@@ -67,14 +67,21 @@ func TestSlashMenuOpensAboveComposer(t *testing.T) {
 		}
 	}
 
-	// Filters re-derive the list from the typed text and keep the selection
-	// on the same label when it survives.
+	// Filters re-derive the list from the typed text (fuzzy: /me also
+	// subsequence-matches /resume, /model, /compress) and reset the selection
+	// to the first row, like the reference.
 	m.input.SetValue("/me")
 	m.refreshMenu()
 	m.rerender()
 	labels := menuLabels(m)
-	if len(labels) != 1 || labels[0] != "/memory" {
-		t.Fatalf("filtered labels = %v, want [/memory]", labels)
+	if len(labels) == 0 || labels[0] != "/memory" {
+		t.Fatalf("filtered labels = %v, want /memory first", labels)
+	}
+	if !containsLabel(labels, "/memory") {
+		t.Fatalf("filtered labels = %v missing /memory", labels)
+	}
+	if m.menu.selected != 0 {
+		t.Fatalf("selection = %d after query change, want 0", m.menu.selected)
 	}
 }
 
@@ -138,12 +145,23 @@ func TestSlashMenuTabCompletesWithoutSending(t *testing.T) {
 
 func TestSlashMenuEnterRunsNoArgCommand(t *testing.T) {
 	m := newBlockModel(t)
+	// A partial (fuzzy) match is only completed; Enter runs the command only
+	// when it is typed exactly.
 	m.input.SetValue("/stat")
 	m.refreshMenu()
 	if m.menu == nil || m.menu.items[m.menu.selected].label != "/status" {
 		t.Fatalf("expected /status to be selected, got %v", menuLabels(m))
 	}
+	_, _ = m.Update(keyPress("enter"))
+	if got := m.input.Value(); got != "/status " {
+		t.Fatalf("enter on a partial match = %q, want completion only", got)
+	}
+	if len(m.items) != 0 {
+		t.Fatalf("enter on a partial match executed the command")
+	}
 
+	m.input.SetValue("/status")
+	m.refreshMenu()
 	_, _ = m.Update(keyPress("enter"))
 	if m.menu != nil {
 		t.Fatalf("menu stayed open after running a command")
@@ -171,20 +189,27 @@ func TestAtMenuEnterInsertsWithoutSending(t *testing.T) {
 		t.Fatalf("typing @ did not open the reference menu")
 	}
 
-	// Enter accepts the directory without a trailing space so the menu keeps
-	// drilling, and it must never send the prompt.
+	// Enter outside dir mode accepts the directory as a path plus a space and
+	// dismisses the menu; it must never send the prompt.
 	_, _ = m.Update(keyPress("enter"))
-	if got := m.input.Value(); got != "read @notes/" {
+	if got := m.input.Value(); got != "read @notes/ " {
 		t.Fatalf("after enter = %q", got)
 	}
 	if len(m.items) != 0 {
 		t.Fatalf("enter on the @ menu sent the prompt")
 	}
-	if m.menu == nil || m.menu.kind != menuAt {
-		t.Fatalf("menu did not drill into the accepted directory")
+	if m.menu != nil {
+		t.Fatalf("menu stayed open after accepting a directory outside dir mode")
 	}
 
-	// Accepting a file closes the menu and leaves a space for the next word.
+	// Dir mode (the typed query ends with '/'): the menu lists the children,
+	// and accepting a file appends a space and closes.
+	m.input.SetValue("read @notes/")
+	runRefIndexCmd(t, m, m.refreshContextCompletion())
+	m.refreshMenu()
+	if m.menu == nil || m.menu.kind != menuAt {
+		t.Fatalf("dir-mode query did not open the reference menu")
+	}
 	_, _ = m.Update(keyPress("enter"))
 	value := m.input.Value()
 	if !strings.HasPrefix(value, "read @notes/") || !strings.HasSuffix(value, ".txt ") {

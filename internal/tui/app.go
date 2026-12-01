@@ -253,6 +253,9 @@ type Model struct {
 	refHints    []refCandidate
 	refActive   bool
 	refIndexing bool
+	// suppressRefAt holds the composer value for which Esc dismissed the @
+	// popup; Tab must not complete until the text changes.
+	suppressRefAt string
 
 	// completion menu (slash commands, @ references, model picker)
 	menu         *menuState
@@ -506,6 +509,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.setToast("attached " + attachmentName(msg.part) + " (" + shortBytes(len(msg.part.Data)) + ")")
 
 	case tea.MouseWheelMsg:
+		if idx := m.menuRowAt(msg.X, msg.Y); idx >= 0 {
+			delta := 1
+			if msg.Button == tea.MouseWheelUp {
+				delta = -1
+			}
+			m.moveMenu(delta)
+			return m, nil
+		}
 		m.viewport, _ = m.viewport.Update(msg)
 		m.follow = m.viewport.AtBottom()
 		return m, nil
@@ -524,8 +535,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case refIndexMsg:
 		m.refIndexing = false
 		m.refIdx = msg.idx
-		if _, query, _, ok := completionToken(m.input.Value()); ok {
-			m.refHints = m.refIdx.match(query, maxRefCandidates)
+		if tok, ok := completionTokenAt(m.input.Value(), m.composerCursor()); ok {
+			m.refHints = m.refIdx.match(tok.Query, maxRefCandidates)
 		} else {
 			m.refHints = nil
 		}
@@ -551,8 +562,13 @@ func (m *Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.menu != nil {
-		// The panel floats over the transcript; a click must not select the
-		// block hidden underneath it.
+		// The panel floats over the transcript; clicks land on its rows and
+		// never select the block hidden underneath it.
+		if idx := m.menuRowAt(msg.X, msg.Y); idx >= 0 && msg.Button == tea.MouseLeft {
+			m.menu.selected = idx
+			m.menu.scrollToSelection(m.menuRows())
+			return m, m.acceptMenu(false)
+		}
 		m.rerender()
 		return m, nil
 	}
@@ -665,6 +681,14 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "up", "down", "ctrl+p", "ctrl+n", "pgup", "pgdown", "tab", "enter", "esc":
 			return m, m.menuKey(stroke)
 		}
+		// The @ file-search dropdown also owns the reference key set: paging,
+		// accept-without-space and the viewer keys.
+		if m.menu.kind == menuAt {
+			switch stroke {
+			case "ctrl+k", "ctrl+j", "ctrl+u", "ctrl+d", "right", ":", "shift+;", "ctrl+l":
+				return m, m.menuKey(stroke)
+			}
+		}
 	}
 
 	if m.focus == focusScrollback || m.fullscreen {
@@ -698,6 +722,12 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "tab":
+		if m.completionSuppressed() {
+			// Esc cancelled the @ completion for this text; Tab keeps its
+			// normal scrollback meaning until the composer changes.
+			m.enterScrollback()
+			return m, nil
+		}
 		if m.completeSlash() {
 			m.rerender()
 			return m, m.refreshContextCompletion()
@@ -1591,6 +1621,38 @@ func (m *Model) completeSlash() bool {
 	}
 	m.input.SetValue("/" + matches[0].name + " ")
 	return true
+}
+
+// composerCursor returns the byte offset of the input cursor within
+// Value().
+func (m *Model) composerCursor() int {
+	value := m.input.Value()
+	line, col := m.input.Line(), m.input.Column()
+	lines := strings.Split(value, "\n")
+	if line < 0 {
+		line = 0
+	}
+	if line >= len(lines) {
+		return len(value)
+	}
+	offset := 0
+	for i := 0; i < line; i++ {
+		offset += len(lines[i]) + 1
+	}
+	runes := []rune(lines[line])
+	if col < 0 {
+		col = 0
+	}
+	if col > len(runes) {
+		col = len(runes)
+	}
+	return offset + len(string(runes[:col]))
+}
+
+// completionSuppressed reports that Esc dismissed the @ popup for exactly the
+// current composer text, so completion stays off until the user edits.
+func (m *Model) completionSuppressed() bool {
+	return m.suppressRefAt != "" && m.input.Value() == m.suppressRefAt
 }
 
 // ---------------------------------------------------------------------------
