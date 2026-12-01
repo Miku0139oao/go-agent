@@ -23,12 +23,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Validate tag
+        env:
+          # Tag names come from refs or the dispatch input; passing them
+          # through the environment keeps shell metacharacters inert.
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          tag="${{ inputs.tag || github.ref_name }}"
+          tag="$TAG"
           case "$tag" in
             v*) ;;
-            *) echo "::error::Release tag '${tag}' must start with 'v'"; exit 1 ;;
+            *) echo "::error::Release tag '$tag' must start with 'v'"; exit 1 ;;
           esac
 
       - uses: actions/checkout@v4
