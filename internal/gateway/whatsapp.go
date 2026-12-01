@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mdp/qrterminal/v3"
@@ -91,6 +92,8 @@ func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
 	if out == nil {
 		out = os.Stdout
 	}
+	// A pinned version from a previous 405 recovery applies to logins too.
+	ApplyWhatsAppVersionOverride(dbPath, waLog.Noop)
 	container, err := openWhatsAppStore(ctx, dbPath, waLog.Noop)
 	if err != nil {
 		return err
@@ -107,13 +110,30 @@ func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
 	}
 
 	client := whatsmeow.NewClient(device, waLog.Noop)
+	// Surface a 405 rejection immediately instead of waiting for the QR timeout.
+	outdated := make(chan struct{}, 1)
+	client.AddEventHandler(func(evt any) {
+		if _, ok := evt.(*events.ClientOutdated); ok {
+			select {
+			case outdated <- struct{}{}:
+			default:
+			}
+		}
+	})
 	// GetQRChannel must be subscribed before Connect.
 	qrChan, err := client.GetQRChannel(ctx)
 	if err != nil {
 		return fmt.Errorf("whatsapp: subscribe QR channel: %w", err)
 	}
 	if err := client.Connect(); err != nil {
-		return fmt.Errorf("whatsapp: connect: %w", err)
+		if isWhatsAppClientOutdatedError(err) {
+			if verr := refreshWhatsAppVersion(ctx, dbPath); verr == nil {
+				err = client.Connect()
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("whatsapp: connect: %w", err)
+		}
 	}
 	defer client.Disconnect()
 
@@ -128,9 +148,14 @@ func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
 		select {
 		case <-loginCtx.Done():
 			return fmt.Errorf("whatsapp: QR login: %w", loginCtx.Err())
+		case <-outdated:
+			return errors.New(whatsAppOutdatedLoginHint)
 		case item, ok := <-qrChan:
 			if !ok {
 				return errors.New("whatsapp: QR channel closed before pairing finished")
+			}
+			if item == whatsmeow.QRChannelClientOutdated {
+				return errors.New(whatsAppOutdatedLoginHint)
 			}
 			switch item.Event {
 			case whatsmeow.QRChannelEventCode:
@@ -169,6 +194,8 @@ type WhatsAppAdapter struct {
 	stopRun     context.CancelFunc
 	started     bool
 	transcriber stt.Transcriber
+	// versionRecovery guards the single 405 auto-update attempt per Start.
+	versionRecovery atomic.Bool
 	// audioDownload overrides client.Download for tests.
 	audioDownload func(ctx context.Context, msg *waE2E.AudioMessage) ([]byte, error)
 
@@ -235,6 +262,9 @@ func (a *WhatsAppAdapter) Start(ctx context.Context, onMessage func(context.Cont
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// A version pinned by a previous 405 recovery (or by the operator) is
+	// process-wide and must be installed before the client is created.
+	ApplyWhatsAppVersionOverride(a.dbPath, a.logger)
 
 	container, err := openWhatsAppStore(ctx, a.dbPath, a.logger)
 	if err != nil {
@@ -261,6 +291,7 @@ func (a *WhatsAppAdapter) Start(ctx context.Context, onMessage func(context.Cont
 	client.EnableAutoReconnect = true
 	client.AutoTrustIdentity = true
 	stop := newStopSignal()
+	a.versionRecovery.Store(false)
 	a.client = client
 	a.ownJID = *device.ID
 	a.stop = stop
@@ -284,7 +315,12 @@ func (a *WhatsAppAdapter) Start(ctx context.Context, onMessage func(context.Cont
 	client.AddEventHandler(func(evt any) { a.handleEvent(runCtx, evt) })
 
 	if err := client.Connect(); err != nil {
-		return fmt.Errorf("whatsapp: connect: %w", err)
+		if isWhatsAppClientOutdatedError(err) && a.updateWhatsAppVersion(runCtx) {
+			err = client.Connect()
+		}
+		if err != nil {
+			return fmt.Errorf("whatsapp: connect: %w", err)
+		}
 	}
 	// Announce availability so contacts see the configured pushname.
 	_ = client.SendPresence(runCtx, types.PresenceAvailable)
@@ -322,6 +358,10 @@ func (a *WhatsAppAdapter) handleEvent(ctx context.Context, evt any) {
 	switch v := evt.(type) {
 	case *events.Message:
 		a.handleMessage(ctx, v)
+	case *events.ClientOutdated:
+		// The server rejected this client version (405). whatsmeow disables
+		// its own reconnect for this case, so recover explicitly.
+		go a.recoverOutdatedClient(ctx)
 	case *events.LoggedOut:
 		// The device was unlinked from the phone: let Start return.
 		a.mu.Lock()

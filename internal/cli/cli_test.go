@@ -1185,3 +1185,41 @@ func TestBackupCommand(t *testing.T) {
 		t.Fatalf("archive missing or empty: %v", err)
 	}
 }
+
+func TestWhatsAppVersionCommand(t *testing.T) {
+	home := t.TempDir()
+	overridePath := filepath.Join(home, "version-override.json")
+
+	stdout := mustRun(t, home, "", "whatsapp", "version")
+	if !strings.Contains(stdout, "Version override: none") {
+		t.Fatalf("default output:\n%s", stdout)
+	}
+
+	stdout = mustRun(t, home, "", "whatsapp", "version", "--set", "2.3000.1023")
+	if !strings.Contains(stdout, "Pinned WhatsApp client version 2.3000.1023") {
+		t.Fatalf("set output:\n%s", stdout)
+	}
+	if _, err := os.Stat(overridePath); err != nil {
+		t.Fatalf("override file missing: %v", err)
+	}
+
+	stdout = mustRun(t, home, "", "whatsapp", "version")
+	if !strings.Contains(stdout, "Version override: 2.3000.1023") {
+		t.Fatalf("show output:\n%s", stdout)
+	}
+
+	if _, _, err := runCLI(t, home, "", "whatsapp", "version", "--set", "not-a-version"); err == nil {
+		t.Fatal("invalid --set was accepted")
+	}
+	if _, _, err := runCLI(t, home, "", "whatsapp", "version", "--latest", "--clear"); err == nil {
+		t.Fatal("conflicting flags were accepted")
+	}
+
+	stdout = mustRun(t, home, "", "whatsapp", "version", "--clear")
+	if !strings.Contains(stdout, "cleared") {
+		t.Fatalf("clear output:\n%s", stdout)
+	}
+	if _, err := os.Stat(overridePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("override file still present after --clear: %v", err)
+	}
+}

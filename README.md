@@ -78,6 +78,7 @@ config.yaml   provider/model/agent settings      memories/   MEMORY.md, USER.md
 .env          secrets (API keys, bot tokens)     skills/     user-installed skills
 state.db      sessions, messages, cron jobs      profiles/   isolated profile homes
 whatsapp.db   paired WhatsApp device keys        SOUL.md     agent personality
+version-override.json  pinned WhatsApp web client version (see below)
 auth/         subscription OAuth credentials (0600, never in Git)
 tmp/          spilled tool output (over 16 KB or 200 lines)
 checkpoints/  per-turn file snapshots for /rollback
@@ -418,6 +419,17 @@ One process serves both adapters plus the cron scheduler:
 ./go-agent gateway status            # adapters, allowlists, cron count
 ./go-agent service install           # run at login, restart after a crash
 ./go-agent service status
+
+If WhatsApp closes the connection with a 405 ("client outdated"), the gateway
+fetches the latest web client version, saves it to
+`<home>/version-override.json` (so it survives restarts and upgrades) and
+reconnects once. Manage the version yourself with:
+
+```sh
+./go-agent whatsapp version                    # built-in version and override
+./go-agent whatsapp version --latest           # ask web.whatsapp.com
+./go-agent whatsapp version --set 2.3000.1023  # pin a version
+./go-agent whatsapp version --clear            # back to the built-in version
 ./go-agent service uninstall
 ```
 

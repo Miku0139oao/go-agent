@@ -66,6 +66,7 @@
 ├── state.db          會話、訊息、FTS5 索引、Cron 任務
 ├── mcp_tokens.json   OAuth MCP 權杖快取（使用後才有；0600）
 ├── whatsapp.db       WhatsApp 配對金鑰（配對後才有）
+├── version-override.json  WhatsApp 用戶端版本覆寫（見 5 節「版本過舊」）
 ├── SOUL.md           Agent 的人格設定，可以自己改
 ├── memories/
 │   ├── MEMORY.md     Agent 的長期筆記
@@ -549,6 +550,7 @@ deny <id>        # 拒絕
 | `go-agent skills install <owner/repo-or-url>` | 從 GitHub 安裝技能 |
 | `go-agent cron …` | 管理定時任務（見 [8-11](#8-11-cron-定時任務)） |
 | `go-agent gateway …` | 啟動聊天 gateway 與排程器（見第 4、5 節） |
+| `go-agent whatsapp version [--latest\|--set V\|--clear]` | 查看／指定 WhatsApp 用戶端版本（見第 5 節「版本過舊」） |
 
 設定值是「點號路徑」，字串陣列用逗號分隔：
 
@@ -808,6 +810,25 @@ WhatsApp 一樣是 **deny by default**。你有兩種安全用法：
 4. 重新執行 `gateway whatsapp-login`。
 
 > 刪除 `whatsapp.db` 只會清除配對金鑰，不會刪除 `state.db` 裡的會話、記憶或技能。但仍建議先備份整個家目錄。
+
+### 用戶端版本過舊（405）
+
+WhatsApp 會以 405 關閉連線表示「用戶端版本太舊」。go-agent 會自動處理：
+
+1. 向 `web.whatsapp.com` 查詢目前最新的 web 用戶端版本。
+2. 寫入 `~/.go-agent/version-override.json`（重啟後仍有效）。
+3. 用新版本重連一次。同一次啟動只會自動嘗試一次；仍失敗就停止，交由 service manager 重試。
+
+也可以手動管理：
+
+```sh
+./go-agent whatsapp version                   # 顯示內建版本與目前覆寫
+./go-agent whatsapp version --latest          # 查詢 WhatsApp 目前最新版本
+./go-agent whatsapp version --set 2.3000.1023 # 手動指定並寫入覆寫檔
+./go-agent whatsapp version --clear           # 移除覆寫，回到二進位內建版本
+```
+
+> 若更新版本後仍被 405 拒絕，通常代表 WhatsApp 改動了連線協議；請先升級 go-agent 本體。
 
 ---
 
