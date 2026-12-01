@@ -69,7 +69,25 @@ func (r *SessionRunner) recordUsageLedger(ctx context.Context, source, provider,
 // (vision) so budget pause/warn applies to every model call, not just the main
 // turn.
 func CheckSpendBudget(ctx context.Context, st *store.Store, b config.BudgetConfig, sessionID string, now time.Time) (exceeded bool, msg string) {
-	if st == nil || (b.DailyUSDLimit <= 0 && b.SessionUSDLimit <= 0) {
+	if st == nil {
+		return false, ""
+	}
+	return checkSpendBudget(ctx, st, b, sessionID, now)
+}
+
+// spendLedger is the slice of the store the budget check reads; *store.Store
+// implements it. The interface keeps the cancellation edge cases testable.
+type spendLedger interface {
+	UsageUSDSince(ctx context.Context, since time.Time) (float64, error)
+	SessionUsageUSD(ctx context.Context, sessionID string) (float64, error)
+}
+
+// checkSpendBudget is CheckSpendBudget's implementation: with limits
+// configured it reads the ledger and reports an exceeded budget, treating a
+// read that failed because the turn was canceled as canceled rather than as a
+// breach (non-context read errors still fail closed).
+func checkSpendBudget(ctx context.Context, st spendLedger, b config.BudgetConfig, sessionID string, now time.Time) (exceeded bool, msg string) {
+	if b.DailyUSDLimit <= 0 && b.SessionUSDLimit <= 0 {
 		return false, ""
 	}
 	if ctx.Err() != nil {
@@ -102,6 +120,12 @@ func CheckSpendBudget(ctx context.Context, st *store.Store, b config.BudgetConfi
 		spent, err := st.SessionUsageUSD(ctx, sessionID)
 		switch {
 		case err != nil && ctx.Err() != nil:
+			if len(reasons) > 0 {
+				// A breach was already proved by the daily read; keep it
+				// instead of losing it (and its one-shot hook) to the
+				// canceled session read.
+				break
+			}
 			return false, ""
 		case err != nil:
 			reasons = append(reasons, fmt.Sprintf("session budget check failed (%v)", err))

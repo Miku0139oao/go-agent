@@ -302,3 +302,55 @@ func TestCheckSpendBudgetMidReadCancellationIsNotABreach(t *testing.T) {
 		t.Fatalf("mid-read cancellation reported as a budget breach (%q)", msg)
 	}
 }
+
+// stubSpendLedger gives checkSpendBudget explicit per-read outcomes.
+type stubSpendLedger struct {
+	daily    float64
+	dailyErr error
+	session  func(ctx context.Context) (float64, error)
+}
+
+func (s *stubSpendLedger) UsageUSDSince(context.Context, time.Time) (float64, error) {
+	return s.daily, s.dailyErr
+}
+
+func (s *stubSpendLedger) SessionUsageUSD(ctx context.Context, _ string) (float64, error) {
+	if s.session != nil {
+		return s.session(ctx)
+	}
+	return 0, nil
+}
+
+// TestCheckSpendBudgetKeepsDailyBreachOnSessionReadCancellation pins that a
+// breach already proved by the daily read is reported even when the session
+// read is canceled mid-flight; only the cancellation-caused failure itself is
+// exempt.
+func TestCheckSpendBudgetKeepsDailyBreachOnSessionReadCancellation(t *testing.T) {
+	ledger := &stubSpendLedger{
+		daily:   2,
+		session: func(context.Context) (float64, error) { return 0, context.Canceled },
+	}
+	ctx := &midReadCancelContext{Context: context.Background()}
+	b := config.BudgetConfig{DailyUSDLimit: 1, SessionUSDLimit: 1}
+	exceeded, msg := checkSpendBudget(ctx, ledger, b, "sess-k", time.Now())
+	if !exceeded || !strings.Contains(msg, "daily budget") {
+		t.Fatalf("exceeded=%v msg=%q, want the already-detected daily breach", exceeded, msg)
+	}
+	if strings.Contains(msg, "session budget check failed") {
+		t.Fatalf("msg = %q, canceled session read must not become a breach reason", msg)
+	}
+}
+
+// TestCheckSpendBudgetExemptsSessionReadCancellationWithoutBreach pins the
+// other half: with no breach already proved, a canceled session read reports
+// not-exceeded instead of a false budget breach.
+func TestCheckSpendBudgetExemptsSessionReadCancellationWithoutBreach(t *testing.T) {
+	ledger := &stubSpendLedger{
+		session: func(context.Context) (float64, error) { return 0, context.Canceled },
+	}
+	ctx := &midReadCancelContext{Context: context.Background()}
+	b := config.BudgetConfig{DailyUSDLimit: 1, SessionUSDLimit: 1}
+	if exceeded, msg := checkSpendBudget(ctx, ledger, b, "sess-l", time.Now()); exceeded {
+		t.Fatalf("canceled session read reported as a breach (%q)", msg)
+	}
+}
