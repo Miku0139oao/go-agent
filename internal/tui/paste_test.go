@@ -115,6 +115,25 @@ func TestImageOnlySubmitSendsImageToProvider(t *testing.T) {
 	}
 }
 
+// TestImageSubmitWithoutSessionKeepsAttachment ensures a failed submit (no
+// runner attached) doesn't silently discard the pasted image.
+func TestImageSubmitWithoutSessionKeepsAttachment(t *testing.T) {
+	m := NewModel(context.Background(), Options{})
+	m.readClipboardImage = func(context.Context) (llm.ImagePart, error) {
+		return llm.ImagePart{MIMEType: "image/png", Filename: "shot.png", Data: []byte{1}}, nil
+	}
+	pasteImage(t, m)
+
+	m.submit()
+
+	if len(m.pendingImages) != 1 {
+		t.Fatalf("pendingImages after failed submit = %+v", m.pendingImages)
+	}
+	if view := viewContent(m); !strings.Contains(view, "no active session") {
+		t.Fatalf("missing no-session notice:\n%s", view)
+	}
+}
+
 func TestSlashCommandRejectsPendingImages(t *testing.T) {
 	provider := &mockProvider{}
 	env := newTestEnv(t, provider)

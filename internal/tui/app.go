@@ -1026,7 +1026,6 @@ func (m *Model) submit() tea.Cmd {
 	}
 
 	m.input.Reset()
-	m.pendingImages = nil
 
 	if strings.HasPrefix(value, "/") {
 		// /steer with no active turn is simply the next prompt.
@@ -1064,6 +1063,7 @@ func (m *Model) submit() tea.Cmd {
 	m.fullscreen = false
 	m.turnStarts = append(m.turnStarts, len(m.items))
 	m.items = append(m.items, &block{kind: blockUser, text: display, at: time.Now()})
+	m.pendingImages = nil
 	m.selected = -1
 	m.activeAssistant = nil
 	m.activeThinking = nil
