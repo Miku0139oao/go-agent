@@ -125,7 +125,9 @@ type Config struct {
 	Sandbox SandboxConfig `yaml:"sandbox"`
 	// MCPServers declares external MCP servers keyed by name.
 	MCPServers map[string]MCPServerConfig `yaml:"mcp_servers"`
-	Gateway    GatewayConfig              `yaml:"gateway"`
+	// MCP tunes how discovered MCP tools are exposed to the model.
+	MCP     MCPConfig     `yaml:"mcp"`
+	Gateway GatewayConfig `yaml:"gateway"`
 	// Retry controls backoff for transient LLM request failures.
 	Retry RetryConfig `yaml:"retry"`
 	// Fallback selects an alternate provider/model when the primary fails.
@@ -232,8 +234,26 @@ type MCPServerConfig struct {
 	Env       map[string]string `yaml:"env"`
 	URL       string            `yaml:"url"`
 	Headers   map[string]string `yaml:"headers"`
+	// Include and Exclude filter discovered tools by glob (path.Match),
+	// matched against the remote tool name or the exposed
+	// mcp_<server>_<tool> name. Exclude wins; empty Include allows all.
+	Include []string `yaml:"include"`
+	Exclude []string `yaml:"exclude"`
 	// Enabled defaults to true when omitted.
 	Enabled *bool `yaml:"enabled"`
+}
+
+// MCPConfig tunes how MCP tools are exposed.
+type MCPConfig struct {
+	// LazyTools exposes MCP tools through the mcp_search/mcp_describe/
+	// mcp_call meta tools instead of putting every discovered tool definition
+	// in the prompt. Nil (unset) means enabled.
+	LazyTools *bool `yaml:"lazy_tools,omitempty"`
+}
+
+// Lazy reports whether lazy MCP tool exposure is enabled (the default).
+func (c MCPConfig) Lazy() bool {
+	return c.LazyTools == nil || *c.LazyTools
 }
 
 // IsEnabled reports whether the server should be started. A nil Enabled

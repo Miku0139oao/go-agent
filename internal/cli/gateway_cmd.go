@@ -72,7 +72,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 		return err
 	}
 	defer func() { _ = rt.Close() }()
-	printWarnings(cmd, rt.Warnings)
+	printWarnings(cmd, rt.WarningsSnapshot())
 
 	cfg := rt.Cfg
 	waEnabled := cfg.Gateway.WhatsApp.Enabled

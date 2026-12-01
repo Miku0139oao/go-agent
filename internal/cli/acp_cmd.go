@@ -58,7 +58,7 @@ func runACP(cmd *cobra.Command) error {
 	defer func() { _ = rt.Close() }()
 
 	// Warnings must never reach stdout: stdout is the JSON-RPC channel.
-	printWarnings(cmd, rt.Warnings)
+	printWarnings(cmd, rt.WarningsSnapshot())
 
 	server := acp.NewServer(backend, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 	return server.Serve(ctx)
@@ -109,7 +109,10 @@ func (b *acpBackend) openSession(ctx context.Context, resumeID, cwd string, serv
 			_ = mgr.Close()
 			return nil, errors.Join(errs...)
 		}
-		extras = mgr.Tools()
+		// Expose client-supplied MCP tools lazily too: one search/describe/call
+		// tool set keeps the session prompt small no matter how many tools the
+		// client's servers advertise.
+		extras = mcp.NewLazyTools(mgr)
 	}
 
 	runner, err := b.rt.NewSessionRunner(ctx, RunnerOptions{

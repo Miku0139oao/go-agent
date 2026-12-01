@@ -185,15 +185,24 @@ mcp_servers:
   filesystem:
     command: npx
     args: ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/project"]
+    include: ["read_*", "list_*"]   # optional globs, matched on the remote or
+    exclude: ["*_delete"]           # mcp_<server>_<tool> name; exclude wins
   docs:
     transport: http          # stdio (default), http
     url: https://example.com/mcp
     headers: { Authorization: "Bearer ${DOCS_TOKEN}" }
 ```
 
-Every discovered tool is exposed as `mcp_<server>_<tool>`. A failing server is
-reported as a warning; the rest of the agent still starts. `env` and `headers`
-support `${VAR}` expansion from the process environment or `.env`.
+Servers connect in the background and in parallel, so a slow server never
+delays startup or the first token. By default discovered tools are exposed
+lazily through the `mcp_search`, `mcp_describe` and `mcp_call` meta tools, so
+their schemas do not bloat every prompt; the model searches for a tool, reads
+its schema, then calls it. Set `mcp: { lazy_tools: false }` to put every
+discovered tool in the tool list directly instead (a session only sees servers
+that finished connecting before it started). A failing server is reported as a
+warning; the rest of the agent still starts. A dropped session is reconnected
+in the background with exponential backoff. `env` and `headers` support
+`${VAR}` expansion from the process environment or `.env`.
 
 ## WhatsApp and Discord gateway
 

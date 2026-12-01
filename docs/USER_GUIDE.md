@@ -1481,6 +1481,8 @@ sandbox:
   docker_binary: docker
 
 mcp_servers: {}
+mcp:
+  lazy_tools: true
 
 gateway:
   whatsapp:
@@ -1510,20 +1512,27 @@ mcp_servers:
     command: npx
     args: ["-y", "@modelcontextprotocol/server-filesystem", "C:/Users/you/project"]
     enabled: true
+    include: ["read_*", "list_*"]   # 選填：只開放符合的工具
+    exclude: ["*_delete"]           # 選填：排除符合的工具（優先於 include）
   docs:
     transport: http
     url: https://example.com/mcp
     headers:
       Authorization: "Bearer ${DOCS_TOKEN}"
     enabled: true
+mcp:
+  lazy_tools: true                  # 預設 true；false 會把每個工具直接放進工具清單
 ```
 
 重點：
 
-- 每個 MCP 工具會以 `mcp_<伺服器名稱>_<工具名稱>` 出現在 Agent 的工具清單中。
+- 伺服器在**背景並行連線**：啟動與首字延遲不會被慢速 MCP 拖住，連上後立即可用。
+- 預設以 **lazy 模式**暴露：Agent 的工具清單只有 `mcp_search`、`mcp_describe`、`mcp_call` 三個中介工具，不會把每個 MCP 工具的 schema 塞進每次提示詞。模型會先搜尋、讀 schema、再呼叫。
+- 若設 `mcp.lazy_tools: false`，每個工具會以 `mcp_<伺服器名稱>_<工具名稱>` 直接出現在工具清單；但只在會話開始前已連線完成的伺服器才會被看見。
+- `include` / `exclude` 是 glob（`*`、`?`、`[]`），可比對原始工具名稱或 `mcp_<伺服器>_<工具>` 名稱；`exclude` 優先。
 - `env` 與 `headers` 支援 `${VAR}` 展開，來源是程序環境或 `.env`。
 - 伺服器啟動失敗只會顯示警告，Agent 其他功能照常運作。
-- 啟動時最多等 30 秒連線；太慢的伺服器會變成警告。
+- 連線中斷時會在背景以指數退避自動重連。
 
 ### 8-10 背景行程：`process_manage`
 

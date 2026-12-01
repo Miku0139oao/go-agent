@@ -238,6 +238,9 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Compression.ProtectLastN != 12 {
 		t.Fatalf("protect_last_n = %d, want 12", cfg.Compression.ProtectLastN)
 	}
+	if !cfg.MCP.Lazy() {
+		t.Fatal("lazy MCP tools should be enabled by default")
+	}
 	if cfg.Memory.MemoryCharLimit != 2200 || cfg.Memory.UserCharLimit != 1375 || cfg.Memory.NudgeTurns != 10 {
 		t.Fatalf("memory defaults = %+v", cfg.Memory)
 	}
@@ -325,6 +328,10 @@ mcp_servers:
     command: npx
     args: ["-y", "server-fs"]
     enabled: false
+    include: ["read_*"]
+    exclude: ["delete_*"]
+mcp:
+  lazy_tools: false
 gateway:
   discord:
     enabled: true
@@ -359,6 +366,12 @@ gateway:
 	}
 	if srv.Command != "npx" || len(srv.Args) != 2 {
 		t.Fatalf("mcp server = %+v", srv)
+	}
+	if len(srv.Include) != 1 || srv.Include[0] != "read_*" || len(srv.Exclude) != 1 || srv.Exclude[0] != "delete_*" {
+		t.Fatalf("mcp server filters = %+v", srv)
+	}
+	if cfg.MCP.Lazy() {
+		t.Fatal("mcp.lazy_tools: false was not honoured")
 	}
 	if !cfg.Gateway.Discord.Enabled || len(cfg.Gateway.Discord.AllowedUserIDs) != 1 {
 		t.Fatalf("gateway = %+v", cfg.Gateway)

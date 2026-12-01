@@ -3,11 +3,14 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -270,5 +273,148 @@ func TestToolNameSanitization(t *testing.T) {
 	}
 	if sanitizeName("") != "_" {
 		t.Fatalf("sanitizeName(\"\") = %q", sanitizeName(""))
+	}
+}
+
+func TestToolAllowedGlobs(t *testing.T) {
+	cfg := ServerConfig{
+		Name:    "gh",
+		Include: []string{"create_*", "mcp_gh_list_*"},
+		Exclude: []string{"*_delete", "mcp_gh_admin"},
+	}
+	cases := []struct {
+		remote string
+		want   bool
+	}{
+		{"create_issue", true},
+		{"list_repos", true},
+		{"delete_issue", false}, // excluded wins
+		{"admin", false},        // excluded by exposed name
+		{"get_issue", false},    // not included
+	}
+	for _, tc := range cases {
+		if got := toolAllowed(cfg, tc.remote); got != tc.want {
+			t.Errorf("toolAllowed(%q) = %v, want %v", tc.remote, got, tc.want)
+		}
+	}
+	if !toolAllowed(ServerConfig{Name: "x"}, "anything") {
+		t.Error("empty include list should allow every tool")
+	}
+}
+
+func TestLazyToolsSearchDescribeCall(t *testing.T) {
+	ctx := context.Background()
+	mgr := NewManager()
+	connectInMemory(t, mgr, "demo")
+	lazy := NewLazyTools(mgr)
+	if len(lazy) != 3 {
+		t.Fatalf("lazy tools = %d, want 3", len(lazy))
+	}
+	byName := make(map[string]interface {
+		Name() string
+		Description() string
+		ParametersSchema() map[string]any
+		Execute(context.Context, json.RawMessage) (string, error)
+	})
+	for _, tool := range lazy {
+		byName[tool.Name()] = tool
+	}
+
+	search := byName["mcp_search"]
+	if search == nil {
+		t.Fatal("mcp_search missing")
+	}
+	out, err := search.Execute(ctx, json.RawMessage(`{"query":"echo"}`))
+	if err != nil {
+		t.Fatalf("mcp_search: %v", err)
+	}
+	if !strings.Contains(out, "mcp_demo_echo") || strings.Contains(out, "mcp_demo_boom") {
+		t.Fatalf("search result = %q", out)
+	}
+
+	describe := byName["mcp_describe"]
+	if describe == nil {
+		t.Fatal("mcp_describe missing")
+	}
+	out, err = describe.Execute(ctx, json.RawMessage(`{"name":"mcp_demo_echo"}`))
+	if err != nil {
+		t.Fatalf("mcp_describe: %v", err)
+	}
+	if !strings.Contains(out, "Echo text back") || !strings.Contains(out, `"text"`) {
+		t.Fatalf("describe result = %q", out)
+	}
+	if _, err := describe.Execute(ctx, json.RawMessage(`{"name":"mcp_demo_unknown"}`)); err == nil {
+		t.Fatal("mcp_describe accepted an unknown tool")
+	}
+
+	call := byName["mcp_call"]
+	if call == nil {
+		t.Fatal("mcp_call missing")
+	}
+	out, err = call.Execute(ctx, json.RawMessage(`{"name":"mcp_demo_echo","arguments":{"text":"hi"}}`))
+	if err != nil {
+		t.Fatalf("mcp_call: %v", err)
+	}
+	if out != "echo: hi" {
+		t.Fatalf("mcp_call output = %q", out)
+	}
+	if _, err := call.Execute(ctx, json.RawMessage(`{"name":"mcp_demo_boom"}`)); err == nil ||
+		!strings.Contains(err.Error(), "boom failure") {
+		t.Fatalf("mcp_call boom error = %v", err)
+	}
+}
+
+func TestConnectAllRunsInParallel(t *testing.T) {
+	mgr := NewManager()
+	mgr.dialFunc = func(_ context.Context, cfg ServerConfig) (*serverConn, error) {
+		time.Sleep(100 * time.Millisecond)
+		return &serverConn{cfg: cfg}, nil
+	}
+	servers := []ServerConfig{{Name: "a", Command: "x"}, {Name: "b", Command: "x"}, {Name: "c", Command: "x"}}
+	start := time.Now()
+	if errs := mgr.ConnectAll(context.Background(), servers); len(errs) != 0 {
+		t.Fatalf("ConnectAll errors: %v", errs)
+	}
+	if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+		t.Fatalf("ConnectAll took %s; servers were not connected concurrently", elapsed)
+	}
+	if names := mgr.ServerNames(); len(names) != 3 {
+		t.Fatalf("connected servers = %v", names)
+	}
+}
+
+func TestReconnectRetriesUntilSuccess(t *testing.T) {
+	mgr := NewManager()
+	mgr.reconnectBase = time.Millisecond
+	var attempts atomic.Int32
+	mgr.dialFunc = func(_ context.Context, cfg ServerConfig) (*serverConn, error) {
+		if attempts.Add(1) < 3 {
+			return nil, errors.New("dial failed")
+		}
+		return &serverConn{cfg: cfg}, nil
+	}
+	mgr.reconnect(ServerConfig{Name: "flaky"})
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("reconnect attempts = %d, want 3", got)
+	}
+	mgr.mu.RLock()
+	_, ok := mgr.servers["flaky"]
+	mgr.mu.RUnlock()
+	if !ok {
+		t.Fatal("reconnected server was not registered")
+	}
+
+	// A closed manager stops reconnect attempts.
+	closed := NewManager()
+	closed.reconnectBase = time.Millisecond
+	closed.closed = true
+	var closedAttempts atomic.Int32
+	closed.dialFunc = func(_ context.Context, cfg ServerConfig) (*serverConn, error) {
+		closedAttempts.Add(1)
+		return &serverConn{cfg: cfg}, nil
+	}
+	closed.reconnect(ServerConfig{Name: "x"})
+	if got := closedAttempts.Load(); got != 0 {
+		t.Fatalf("closed manager attempted %d reconnects", got)
 	}
 }

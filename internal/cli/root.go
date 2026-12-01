@@ -147,7 +147,7 @@ func runRoot(cmd *cobra.Command, f rootFlags) error {
 		return err
 	}
 	defer func() { _ = rt.Close() }()
-	printWarnings(cmd, rt.Warnings)
+	printWarnings(cmd, rt.WarningsSnapshot())
 
 	guard := rt.ApprovalGuard("")
 	runner, err := rt.NewSessionRunner(ctx, RunnerOptions{

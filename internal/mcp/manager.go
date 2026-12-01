@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -34,6 +36,11 @@ type ServerConfig struct {
 	// URL and Headers configure a streamable HTTP server.
 	URL     string
 	Headers map[string]string
+	// Include and Exclude filter discovered tools by glob (path.Match syntax,
+	// matched against the remote name or the exposed mcp_<server>_<tool>
+	// name). Exclude wins; an empty Include list allows everything.
+	Include []string
+	Exclude []string
 }
 
 type serverConn struct {
@@ -49,30 +56,56 @@ type Manager struct {
 	mu      sync.RWMutex
 	servers map[string]*serverConn
 	tools   []tools.Tool
+	closed  bool
+
+	// dialFunc overrides transport dialing in tests.
+	dialFunc func(ctx context.Context, cfg ServerConfig) (*serverConn, error)
+	// reconnectBase is the first reconnect delay (default 1s).
+	reconnectBase time.Duration
 }
 
 // NewManager creates an empty manager.
 func NewManager() *Manager {
-	return &Manager{servers: make(map[string]*serverConn)}
+	return &Manager{servers: make(map[string]*serverConn), reconnectBase: time.Second}
 }
 
-// ConnectAll connects every configured server. Failures are collected and
-// returned; other servers are still connected.
+// ConnectAll connects every configured server concurrently. Failures are
+// collected and returned; other servers are still connected.
 func (m *Manager) ConnectAll(ctx context.Context, servers []ServerConfig) []error {
-	var errs []error
-	for _, cfg := range servers {
-		if err := m.ConnectServer(ctx, cfg); err != nil {
-			errs = append(errs, fmt.Errorf("mcp server %q: %w", cfg.Name, err))
+	errs := make([]error, len(servers))
+	var wg sync.WaitGroup
+	for i, cfg := range servers {
+		wg.Add(1)
+		go func(i int, cfg ServerConfig) {
+			defer wg.Done()
+			if err := m.ConnectServer(ctx, cfg); err != nil {
+				errs[i] = fmt.Errorf("mcp server %q: %w", cfg.Name, err)
+			}
+		}(i, cfg)
+	}
+	wg.Wait()
+	var out []error
+	for _, err := range errs {
+		if err != nil {
+			out = append(out, err)
 		}
 	}
-	return errs
+	return out
 }
 
 // ConnectServer connects one server, discovers its tools and registers them.
-// An existing connection under the same name is closed and replaced.
+// An existing connection under the same name is closed and replaced. A server
+// whose session terminates unexpectedly is reconnected in the background
+// with exponential backoff.
 func (m *Manager) ConnectServer(ctx context.Context, cfg ServerConfig) error {
 	if strings.TrimSpace(cfg.Name) == "" {
 		return errors.New("server name is required")
+	}
+	m.mu.RLock()
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		return errors.New("mcp manager is closed")
 	}
 	conn, err := m.dial(ctx, cfg)
 	if err != nil {
@@ -80,12 +113,22 @@ func (m *Manager) ConnectServer(ctx context.Context, cfg ServerConfig) error {
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		if conn.session != nil {
+			_ = conn.session.Close()
+		}
+		return errors.New("mcp manager is closed")
+	}
 	if old, ok := m.servers[cfg.Name]; ok && old.session != nil {
 		_ = old.session.Close()
 	}
 	m.servers[cfg.Name] = conn
 	m.rebuildLocked()
 	m.mu.Unlock()
+	if conn.session != nil {
+		go m.watch(conn)
+	}
 	return nil
 }
 
@@ -131,9 +174,11 @@ func (m *Manager) ServerNames() []string {
 	return names
 }
 
-// Close closes every session and clears the manager.
+// Close closes every session and clears the manager. It also stops any
+// background reconnects.
 func (m *Manager) Close() error {
 	m.mu.Lock()
+	m.closed = true
 	conns := m.servers
 	m.servers = make(map[string]*serverConn)
 	m.tools = nil
@@ -165,6 +210,9 @@ func (m *Manager) rebuildLocked() {
 }
 
 func (m *Manager) dial(ctx context.Context, cfg ServerConfig) (*serverConn, error) {
+	if m.dialFunc != nil {
+		return m.dialFunc(ctx, cfg)
+	}
 	transport, err := transportFor(cfg)
 	if err != nil {
 		return nil, err
@@ -204,6 +252,9 @@ func (m *Manager) dialTransport(ctx context.Context, cfg ServerConfig, transport
 		if rt == nil || rt.Name == "" {
 			continue
 		}
+		if !toolAllowed(cfg, rt.Name) {
+			continue
+		}
 		conn.tools = append(conn.tools, &remoteTool{
 			name:        toolName(cfg.Name, rt.Name),
 			description: rt.Description,
@@ -211,10 +262,86 @@ func (m *Manager) dialTransport(ctx context.Context, cfg ServerConfig, transport
 			readOnly:    rt.Annotations != nil && rt.Annotations.ReadOnlyHint,
 			server:      cfg.Name,
 			remoteName:  rt.Name,
-			session:     session,
+			manager:     m,
 		})
 	}
 	return conn, nil
+}
+
+// toolAllowed applies the server's include/exclude globs to a remote tool.
+// Patterns match the remote name or the exposed mcp_<server>_<tool> name;
+// exclude wins, and an empty include list allows everything.
+func toolAllowed(cfg ServerConfig, remoteName string) bool {
+	exposed := toolName(cfg.Name, remoteName)
+	if matchesAnyPattern(cfg.Exclude, remoteName, exposed) {
+		return false
+	}
+	if len(cfg.Include) == 0 {
+		return true
+	}
+	return matchesAnyPattern(cfg.Include, remoteName, exposed)
+}
+
+func matchesAnyPattern(patterns []string, names ...string) bool {
+	for _, pattern := range patterns {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			continue
+		}
+		for _, name := range names {
+			if pattern == name {
+				return true
+			}
+			if ok, err := path.Match(pattern, name); err == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// watch reconnects a server whose session terminated unexpectedly. Sessions
+// closed deliberately (manager Close or replacement) return nil from Wait and
+// are left alone.
+func (m *Manager) watch(conn *serverConn) {
+	if conn == nil || conn.session == nil {
+		return
+	}
+	if err := conn.session.Wait(); err == nil {
+		return
+	}
+	m.mu.RLock()
+	closed := m.closed
+	current := m.servers[conn.cfg.Name] == conn
+	m.mu.RUnlock()
+	if closed || !current {
+		return
+	}
+	m.reconnect(conn.cfg)
+}
+
+// reconnect retries cfg with exponential backoff until it succeeds, the
+// manager closes, or the attempt budget is exhausted.
+func (m *Manager) reconnect(cfg ServerConfig) {
+	backoff := m.reconnectBase
+	if backoff <= 0 {
+		backoff = time.Second
+	}
+	for attempt := 0; attempt < 6; attempt++ {
+		time.Sleep(backoff)
+		m.mu.RLock()
+		closed := m.closed
+		m.mu.RUnlock()
+		if closed {
+			return
+		}
+		if err := m.ConnectServer(context.Background(), cfg); err == nil {
+			return
+		}
+		if backoff < 30*time.Second {
+			backoff *= 2
+		}
+	}
 }
 
 func transportFor(cfg ServerConfig) (sdk.Transport, error) {
@@ -358,7 +485,7 @@ type remoteTool struct {
 	readOnly    bool
 	server      string
 	remoteName  string
-	session     *sdk.ClientSession
+	manager     *Manager
 }
 
 func (t *remoteTool) Name() string                     { return t.name }
@@ -366,18 +493,106 @@ func (t *remoteTool) Description() string              { return t.description }
 func (t *remoteTool) ParametersSchema() map[string]any { return t.schema }
 func (t *remoteTool) IsReadOnly() bool                 { return t.readOnly }
 
-// Execute implements tools.Tool.
+// Execute implements tools.Tool. It resolves the tool's current session
+// through the manager, so a background reconnect replaces the session under
+// existing tool values.
 func (t *remoteTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	return t.manager.callTool(ctx, t.name, args)
+}
+
+// ToolInfo describes one discovered MCP tool.
+type ToolInfo struct {
+	Name        string
+	Server      string
+	RemoteName  string
+	Description string
+	ReadOnly    bool
+}
+
+// ToolInfos returns the discovered tools sorted by exposed name.
+func (m *Manager) ToolInfos() []ToolInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	infos := make([]ToolInfo, 0, len(m.tools))
+	for _, t := range m.tools {
+		if rt, ok := t.(*remoteTool); ok {
+			infos = append(infos, ToolInfo{
+				Name:        rt.name,
+				Server:      rt.server,
+				RemoteName:  rt.remoteName,
+				Description: rt.description,
+				ReadOnly:    rt.readOnly,
+			})
+		}
+	}
+	return infos
+}
+
+// DescribeTool returns the full description and input schema of an exposed
+// tool name.
+func (m *Manager) DescribeTool(name string) (ToolInfo, map[string]any, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, t := range m.tools {
+		rt, ok := t.(*remoteTool)
+		if !ok || rt.name != name {
+			continue
+		}
+		return ToolInfo{
+			Name:        rt.name,
+			Server:      rt.server,
+			RemoteName:  rt.remoteName,
+			Description: rt.description,
+			ReadOnly:    rt.readOnly,
+		}, rt.schema, true
+	}
+	return ToolInfo{}, nil, false
+}
+
+// CallTool executes an exposed MCP tool by name.
+func (m *Manager) CallTool(ctx context.Context, name string, args json.RawMessage) (string, error) {
+	return m.callTool(ctx, name, args)
+}
+
+// callTool executes an exposed tool against its current session.
+func (m *Manager) callTool(ctx context.Context, exposedName string, args json.RawMessage) (string, error) {
+	m.mu.RLock()
+	var (
+		session *sdk.ClientSession
+		remote  string
+		server  string
+	)
+	for _, t := range m.tools {
+		rt, ok := t.(*remoteTool)
+		if !ok || rt.name != exposedName {
+			continue
+		}
+		if conn, ok := m.servers[rt.server]; ok && conn != nil {
+			session = conn.session
+			remote = rt.remoteName
+			server = rt.server
+		}
+		break
+	}
+	m.mu.RUnlock()
+	if session == nil {
+		return "", fmt.Errorf("mcp tool %q: server is not connected", exposedName)
+	}
+	return callSession(ctx, session, exposedName, server, remote, args)
+}
+
+// callSession performs one MCP tool call and renders its result.
+func callSession(ctx context.Context, session *sdk.ClientSession, exposedName, server, remoteName string, args json.RawMessage) (string, error) {
 	var arguments any
 	if trimmed := bytes.TrimSpace(args); len(trimmed) > 0 && string(trimmed) != "null" {
 		arguments = json.RawMessage(trimmed)
 	}
-	res, err := t.session.CallTool(ctx, &sdk.CallToolParams{
-		Name:      t.remoteName,
+	res, err := session.CallTool(ctx, &sdk.CallToolParams{
+		Name:      remoteName,
 		Arguments: arguments,
 	})
 	if err != nil {
-		return "", fmt.Errorf("mcp tool %q (%s): %w", t.name, t.server, err)
+		return "", fmt.Errorf("mcp tool %q (%s): %w", exposedName, server, err)
 	}
 
 	var b strings.Builder
@@ -399,7 +614,7 @@ func (t *remoteTool) Execute(ctx context.Context, args json.RawMessage) (string,
 		if strings.TrimSpace(out) == "" {
 			out = "(no error detail)"
 		}
-		return out, fmt.Errorf("mcp tool %q reported an error: %s", t.name, strings.TrimSpace(out))
+		return out, fmt.Errorf("mcp tool %q reported an error: %s", exposedName, strings.TrimSpace(out))
 	}
 	return out, nil
 }

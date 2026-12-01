@@ -327,7 +327,7 @@ func runCronRunNow(cmd *cobra.Command, id string) error {
 		return err
 	}
 	defer func() { _ = rt.Close() }()
-	printWarnings(cmd, rt.Warnings)
+	printWarnings(cmd, rt.WarningsSnapshot())
 
 	scheduler := cron.NewScheduler(rt.Store, MakeCronJobExecutor(rt), nil, 0)
 	run, err := scheduler.RunJobNow(ctx, strings.TrimSpace(id))

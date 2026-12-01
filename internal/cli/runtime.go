@@ -21,7 +21,8 @@ import (
 	"go-agent/internal/tools"
 )
 
-// mcpConnectTimeout bounds how long startup waits for all MCP servers.
+// mcpConnectTimeout bounds the background MCP connection phase. Startup never
+// waits for it; sessions can begin while servers are still connecting.
 const mcpConnectTimeout = 30 * time.Second
 
 // Runtime is the shared, process-wide state every CLI front end needs: the
@@ -67,6 +68,15 @@ func (rt *Runtime) addWarning(msg string) {
 	rt.warnMu.Lock()
 	rt.Warnings = append(rt.Warnings, msg)
 	rt.warnMu.Unlock()
+}
+
+// WarningsSnapshot returns a copy of the recorded warnings. Background work
+// (MCP connection attempts) may append concurrently, so callers must not read
+// the Warnings field directly.
+func (rt *Runtime) WarningsSnapshot() []string {
+	rt.warnMu.Lock()
+	defer rt.warnMu.Unlock()
+	return append([]string(nil), rt.Warnings...)
 }
 
 // RuntimeOptions tunes Runtime construction.
@@ -275,8 +285,10 @@ func (rt *Runtime) ProviderFor(providerKind, _ string) (llm.Provider, error) {
 	return rt.newProvider(providerKind)
 }
 
-// connectMCP starts every enabled MCP server. Partial failures are warnings;
-// startup continues.
+// connectMCP starts every enabled MCP server in the background, at the same
+// time, so startup and time-to-first-token never wait on an MCP handshake.
+// Failures are recorded as warnings; the mcp_search/mcp_describe/mcp_call meta
+// tools see a server as soon as it connects.
 func (rt *Runtime) connectMCP(ctx context.Context) {
 	servers := make([]mcp.ServerConfig, 0, len(rt.Cfg.MCPServers))
 	names := make([]string, 0, len(rt.Cfg.MCPServers))
@@ -297,16 +309,23 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 			Env:       config.ExpandEnvMap(cfg.Env),
 			URL:       config.ExpandEnvString(cfg.URL),
 			Headers:   config.ExpandEnvMap(cfg.Headers),
+			Include:   cfg.Include,
+			Exclude:   cfg.Exclude,
 		})
 	}
 	if len(servers) == 0 {
 		return
 	}
-	connectCtx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
-	defer cancel()
-	for _, err := range rt.MCP.ConnectAll(connectCtx, servers) {
-		rt.addWarning(err.Error())
-	}
+	// Detach from the caller's cancellation: the CLI context may be replaced
+	// when an interactive front end takes over signal handling.
+	base := context.WithoutCancel(ctx)
+	go func() {
+		connectCtx, cancel := context.WithTimeout(base, mcpConnectTimeout)
+		defer cancel()
+		for _, err := range rt.MCP.ConnectAll(connectCtx, servers) {
+			rt.addWarning(err.Error())
+		}
+	}()
 }
 
 // Close releases background processes, MCP sessions and the store.
@@ -369,10 +388,16 @@ func toolsApprovalMode(mode string) tools.ApprovalMode {
 }
 
 // ExtraTools returns the non-standard tools every session registry receives:
-// the MCP server tools and the cron management tool.
+// the MCP tools (lazily exposed meta tools by default) and the cron
+// management tool.
 func (rt *Runtime) ExtraTools() []tools.Tool {
-	extras := make([]tools.Tool, 0, len(rt.MCP.Tools())+1)
-	extras = append(extras, rt.MCP.Tools()...)
+	lazyMCP := rt.Cfg == nil || rt.Cfg.MCP.Lazy()
+	var extras []tools.Tool
+	if lazyMCP {
+		extras = append(extras, mcp.NewLazyTools(rt.MCP)...)
+	} else {
+		extras = append(extras, rt.MCP.Tools()...)
+	}
 	if rt.Store != nil {
 		mt := cron.NewManageTool(rt.Store)
 		if rt.Cfg != nil && strings.EqualFold(strings.TrimSpace(rt.Cfg.ApprovalMode), config.ApprovalDenyDangerous) {
