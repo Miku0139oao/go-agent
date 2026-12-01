@@ -174,3 +174,31 @@ func TestDenyCommandsConfig(t *testing.T) {
 		t.Fatalf("set deny_commands alias: %v", err)
 	}
 }
+
+// TestProtectedInstructionFileConfig pins security.protected_instruction_files
+// (nil/default on) and the extra-pattern list.
+func TestProtectedInstructionFileConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	if !cfg.Security.ProtectInstructionFilesEnabled() {
+		t.Fatal("instruction gate must default to enabled")
+	}
+	off := false
+	cfg.Security.ProtectedInstructionFiles = &off
+	if cfg.Security.ProtectInstructionFilesEnabled() {
+		t.Fatal("explicit false not honored")
+	}
+
+	cfg2 := DefaultConfig()
+	if err := SetField(cfg2, "security.protected_instruction_files", "false"); err != nil {
+		t.Fatalf("set protected_instruction_files: %v", err)
+	}
+	if cfg2.Security.ProtectInstructionFilesEnabled() {
+		t.Fatal("SetField false not honored")
+	}
+	if err := SetField(cfg2, "security.protected_instruction_extra_patterns", "PLAN-*.md,*.rules"); err != nil {
+		t.Fatalf("set extra patterns: %v", err)
+	}
+	if !reflect.DeepEqual(cfg2.Security.ProtectedInstructionExtraPatterns, []string{"PLAN-*.md", "*.rules"}) {
+		t.Fatalf("extra patterns = %q", cfg2.Security.ProtectedInstructionExtraPatterns)
+	}
+}

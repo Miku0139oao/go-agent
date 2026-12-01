@@ -444,6 +444,21 @@ type SecurityConfig struct {
 	// whole command after whitespace normalization, case-insensitively, with
 	// * (any run) and ? (one character). A match means "never run this".
 	DenyCommands []string `yaml:"deny_commands,omitempty"`
+	// ProtectedInstructionFiles gates agent writes to files that steer future
+	// turns (AGENTS.md, CLAUDE.md, .go-agent.md, SOUL.md, .cursorrules): when
+	// not disabled, the write always requires human approval, even in yolo
+	// mode, and is refused when no approval channel exists. nil means enabled
+	// (the default).
+	ProtectedInstructionFiles *bool `yaml:"protected_instruction_files,omitempty"`
+	// ProtectedInstructionExtraPatterns are extra basename globs (* and ?) to
+	// treat as instruction files (case-insensitive), e.g. "REVIEW.md".
+	ProtectedInstructionExtraPatterns []string `yaml:"protected_instruction_extra_patterns,omitempty"`
+}
+
+// ProtectInstructionFiles reports whether instruction-file writes require
+// approval. The zero value (nil) means enabled.
+func (c SecurityConfig) ProtectInstructionFilesEnabled() bool {
+	return c.ProtectedInstructionFiles == nil || *c.ProtectedInstructionFiles
 }
 
 // NetworkOff reports whether the session must treat the network as denied.
@@ -982,6 +997,7 @@ func (c *Config) applyDefaults() {
 		c.Retry.MaxBackoffMs = d.Retry.MaxBackoffMs
 	}
 	c.Security.DenyCommands = trimList(c.Security.DenyCommands)
+	c.Security.ProtectedInstructionExtraPatterns = trimList(c.Security.ProtectedInstructionExtraPatterns)
 	c.Tools.Enabled = trimList(c.Tools.Enabled)
 	c.Tools.Disabled = trimList(c.Tools.Disabled)
 	c.Tools.Webhook = trimList(c.Tools.Webhook)

@@ -831,6 +831,10 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		Extra:              extras,
 		MaxConcurrent:      cfg.Subagent.MaxConcurrent,
 		AllowedTools:       allowed,
+		FileSafety: tools.FileSafetyOptions{
+			DisableInstructionGate: !cfg.Security.ProtectInstructionFilesEnabled(),
+			InstructionPatterns:    cfg.Security.ProtectedInstructionExtraPatterns,
+		},
 	})
 	// vision_analyze: analyze image files or URLs with the session's model.
 	// Registered here rather than in BuildStandardRegistry so the tool gets a

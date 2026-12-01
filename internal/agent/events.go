@@ -155,6 +155,9 @@ type StandardRegistryOpts struct {
 	// registry: tools not named here are omitted (fail closed). An empty,
 	// non-nil slice means no tools. nil disables filtering.
 	AllowedTools []string
+	// FileSafety carries the protected-instruction settings for the file
+	// tools. The zero value keeps the always-ask gate on.
+	FileSafety tools.FileSafetyOptions
 }
 
 // BuildStandardRegistry wires the core tool set plus the learning tools and any
@@ -184,6 +187,18 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 	r.Register(tools.NewWriteFileTool(opts.WorkDir))
 	r.Register(tools.NewPatchFileTool(opts.WorkDir))
 	r.Register(tools.NewSearchFilesTool(opts.WorkDir))
+	// The file tools share the session guard: credential paths are refused,
+	// and instruction-file writes require human approval in every mode.
+	for _, name := range []string{"read_file", "write_file", "patch"} {
+		if t, ok := r.Get(name); ok {
+			if gated, ok := t.(interface{ SetGuard(*tools.CommandGuard) }); ok {
+				gated.SetGuard(guard)
+			}
+			if configured, ok := t.(interface{ SetFileSafety(tools.FileSafetyOptions) }); ok {
+				configured.SetFileSafety(opts.FileSafety)
+			}
+		}
+	}
 	if opts.EnableRunGo && tools.HasGoToolchain() {
 		runGo := tools.NewRunGoTool(opts.WorkDir, guard)
 		if opts.Backend != nil {

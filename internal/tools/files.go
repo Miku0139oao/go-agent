@@ -35,7 +35,13 @@ type ReadFileTool struct {
 	// confine rejects path arguments that resolve outside workDir. Isolated
 	// subagents (a Git worktree) set it so child reads cannot escape the tree.
 	confine bool
+	// guard, when set, is the session guard. Reads of credential stores are
+	// refused; reads never prompt.
+	guard *CommandGuard
 }
+
+// SetGuard attaches the session guard for the credential denylist.
+func (t *ReadFileTool) SetGuard(g *CommandGuard) { t.guard = g }
 
 // NewReadFileTool creates a read_file tool rooted at workDir.
 func NewReadFileTool(workDir string) *ReadFileTool { return &ReadFileTool{workDir: workDir} }
@@ -78,7 +84,7 @@ type readFileArgs struct {
 }
 
 // Execute implements Tool.
-func (t *ReadFileTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+func (t *ReadFileTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
 	var args readFileArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", fmt.Errorf("read_file: invalid arguments: %w", err)
@@ -88,6 +94,9 @@ func (t *ReadFileTool) Execute(_ context.Context, raw json.RawMessage) (string, 
 	}
 	path, err := resolveToolPath(args.Path, t.workDir, t.confine)
 	if err != nil {
+		return "", fmt.Errorf("read_file: %w", err)
+	}
+	if err := checkFileSafety(ctx, nil, instructionGate{}, "read", path, "", t.workDir); err != nil {
 		return "", fmt.Errorf("read_file: %w", err)
 	}
 
@@ -215,7 +224,16 @@ func trimLineTerminator(line []byte) []byte {
 type WriteFileTool struct {
 	workDir string
 	confine bool
+	guard   *CommandGuard
+	gate    instructionGate
 }
+
+// SetGuard attaches the session guard: instruction-file writes then require
+// human approval in every mode. A nil guard refuses them (fail closed).
+func (t *WriteFileTool) SetGuard(g *CommandGuard) { t.guard = g }
+
+// SetFileSafety applies the operator's protected-instruction options.
+func (t *WriteFileTool) SetFileSafety(opts FileSafetyOptions) { t.gate = opts.gate() }
 
 // NewWriteFileTool creates a write_file tool rooted at workDir.
 func NewWriteFileTool(workDir string) *WriteFileTool { return &WriteFileTool{workDir: workDir} }
@@ -260,6 +278,9 @@ func (t *WriteFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	if err != nil {
 		return "", fmt.Errorf("write_file: %w", err)
 	}
+	if err := checkFileSafety(ctx, t.guard, t.gate, "write", path, args.Content, t.workDir); err != nil {
+		return "", fmt.Errorf("write_file: %w", err)
+	}
 	if info, err := os.Stat(path); err == nil && info.IsDir() {
 		return "", fmt.Errorf("write_file: %s is a directory", path)
 	}
@@ -300,7 +321,16 @@ func fileContentMatches(path, content string) bool {
 type PatchFileTool struct {
 	workDir string
 	confine bool
+	guard   *CommandGuard
+	gate    instructionGate
 }
+
+// SetGuard attaches the session guard: instruction-file patches then require
+// human approval in every mode. A nil guard refuses them (fail closed).
+func (t *PatchFileTool) SetGuard(g *CommandGuard) { t.guard = g }
+
+// SetFileSafety applies the operator's protected-instruction options.
+func (t *PatchFileTool) SetFileSafety(opts FileSafetyOptions) { t.gate = opts.gate() }
 
 // NewPatchFileTool creates a patch tool rooted at workDir.
 func NewPatchFileTool(workDir string) *PatchFileTool { return &PatchFileTool{workDir: workDir} }
@@ -353,6 +383,9 @@ func (t *PatchFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	}
 	path, err := resolveToolPath(args.Path, t.workDir, t.confine)
 	if err != nil {
+		return "", fmt.Errorf("patch: %w", err)
+	}
+	if err := checkFileSafety(ctx, t.guard, t.gate, "patch", path, args.NewString, t.workDir); err != nil {
 		return "", fmt.Errorf("patch: %w", err)
 	}
 
@@ -492,6 +525,11 @@ func (t *SearchFilesTool) Execute(_ context.Context, raw json.RawMessage) (strin
 	}
 
 	searchOne := func(path, display string) error {
+		// Credential stores are denied to read_file and must not leak through
+		// a content search either: skip both the path and its lines.
+		if credentialDenyReason(path) != "" {
+			return nil
+		}
 		if re == nil {
 			addResult(display)
 			return nil
