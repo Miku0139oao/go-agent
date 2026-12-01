@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -57,7 +58,23 @@ type WebSearchTool struct {
 	TavilyEndpoint     string
 	BraveEndpoint      string
 	DuckDuckGoEndpoint string
+	// MaxAttempts caps attempts per backend, including the first (default 3).
+	// Zero or negative selects the default; 1 disables retries.
+	MaxAttempts int
+	// RetryBaseDelay is the first backoff step (default 200ms; grows 200ms,
+	// 600ms, ...). Tests set it to zero to run instantly.
+	RetryBaseDelay time.Duration
+	// RetrySleep is injectable for tests; nil means time.Sleep.
+	RetrySleep func(time.Duration)
 }
+
+// defaultWebSearchAttempts is the retry budget for transient search failures.
+const defaultWebSearchAttempts = 3
+
+// errAntiBotPage reports a search backend answering with a challenge page
+// (DuckDuckGo's HTTP 202 anomaly page) instead of results. It is retried like
+// a 429/5xx and is never reported as "no results".
+var errAntiBotPage = errors.New("web_search: duckduckgo returned an anti-bot page; retry later or set TAVILY_API_KEY/BRAVE_API_KEY")
 
 // NewWebSearchTool creates a search tool with backend "auto".
 func NewWebSearchTool() *WebSearchTool {
@@ -112,23 +129,12 @@ func (t *WebSearchTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 		maxResults = 10
 	}
 
-	var results []SearchResult
-	var err error
-	switch t.resolveBackend() {
-	case SearchBackendTavily:
-		results, err = t.searchTavily(ctx, query, maxResults)
-	case SearchBackendBrave:
-		results, err = t.searchBrave(ctx, query, maxResults)
-	case SearchBackendDuckDuckGo:
-		results, err = t.searchDuckDuckGo(ctx, query, maxResults)
-	default:
-		err = fmt.Errorf("web_search: unknown backend %q", t.Backend)
-	}
+	results, backendName, err := t.search(ctx, query, maxResults)
 	if err != nil {
 		return "", err
 	}
 	if len(results) == 0 {
-		return "No results found.", nil
+		return fmt.Sprintf("No results found (backend: %s).", backendName), nil
 	}
 	if len(results) > maxResults {
 		results = results[:maxResults]
@@ -144,6 +150,139 @@ func (t *WebSearchTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 		}
 	}
 	return b.String(), nil
+}
+
+// search runs the configured backend with retries. In "auto" mode an explicit
+// backend failure falls back to the remaining keyed backends in preference
+// order (Tavily, Brave, DuckDuckGo), so one flaky provider does not take
+// search down.
+func (t *WebSearchTool) search(ctx context.Context, query string, maxResults int) ([]SearchResult, string, error) {
+	configured := strings.ToLower(strings.TrimSpace(t.Backend))
+	auto := configured == "" || configured == SearchBackendAuto
+	backend := t.resolveBackend()
+	order := []string{backend}
+	if auto {
+		order = []string{SearchBackendTavily, SearchBackendBrave, SearchBackendDuckDuckGo}
+	}
+	var errs []error
+	for _, name := range order {
+		if auto && !backendConfigured(name) {
+			continue
+		}
+		results, err := t.searchBackendWithRetry(ctx, name, query, maxResults)
+		if err == nil {
+			return results, name, nil
+		}
+		errs = append(errs, err)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	if !auto {
+		return nil, backend, errs[0]
+	}
+	return nil, backend, errors.Join(errs...)
+}
+
+// backendConfigured reports whether a named backend can run with the current
+// environment (keys present).
+func backendConfigured(name string) bool {
+	switch name {
+	case SearchBackendTavily:
+		return os.Getenv("TAVILY_API_KEY") != ""
+	case SearchBackendBrave:
+		return os.Getenv("BRAVE_API_KEY") != ""
+	case SearchBackendDuckDuckGo:
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *WebSearchTool) searchBackend(ctx context.Context, name, query string, maxResults int) ([]SearchResult, error) {
+	switch name {
+	case SearchBackendTavily:
+		return t.searchTavily(ctx, query, maxResults)
+	case SearchBackendBrave:
+		return t.searchBrave(ctx, query, maxResults)
+	case SearchBackendDuckDuckGo:
+		return t.searchDuckDuckGo(ctx, query, maxResults)
+	default:
+		return nil, fmt.Errorf("web_search: unknown backend %q", name)
+	}
+}
+
+// searchBackendWithRetry retries transient failures (429, 5xx, the DDG
+// anti-bot page) with 200ms/600ms/... backoff. Other errors (bad key, 4xx)
+// are returned immediately.
+func (t *WebSearchTool) searchBackendWithRetry(ctx context.Context, name, query string, maxResults int) ([]SearchResult, error) {
+	attempts := t.MaxAttempts
+	if attempts <= 0 {
+		attempts = defaultWebSearchAttempts
+	}
+	base := t.RetryBaseDelay
+	if base == 0 {
+		base = 200 * time.Millisecond
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			delay := base * time.Duration(1+2*(attempt-1))
+			if t.RetrySleep != nil {
+				t.RetrySleep(delay)
+			} else {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(delay):
+				}
+			}
+		}
+		results, err := t.searchBackend(ctx, name, query, maxResults)
+		if err == nil {
+			return results, nil
+		}
+		lastErr = err
+		if !isTransientSearchError(err) || ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+// isTransientSearchError reports whether a backend failure is worth retrying.
+func isTransientSearchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errAntiBotPage) {
+		return true
+	}
+	var transient *transientHTTPError
+	if errors.As(err, &transient) {
+		return true
+	}
+	return false
+}
+
+// transientHTTPError marks a retryable backend HTTP status.
+type transientHTTPError struct {
+	backend string
+	status  int
+	body    string
+}
+
+func (e *transientHTTPError) Error() string {
+	return fmt.Sprintf("web_search: %s returned HTTP %d: %s", e.backend, e.status, e.body)
+}
+
+func httpStatusError(backend string, status int, body string) error {
+	err := &transientHTTPError{backend: backend, status: status, body: body}
+	if status == http.StatusTooManyRequests || status >= 500 || status == http.StatusAccepted {
+		return err
+	}
+	// A non-transient status is reported verbatim but never retried.
+	return fmt.Errorf("web_search: %s returned HTTP %d: %s", backend, status, body)
 }
 
 func (t *WebSearchTool) resolveBackend() string {
@@ -204,7 +343,7 @@ func (t *WebSearchTool) searchTavily(ctx context.Context, query string, maxResul
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("web_search: tavily returned HTTP %d: %s", resp.StatusCode, readErrBody(resp.Body))
+		return nil, httpStatusError("tavily", resp.StatusCode, readErrBody(resp.Body))
 	}
 	var payload struct {
 		Results []struct {
@@ -249,7 +388,7 @@ func (t *WebSearchTool) searchBrave(ctx context.Context, query string, maxResult
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("web_search: brave returned HTTP %d: %s", resp.StatusCode, readErrBody(resp.Body))
+		return nil, httpStatusError("brave", resp.StatusCode, readErrBody(resp.Body))
 	}
 	var payload struct {
 		Web struct {
@@ -285,15 +424,28 @@ func (t *WebSearchTool) searchDuckDuckGo(ctx context.Context, query string, maxR
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) go-agent/1.0")
 	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Accept-Language", "zh-TW,zh;q=0.9,en;q=0.8")
 	resp, err := t.client().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("web_search: duckduckgo request failed: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("web_search: duckduckgo returned HTTP %d: %s", resp.StatusCode, readErrBody(resp.Body))
+	if resp.StatusCode == http.StatusAccepted {
+		return nil, errAntiBotPage
 	}
-	results, err := parseDuckDuckGoHTML(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, httpStatusError("duckduckgo", resp.StatusCode, readErrBody(resp.Body))
+	}
+	limited := io.LimitReader(resp.Body, 4<<20)
+	body, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, fmt.Errorf("web_search: read duckduckgo response: %w", err)
+	}
+	if bytes.Contains(bytes.ToLower(body), []byte("anomal")) && !bytes.Contains(body, []byte("result__a")) {
+		// DDG served its challenge page with HTTP 200 instead of 202.
+		return nil, errAntiBotPage
+	}
+	results, err := parseDuckDuckGoHTML(bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("web_search: parse duckduckgo results: %w", err)
 	}
@@ -387,11 +539,78 @@ type WebExtractTool struct {
 	// AllowPrivateForTest permits loopback/private addresses, for httptest.
 	// Never enable this in production.
 	AllowPrivateForTest bool
+	// CacheTTL enables a small in-memory cache of extracted pages keyed by
+	// URL (default 5 minutes). Zero disables it; tests set a tiny TTL.
+	CacheTTL time.Duration
+	// Now optionally replaces the clock (tests).
+	Now func() time.Time
+
+	mu    sync.Mutex
+	cache map[string]extractCacheEntry
+}
+
+// extractCacheEntry is one cached extraction.
+type extractCacheEntry struct {
+	text    string
+	expires time.Time
+}
+
+// extractCacheMaxEntries bounds the cache; pages are capped at 16K chars, so
+// this is at most a few MB.
+const extractCacheMaxEntries = 64
+
+// defaultExtractCacheTTL is how long an extracted page is reused within the
+// process.
+const defaultExtractCacheTTL = 5 * time.Minute
+
+// cachedExtract returns the cached text for u when it is fresh.
+func (t *WebExtractTool) cachedExtract(u string, now time.Time) (string, bool) {
+	if t.CacheTTL == 0 {
+		return "", false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry, ok := t.cache[u]
+	if !ok || now.After(entry.expires) {
+		return "", false
+	}
+	return entry.text, true
+}
+
+// storeExtract caches one extraction, evicting the earliest-expiring entry
+// when full.
+func (t *WebExtractTool) storeExtract(u, text string, now time.Time) {
+	if t.CacheTTL == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.cache == nil {
+		t.cache = make(map[string]extractCacheEntry)
+	}
+	if len(t.cache) >= extractCacheMaxEntries {
+		var oldestKey string
+		var oldest time.Time
+		for key, entry := range t.cache {
+			if oldestKey == "" || entry.expires.Before(oldest) {
+				oldestKey, oldest = key, entry.expires
+			}
+		}
+		delete(t.cache, oldestKey)
+	}
+	t.cache[u] = extractCacheEntry{text: text, expires: now.Add(t.CacheTTL)}
+}
+
+func (t *WebExtractTool) now() time.Time {
+	if t.Now != nil {
+		return t.Now()
+	}
+	return time.Now()
 }
 
 // NewWebExtractTool creates an extraction tool with SSRF protection enabled.
 func NewWebExtractTool() *WebExtractTool {
-	return &WebExtractTool{MaxBytes: 2 << 20}
+	return &WebExtractTool{MaxBytes: 2 << 20, CacheTTL: defaultExtractCacheTTL}
 }
 
 // Name implements Tool.
@@ -443,6 +662,10 @@ func (t *WebExtractTool) Execute(ctx context.Context, raw json.RawMessage) (stri
 	if err := validateFetchURL(ctx, u, t.AllowPrivateForTest); err != nil {
 		return "", err
 	}
+	now := t.now()
+	if text, ok := t.cachedExtract(u.String(), now); ok {
+		return truncateRunes(text, t.effectiveMaxChars(args.MaxChars)), nil
+	}
 
 	defaultCap := t.DefaultMaxChars
 	if defaultCap <= 0 {
@@ -454,7 +677,6 @@ func (t *WebExtractTool) Execute(ctx context.Context, raw json.RawMessage) (stri
 	} else if t.DefaultMaxChars > 0 && maxChars > t.DefaultMaxChars {
 		maxChars = t.DefaultMaxChars
 	}
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return "", fmt.Errorf("web_extract: build request: %w", err)
@@ -514,7 +736,25 @@ func (t *WebExtractTool) Execute(ctx context.Context, raw json.RawMessage) (stri
 	if text == "" {
 		return "", fmt.Errorf("web_extract: no readable content found at %s", u.String())
 	}
-	return redact.Redact(truncateRunes(text, maxChars)), nil
+	text = redact.Redact(text)
+	t.storeExtract(u.String(), text, now)
+	return truncateRunes(text, maxChars), nil
+}
+
+// effectiveMaxChars resolves the character cap for one call (used on cache
+// hits, where the extraction step is skipped).
+func (t *WebExtractTool) effectiveMaxChars(requested int) int {
+	defaultCap := t.DefaultMaxChars
+	if defaultCap <= 0 {
+		defaultCap = defaultExtractMaxChars
+	}
+	if requested <= 0 {
+		return defaultCap
+	}
+	if t.DefaultMaxChars > 0 && requested > t.DefaultMaxChars {
+		return t.DefaultMaxChars
+	}
+	return requested
 }
 
 func (t *WebExtractTool) client() *http.Client {
@@ -547,6 +787,12 @@ func (t *WebExtractTool) client() *http.Client {
 	return &c
 }
 
+// lookupIPAddrs is the resolver hook shared by validateFetchURL and
+// safeDialContext. Tests replace it to simulate DNS rebinding.
+var lookupIPAddrs = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
 // validateFetchURL enforces http/https and, unless allowPrivate, blocks
 // addresses that are not safe to reach (SSRF protection). It is shared by
 // web_extract and vision_analyze.
@@ -568,7 +814,7 @@ func validateFetchURL(ctx context.Context, u *url.URL, allowPrivate bool) error 
 	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
 		return fmt.Errorf("fetch: refusing to fetch local address %q", host)
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := lookupIPAddrs(ctx, host)
 	if err != nil {
 		return fmt.Errorf("fetch: cannot resolve host %q: %w", host, err)
 	}
@@ -597,25 +843,54 @@ func blockedIP(ip net.IP) bool {
 		ip.IsMulticast()
 }
 
+// dialValidatedIP dials an address; tests replace it to pin the dial target.
+var dialValidatedIP = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, addr)
+}
+
+// safeDialContext resolves the host once, validates every address and then
+// dials a validated IP directly, so a second (attacker-controlled, TTL=0) DNS
+// answer cannot move the connection to a private address between the check
+// and the dial. TLS SNI/Host stay the original hostname because the transport
+// uses req.URL.Host for the handshake, not the dial address.
 func safeDialContext(allowPrivate bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if !allowPrivate {
-			host, _, err := net.SplitHostPort(addr)
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if allowPrivate {
+			return dialValidatedIP(ctx, network, addr)
+		}
+		var ips []net.IPAddr
+		if ip := net.ParseIP(host); ip != nil {
+			ips = []net.IPAddr{{IP: ip}}
+		} else {
+			ips, err = lookupIPAddrs(ctx, host)
 			if err != nil {
 				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			for _, ip := range ips {
-				if blockedIP(ip.IP) {
-					return nil, fmt.Errorf("fetch: refusing to connect to blocked address %s", ip.IP)
-				}
 			}
 		}
-		return dialer.DialContext(ctx, network, addr)
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("fetch: host %q resolved to no addresses", host)
+		}
+		for _, ip := range ips {
+			if blockedIP(ip.IP) {
+				return nil, fmt.Errorf("fetch: refusing to connect to blocked address %s", ip.IP)
+			}
+		}
+		var dialErr error
+		for _, ip := range ips {
+			conn, err := dialValidatedIP(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			dialErr = err
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		return nil, dialErr
 	}
 }
 
