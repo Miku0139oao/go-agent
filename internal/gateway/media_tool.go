@@ -13,8 +13,8 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"go-agent/internal/redact"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // sendMediaArgs is the JSON payload of one send_media call.

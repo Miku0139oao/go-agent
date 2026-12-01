@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/config"
-	"go-agent/internal/embeddings"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/embeddings"
 )
 
 // writeEmbeddingsConfig writes a minimal config.yaml that enables embeddings.

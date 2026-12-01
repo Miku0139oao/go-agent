@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // newTestDashboard seeds a store and home directory, returning the server.

@@ -7,8 +7,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/agent"
-	"go-agent/internal/tui"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/tui"
 )
 
 // newGoalCmd implements `go-agent goal "<task>" --verify "<command>"`: a

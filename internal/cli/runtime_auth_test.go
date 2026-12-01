@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/auth"
-	"go-agent/internal/config"
-	"go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/auth"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/llm"
 )
 
 func TestBuildSubscriptionProvider(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 func newIndexTestStore(t *testing.T) (*store.Store, string) {

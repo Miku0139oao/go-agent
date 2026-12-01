@@ -19,7 +19,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/redact"
 )
 
 // Context references let the composer expand @path, @"quoted path", @dir/ and

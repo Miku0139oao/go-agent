@@ -15,9 +15,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"go-agent/internal/hooks"
-	"go-agent/internal/redact"
-	"go-agent/internal/sandboxflags"
+	"github.com/Miku0139oao/go-agent/internal/hooks"
+	"github.com/Miku0139oao/go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/sandboxflags"
 )
 
 // Defaults applied by DefaultConfig and by Load when a field is unset.

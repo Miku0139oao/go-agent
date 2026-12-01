@@ -8,7 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/service"
+	"github.com/Miku0139oao/go-agent/internal/service"
 )
 
 func newServiceCmd() *cobra.Command {

@@ -10,8 +10,8 @@ import (
 	"sync"
 	"testing"
 
-	"go-agent/internal/llm"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // mediaMockAdapter adds MediaAdapter and MediaLimitAdapter to mockAdapter.

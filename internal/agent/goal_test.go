@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"go-agent/internal/llm"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 func fakeVerifier(exitCodes []int, outputs []string) (goalVerifier, *atomic.Int32) {

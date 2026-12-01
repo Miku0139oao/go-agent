@@ -22,9 +22,9 @@ import (
 	"google.golang.org/protobuf/proto"
 	_ "modernc.org/sqlite"
 
-	"go-agent/internal/config"
-	"go-agent/internal/stt"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/stt"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // WhatsAppDialect is the database/sql driver name registered by the pure-Go

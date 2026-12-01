@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // staticTool is a minimal named tool for registry tests.

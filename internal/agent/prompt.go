@@ -20,8 +20,8 @@ import (
 	"strings"
 	"time"
 
-	"go-agent/internal/memory"
-	"go-agent/internal/skills"
+	"github.com/Miku0139oao/go-agent/internal/memory"
+	"github.com/Miku0139oao/go-agent/internal/skills"
 )
 
 // DefaultSoulPrompt is the built-in identity and operating style.

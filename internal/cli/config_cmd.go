@@ -12,8 +12,8 @@ import (
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 
-	"go-agent/internal/agent"
-	"go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/config"
 )
 
 // defaultEnvTemplate is written by `go-agent config init`. Real process

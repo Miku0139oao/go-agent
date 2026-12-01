@@ -6,8 +6,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"go-agent/internal/config"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 func TestConfigFromResolvesDefaultsAndSecrets(t *testing.T) {

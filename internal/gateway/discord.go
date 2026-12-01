@@ -21,9 +21,9 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
-	"go-agent/internal/config"
-	"go-agent/internal/stt"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/stt"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // discordChunkRunes bounds one Discord text message (the hard API limit is

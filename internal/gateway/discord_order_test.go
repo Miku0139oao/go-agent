@@ -12,7 +12,7 @@ import (
 	disgoevents "github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 
-	"go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/config"
 )
 
 // discordEvent builds a minimal authorized message event for onMessageCreate.

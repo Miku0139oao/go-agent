@@ -10,9 +10,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/config"
-	"go-agent/internal/embeddings"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/embeddings"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 func newSessionsCmd() *cobra.Command {

@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 func newGateJob(t *testing.T, st *store.Store, mutate func(*store.CronJob)) *store.CronJob {

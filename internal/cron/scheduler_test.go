@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // testClock is a manually advanced clock so polling and scheduling are

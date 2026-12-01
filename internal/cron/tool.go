@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // ManageTool is the "cronjob_manage" tool: it lets the model list, create,

@@ -14,13 +14,13 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"go-agent/internal/agent"
-	"go-agent/internal/config"
-	"go-agent/internal/llm"
-	"go-agent/internal/memory"
-	"go-agent/internal/skills"
-	"go-agent/internal/store"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/memory"
+	"github.com/Miku0139oao/go-agent/internal/skills"
+	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // ---------------------------------------------------------------------------

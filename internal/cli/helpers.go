@@ -10,10 +10,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/config"
-	"go-agent/internal/llm"
-	"go-agent/internal/skills"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/skills"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // maxLocalImageBytes caps each --image attachment at 5 MiB.

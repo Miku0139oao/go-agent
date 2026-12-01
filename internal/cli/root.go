@@ -17,9 +17,9 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"go-agent/internal/agent"
-	"go-agent/internal/config"
-	"go-agent/internal/tui"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/tui"
 )
 
 // rootFlags holds the root command's flag values.
@@ -37,7 +37,7 @@ type rootFlags struct {
 }
 
 // BuildVersion is the release version, injected at build time with
-// -ldflags "-X go-agent/internal/cli.BuildVersion=vX.Y.Z" (GoReleaser does
+// -ldflags "-X github.com/Miku0139oao/go-agent/internal/cli.BuildVersion=vX.Y.Z" (GoReleaser does
 // this); source builds report "dev".
 var BuildVersion = "dev"
 

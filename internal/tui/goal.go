@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/agent"
 )
 
 // splitGoalArgs splits a slash-command line into arguments, honoring double

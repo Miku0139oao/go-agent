@@ -8,9 +8,9 @@ import (
 	"text/template"
 	"time"
 
-	"go-agent/internal/agent"
-	"go-agent/internal/store"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 var runnerTestNow = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)

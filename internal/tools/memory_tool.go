@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"go-agent/internal/memory"
+	"github.com/Miku0139oao/go-agent/internal/memory"
 )
 
 // MemoryStore is the subset of memory.Store the memory tool needs. It is an

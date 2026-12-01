@@ -23,8 +23,8 @@ import (
 	"strings"
 	"time"
 
-	"go-agent/internal/config"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 //go:embed templates/*.html

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strconv"
 
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // slashFork branches the active session at a message seq.

@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // fakeSearcher is a SessionSearcher returning canned hits or an error.

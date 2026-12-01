@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/redact"
 )
 
 // errStreamDone is a sentinel returned by an SSE handler to stop reading the

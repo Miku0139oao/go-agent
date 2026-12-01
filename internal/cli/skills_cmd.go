@@ -10,8 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/skills"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/skills"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // skillsArchiveBaseURLEnv optionally overrides the tarball host used by

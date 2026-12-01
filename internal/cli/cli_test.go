@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/acp"
-	"go-agent/internal/config"
-	"go-agent/internal/memory"
-	"go-agent/internal/skills"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/acp"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/memory"
+	"github.com/Miku0139oao/go-agent/internal/skills"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // runCLI executes a fresh command tree rooted at home.

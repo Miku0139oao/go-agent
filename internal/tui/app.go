@@ -15,10 +15,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
-	"go-agent/internal/agent"
-	"go-agent/internal/llm"
-	"go-agent/internal/store"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // ---------------------------------------------------------------------------

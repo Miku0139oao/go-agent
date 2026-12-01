@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"go-agent/internal/service"
+	"github.com/Miku0139oao/go-agent/internal/service"
 )
 
 func TestFormatServiceStatus(t *testing.T) {

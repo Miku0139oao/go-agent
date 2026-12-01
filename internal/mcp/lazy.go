@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // lazySearchLimit caps one mcp_search result list.

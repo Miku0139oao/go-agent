@@ -15,7 +15,7 @@ import (
 	"runtime"
 	"strings"
 
-	"go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/config"
 )
 
 const (

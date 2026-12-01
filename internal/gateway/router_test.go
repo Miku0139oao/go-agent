@@ -14,15 +14,15 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/agent"
-	"go-agent/internal/config"
-	"go-agent/internal/cron"
-	"go-agent/internal/llm"
-	"go-agent/internal/memory"
-	"go-agent/internal/redact"
-	"go-agent/internal/skills"
-	"go-agent/internal/store"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/cron"
+	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/memory"
+	"github.com/Miku0139oao/go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/skills"
+	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // Compile-time contract checks.

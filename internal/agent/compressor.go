@@ -8,8 +8,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"go-agent/internal/llm"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // Compression defaults.

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/llm"
 )
 
 // TestChatFIFOOrdersWaiters pins the core of send-order execution: tickets

@@ -13,7 +13,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/llm"
 )
 
 // ---------------------------------------------------------------------------

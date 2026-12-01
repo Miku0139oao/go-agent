@@ -10,11 +10,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/config"
-	"go-agent/internal/cron"
-	"go-agent/internal/gateway"
-	"go-agent/internal/stt"
-	"go-agent/internal/webhook"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/cron"
+	"github.com/Miku0139oao/go-agent/internal/gateway"
+	"github.com/Miku0139oao/go-agent/internal/stt"
+	"github.com/Miku0139oao/go-agent/internal/webhook"
 )
 
 func newGatewayCmd() *cobra.Command {

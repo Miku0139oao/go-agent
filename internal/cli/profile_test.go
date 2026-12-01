@@ -9,7 +9,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/config"
 )
 
 // runProfileCLI executes the `profile` command tree directly against home.

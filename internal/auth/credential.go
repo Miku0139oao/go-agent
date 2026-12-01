@@ -4,7 +4,7 @@ import (
 	"strings"
 	"time"
 
-	"go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/redact"
 )
 
 // Credential is one provider's stored subscription login. It is persisted as

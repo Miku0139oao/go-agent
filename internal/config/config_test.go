@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"go-agent/internal/hooks"
-	"go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/hooks"
+	"github.com/Miku0139oao/go-agent/internal/redact"
 	"gopkg.in/yaml.v3"
 )
 

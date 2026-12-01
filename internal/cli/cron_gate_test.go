@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"go-agent/internal/config"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // TestCronCommandGatePolicy pins the scheduler gate to the same policy

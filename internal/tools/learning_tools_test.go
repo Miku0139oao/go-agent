@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/memory"
-	"go-agent/internal/skills"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/memory"
+	"github.com/Miku0139oao/go-agent/internal/skills"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // ---------------------------------------------------------------------------

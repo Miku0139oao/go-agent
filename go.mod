@@ -1,4 +1,4 @@
-module go-agent
+module github.com/Miku0139oao/go-agent
 
 go 1.26.3
 

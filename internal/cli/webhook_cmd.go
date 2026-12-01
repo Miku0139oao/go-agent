@@ -10,11 +10,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/agent"
-	"go-agent/internal/config"
-	"go-agent/internal/gateway"
-	"go-agent/internal/tools"
-	"go-agent/internal/webhook"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/gateway"
+	"github.com/Miku0139oao/go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/webhook"
 )
 
 // newWebhookCmd groups the inbound webhook commands.

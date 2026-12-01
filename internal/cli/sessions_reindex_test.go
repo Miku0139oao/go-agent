@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/config"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // newEmbeddingEndpoint returns a fake /embeddings server that echoes a fixed

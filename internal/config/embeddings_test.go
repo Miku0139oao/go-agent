@@ -8,7 +8,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/redact"
 )
 
 func TestEmbeddingsDefaults(t *testing.T) {

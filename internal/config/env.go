@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/redact"
 )
 
 // LoadEnvFile loads KEY=VALUE pairs from path into the process environment.

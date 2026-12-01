@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"go-agent/internal/agent"
-	"go-agent/internal/cron"
-	"go-agent/internal/store"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/cron"
+	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // Runner executes one hook event and writes its webhook_runs record. Run must

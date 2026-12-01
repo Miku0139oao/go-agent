@@ -7,9 +7,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/config"
-	"go-agent/internal/server"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/server"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // newServeCmd serves the optional read-only local dashboard.

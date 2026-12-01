@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"go-agent/internal/skills"
+	"github.com/Miku0139oao/go-agent/internal/skills"
 )
 
 // ---------------------------------------------------------------------------

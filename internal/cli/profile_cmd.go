@@ -6,7 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/config"
 )
 
 // newProfileCmd builds `go-agent profile`, the manager for isolated profiles.

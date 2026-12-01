@@ -7,7 +7,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // ---------------------------------------------------------------------------

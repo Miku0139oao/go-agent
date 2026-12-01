@@ -22,8 +22,8 @@ import (
 	"strings"
 	"time"
 
-	"go-agent/internal/procguard"
-	"go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/procguard"
+	"github.com/Miku0139oao/go-agent/internal/redact"
 )
 
 // Event names, matching the config keys.

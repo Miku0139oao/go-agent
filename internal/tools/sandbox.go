@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"go-agent/internal/sandboxflags"
+	"github.com/Miku0139oao/go-agent/internal/sandboxflags"
 )
 
 // ExecBackend names.

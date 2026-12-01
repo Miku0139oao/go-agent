@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
-	"go-agent/internal/config"
-	"go-agent/internal/llm"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // TestRecordUsageAttributesSession pins the ledger attribution: auxiliary

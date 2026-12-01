@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"go-agent/internal/agent"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // forkTestEnv builds a test environment whose provider is never called: /fork

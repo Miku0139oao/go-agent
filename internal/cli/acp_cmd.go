@@ -9,11 +9,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/acp"
-	"go-agent/internal/agent"
-	"go-agent/internal/llm"
-	"go-agent/internal/mcp"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/acp"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/mcp"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // newACPCmd builds `go-agent acp`, which serves the Agent Client Protocol over

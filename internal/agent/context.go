@@ -9,8 +9,8 @@ import (
 	"sort"
 	"strings"
 
-	"go-agent/internal/llm"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // localContextNames are the per-directory files checked when a read reaches a

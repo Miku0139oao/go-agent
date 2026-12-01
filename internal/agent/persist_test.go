@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"go-agent/internal/store"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // TestPersistToolResultsWritesEveryRowDespiteFailure pins the dangling-batch

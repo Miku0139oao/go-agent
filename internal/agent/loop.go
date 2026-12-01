@@ -12,14 +12,14 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"go-agent/internal/config"
-	"go-agent/internal/hooks"
-	"go-agent/internal/llm"
-	"go-agent/internal/memory"
-	"go-agent/internal/redact"
-	"go-agent/internal/skills"
-	"go-agent/internal/store"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/hooks"
+	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/memory"
+	"github.com/Miku0139oao/go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/skills"
+	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // Defaults used when RunnerConfig leaves a field unset.

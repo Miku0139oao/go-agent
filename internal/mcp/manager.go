@@ -19,7 +19,7 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // ServerConfig describes one MCP server to connect to.

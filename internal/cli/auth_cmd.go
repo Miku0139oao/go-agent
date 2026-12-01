@@ -10,8 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/auth"
-	"go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/auth"
+	"github.com/Miku0139oao/go-agent/internal/config"
 )
 
 // authRefreshWindow mirrors auth.refreshSkew: credentials inside this window

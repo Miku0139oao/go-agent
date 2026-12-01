@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // DefaultSessionSearchLimit is the default number of session_search hits.

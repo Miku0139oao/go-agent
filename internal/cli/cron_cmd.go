@@ -9,8 +9,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/cron"
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/cron"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // cronAddOptions collects the flags of `cron add`.

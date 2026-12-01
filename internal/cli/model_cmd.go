@@ -6,8 +6,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/config"
-	"go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/llm"
 )
 
 // knownDefaultBaseURLs are the built-in endpoints; switching provider clears a

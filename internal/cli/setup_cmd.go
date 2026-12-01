@@ -19,9 +19,9 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"go-agent/internal/agent"
-	"go-agent/internal/config"
-	"go-agent/internal/gateway"
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/gateway"
 )
 
 // Discord API details used by the guided setup probe and invite link.

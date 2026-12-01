@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 // failCooldown is how long a failed vector arm is skipped before another try,

@@ -3,7 +3,7 @@ package auth
 import (
 	"context"
 
-	"go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/llm"
 )
 
 // TokenSource adapts a stored subscription credential to llm.TokenSource: it

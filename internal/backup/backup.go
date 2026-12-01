@@ -19,7 +19,7 @@ import (
 	"sort"
 	"strings"
 
-	"go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/config"
 )
 
 // ExcludedEntries documents what never enters an archive, for callers that

@@ -12,7 +12,7 @@ builds:
       - -trimpath
     ldflags:
       - -s -w
-      - -X go-agent/internal/cli.BuildVersion={{ .Version }}
+      - -X github.com/Miku0139oao/go-agent/internal/cli.BuildVersion={{ .Version }}
     goos:
       - linux
       - windows

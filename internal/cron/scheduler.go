@@ -18,7 +18,7 @@ import (
 
 	cronlib "github.com/robfig/cron/v3"
 
-	"go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 const (

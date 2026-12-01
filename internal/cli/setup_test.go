@@ -16,8 +16,8 @@ import (
 	"strings"
 	"testing"
 
-	"go-agent/internal/config"
-	"go-agent/internal/skills"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/skills"
 )
 
 // isolateSetupEnv clears the credential variables the wizard inspects so a

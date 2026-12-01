@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/llm"
 )
 
 func TestSplitGoalArgs(t *testing.T) {

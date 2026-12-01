@@ -7,7 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"go-agent/internal/memory"
+	"github.com/Miku0139oao/go-agent/internal/memory"
 )
 
 func newMemoryCmd() *cobra.Command {

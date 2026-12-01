@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 
-	"go-agent/internal/cli"
+	"github.com/Miku0139oao/go-agent/internal/cli"
 )
 
 func main() {

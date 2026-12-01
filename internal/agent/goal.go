@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // Goal loop defaults. A cycle is one agent turn followed by one verification

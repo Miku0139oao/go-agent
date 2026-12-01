@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"go-agent/internal/procguard"
+	"github.com/Miku0139oao/go-agent/internal/procguard"
 )
 
 const (

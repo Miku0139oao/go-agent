@@ -9,7 +9,7 @@ import (
 
 	"go.mau.fi/whatsmeow"
 
-	"go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/config"
 )
 
 func TestBuildDiscordMediaMessage(t *testing.T) {

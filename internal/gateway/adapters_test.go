@@ -23,8 +23,8 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 
-	"go-agent/internal/config"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // runeLen counts runes, the unit ChunkText limits are expressed in.

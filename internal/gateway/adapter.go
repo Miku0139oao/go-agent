@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
-	"go-agent/internal/redact"
-	"go-agent/internal/stt"
-	"go-agent/internal/tools"
+	"github.com/Miku0139oao/go-agent/internal/redact"
+	"github.com/Miku0139oao/go-agent/internal/stt"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // Target identifies one destination on a messaging platform.
