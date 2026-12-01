@@ -110,7 +110,7 @@ func TestCompressionAfterLostResultRepairKeepsWireValid(t *testing.T) {
 	}
 
 	// First render repairs c2 and persists the placeholder.
-	if _, err := runner.wireMessages(ctx, false, 0, nil, nil); err != nil {
+	if _, err := runner.wireMessages(ctx, false, 0, nil, nil, nil); err != nil {
 		t.Fatalf("wireMessages: %v", err)
 	}
 	summarizer := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
@@ -126,7 +126,7 @@ func TestCompressionAfterLostResultRepairKeepsWireValid(t *testing.T) {
 		t.Fatal("test setup: nothing was compressed")
 	}
 
-	wire, err := runner.wireMessages(ctx, false, 0, nil, nil)
+	wire, err := runner.wireMessages(ctx, false, 0, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("wireMessages after compression: %v", err)
 	}

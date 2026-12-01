@@ -136,7 +136,7 @@ func TestWireMessagesRepairsFullyOrphanedCalls(t *testing.T) {
 	appendStored(t, h, sid, "user", "run both tools", "", "", "")
 	appendStored(t, h, sid, "assistant", "", "", "", twoCallsJSON)
 
-	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil)
+	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("wireMessages: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestWireMessagesMovesDisplacedToolResult(t *testing.T) {
 	appendStored(t, h, sid, "user", "meanwhile", "", "", "")
 	appendStored(t, h, sid, "tool", "late result", "c1", "t", "")
 
-	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil)
+	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("wireMessages: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestWireMessagesDropsDuplicateToolResults(t *testing.T) {
 	appendStored(t, h, sid, "tool", "first write", "c1", "t", "")
 	appendStored(t, h, sid, "tool", "retry write", "c1", "t", "")
 
-	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil)
+	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("wireMessages: %v", err)
 	}
@@ -227,7 +227,7 @@ func TestWireMessagesNudgeFollowsRepair(t *testing.T) {
 	appendStored(t, h, sid, "user", "ask away", "", "", "")
 	appendStored(t, h, sid, "assistant", "", "", "", twoCallsJSON)
 
-	wire, err := runner.wireMessages(context.Background(), true, 0, nil, nil)
+	wire, err := runner.wireMessages(context.Background(), true, 0, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("wireMessages: %v", err)
 	}
@@ -263,7 +263,7 @@ func TestWireMessagesPairsReusedCallIDsByPosition(t *testing.T) {
 	appendStored(t, h, sid, "assistant", "", "", "", call)
 	appendStored(t, h, sid, "tool", "echo:second", "gemini-call-1", "echo", "")
 
-	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil)
+	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("wireMessages: %v", err)
 	}
@@ -311,7 +311,7 @@ func TestWireMessagesReusedIDsWithLostFirstRound(t *testing.T) {
 	appendStored(t, h, sid, "assistant", "", "", "", call)
 	appendStored(t, h, sid, "tool", "echo:second", "gemini-call-1", "echo", "")
 
-	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil)
+	wire, err := runner.wireMessages(context.Background(), false, 0, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("wireMessages: %v", err)
 	}

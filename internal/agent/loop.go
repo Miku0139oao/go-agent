@@ -562,6 +562,10 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 
 	usedTools := false
 	turnThinking := make(map[int64][]llm.ThinkingBlock)
+	// turnReasoning replays OpenAI-wire reasoning_content for the current
+	// turn's tool-call rounds; thinking-mode models behind OpenAI-compatible
+	// endpoints can reject a replayed tool turn without it.
+	turnReasoning := make(map[int64]string)
 	lastBatchSig := ""
 	repeatedBatches := 0
 	// Output-budget, truncation and overflow state for this turn.
@@ -585,7 +589,7 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 			return nil, fmt.Errorf("agent: persist steering message: %w", err)
 		}
 
-		msgs, err := r.wireMessages(ctx, nudge, userMsg.ID, images, turnThinking)
+		msgs, err := r.wireMessages(ctx, nudge, userMsg.ID, images, turnThinking, turnReasoning)
 		if err != nil {
 			return nil, err
 		}
@@ -608,7 +612,7 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 					return nil, callErr
 				}
 				var werr error
-				msgs, werr = r.wireMessages(ctx, false, userMsg.ID, images, turnThinking)
+				msgs, werr = r.wireMessages(ctx, false, userMsg.ID, images, turnThinking, turnReasoning)
 				if werr != nil {
 					return nil, werr
 				}
@@ -683,6 +687,11 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 		}
 		if len(resp.ThinkingBlocks) > 0 {
 			turnThinking[assistant.ID] = resp.ThinkingBlocks
+		}
+		if len(resp.ToolCalls) > 0 && strings.TrimSpace(resp.Thinking) != "" {
+			// Replay the reasoning text on the next request of this turn; a
+			// truncated round never reaches here (it is not persisted).
+			turnReasoning[assistant.ID] = resp.Thinking
 		}
 
 		if len(resp.ToolCalls) == 0 {
@@ -1223,6 +1232,7 @@ func (r *SessionRunner) wireMessages(
 	imageMsgID int64,
 	images []llm.ImagePart,
 	turnThinking map[int64][]llm.ThinkingBlock,
+	turnReasoning map[int64]string,
 ) ([]llm.Message, error) {
 	active, err := r.cfg.Store.GetActiveMessages(ctx, r.session.ID)
 	if err != nil {
@@ -1309,6 +1319,7 @@ func (r *SessionRunner) wireMessages(
 				Role:           llm.RoleAssistant,
 				Content:        m.Content,
 				ThinkingBlocks: turnThinking[m.ID],
+				Reasoning:      turnReasoning[m.ID],
 				ToolCalls:      w.calls,
 			})
 			for i, call := range w.calls {
@@ -1733,7 +1744,7 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 		return nil
 	}
 
-	wire, err := r.wireMessages(ctx, false, 0, nil, nil)
+	wire, err := r.wireMessages(ctx, false, 0, nil, nil, nil)
 	if err != nil {
 		return err
 	}

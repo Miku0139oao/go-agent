@@ -45,10 +45,15 @@ type Message struct {
 	Role           string          `json:"role"`
 	Content        string          `json:"content"`
 	ThinkingBlocks []ThinkingBlock `json:"thinking_blocks,omitempty"`
-	ToolCalls      []ToolCall      `json:"tool_calls,omitempty"`
-	ToolCallID     string          `json:"tool_call_id,omitempty"`
-	ToolName       string          `json:"tool_name,omitempty"`
-	Images         []ImagePart     `json:"images,omitempty"`
+	// Reasoning carries the assistant's provider reasoning text (the
+	// OpenAI-wire reasoning_content). Thinking-mode models served through
+	// OpenAI-compatible endpoints (DeepSeek, Kimi, MiMo) may require it to be
+	// replayed on tool-call turns; adapters that do not use it ignore it.
+	Reasoning  string      `json:"reasoning,omitempty"`
+	ToolCalls  []ToolCall  `json:"tool_calls,omitempty"`
+	ToolCallID string      `json:"tool_call_id,omitempty"`
+	ToolName   string      `json:"tool_name,omitempty"`
+	Images     []ImagePart `json:"images,omitempty"`
 }
 
 // ToolDef declares a tool the model may call.

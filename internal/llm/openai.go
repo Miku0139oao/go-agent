@@ -97,6 +97,10 @@ type openAIMessagePayload struct {
 	ToolCalls  []openAIToolCallPayload `json:"tool_calls,omitempty"`
 	ToolCallID string                  `json:"tool_call_id,omitempty"`
 	Name       string                  `json:"name,omitempty"`
+	// ReasoningContent replays the assistant's reasoning text on tool-call
+	// turns. Thinking-mode models behind OpenAI-compatible endpoints
+	// (DeepSeek/Kimi/MiMo) can reject a replayed tool-call turn without it.
+	ReasoningContent string `json:"reasoning_content,omitempty"`
 }
 
 // openAIContentPart is one element of the multimodal content array.
@@ -184,7 +188,7 @@ func buildOpenAIMessages(system string, msgs []Message) []openAIMessagePayload {
 	for _, m := range msgs {
 		switch m.Role {
 		case RoleAssistant:
-			pm := openAIMessagePayload{Role: RoleAssistant}
+			pm := openAIMessagePayload{Role: RoleAssistant, ReasoningContent: m.Reasoning}
 			if m.Content != "" || len(m.ToolCalls) == 0 {
 				pm.Content = m.Content
 			}

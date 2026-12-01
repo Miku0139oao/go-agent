@@ -14,7 +14,7 @@ import (
 )
 
 // anthropicVersion is the pinned Messages API version.
-const anthropicVersion = "2023-06-01"
+const anthropicVersion = "2026-10-21"
 
 // anthropicDefaultMaxTokens is used when a request carries no max tokens.
 // Anthropic requires max_tokens on every request.
@@ -107,18 +107,25 @@ type anthropicTool struct {
 
 type anthropicThinking struct {
 	Type         string `json:"type"`
-	BudgetTokens int    `json:"budget_tokens"`
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
+}
+
+// anthropicOutputConfig carries output_config.effort, the quality/cost knob
+// used alongside adaptive thinking on Claude 4.6+ models.
+type anthropicOutputConfig struct {
+	Effort string `json:"effort,omitempty"`
 }
 
 type anthropicRequestBody struct {
-	Model       string                  `json:"model"`
-	MaxTokens   int                     `json:"max_tokens"`
-	System      []anthropicContentBlock `json:"system,omitempty"`
-	Messages    []anthropicMessage      `json:"messages"`
-	Tools       []anthropicTool         `json:"tools,omitempty"`
-	Temperature *float64                `json:"temperature,omitempty"`
-	Thinking    *anthropicThinking      `json:"thinking,omitempty"`
-	Stream      bool                    `json:"stream"`
+	Model        string                  `json:"model"`
+	MaxTokens    int                     `json:"max_tokens"`
+	System       []anthropicContentBlock `json:"system,omitempty"`
+	Messages     []anthropicMessage      `json:"messages"`
+	Tools        []anthropicTool         `json:"tools,omitempty"`
+	Temperature  *float64                `json:"temperature,omitempty"`
+	Thinking     *anthropicThinking      `json:"thinking,omitempty"`
+	OutputConfig *anthropicOutputConfig  `json:"output_config,omitempty"`
+	Stream       bool                    `json:"stream"`
 }
 
 func anthropicThinkingBudget(effort string) int {
@@ -133,6 +140,91 @@ func anthropicThinkingBudget(effort string) int {
 		return 32768
 	default:
 		return 0
+	}
+}
+
+// anthropicThinkingFamily classifies how a model accepts the thinking
+// parameter.
+type anthropicThinkingFamily int
+
+const (
+	// thinkingFamilyLegacy models (pre-4.6) take {type:enabled,budget_tokens}.
+	thinkingFamilyLegacy anthropicThinkingFamily = iota
+	// thinkingFamilyAdaptive models (4.6+) take {type:adaptive} plus
+	// output_config.effort; budget_tokens is deprecated or rejected.
+	thinkingFamilyAdaptive
+	// thinkingFamilyAdaptiveNoDisable models (Opus 5.5) always think and
+	// reject {type:disabled}; depth is controlled with effort.
+	thinkingFamilyAdaptiveNoDisable
+)
+
+// anthropicThinkingFamilyFor classifies a model name. Dots normalize to
+// dashes so "claude-opus-4.8" and "claude-opus-4-8" classify alike.
+func anthropicThinkingFamilyFor(model string) anthropicThinkingFamily {
+	m := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(model), ".", "-"))
+	switch {
+	case strings.Contains(m, "opus-5-5"):
+		return thinkingFamilyAdaptiveNoDisable
+	case strings.Contains(m, "fable-5"), strings.Contains(m, "mythos-5"),
+		strings.Contains(m, "sonnet-5"), strings.Contains(m, "opus-5"),
+		strings.Contains(m, "opus-4-8"), strings.Contains(m, "opus-4-7"),
+		strings.Contains(m, "opus-4-6"), strings.Contains(m, "sonnet-4-6"):
+		return thinkingFamilyAdaptive
+	default:
+		return thinkingFamilyLegacy
+	}
+}
+
+// normalizeAnthropicEffort maps the runner's effort vocabulary onto the
+// output_config.effort enum. "off" is returned as-is for the caller to handle.
+func normalizeAnthropicEffort(effort string) string {
+	switch v := strings.ToLower(strings.TrimSpace(effort)); v {
+	case "", "off":
+		return v
+	case "low", "medium", "high", "xhigh", "max":
+		return v
+	default:
+		return ""
+	}
+}
+
+// anthropicThinkingParams resolves the thinking and output_config payload for
+// a model and effort level. Legacy (pre-4.6) models take enabled+budget_tokens;
+// 4.6+ models take adaptive thinking plus output_config.effort; Opus 5.5 always
+// thinks and rejects both a budget and {type:disabled}, so its depth is
+// controlled with effort alone.
+func anthropicThinkingParams(model, effort string, msgs []Message) (*anthropicThinking, *anthropicOutputConfig) {
+	eff := normalizeAnthropicEffort(effort)
+	if anthropicCurrentTurnMissingThinking(msgs) {
+		// Replaying a tool-use turn whose assistant messages lost their
+		// thinking blocks is rejected while thinking is on. Omit the
+		// parameter for this request instead of failing; {type:disabled} is
+		// itself rejected on some adaptive models.
+		return nil, nil
+	}
+	switch anthropicThinkingFamilyFor(model) {
+	case thinkingFamilyAdaptiveNoDisable:
+		if eff == "" || eff == "off" {
+			return nil, &anthropicOutputConfig{Effort: "low"}
+		}
+		return nil, &anthropicOutputConfig{Effort: eff}
+	case thinkingFamilyAdaptive:
+		switch eff {
+		case "":
+			// Unset leaves the model default: no thinking payload, exactly as
+			// before. Only an explicit level opts in.
+			return nil, nil
+		case "off":
+			// Adaptive models may think by default; disabling must be explicit.
+			return &anthropicThinking{Type: "disabled"}, nil
+		default:
+			return &anthropicThinking{Type: "adaptive"}, &anthropicOutputConfig{Effort: eff}
+		}
+	default:
+		if budget := anthropicThinkingBudget(eff); budget > 0 {
+			return &anthropicThinking{Type: "enabled", BudgetTokens: budget}, nil
+		}
+		return nil, nil
 	}
 }
 
@@ -290,24 +382,24 @@ func buildAnthropicRequest(req ChatRequest) anthropicRequestBody {
 		maxTokens = anthropicDefaultMaxTokens
 	}
 
-	var thinking *anthropicThinking
-	if budget := anthropicThinkingBudget(req.ReasoningEffort); budget > 0 && !anthropicCurrentTurnMissingThinking(req.Messages) {
-		thinking = &anthropicThinking{Type: "enabled", BudgetTokens: budget}
-		if maxTokens <= budget {
-			maxTokens = budget + 2048
-		}
+	thinking, outputConfig := anthropicThinkingParams(req.Model, req.ReasoningEffort, req.Messages)
+	if thinking != nil && thinking.Type == "enabled" && thinking.BudgetTokens > 0 && maxTokens <= thinking.BudgetTokens {
+		// Legacy thinking requires max_tokens above the budget.
+		maxTokens = thinking.BudgetTokens + 2048
 	}
 
 	body := anthropicRequestBody{
-		Model:       req.Model,
-		MaxTokens:   maxTokens,
-		Messages:    buildAnthropicMessages(req.Messages),
-		Temperature: req.Temperature,
-		Thinking:    thinking,
-		Stream:      true,
+		Model:        req.Model,
+		MaxTokens:    maxTokens,
+		Messages:     buildAnthropicMessages(req.Messages),
+		Temperature:  req.Temperature,
+		Thinking:     thinking,
+		OutputConfig: outputConfig,
+		Stream:       true,
 	}
 	if thinking != nil {
-		// Anthropic requires temperature to be omitted (or 1) when extended thinking is enabled.
+		// Anthropic requires temperature to be omitted (or 1) when extended
+		// thinking is enabled.
 		body.Temperature = nil
 	}
 

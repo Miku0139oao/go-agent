@@ -446,8 +446,8 @@ func TestAnthropicStreamTextThinkingToolUseAndUsage(t *testing.T) {
 		if got := r.Header.Get("x-api-key"); got != "sk-ant-test" {
 			t.Errorf("x-api-key = %q", got)
 		}
-		if got := r.Header.Get("anthropic-version"); got != "2023-06-01" {
-			t.Errorf("anthropic-version = %q", got)
+		if got := r.Header.Get("anthropic-version"); got != anthropicVersion {
+			t.Errorf("anthropic-version = %q, want %q", got, anthropicVersion)
 		}
 		if got := r.Header.Get("Content-Type"); got != "application/json" {
 			t.Errorf("Content-Type = %q", got)
