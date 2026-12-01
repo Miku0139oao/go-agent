@@ -29,7 +29,10 @@ binary runs on Windows, Linux and macOS.
   agent-driven `skill_manage` install/search (installs are lint-gated).
 - **Conversation control** — `/undo`, `/retry`, `/rollback` (restore the
   files a turn changed), `/export`, plus `/model`, `/effort`, `/compress`,
-  `/memory`; sessions live in pure-Go SQLite with FTS5.
+  `/memory`; sessions live in pure-Go SQLite with FTS5. In the TUI and plain
+  REPL, `@path`, `@"quoted path"`, `@dir/` and `@diff` attach workspace files,
+  listings or the current git diff to a message (read-only, capped at 32 KiB
+  per block and 128 KiB per message, secrets redacted).
 - **Goal loops** — `go-agent goal "<task>" --verify "<cmd>"` (and `/goal`)
   repeats agent turns until a shell check exits 0, feeding each failure back
   and stopping on `[BLOCKED: reason]`, `--max-cycles`, or a budget pause.
