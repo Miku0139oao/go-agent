@@ -606,6 +606,27 @@ func (rt *Runtime) ApprovalGuard(mode string) *tools.CommandGuard {
 	return tools.NewCommandGuard(toolsApprovalMode(mode), nil)
 }
 
+// CronCommandGate returns the execution-time vetting hook for the scheduler's
+// shell commands (script/no_agent bodies and pre_checks). Headless runs refuse
+// dangerous commands unless the job opted in with allow_dangerous and the
+// profile is not locked to deny-dangerous — the same policy MakeCronJobExecutor
+// applies to an agent job's tool calls.
+func (rt *Runtime) CronCommandGate() func(context.Context, *store.CronJob, string) error {
+	profileDeny := rt != nil && rt.Cfg != nil &&
+		strings.EqualFold(strings.TrimSpace(rt.Cfg.ApprovalMode), config.ApprovalDenyDangerous)
+	return func(ctx context.Context, job *store.CronJob, command string) error {
+		mode := config.ApprovalDenyDangerous
+		if job != nil && job.AllowDangerous && !profileDeny {
+			mode = config.ApprovalYOLO
+		}
+		guard := rt.ApprovalGuard(mode)
+		if err := guard.Check(ctx, command, rt.WorkDir); err != nil {
+			return err
+		}
+		return nil
+	}
+}
+
 // toolsApprovalMode maps a config approval mode onto the tool guard's mode.
 func toolsApprovalMode(mode string) tools.ApprovalMode {
 	switch strings.ToLower(strings.TrimSpace(mode)) {

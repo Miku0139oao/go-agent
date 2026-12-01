@@ -136,6 +136,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	}
 
 	scheduler := cron.NewScheduler(rt.Store, MakeCronJobExecutor(rt), router.Deliver, 0)
+	scheduler.CheckCommand = rt.CronCommandGate()
 	scheduler.OnFailure = rt.CronFailureHook()
 
 	enabledJobs, err := rt.Store.ListCronJobs(ctx, true)

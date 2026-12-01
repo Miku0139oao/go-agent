@@ -276,6 +276,12 @@ type Scheduler struct {
 	// combined output and exit code. Optional; nil uses the platform shell with
 	// PreCheckTimeout (pre_check) or CommandTimeout (script/no_agent).
 	RunCommand func(ctx context.Context, job *store.CronJob, command string) (output string, exitCode int, err error)
+	// CheckCommand, when set, vets every shell command the zero-LLM gates
+	// would run (no_agent/script bodies and pre_checks) before execution and
+	// returns an error to refuse it. The runtime wires it to the same
+	// dangerous-command policy interactive tool calls use, so a job created
+	// by the model can never schedule shell it could not run directly.
+	CheckCommand func(ctx context.Context, job *store.CronJob, command string) error
 	// CommandTimeout bounds one script or no_agent command. Defaults to
 	// DefaultCommandTimeout when <= 0.
 	CommandTimeout time.Duration
@@ -620,6 +626,9 @@ func (s *Scheduler) executeJob(ctx context.Context, job *store.CronJob) (output 
 		if command == "" {
 			return "", false, false, errors.New("no_agent job has no command")
 		}
+		if err := s.checkCommand(ctx, job, command); err != nil {
+			return "", false, false, fmt.Errorf("script refused: %w", err)
+		}
 		out, code, runErr := s.runCommand(ctx, job, command, s.scriptTimeout())
 		if runErr != nil {
 			return out, false, false, fmt.Errorf("script: %w", runErr)
@@ -635,6 +644,9 @@ func (s *Scheduler) executeJob(ctx context.Context, job *store.CronJob) (output 
 
 	wokenJob := job
 	if command := strings.TrimSpace(job.PreCheck); command != "" {
+		if err := s.checkCommand(ctx, job, command); err != nil {
+			return "", false, false, fmt.Errorf("pre_check refused: %w", err)
+		}
 		out, code, runErr := s.runCommand(ctx, job, command, s.preCheckTimeout())
 		if runErr != nil {
 			return out, false, false, fmt.Errorf("pre_check: %w", runErr)
@@ -692,4 +704,12 @@ func (s *Scheduler) runCommand(ctx context.Context, job *store.CronJob, command 
 		return s.RunCommand(ctx, job, command)
 	}
 	return runShellCommand(ctx, command, timeout)
+}
+
+// checkCommand applies the configured command gate; nil means no vetting.
+func (s *Scheduler) checkCommand(ctx context.Context, job *store.CronJob, command string) error {
+	if s.CheckCommand == nil {
+		return nil
+	}
+	return s.CheckCommand(ctx, job, command)
 }
