@@ -936,8 +936,10 @@ func TestAnthropicThinkingBlocksCapturedAndReplayed(t *testing.T) {
 
 func TestOpenAIPromptCacheKeyOptional(t *testing.T) {
 	var bodies []map[string]any
+	var sessionHeaders []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bodies = append(bodies, decodeJSONMap(t, r.Body))
+		sessionHeaders = append(sessionHeaders, r.Header.Get("X-Session-Id"))
 		sw := newSSEWriter(w)
 		sw.data(`{"id":"c1","choices":[{"index":0,"delta":{"content":"ok"}}]}`)
 		sw.data(`{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`)
@@ -975,5 +977,41 @@ func TestOpenAIPromptCacheKeyOptional(t *testing.T) {
 		if present && value != tc.key {
 			t.Fatalf("request %d prompt_cache_key = %v, want %q", i, value, tc.key)
 		}
+		if sessionHeaders[i] != tc.key {
+			t.Fatalf("request %d X-Session-Id = %q, want %q", i, sessionHeaders[i], tc.key)
+		}
+	}
+}
+
+// TestAnthropicSessionHeaderMatchesCacheKey pins the sticky-routing header on
+// the Anthropic request path as well.
+func TestAnthropicSessionHeaderMatchesCacheKey(t *testing.T) {
+	var headers []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headers = append(headers, r.Header.Get("X-Session-Id"))
+		w.Header().Set("Content-Type", "text/event-stream")
+		sw := newSSEWriter(w)
+		sw.event("message_start", `{"type":"message_start","message":{"id":"m1","usage":{"input_tokens":5,"output_tokens":0}}}`)
+		sw.event("content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+		sw.event("content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`)
+		sw.event("content_block_stop", `{"type":"content_block_stop","index":0}`)
+		sw.event("message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`)
+		sw.event("message_stop", `{"type":"message_stop"}`)
+	}))
+	defer srv.Close()
+
+	p := NewAnthropicProvider(ProviderConfig{BaseURL: srv.URL, APIKey: "sk-ant-test"})
+	for _, key := range []string{"", "session-xyz-9"} {
+		if _, err := Collect(context.Background(), p, ChatRequest{
+			Model:          "claude-sonnet-4-5",
+			Messages:       []Message{{Role: RoleUser, Content: "hi"}},
+			MaxTokens:      16,
+			PromptCacheKey: key,
+		}, nil); err != nil {
+			t.Fatalf("Collect(PromptCacheKey=%q): %v", key, err)
+		}
+	}
+	if len(headers) != 2 || headers[0] != "" || headers[1] != "session-xyz-9" {
+		t.Fatalf("X-Session-Id headers = %q, want [\"\" \"session-xyz-9\"]", headers)
 	}
 }

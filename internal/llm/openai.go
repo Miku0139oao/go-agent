@@ -279,6 +279,12 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req ChatRequest) (<-chan St
 	for k, v := range p.extraHeaders {
 		httpReq.Header.Set(k, v)
 	}
+	if req.PromptCacheKey != "" {
+		// Under cache_key: auto the runner sets PromptCacheKey to the session
+		// UUID. Relays that route stickily key on this header, so send it
+		// alongside the body field for the same session.
+		httpReq.Header.Set("X-Session-Id", req.PromptCacheKey)
+	}
 
 	return streamHTTP(ctx, p.client, httpReq, func(r io.Reader, ch chan<- StreamEvent) error {
 		return p.parseStream(ctx, r, ch)

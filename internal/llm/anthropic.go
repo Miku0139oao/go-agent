@@ -376,6 +376,11 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req ChatRequest) (<-chan
 	for k, v := range p.extraHeaders {
 		httpReq.Header.Set(k, v)
 	}
+	if req.PromptCacheKey != "" {
+		// Under cache_key: auto the runner sets PromptCacheKey to the session
+		// UUID; relays can use the same value for sticky routing.
+		httpReq.Header.Set("X-Session-Id", req.PromptCacheKey)
+	}
 
 	return streamHTTP(ctx, p.client, httpReq, func(r io.Reader, ch chan<- StreamEvent) error {
 		return p.parseStream(ctx, r, ch)
