@@ -55,10 +55,22 @@ func (r *SessionRunner) spillToolOutput(t tools.Tool, call llm.ToolCall, text st
 	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 		return clampToolOutput(text) + fmt.Sprintf("\n[tool output spill failed: %v]", err)
 	}
-	lines := strings.Count(text, "\n") + 1
-	return headTailDigest(text) + fmt.Sprintf(
-		"\n[full output: %d bytes, %d lines, saved to %s. Use read_file (start_line/end_line) or the terminal to inspect the omitted middle.]",
-		len(text), lines, path)
+	// Count exactly the way headTailDigest splits, so the reported range
+	// matches read_file's 1-based line numbers.
+	lineCount := len(strings.Split(text, "\n"))
+	digest := headTailDigest(text)
+	// Name the omitted range exactly so one targeted read_file call retrieves
+	// it; without the range the model has to guess or read around blindly.
+	if lineCount > spillHeadLines+spillTailLines {
+		start := spillHeadLines + 1
+		end := lineCount - spillTailLines
+		return digest + fmt.Sprintf(
+			"\n[full output: %d bytes, %d lines, saved to %s. Lines %d-%d are omitted; read_file with start_line=%d end_line=%d shows them exactly.]",
+			len(text), lineCount, path, start, end, start, end)
+	}
+	return digest + fmt.Sprintf(
+		"\n[full output: %d bytes, %d lines, saved to %s. Use read_file (start_line/end_line) or the terminal to inspect it.]",
+		len(text), lineCount, path)
 }
 
 // spillFileName builds the temp log name for one tool call.

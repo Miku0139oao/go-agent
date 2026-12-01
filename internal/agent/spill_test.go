@@ -141,6 +141,14 @@ func TestOversizedToolOutputSpillsToDisk(t *testing.T) {
 	if !strings.Contains(content, "full output:") || !strings.Contains(content, "saved to") {
 		t.Fatalf("digest does not reference the spill file: %q", content[len(content)-300:])
 	}
+	// The omitted range must be named exactly so one read_file call retrieves
+	// it: 3001 lines total, head 40, tail 60 → lines 41-2941.
+	if !strings.Contains(content, "Lines 41-2941 are omitted") {
+		t.Fatalf("digest does not name the omitted range: %q", content[len(content)-300:])
+	}
+	if !strings.Contains(content, "start_line=41 end_line=2941") {
+		t.Fatalf("digest does not give read_file parameters: %q", content[len(content)-300:])
+	}
 
 	path := filepath.Join(h.paths.TmpDir, spillFileName(runner.SessionID(), "call-big"))
 	if !strings.Contains(content, path) {
