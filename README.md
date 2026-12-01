@@ -145,6 +145,15 @@ explicit error, `warn` only notices once. Prices for models outside the
 built-in table can be supplied under `budget.prices` (USD per million tokens,
 keyed by model prefix).
 
+### Project instructions
+
+At session start go-agent looks for `.go-agent.md`, `AGENTS.override.md`,
+`AGENTS.md` or `CLAUDE.md` (in that priority order), walking from the working
+directory up to the Git root, and folds the first hit into the system prompt.
+During the session, reading a file in a deeper subdirectory loads that
+directory's `AGENTS.md` / `.go-agent.md` once as a system message, so a monorepo
+can keep rules next to the code.
+
 ### Sessions and skills
 
 ```sh

@@ -1,0 +1,190 @@
+package agent
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"go-agent/internal/llm"
+	"go-agent/internal/tools"
+)
+
+// writeContextFile creates dir/name with content, creating dir first.
+func writeContextFile(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+}
+
+func TestDiscoverContextFilePriority(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deep := filepath.Join(root, "a", "b")
+	writeContextFile(t, deep, "AGENTS.md", "deep agents")
+	writeContextFile(t, deep, ".go-agent.md", "deep go-agent")
+
+	name, content := discoverContextFile(deep)
+	if name != ".go-agent.md" || content != "deep go-agent" {
+		t.Fatalf("deep discovery = %q %q", name, content)
+	}
+
+	if err := os.Remove(filepath.Join(deep, ".go-agent.md")); err != nil {
+		t.Fatal(err)
+	}
+	writeContextFile(t, deep, "AGENTS.override.md", "deep override")
+	name, content = discoverContextFile(deep)
+	if name != "AGENTS.override.md" || content != "deep override" {
+		t.Fatalf("override discovery = %q %q", name, content)
+	}
+
+	// No local files: walk up to the Git root; AGENTS.md beats CLAUDE.md there.
+	writeContextFile(t, root, "CLAUDE.md", "root claude")
+	writeContextFile(t, root, "AGENTS.md", "root agents")
+	empty := filepath.Join(root, "a", "c")
+	if err := os.MkdirAll(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	name, content = discoverContextFile(empty)
+	if name != "AGENTS.md" || content != "root agents" {
+		t.Fatalf("root discovery = %q %q", name, content)
+	}
+
+	if err := os.Remove(filepath.Join(root, "AGENTS.md")); err != nil {
+		t.Fatal(err)
+	}
+	name, content = discoverContextFile(empty)
+	if name != "CLAUDE.md" || content != "root claude" {
+		t.Fatalf("claude fallback = %q %q", name, content)
+	}
+}
+
+func TestDiscoverContextFileStopsAtGitRoot(t *testing.T) {
+	outer := t.TempDir()
+	writeContextFile(t, outer, "AGENTS.md", "outside the repo")
+	repo := filepath.Join(outer, "repo")
+	writeContextFile(t, repo, ".git", "gitdir: elsewhere")
+	work := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if name, content := discoverContextFile(work); content != "" {
+		t.Fatalf("discovery escaped the git root: %q %q", name, content)
+	}
+
+	writeContextFile(t, repo, "AGENTS.md", "repo rules")
+	if name, content := discoverContextFile(work); name != "AGENTS.md" || content != "repo rules" {
+		t.Fatalf("repo discovery = %q %q", name, content)
+	}
+}
+
+func TestDiscoverContextFileWithoutGitOnlyChecksWorkDir(t *testing.T) {
+	outer := t.TempDir()
+	writeContextFile(t, outer, "AGENTS.md", "parent rules")
+	work := filepath.Join(outer, "child")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if name, content := discoverContextFile(work); content != "" {
+		t.Fatalf("non-repo discovery walked upward: %q %q", name, content)
+	}
+}
+
+func TestBuildSystemPromptUsesContextFilePriority(t *testing.T) {
+	work := t.TempDir()
+	writeContextFile(t, work, "AGENTS.md", "agents body")
+	writeContextFile(t, work, ".go-agent.md", "go-agent body")
+
+	prompt, err := BuildSystemPrompt(PromptInputs{WorkingDir: work})
+	if err != nil {
+		t.Fatalf("BuildSystemPrompt: %v", err)
+	}
+	if !strings.Contains(prompt, "# Project instructions (.go-agent.md)") ||
+		!strings.Contains(prompt, "go-agent body") {
+		t.Fatalf("prompt missing .go-agent.md section: %q", prompt)
+	}
+	if strings.Contains(prompt, "agents body") {
+		t.Fatalf("prompt also loaded a lower-priority AGENTS.md: %q", prompt)
+	}
+}
+
+func readFileCall(id, path string) llm.ToolCall {
+	return llm.ToolCall{ID: id, Name: "read_file", Arguments: fmt.Sprintf(`{"path":%q}`, path)}
+}
+
+// TestReadFileInjectsLocalContextOnce verifies that reading files in a
+// subdirectory appends the directory's AGENTS.md as a system message exactly
+// once, even across repeated reads and multiple files in one batch.
+func TestReadFileInjectsLocalContextOnce(t *testing.T) {
+	h := newHarness(t)
+	pkg := filepath.Join(h.workDir, "pkg")
+	writeContextFile(t, pkg, "AGENTS.md", "Use tabs in pkg.")
+	writeContextFile(t, pkg, "main.go", "package main\n")
+	writeContextFile(t, pkg, "other.go", "package pkg\n")
+
+	registry := tools.NewRegistry()
+	registry.Register(tools.NewReadFileTool(h.workDir))
+
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("", readFileCall("r1", "pkg/main.go"), readFileCall("r2", "pkg/other.go")),
+		toolReply("", readFileCall("r3", "pkg/main.go")),
+		textReply("done"),
+	}}
+	runner := h.newRunner(provider, registry)
+
+	if _, err := runner.RunTurn(context.Background(), "read the package", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	provider.mu.Lock()
+	requests := append([]llm.ChatRequest(nil), provider.requests...)
+	provider.mu.Unlock()
+	if len(requests) != 3 {
+		t.Fatalf("provider calls = %d, want 3", len(requests))
+	}
+
+	countLocal := func(req llm.ChatRequest) int {
+		n := 0
+		for _, m := range req.Messages {
+			if strings.Contains(m.Content, "Use tabs in pkg.") {
+				n++
+				if m.Role != llm.RoleSystem {
+					t.Fatalf("local context message role = %q, want system", m.Role)
+				}
+			}
+		}
+		return n
+	}
+	// First request predates any read; later requests carry exactly one copy.
+	if got := countLocal(requests[0]); got != 0 {
+		t.Fatalf("first request already carried local context %d time(s)", got)
+	}
+	for i, req := range requests[1:] {
+		if got := countLocal(req); got != 1 {
+			t.Fatalf("request %d carried local context %d time(s), want 1", i+1, got)
+		}
+	}
+
+	msgs, err := h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetActiveMessages: %v", err)
+	}
+	systemCount := 0
+	for _, m := range msgs {
+		if m.Role == "system" && strings.Contains(m.Content, "Use tabs in pkg.") {
+			systemCount++
+		}
+	}
+	if systemCount != 1 {
+		t.Fatalf("stored local context messages = %d, want 1", systemCount)
+	}
+}

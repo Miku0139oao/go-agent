@@ -1,0 +1,123 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"go-agent/internal/llm"
+	"go-agent/internal/store"
+)
+
+// localContextNames are the per-directory files checked when a read reaches a
+// subdirectory. The startup discovery in prompt.go covers the workspace root
+// and its ancestors; these cover directories below it.
+var localContextNames = []string{".go-agent.md", "AGENTS.md"}
+
+// injectLocalContext appends a system message for each not-yet-injected local
+// project instruction file found between the workspace root and the directory
+// of every file successfully read in this tool batch. Each file is injected
+// once per session, in root-to-leaf order, so the most specific instructions
+// come last.
+func (r *SessionRunner) injectLocalContext(ctx context.Context, calls []llm.ToolCall, outs []toolOutcome, sink EventSink) {
+	root, ok := workspaceRoot(r.cfg.WorkingDir)
+	if !ok {
+		return
+	}
+	for i, call := range calls {
+		if call.Name != "read_file" || i >= len(outs) || outs[i].err != nil {
+			continue
+		}
+		var args struct {
+			Path string `json:"path"`
+		}
+		if err := json.Unmarshal([]byte(call.Arguments), &args); err != nil || strings.TrimSpace(args.Path) == "" {
+			continue
+		}
+		file := args.Path
+		if !filepath.IsAbs(file) {
+			file = filepath.Join(root, file)
+		}
+		file = filepath.Clean(file)
+		if !pathWithin(root, file) {
+			continue
+		}
+		for _, dir := range contextDirs(root, filepath.Dir(file)) {
+			for _, name := range localContextNames {
+				path := filepath.Join(dir, name)
+				if r.injectedContexts[path] {
+					break
+				}
+				content := readContextFile(path)
+				if content == "" {
+					continue
+				}
+				rel, err := filepath.Rel(root, path)
+				if err != nil {
+					rel = path
+				}
+				rel = filepath.ToSlash(rel)
+				msg := &store.Message{
+					SessionID: r.session.ID,
+					Role:      "system",
+					Content: fmt.Sprintf(
+						"[Local project instructions from %s — apply them to files in that directory and below.]\n\n%s",
+						rel, content),
+				}
+				if err := r.cfg.Store.AppendMessage(ctx, msg); err != nil {
+					emit(sink, Event{Type: EventNotice, Text: "local context injection skipped: " + err.Error()})
+					return
+				}
+				r.injectedContexts[path] = true
+				emit(sink, Event{Type: EventNotice, Text: "loaded local project instructions: " + rel})
+				break
+			}
+		}
+	}
+}
+
+// workspaceRoot returns the absolute workspace directory, falling back to the
+// process working directory when the runner has no explicit WorkingDir.
+func workspaceRoot(workingDir string) (string, bool) {
+	dir := strings.TrimSpace(workingDir)
+	if dir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", false
+		}
+		dir = wd
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", false
+	}
+	return filepath.Clean(abs), true
+}
+
+// pathWithin reports whether path is root itself or lies below it.
+func pathWithin(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+// contextDirs lists dir and its ancestors up to (but excluding) root, ordered
+// root-first. Directories outside root yield an empty list.
+func contextDirs(root, dir string) []string {
+	var dirs []string
+	for d := filepath.Clean(dir); d != root && pathWithin(root, d); d = filepath.Dir(d) {
+		dirs = append(dirs, d)
+		if parent := filepath.Dir(d); parent == d {
+			break
+		}
+	}
+	for i, j := 0, len(dirs)-1; i < j; i, j = i+1, j-1 {
+		dirs[i], dirs[j] = dirs[j], dirs[i]
+	}
+	return dirs
+}

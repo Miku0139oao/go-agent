@@ -1000,6 +1000,25 @@ Agent 會使用 `session_search`（預設回傳 8 筆，最多 25 筆；預設�
 
 搜尋範圍包含終端機、Discord、WhatsApp、Cron 產生的所有會話。
 
+### 6-4 專案規則檔：`.go-agent.md`、`AGENTS.md`、`CLAUDE.md`
+
+新會話啟動時，`go-agent` 會從目前工作目錄往上尋找，直到 Git 根目錄，依優先順序載入**第一個命中的規則檔**：
+
+`.go-agent.md` → `AGENTS.override.md` → `AGENTS.md` → `CLAUDE.md`
+
+- 每個目錄內依上述順序取第一個；同一目錄中優先序高者勝出。
+- 找到就停止，不會同時載入多個根層規則檔；內容上限 16 KB。
+- 不在 Git 儲存庫內時，只檢查工作目錄本身，不會往上找。
+- 內容會放進系統提示詞的「Project instructions」區塊；只在新會話建立時讀取，改了規則檔要開新會話才生效。
+
+在大型 Monorepo 中，讀取子目錄檔案時還會漸進式載入局部規則：
+
+- Agent 用 `read_file` 讀取 `pkg/api/handler.go` 時，會依序檢查 `pkg/`、`pkg/api/` 是否含有 `AGENTS.md` 或 `.go-agent.md`（`.go-agent.md` 優先）。
+- 找到的內容以一次性系統訊息附加到對話（同一目錄每個會話只注入一次），終端機會顯示 `loaded local project instructions: …` 通知。
+- 只會讀取工作區內的檔案；讀取工作區外的絕對路徑不會觸發注入。
+
+把專案慣例寫進這些檔案（例如「一律跑 `go test ./...`」、「不要動 `vendor/`」），Agent 每次都會先看到，不必在每個會話重講。
+
 ---
 
 ## 7. 安全機制白話解說

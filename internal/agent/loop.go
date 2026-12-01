@@ -145,6 +145,10 @@ type SessionRunner struct {
 	// (that is the point of steering).
 	steerMu      sync.Mutex
 	pendingSteer []string
+
+	// injectedContexts records local project instruction files already appended
+	// as system messages, so a directory is injected at most once per session.
+	injectedContexts map[string]bool
 }
 
 // NewSessionRunner creates a runner for a new session, or resumes the session
@@ -164,7 +168,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 		cfg.Config = config.DefaultConfig()
 	}
 
-	r := &SessionRunner{cfg: cfg}
+	r := &SessionRunner{cfg: cfg, injectedContexts: make(map[string]bool)}
 	r.provider = cfg.Provider
 	r.providerName = cfg.Provider.Name()
 	r.modelName = strings.TrimSpace(cfg.Config.Model)
@@ -587,6 +591,9 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 			return result, err
 		}
 
+		// Local project instructions for directories this batch read from.
+		r.injectLocalContext(ctx, resp.ToolCalls, outs, sink)
+
 		// A repeated batch whose calls all failed is a stall after fewer rounds:
 		// retrying the same broken command cannot make progress.
 		if repeatedBatches >= defaultFailedStallRepeats && allToolCallsFailed(outs) {
@@ -950,6 +957,9 @@ func (r *SessionRunner) wireMessages(
 				ThinkingBlocks: turnThinking[m.ID],
 				ToolCalls:      calls,
 			})
+		case "system":
+			// Mid-conversation project context appended by the runner.
+			out = append(out, llm.Message{Role: llm.RoleSystem, Content: m.Content})
 		default:
 			lastUser = len(out)
 			msg := llm.Message{Role: llm.RoleUser, Content: m.Content}

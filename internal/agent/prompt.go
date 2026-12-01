@@ -50,8 +50,12 @@ Working with tools
 - After changing something, verify it (run the test, read the file back, check the exit code).
 - Report failures honestly, including the command and the error text.`
 
-// maxAgentsMDBytes caps the project-local AGENTS.md injection.
+// maxAgentsMDBytes caps a project context file's injected size.
 const maxAgentsMDBytes = 16 * 1024
+
+// contextFileNames lists project-instruction files in priority order. The
+// first readable, non-empty file found on the upward walk wins.
+var contextFileNames = []string{".go-agent.md", "AGENTS.override.md", "AGENTS.md", "CLAUDE.md"}
 
 // dateLayout is the YYYY-MM-DD format used in the runtime context block.
 const dateLayout = "2006-01-02"
@@ -112,8 +116,8 @@ func BuildSystemPrompt(in PromptInputs) (string, error) {
 
 	sections = append(sections, runtimeContext(in.WorkingDir, now()))
 
-	if agents := loadAgentsMD(in.WorkingDir); agents != "" {
-		sections = append(sections, "# Project instructions (AGENTS.md)\n\n"+agents)
+	if name, agents := discoverContextFile(in.WorkingDir); agents != "" {
+		sections = append(sections, fmt.Sprintf("# Project instructions (%s)\n\n%s", name, agents))
 	}
 
 	nonEmpty := sections[:0]
@@ -166,24 +170,78 @@ func runtimeContext(workingDir string, now time.Time) string {
 	return b.String()
 }
 
-// loadAgentsMD reads AGENTS.md from workingDir, capped at 16KB. Missing files
-// yield "". The cap is applied at a rune boundary.
-func loadAgentsMD(workingDir string) string {
+// discoverContextFile finds the project instruction file that applies to
+// workingDir. Starting there, each directory is checked against
+// contextFileNames in priority order and the walk continues upward until and
+// including the Git root. Outside a Git repository only workingDir itself is
+// consulted. It returns the file's base name and content, both empty when
+// nothing applies.
+func discoverContextFile(workingDir string) (name, content string) {
 	dir := strings.TrimSpace(workingDir)
 	if dir == "" {
-		return ""
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", ""
+		}
+		dir = wd
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", ""
+	}
+	abs = filepath.Clean(abs)
+
+	stop := abs
+	if root, ok := gitRoot(abs); ok {
+		stop = root
+	}
+	for {
+		for _, candidate := range contextFileNames {
+			if text := readContextFile(filepath.Join(abs, candidate)); text != "" {
+				return candidate, text
+			}
+		}
+		if abs == stop {
+			return "", ""
+		}
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return "", ""
+		}
+		abs = parent
+	}
+}
+
+// gitRoot walks upward from dir looking for a .git entry (directory or the
+// file used by worktrees) and returns the containing repository root.
+func gitRoot(dir string) (string, bool) {
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return dir, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
+}
+
+// readContextFile reads one context file, capped at maxAgentsMDBytes. Missing,
+// unreadable and empty files yield "". The cap is applied at a rune boundary.
+func readContextFile(path string) string {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}
+	data = []byte(strings.TrimPrefix(string(data), string(rune(0xFEFF))))
 	if len(data) > maxAgentsMDBytes {
 		cut := maxAgentsMDBytes
 		for cut > 0 && data[cut]&0xC0 == 0x80 {
 			cut--
 		}
 		data = data[:cut]
-		return strings.TrimSpace(string(data)) + "\n\n(AGENTS.md truncated at 16KB)"
+		return strings.TrimSpace(string(data)) + "\n\n(context file truncated at 16KB)"
 	}
 	return strings.TrimSpace(string(data))
 }
