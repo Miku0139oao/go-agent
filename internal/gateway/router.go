@@ -1170,6 +1170,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		DefaultWorkDir:   r.cfg.WorkingDir,
 		Store:            r.cfg.Store,
 		SessionID:        sessionID,
+		Budget:           cfg.Budget,
 	}, 0)
 	registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
 	jobs := sub.AgentJobs()

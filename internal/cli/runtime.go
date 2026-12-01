@@ -737,6 +737,16 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 	// inherit it through BaseRegistry below.
 	if provider != nil {
 		registry.Register(tools.NewVisionTool(workDir, func(ctx context.Context, req tools.VisionRequest) (string, error) {
+			// Vision is a model call outside the main loop; enforce the same
+			// budget gate so pause mode stops it too.
+			budgetSession := ""
+			if excludeSessionID != nil {
+				budgetSession = excludeSessionID()
+			}
+			if exceeded, msg := agent.CheckSpendBudget(ctx, rt.Store, cfg.Budget, budgetSession, time.Now()); exceeded &&
+				!strings.EqualFold(strings.TrimSpace(cfg.Budget.OnExceed), config.BudgetWarn) {
+				return "", fmt.Errorf("vision_analyze: %w: %s", agent.ErrBudgetExceeded, msg)
+			}
 			visionCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 			defer cancel()
 			resp, err := llm.Collect(visionCtx, provider, llm.ChatRequest{
@@ -785,6 +795,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		DefaultWorkDir:   workDir,
 		Store:            rt.Store,
 		SessionID:        excludeSessionID,
+		Budget:           cfg.Budget,
 		OnUsage: func(providerName, usedModel string, usage llm.Usage) {
 			rt.recordUsage("subagent", providerName, usedModel, usage)
 		},

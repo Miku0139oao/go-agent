@@ -62,31 +62,42 @@ func (r *SessionRunner) recordUsageLedger(ctx context.Context, source, provider,
 	})
 }
 
+// CheckSpendBudget reports whether the configured daily or session USD limit
+// has already been reached, together with a human-readable reason. It is
+// shared by the session loop, delegated subagents and out-of-loop tool calls
+// (vision) so budget pause/warn applies to every model call, not just the main
+// turn.
+func CheckSpendBudget(ctx context.Context, st *store.Store, b config.BudgetConfig, sessionID string, now time.Time) (exceeded bool, msg string) {
+	if st == nil || (b.DailyUSDLimit <= 0 && b.SessionUSDLimit <= 0) {
+		return false, ""
+	}
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	var reasons []string
+	if b.DailyUSDLimit > 0 {
+		if spent, err := st.UsageUSDSince(ctx, dayStart); err == nil && spent >= b.DailyUSDLimit {
+			reasons = append(reasons, fmt.Sprintf("daily budget $%.2f reached ($%.2f spent)", b.DailyUSDLimit, spent))
+		}
+	}
+	if b.SessionUSDLimit > 0 && strings.TrimSpace(sessionID) != "" {
+		if spent, err := st.SessionUsageUSD(ctx, sessionID); err == nil && spent >= b.SessionUSDLimit {
+			reasons = append(reasons, fmt.Sprintf("session budget $%.2f reached ($%.2f spent)", b.SessionUSDLimit, spent))
+		}
+	}
+	if len(reasons) == 0 {
+		return false, ""
+	}
+	return true, "budget exceeded: " + strings.Join(reasons, "; ")
+}
+
 // checkBudget enforces budget.daily_usd_limit and budget.session_usd_limit
 // before an API call. On "pause" the call is refused with ErrBudgetExceeded;
 // on "warn" a single notice is emitted and work continues.
 func (r *SessionRunner) checkBudget(ctx context.Context, sink EventSink) error {
 	b := r.cfg.Config.Budget
-	if b.DailyUSDLimit <= 0 && b.SessionUSDLimit <= 0 {
+	exceeded, msg := CheckSpendBudget(ctx, r.cfg.Store, b, r.session.ID, r.now())
+	if !exceeded {
 		return nil
 	}
-	now := r.now()
-	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	var reasons []string
-	if b.DailyUSDLimit > 0 {
-		if spent, err := r.cfg.Store.UsageUSDSince(ctx, dayStart); err == nil && spent >= b.DailyUSDLimit {
-			reasons = append(reasons, fmt.Sprintf("daily budget $%.2f reached ($%.2f spent)", b.DailyUSDLimit, spent))
-		}
-	}
-	if b.SessionUSDLimit > 0 {
-		if spent, err := r.cfg.Store.SessionUsageUSD(ctx, r.session.ID); err == nil && spent >= b.SessionUSDLimit {
-			reasons = append(reasons, fmt.Sprintf("session budget $%.2f reached ($%.2f spent)", b.SessionUSDLimit, spent))
-		}
-	}
-	if len(reasons) == 0 {
-		return nil
-	}
-	msg := "budget exceeded: " + strings.Join(reasons, "; ")
 	if r.cfg.Hooks != nil && r.budgetHookFired.CompareAndSwap(false, true) {
 		// Fire once per runner so a long over-budget session cannot spam the
 		// hook on every API call.

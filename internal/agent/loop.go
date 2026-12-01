@@ -274,6 +274,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 				Store:            cfg.Store,
 				SessionID:        func() string { return r.session.ID },
 				Hooks:            cfg.Hooks,
+				Budget:           cfg.Config.Budget,
 			}, 0)
 			registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Config.Subagent.MaxConcurrent))
 			if r.agentJobs == nil {

@@ -10,6 +10,7 @@ import (
 	"go-agent/internal/config"
 	"go-agent/internal/llm"
 	"go-agent/internal/store"
+	"go-agent/internal/tools"
 )
 
 // seedSessionUSD records a ledger row for sessionID with the given cost.
@@ -115,5 +116,72 @@ func TestTurnRecordsUsageLedger(t *testing.T) {
 	sessionUSD, err := h.store.SessionUsageUSD(ctx, runner.SessionID())
 	if err != nil || sessionUSD <= 0 {
 		t.Fatalf("session usd = %v (err=%v)", sessionUSD, err)
+	}
+}
+
+// A delegated child spends through the same budget: pause mode must refuse
+// its model calls, not just the parent's.
+func TestSubagentBudgetPauseRefusesChildCall(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply("should not run"),
+	}}
+	sub := NewSubagentRunner(SubagentConfig{
+		Provider:       provider,
+		Model:          "mock-model",
+		MaxTokens:      1024,
+		MaxDepth:       1,
+		MaxIterations:  3,
+		BaseRegistry:   tools.NewRegistry(),
+		DefaultWorkDir: h.workDir,
+		Store:          h.store,
+		SessionID:      func() string { return "sess-budget" },
+		Budget:         config.BudgetConfig{SessionUSDLimit: 0.01},
+	}, 0)
+	seedSessionUSD(t, h, "sess-budget", 0.05)
+
+	outputs, err := sub.RunTasks(ctx, []tools.DelegateTaskInput{{Goal: "do work"}})
+	if err != nil {
+		t.Fatalf("RunTasks: %v", err)
+	}
+	if len(outputs) != 1 || !strings.Contains(outputs[0].Err, "budget exceeded") {
+		t.Fatalf("outputs = %+v, want a budget refusal", outputs)
+	}
+	if got := provider.requestCount(); got != 0 {
+		t.Fatalf("provider calls = %d, want 0 (call refused)", got)
+	}
+}
+
+// Warn mode keeps the child working.
+func TestSubagentBudgetWarnContinues(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply("done"),
+	}}
+	sub := NewSubagentRunner(SubagentConfig{
+		Provider:       provider,
+		Model:          "mock-model",
+		MaxTokens:      1024,
+		MaxDepth:       1,
+		MaxIterations:  3,
+		BaseRegistry:   tools.NewRegistry(),
+		DefaultWorkDir: h.workDir,
+		Store:          h.store,
+		SessionID:      func() string { return "sess-warn" },
+		Budget:         config.BudgetConfig{SessionUSDLimit: 0.01, OnExceed: config.BudgetWarn},
+	}, 0)
+	seedSessionUSD(t, h, "sess-warn", 0.05)
+
+	outputs, err := sub.RunTasks(context.Background(), []tools.DelegateTaskInput{{Goal: "do work"}})
+	if err != nil {
+		t.Fatalf("RunTasks: %v", err)
+	}
+	if len(outputs) != 1 || outputs[0].Err != "" || !strings.Contains(outputs[0].Output, "done") {
+		t.Fatalf("outputs = %+v, want a completed child", outputs)
+	}
+	if got := provider.requestCount(); got != 1 {
+		t.Fatalf("provider calls = %d, want 1", got)
 	}
 }

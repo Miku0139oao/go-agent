@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"go-agent/internal/config"
 	"go-agent/internal/hooks"
 	"go-agent/internal/llm"
 	"go-agent/internal/redact"
@@ -61,6 +62,11 @@ type SubagentConfig struct {
 	// Hooks run the parent's lifecycle hooks for child tool calls too, so an
 	// on_tool_before policy applies uniformly.
 	Hooks *hooks.Runner
+	// Budget mirrors the parent's budget policy. Child model calls check it
+	// before every completion, so pause mode also stops delegated spending.
+	// Store must be set for the check; SessionID identifies the session whose
+	// session-limit spend counts.
+	Budget config.BudgetConfig
 }
 
 // withDefaults fills unset fields.
@@ -292,6 +298,20 @@ func (r *SubagentRunner) sessionID() string {
 	return "subagent"
 }
 
+// checkBudget applies the parent budget policy to a child completion. Pause
+// mode refuses the call; warn mode continues (the parent emits its notice).
+func (r *SubagentRunner) checkBudget(ctx context.Context) error {
+	b := r.cfg.Budget
+	exceeded, msg := CheckSpendBudget(ctx, r.cfg.Store, b, r.sessionID(), time.Now())
+	if !exceeded {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(b.OnExceed), config.BudgetWarn) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrBudgetExceeded, msg)
+}
+
 // runLoop is the child ReAct loop. It keeps the whole conversation in memory —
 // no session rows — so the parent's store stays clean.
 func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInput, workDir string, registry *tools.Registry, steer func() []string) (string, int, error) {
@@ -321,6 +341,13 @@ func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInp
 					Content: subagentSteerPrefix + text,
 				})
 			}
+		}
+
+		// Delegated work spends the same money as the parent turn: apply the
+		// budget gate before every child completion. Warn mode continues; the
+		// parent loop emits its own single notice.
+		if err := r.checkBudget(ctx); err != nil {
+			return finalText.String(), iterations, err
 		}
 
 		resp, err := llm.Collect(ctx, r.cfg.Provider, llm.ChatRequest{
