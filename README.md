@@ -25,8 +25,9 @@ binary runs on Windows, Linux and macOS.
   the `run_go` tool for fast, type-checked Go scripts instead of ad-hoc Python.
 - **Learning** — bounded `MEMORY.md`/`USER.md`, optional background review,
   progressive-disclosure skills, and `go-agent skills install` from GitHub.
-- **Conversation control** — `/undo`, `/retry`, `/export`, plus `/model`,
-  `/effort`, `/compress`, `/memory`; sessions live in pure-Go SQLite with FTS5.
+- **Conversation control** — `/undo`, `/retry`, `/rollback` (restore the
+  files a turn changed), `/export`, plus `/model`, `/effort`, `/compress`,
+  `/memory`; sessions live in pure-Go SQLite with FTS5.
 - **Goal loops** — `go-agent goal "<task>" --verify "<cmd>"` (and `/goal`)
   repeats agent turns until a shell check exits 0, feeding each failure back
   and stopping on `[BLOCKED: reason]`, `--max-cycles`, or a budget pause.
@@ -71,6 +72,7 @@ config.yaml   provider/model/agent settings      memories/   MEMORY.md, USER.md
 state.db      sessions, messages, cron jobs      profiles/   isolated profile homes
 whatsapp.db   paired WhatsApp device keys        SOUL.md     agent personality
 tmp/          spilled tool output (over 16 KB or 200 lines)
+checkpoints/  per-turn file snapshots for /rollback
 ```
 
 Secrets belong in `.env`, never in `config.yaml`.
@@ -166,6 +168,16 @@ command: exit 0 ends the run, a failure feeds its exit code and output tail into
 the next cycle, and `--max-cycles` (default 10, capped at 50), a
 `[BLOCKED: reason]` reply or a budget pause stops it. The CLI exits non-zero
 unless the goal was verified.
+
+### File checkpoints
+
+Before `write_file` or `patch` changes a file, the original content is
+snapshotted under `<home>/checkpoints/<session_id>/<turn_id>/` (up to 5 MiB per
+file). `/rollback` restores the newest checkpointed turn, `/rollback <turn_id>`
+restores a specific one, and `/rollback list` shows what is available; pair it
+with `/undo` for conversation-plus-files rollback. Subagent writes inherit the
+turn's checkpoint hook. Terminal commands (`git`, `sed`, formatters) are not
+covered.
 
 ### Sessions and skills
 

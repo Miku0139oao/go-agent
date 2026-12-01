@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -155,6 +156,10 @@ type SessionRunner struct {
 
 	// agentJobs exposes background subagent jobs for agent_manage and /agents.
 	agentJobs *AsyncAgentManager
+
+	// checkpoints snapshots files before write_file/patch edits so /rollback
+	// can restore them; nil when the home directory is unknown.
+	checkpoints *tools.CheckpointRecorder
 }
 
 // NewSessionRunner creates a runner for a new session, or resumes the session
@@ -215,6 +220,9 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 		}
 		r.session = sess
 	}
+
+	// Snapshot files before edits so /rollback can undo them per turn.
+	r.checkpoints = tools.NewCheckpointRecorder(cfg.Paths.Home, r.session.ID)
 
 	prompt, err := BuildSystemPrompt(PromptInputs{
 		SoulPath:   cfg.Paths.SoulFile,
@@ -424,6 +432,10 @@ func (r *SessionRunner) Stats(ctx context.Context) (SessionStats, error) {
 // subagents are disabled.
 func (r *SessionRunner) AgentJobs() *AsyncAgentManager { return r.agentJobs }
 
+// Checkpoints returns the session's file-checkpoint recorder, or nil when
+// checkpointing is unavailable.
+func (r *SessionRunner) Checkpoints() *tools.CheckpointRecorder { return r.checkpoints }
+
 // RunTurn runs one user turn to completion.
 func (r *SessionRunner) RunTurn(ctx context.Context, userMessage string, sink EventSink) (*TurnResult, error) {
 	return r.RunTurnWithMedia(ctx, userMessage, nil, sink)
@@ -481,6 +493,14 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	userMsg := &store.Message{SessionID: r.session.ID, Role: "user", Content: storedContent}
 	if err := r.cfg.Store.AppendMessage(ctx, userMsg); err != nil {
 		return nil, fmt.Errorf("agent: persist user message: %w", err)
+	}
+	if r.checkpoints != nil {
+		// Attribute file edits to this turn. The hook rides the context, so
+		// delegated subagents inherit it and their writes roll back too.
+		turnID := strconv.FormatInt(userMsg.ID, 10)
+		ctx = tools.WithCheckpointHook(ctx, func(path string) error {
+			return r.checkpoints.Snapshot(turnID, path)
+		})
 	}
 
 	result := &TurnResult{}

@@ -173,7 +173,7 @@ type writeFileArgs struct {
 }
 
 // Execute implements Tool.
-func (t *WriteFileTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+func (t *WriteFileTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
 	var args writeFileArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", fmt.Errorf("write_file: invalid arguments: %w", err)
@@ -189,10 +189,29 @@ func (t *WriteFileTool) Execute(_ context.Context, raw json.RawMessage) (string,
 	if info, err := os.Stat(path); err == nil {
 		perm = info.Mode().Perm()
 	}
+	if !fileContentMatches(path, args.Content) {
+		if err := checkpointBefore(ctx, path); err != nil {
+			return "", fmt.Errorf("write_file: checkpoint: %w", err)
+		}
+	}
 	if err := writeFileAtomic(path, []byte(args.Content), perm); err != nil {
 		return "", fmt.Errorf("write_file: %w", err)
 	}
 	return fmt.Sprintf("Wrote %d bytes to %s", len(args.Content), path), nil
+}
+
+// fileContentMatches reports whether path already contains content. Read
+// errors (including a missing file) mean "not a match".
+func fileContentMatches(path, content string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(content)) {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(data, []byte(content))
 }
 
 // ---------------------------------------------------------------------------
@@ -239,7 +258,7 @@ type patchArgs struct {
 }
 
 // Execute implements Tool.
-func (t *PatchFileTool) Execute(_ context.Context, raw json.RawMessage) (string, error) {
+func (t *PatchFileTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
 	var args patchArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", fmt.Errorf("patch: invalid arguments: %w", err)
@@ -282,6 +301,9 @@ func (t *PatchFileTool) Execute(_ context.Context, raw json.RawMessage) (string,
 		updated = strings.ReplaceAll(content, args.OldString, args.NewString)
 	} else {
 		updated = strings.Replace(content, args.OldString, args.NewString, 1)
+	}
+	if err := checkpointBefore(ctx, path); err != nil {
+		return "", fmt.Errorf("patch: checkpoint: %w", err)
 	}
 	if err := writeFileAtomic(path, []byte(updated), info.Mode().Perm()); err != nil {
 		return "", fmt.Errorf("patch: %w", err)

@@ -71,6 +71,7 @@
 │   └── USER.md       關於你的長期偏好
 ├── skills/           你自己、Agent 或 `skills install` 安裝的技能
 ├── tmp/              工具輸出的暫存檔（超過 16 KB 或 200 行會分流至此）
+├── checkpoints/      每次檔案修改前的快照（`/rollback` 用；單檔上限 5 MB）
 ├── active_profile    目前預設的 Profile（切換過才有）
 └── profiles/
     └── work/         另一個完全隔離的 go-agent 家目錄
@@ -456,6 +457,7 @@ echo "幫我摘要這段文字：..." | ./go-agent -q -
 | `/model` | `/model [provider:]<model>` | 切換模型；不給參數時顯示用法 |
 | `/effort` | `/effort [off\|low\|medium\|high\|xhigh]` | 切換本次會話的推理強度 |
 | `/undo` | `/undo` | 撤銷最近一個回合（包含它的回覆與工具訊息） |
+| `/rollback` | `/rollback [turn_id\|list]` | 把檔案還原到某回合修改前（見 [8-18](#8-18-檔案時光機checkpoint-與-rollback)） |
 | `/retry` | `/retry` | 重新送出上一個回合的提示詞 |
 | `/export` | `/export [檔名.md]` | 把目前會話匯出成 Markdown；給檔名會寫入檔案，不給則直接印出 |
 | `/compress` | `/compress` | 立刻把舊對話壓縮成摘要 |
@@ -1394,6 +1396,7 @@ Effort 控制模型「想多深」。等級越高，越適合難題，但也更�
 - `/retry` 只會重送文字提示詞；原回合若附有圖片，圖片不會自動重送，請重新附上。
 - `/export` 的內容會先經過密鑰遮罩；仍建議匯出前自己快速掃一眼。
 - 這三個指令在終端機與聊天軟體都可用；聊天軟體的 `/export` 會把 Markdown 直接貼回聊天室。
+- `/undo` 只回滾對話。若該回合改過檔案，想連檔案一起復原請再用 `/rollback`（見 [8-18](#8-18-檔案時光機checkpoint-與-rollback)）。
 
 ### 8-6 原生 Go 腳本工具 `run_go`
 
@@ -1875,6 +1878,24 @@ TUI／Plain REPL 內也可以用 slash 指令：
 - TUI 的 `/goal` 在背景執行，畫面不會凍住；`go-agent goal` 的串流文字輸出到 stdout，工具動態與每輪通知輸出到 stderr。
 - CLI 在未達成、逾時或被 `[BLOCKED]` 時以非 0 結束碼退出，方便放進 CI；TUI 只顯示摘要。
 - 驗證指令請放可重複執行、無副作用的檢查（測試、lint、build），不要放會改動外部狀態的操作。
+
+### 8-18 檔案時光機：checkpoint 與 `/rollback`
+
+Agent 的 `write_file` 與 `patch` 工具在**實際改動檔案前**，會把原內容快照到 `<home>/checkpoints/<session_id>/<turn_id>/`，因此每一輪的檔案變更都能還原。`/rollback` 會把該回合碰過的檔案恢復成修改前狀態：原本存在的檔案寫回舊內容，該回合新建的檔案則刪除。
+
+```text
+/rollback list      # 列出本會話有哪些回合留下快照
+/rollback           # 還原最新一個有快照的回合
+/rollback 123       # 還原指定回合（turn_id 用 list 查）
+```
+
+- 搭配 `/undo` 使用：`/undo` 刪除該回合的對話，`/rollback` 還原該回合改過的檔案，兩者合起來就是完整回滾。
+- 同一回合內同一檔案只保留第一份快照；單檔超過 5 MB 或非一般檔案不會快照，`/rollback` 會回報 skipped。
+- 快照只在工具真的會改動內容時建立；把相同內容再寫一次不算變更。
+- 子代理（`delegate_task`）繼承同一回合的快照，牠們的檔案修改也會被 `/rollback` 還原。
+- 還原成功後該回合的快照會刪除；若有檔案還原失敗，快照會保留，修正問題後可再試一次。
+- 快照目錄為 0700、內容檔為 0600；處理過機密檔案的會話仍建議定期清理 `<home>/checkpoints/`。
+- 這個機制只涵蓋 `write_file` / `patch` 工具；透過終端機指令（例如 `git`、`sed`、`gofmt`）造成的檔案變更不在快照範圍。
 
 ## 9. 常見問題排除
 

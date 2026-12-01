@@ -100,6 +100,7 @@ func slashRegistry() []slashSpec {
 		{name: "model", usage: "/model [provider:]<model>", summary: "switch provider/model", run: slashModel},
 		{name: "compress", usage: "/compress", summary: "compress the conversation history", run: slashCompress},
 		{name: "undo", usage: "/undo", summary: "remove the last turn from the session", run: slashUndo},
+		{name: "rollback", usage: "/rollback [turn_id|list]", summary: "restore files to before a turn's edits", run: slashRollback},
 		{name: "retry", usage: "/retry", summary: "run the last prompt again", run: slashRetry},
 		{name: "export", usage: "/export [path]", summary: "export the transcript as Markdown", run: slashExport},
 		{name: "effort", usage: "/effort [off|low|medium|high|xhigh]", summary: "show or set reasoning effort", run: slashEffort},
