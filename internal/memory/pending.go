@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -37,12 +38,32 @@ type PendingOp struct {
 	OldText   string    `json:"old_text,omitempty"`
 }
 
-func newPendingID(now time.Time) (string, error) {
+// pendingIDClock serialises pending-operation IDs so their timestamps are
+// strictly increasing within this process. time.Now can return the same
+// instant for back-to-back calls (coarse platform timers), which would
+// otherwise let the random ID suffix decide list order.
+var (
+	pendingIDMu   sync.Mutex
+	pendingIDLast time.Time
+)
+
+// newPendingID returns a unique ID and the timestamp it encodes. The timestamp
+// is bumped past the previous ID's when the clock has not advanced, so
+// successive operations keep their creation order.
+func newPendingID(now time.Time) (string, time.Time, error) {
+	pendingIDMu.Lock()
+	ts := now.UTC()
+	if !ts.After(pendingIDLast) {
+		ts = pendingIDLast.Add(time.Nanosecond)
+	}
+	pendingIDLast = ts
+	pendingIDMu.Unlock()
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("memory: generate pending id: %w", err)
+		return "", time.Time{}, fmt.Errorf("memory: generate pending id: %w", err)
 	}
-	return now.UTC().Format("20060102T150405.000000000") + "-" + hex.EncodeToString(b[:]), nil
+	id := ts.Format("20060102T150405.000000000") + "-" + hex.EncodeToString(b[:])
+	return id, ts, nil
 }
 
 func validatePendingID(id string) error {
@@ -147,12 +168,12 @@ func (w *StagedWriter) Remove(target Target, matchText string) (Stats, error) {
 // WritePendingOperation serializes op into dir (0600) and fills ID/CreatedAt.
 func WritePendingOperation(dir string, op PendingOp) (PendingOp, error) {
 	now := time.Now().UTC()
-	id, err := newPendingID(now)
+	id, createdAt, err := newPendingID(now)
 	if err != nil {
 		return PendingOp{}, err
 	}
 	op.ID = id
-	op.CreatedAt = now
+	op.CreatedAt = createdAt
 	if op.Action != PendingAdd && op.Action != PendingReplace && op.Action != PendingRemove {
 		return PendingOp{}, fmt.Errorf("memory: unknown pending action %q", op.Action)
 	}

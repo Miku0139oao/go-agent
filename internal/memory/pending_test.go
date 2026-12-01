@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -141,5 +142,31 @@ func TestPendingOperationIDsAndFiles(t *testing.T) {
 	// Unknown actions are refused.
 	if _, err := WritePendingOperation(pending, PendingOp{Target: TargetMemory, Action: "explode"}); err == nil {
 		t.Fatal("WritePendingOperation accepted an unknown action")
+	}
+}
+
+func TestPendingOperationsKeepInsertionOrder(t *testing.T) {
+	dir := t.TempDir()
+	pending := PendingDir(dir)
+	for i := 0; i < 8; i++ {
+		if _, err := WritePendingOperation(pending, PendingOp{
+			Target:  TargetUser,
+			Action:  PendingAdd,
+			Content: fmt.Sprintf("fact %d", i),
+		}); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+	}
+	ops, err := ListPendingOperations(pending)
+	if err != nil {
+		t.Fatalf("ListPendingOperations: %v", err)
+	}
+	if len(ops) != 8 {
+		t.Fatalf("ops = %d, want 8", len(ops))
+	}
+	for i, op := range ops {
+		if want := fmt.Sprintf("fact %d", i); op.Content != want {
+			t.Fatalf("op[%d].Content = %q, want %q (operations must list in creation order even when timestamps tie)", i, op.Content, want)
+		}
 	}
 }
