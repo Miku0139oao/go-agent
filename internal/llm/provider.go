@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"go-agent/internal/redact"
 )
 
 // errStreamDone is a sentinel returned by an SSE handler to stop reading the
@@ -151,9 +153,13 @@ func (e *HTTPStatusError) Error() string {
 // maxErrorBodyBytes caps how much of an error response body is retained.
 const maxErrorBodyBytes = 4096
 
-// newHTTPStatusError builds an HTTPStatusError from a non-2xx response.
+// newHTTPStatusError builds an HTTPStatusError from a non-2xx response. The
+// body is redacted before it is truncated (a credential split by the cut
+// would survive as two harmless-looking halves) and before the error can reach
+// a transcript, a log or an event stream: providers sometimes echo the request
+// — including its Authorization header — back in their error body.
 func newHTTPStatusError(statusCode int, status string, body []byte) *HTTPStatusError {
-	text := strings.TrimSpace(string(body))
+	text := redact.Redact(strings.TrimSpace(string(body)))
 	if len(text) > maxErrorBodyBytes {
 		// Truncate on a rune boundary.
 		cut := maxErrorBodyBytes
