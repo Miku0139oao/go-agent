@@ -128,12 +128,14 @@ func (s *Store) fileFor(target Target) (string, int, error) {
 	}
 }
 
-// Read returns the current raw content and stats for target. A missing file
-// reads as an empty string with zeroed stats; it is not an error.
+// Read returns the current content and stats for target, with entries that
+// match a threat pattern rendered as [BLOCKED] markers so poisoned text never
+// reaches a model through this path. A missing file reads as an empty string
+// with zeroed stats; it is not an error.
 func (s *Store) Read(target Target) (string, Stats, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.readFile(target)
+	return s.readSanitized(target)
 }
 
 func (s *Store) readFile(target Target) (string, Stats, error) {
@@ -149,14 +151,39 @@ func (s *Store) readFile(target Target) (string, Stats, error) {
 	return content, statsFor(target, content, limit), nil
 }
 
+// readSanitized reads target and replaces threat-matched entries with
+// [BLOCKED] markers, computing stats over the sanitized view the model sees.
+// The raw file on disk is left untouched.
+func (s *Store) readSanitized(target Target) (string, Stats, error) {
+	content, stats, err := s.readFile(target)
+	if err != nil {
+		return "", Stats{}, err
+	}
+	sanitized := sanitizeMemoryContent(content)
+	if sanitized == content {
+		return content, stats, nil
+	}
+	_, limit, err := s.fileFor(target)
+	if err != nil {
+		return "", Stats{}, err
+	}
+	return sanitized, statsFor(target, sanitized, limit), nil
+}
+
 // Add appends entry to target as one or more normalized markdown bullets.
-// Multi-line entries are split into one bullet per non-empty line. The whole
-// addition is rejected if any of its bullets already exists, or if the result
-// would exceed the character budget.
+// Multi-line entries are split into one bullet per non-empty line. Entries
+// matching a threat pattern are refused outright, and the whole addition is
+// rejected if any of its bullets already exists or if the result would exceed
+// the character budget.
 func (s *Store) Add(target Target, entry string) (Stats, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.mutate(func() (Stats, error) {
+		return s.add(target, entry)
+	})
+}
 
+func (s *Store) add(target Target, entry string) (Stats, error) {
 	path, limit, err := s.fileFor(target)
 	if err != nil {
 		return Stats{}, err
@@ -165,6 +192,9 @@ func (s *Store) Add(target Target, entry string) (Stats, error) {
 	newBullets := normalizeEntry(entry)
 	if len(newBullets) == 0 {
 		return Stats{}, ErrEmptyEntry
+	}
+	if err := validateEntryContent(newBullets); err != nil {
+		return Stats{}, err
 	}
 
 	content, stats, err := s.readFile(target)
@@ -187,18 +217,29 @@ func (s *Store) Add(target Target, entry string) (Stats, error) {
 }
 
 // Replace swaps the single entry containing oldText for newText. It fails if no
-// entry or more than one entry matches. newText is normalized as a bullet list;
-// an empty newText removes the entry.
+// entry or more than one entry matches. newText is normalized as a bullet list
+// and refused if it matches a threat pattern; an empty newText removes the
+// entry.
 func (s *Store) Replace(target Target, oldText, newText string) (Stats, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.mutate(func() (Stats, error) {
+		return s.replace(target, oldText, newText)
+	})
+}
 
+func (s *Store) replace(target Target, oldText, newText string) (Stats, error) {
 	path, limit, err := s.fileFor(target)
 	if err != nil {
 		return Stats{}, err
 	}
 	if strings.TrimSpace(oldText) == "" {
 		return Stats{}, fmt.Errorf("%w: search text must not be empty", ErrEntryNotFound)
+	}
+
+	replacement := normalizeEntry(newText)
+	if err := validateEntryContent(replacement); err != nil {
+		return Stats{}, err
 	}
 
 	content, stats, err := s.readFile(target)
@@ -212,7 +253,6 @@ func (s *Store) Replace(target Target, oldText, newText string) (Stats, error) {
 		return stats, err
 	}
 
-	replacement := normalizeEntry(newText)
 	var replacementLines []string
 	for _, b := range replacement {
 		replacementLines = append(replacementLines, "- "+b)
@@ -227,7 +267,12 @@ func (s *Store) Replace(target Target, oldText, newText string) (Stats, error) {
 func (s *Store) Remove(target Target, matchText string) (Stats, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.mutate(func() (Stats, error) {
+		return s.remove(target, matchText)
+	})
+}
 
+func (s *Store) remove(target Target, matchText string) (Stats, error) {
 	path, limit, err := s.fileFor(target)
 	if err != nil {
 		return Stats{}, err
@@ -253,16 +298,17 @@ func (s *Store) Remove(target Target, matchText string) (Stats, error) {
 }
 
 // Snapshot reads both memory files under a single lock, producing the frozen
-// startup view for the system prompt.
+// startup view for the system prompt. Threat-matched entries are rendered as
+// [BLOCKED] markers in both files.
 func (s *Store) Snapshot() (Snapshot, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	memContent, memStats, err := s.readFile(TargetMemory)
+	memContent, memStats, err := s.readSanitized(TargetMemory)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	userContent, userStats, err := s.readFile(TargetUser)
+	userContent, userStats, err := s.readSanitized(TargetUser)
 	if err != nil {
 		return Snapshot{}, err
 	}

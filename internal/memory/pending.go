@@ -105,14 +105,19 @@ func (w *StagedWriter) Read(target Target) (string, Stats, error) {
 	return base.Read(target)
 }
 
-// Add stages an append operation.
+// Add stages an append operation. Threat-pattern content is refused at stage
+// time, mirroring Store.Add.
 func (w *StagedWriter) Add(target Target, entry string) (Stats, error) {
 	base, err := w.base()
 	if err != nil {
 		return Stats{}, err
 	}
-	if len(normalizeEntry(entry)) == 0 {
+	bullets := normalizeEntry(entry)
+	if len(bullets) == 0 {
 		return Stats{}, ErrEmptyEntry
+	}
+	if err := validateEntryContent(bullets); err != nil {
+		return Stats{}, err
 	}
 	_, stats, err := base.Read(target)
 	if err != nil {
@@ -124,7 +129,8 @@ func (w *StagedWriter) Add(target Target, entry string) (Stats, error) {
 	return stats, nil
 }
 
-// Replace stages a replace operation.
+// Replace stages a replace operation. Threat-pattern replacement content is
+// refused at stage time, mirroring Store.Replace.
 func (w *StagedWriter) Replace(target Target, oldText, newText string) (Stats, error) {
 	base, err := w.base()
 	if err != nil {
@@ -133,8 +139,12 @@ func (w *StagedWriter) Replace(target Target, oldText, newText string) (Stats, e
 	if strings.TrimSpace(oldText) == "" {
 		return Stats{}, fmt.Errorf("%w: search text must not be empty", ErrEntryNotFound)
 	}
-	if len(normalizeEntry(newText)) == 0 {
+	bullets := normalizeEntry(newText)
+	if len(bullets) == 0 {
 		return Stats{}, ErrEmptyEntry
+	}
+	if err := validateEntryContent(bullets); err != nil {
+		return Stats{}, err
 	}
 	_, stats, err := base.Read(target)
 	if err != nil {

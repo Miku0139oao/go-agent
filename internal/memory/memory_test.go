@@ -332,17 +332,20 @@ func TestAtomicPersistenceLeavesNoTempFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
-	if len(entries) != 2 {
-		var names []string
-		for _, e := range entries {
-			names = append(names, e.Name())
-		}
-		t.Fatalf("directory contains %v, want exactly MEMORY.md and USER.md", names)
-	}
+	got := make(map[string]bool, len(entries))
 	for _, e := range entries {
-		if e.Name() != "MEMORY.md" && e.Name() != "USER.md" {
-			t.Fatalf("unexpected file %q left behind", e.Name())
+		got[e.Name()] = true
+		if strings.HasPrefix(e.Name(), ".memory-") && strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("temp file left behind: %q", e.Name())
 		}
+	}
+	for _, name := range []string{memoryFileName, userFileName, lockFileName} {
+		if !got[name] {
+			t.Fatalf("missing %q in %v", name, got)
+		}
+	}
+	if len(got) != 3 {
+		t.Fatalf("directory contains %v, want exactly MEMORY.md, USER.md and the lock file", got)
 	}
 }
 
