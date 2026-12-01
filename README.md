@@ -42,7 +42,8 @@ binary runs on Windows, Linux and macOS.
   command (systemd/launchd/Scheduled Task) with 15s graceful shutdown. Optional
   Whisper-compatible STT turns voice messages into `[語音轉錄]` text. Gateway
   sessions can send generated files from the working directory back to the
-  same chat with the `send_media` tool (images or documents).
+  same chat with the `send_media` tool (images or documents). Event-driven
+  webhooks with HMAC verification trigger agent turns from external systems.
 
 ## Quick start
 
@@ -371,6 +372,49 @@ job posts its error once instead of every run.
 Agent jobs can also end with `[SILENT]` (as the whole reply or its own first or
 last line) to record a successful run without posting to chat. `[SILENT]` in
 the middle of a report is treated as ordinary content and delivered.
+
+## Inbound webhooks
+
+`POST /hooks/{name}` triggers an agent turn from an external event (a GitHub
+push, a CI failure, a monitoring alert). It complements cron: cron is
+time-driven, webhooks are event-driven.
+
+```yaml
+# config.yaml
+webhook:
+  enabled: true
+  listen: "127.0.0.1:8787"        # loopback by default; anything else needs bearer_token_env
+  hooks:
+    - name: github-push
+      secret_env: GITHUB_WEBHOOK_SECRET   # put the secret in .env
+      prompt: |
+        GitHub event {{.EventType}} (delivery {{.DeliveryID}}):
+        {{.Body}}
+      deliver_to: "discord:123456789012345678"   # optional push of the result
+      approval_mode: deny-dangerous               # or yolo (see below)
+```
+
+```sh
+openssl rand -hex 32                       # generate the secret; add it to .env
+
+go-agent gateway start                     # adapters + cron + webhook (--no-webhook skips it)
+go-agent webhook serve                     # or serve the endpoint alone (no adapters, no cron)
+
+go-agent webhook runs --hook github-push   # inspect executions
+```
+
+Requests must carry an HMAC-SHA256 signature: `X-Hub-Signature-256:
+sha256=<hex>` over the raw body (GitHub style) and/or `X-Webhook-Signature`
+over `timestamp.body` with `X-Webhook-Timestamp` (Stripe style, which is what
+enables the ±5 minute replay window). A timestamp without the generic
+signature is rejected, because the GitHub-style header does not cover it — so
+GitHub-style deliveries have no timestamp-bound replay protection. Events run
+one at a time per hook (a second event gets `409`), accepted events are rate
+limited (`429`), and oversized bodies are refused (`413`). Each run is
+recorded in `webhook_runs`; `[SILENT]` replies are not pushed. Non-loopback
+listeners additionally require a bearer token (`bearer_token_env`). Hooks run
+with `approval_mode: deny-dangerous` by default; `yolo` is available but lets
+the triggered session run dangerous commands unattended.
 
 ## MCP servers
 

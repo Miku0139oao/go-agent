@@ -549,6 +549,7 @@ deny <id>        # 拒絕
 | `go-agent skills view <name> [support-file]` | 查看技能內容或附屬檔案 |
 | `go-agent skills install <owner/repo-or-url>` | 從 GitHub 安裝技能 |
 | `go-agent cron …` | 管理定時任務（見 [8-11](#8-11-cron-定時任務)） |
+| `go-agent webhook serve`／`go-agent webhook runs` | 入站 webhook 端點與執行紀錄（見 [8-11b](#8-11b-外部-webhook-觸發)） |
 | `go-agent gateway …` | 啟動聊天 gateway 與排程器（見第 4、5 節） |
 | `go-agent whatsapp version [--latest\|--set V\|--clear]` | 查看／指定 WhatsApp 用戶端版本（見第 5 節「版本過舊」） |
 | `go-agent serve [--listen addr]` | 啟動唯讀本機儀表板（見 8-25） |
@@ -1550,6 +1551,12 @@ Effort 控制模型「想多深」。等級越高，越適合難題，但也更�
 | `stt.api_key_env` | `OPENAI_API_KEY` | 轉錄服務金鑰所在的環境變數 |
 | `stt.model` | `whisper-1` | 轉錄模型（Groq 用 `whisper-large-v3`） |
 | `stt.language` | 空 | ISO-639-1 提示，例如 `zh`；空表示自動偵測 |
+| `webhook.enabled` | `false` | `gateway start` 時一併啟動入站 webhook 端點（見 [8-11b](#8-11b-外部-webhook-觸發)） |
+| `webhook.listen` | `127.0.0.1:8787` | 端點位址；綁非 loopback 位址時必須設 `bearer_token_env` |
+| `webhook.bearer_token_env` | 空 | 額外要求的 Bearer token 所在環境變數（HMAC 之外的選填第二道鎖） |
+| `webhook.max_body_bytes` | `1048576` | 單次請求 body 上限（位元組） |
+| `webhook.rate_limit_per_minute` | `30` | 每個 hook 每分鐘最多接受的次數；`0` 不限制 |
+| `webhook.timestamp_skew_seconds` | `300` | `X-Webhook-Timestamp` 容許誤差（±秒） |
 
 ### 8-8 `config.yaml` 完整範例
 
@@ -1651,6 +1658,15 @@ stt:
 server:
   listen: "127.0.0.1:8069"    # 唯讀儀表板（見 8-25）；預設只綁 loopback
   bearer_token_env: ""        # 綁非 loopback 位址時必填，指向存 token 的環境變數
+
+webhook:
+  enabled: false
+  listen: "127.0.0.1:8787"    # 入站 webhook（見 8-11b）；綁非 loopback 位址時必須設 bearer_token_env
+  bearer_token_env: ""
+  max_body_bytes: 1048576
+  rate_limit_per_minute: 30
+  timestamp_skew_seconds: 300
+  hooks: []                   # 每個 hook：name／secret_env／prompt（模板）／deliver_to／approval_mode
 ```
 
 > 修改 `config.yaml` 後直接重新啟動即可；用 `config set` 修改則會先驗證再原子寫入。
@@ -1775,6 +1791,91 @@ Cron 讓 Agent 在指定時間自動執行提示詞，並可把結果推播到 D
 **失敗重試**：暫時性錯誤（連線被拒／中斷、逾時、429、5xx 等）會依 1 分 → 5 分 → 15 分退避重試，最多 3 次；重試期間紀錄狀態為 `retrying`、不推播，重試用盡才回報最終錯誤。連續相同的錯誤訊息只推播一次（成功一次後重新計算）。
 
 Agent 自己也能透過 `cronjob_manage` 工具管理任務，例如「每天早上九點幫我摘要郵件並丟到 Discord 的 #daily 頻道」。
+
+### 8-11b 外部 Webhook 觸發
+
+Cron 是「時間驅動」，Webhook 是「事件驅動」：外部系統呼叫 `POST /hooks/{name}`，go-agent 驗簽後把 payload 套進模板，開一個 `source=webhook:<name>` 的會話跑一回合，必要時把結果推回聊天室。
+
+**Step 1：設定 hook**
+
+```yaml
+# config.yaml
+webhook:
+  enabled: true
+  listen: "127.0.0.1:8787"     # 預設只綁 loopback；綁其他位址必須設 bearer_token_env
+  hooks:
+    - name: github-push
+      secret_env: GITHUB_WEBHOOK_SECRET   # 密鑰只放 .env
+      prompt: |
+        收到 GitHub 事件 {{.EventType}}（delivery {{.DeliveryID}}）：
+        {{.Body}}
+      deliver_to: "discord:123456789012345678"  # 選填：把結果推播到聊天室
+      approval_mode: deny-dangerous             # 預設；yolo 請謹慎（見下方注意）
+```
+
+把密鑰放進 `~/.go-agent/.env`：
+
+```sh
+openssl rand -hex 32        # 產生密鑰
+echo 'GITHUB_WEBHOOK_SECRET=<貼上剛才產生的密鑰>' >> ~/.go-agent/.env
+```
+
+**Step 2：啟動**
+
+```bash
+./go-agent gateway start          # 與 adapter、cron 一起跑
+./go-agent webhook serve          # 或只跑 webhook 端點（不開 adapter、不跑 cron）
+```
+
+`gateway start` 即使沒有啟用任何聊天 adapter，只要 `webhook.enabled: true` 也能啟動；加 `--no-webhook` 可暫時跳過。`webhook serve` 不受 `webhook.enabled` 限制，但一樣需要 `secret_env` 指向的環境變數存在。
+
+**Step 3：在 GitHub 設定**
+
+Repo → Settings → Webhooks → Add webhook：
+
+- **Payload URL**：`http://<你的主機>:8787/hooks/github-push`（本機測試可先用 tunnel；loopback 以外請設定 `bearer_token_env`，並自行加上 TLS／反向代理）。
+- **Content type**：`application/json`
+- **Secret**：貼上同一組密鑰。
+- **Which events**：依需求勾選（例如 Just the push event）。
+
+GitHub 會用 `X-Hub-Signature-256` 對 raw body 簽章；go-agent 不接受 sha1。
+
+**手動測試（curl）**
+
+```sh
+body='{"action":"opened"}'
+ts=$(date +%s)
+sig=$(printf '%s' "$ts.$body" | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.* //')
+curl -X POST "http://127.0.0.1:8787/hooks/github-push" \
+  -H "X-Webhook-Timestamp: $ts" -H "X-Webhook-Signature: sha256=$sig" \
+  --data-binary "$body"
+```
+
+成功會回 `202 {"hook":"github-push","status":"accepted"}`；Agent 回合在背景執行。
+
+**查看執行紀錄**
+
+```bash
+./go-agent webhook runs --hook github-push --limit 20
+```
+
+每次接受的執行都會寫入 `webhook_runs`（狀態、session 短 ID、耗時、錯誤）；`[SILENT]` 回覆不推播。
+
+**常見錯誤**
+
+| 回應 | 原因 |
+|---|---|
+| `401` | 簽章錯誤／缺簽章／時間戳超出 ±5 分鐘或未受通用簽章保護／bearer token 不符 |
+| `404` | hook 名稱不存在或已停用（`enabled: false`） |
+| `409` | 同一個 hook 上一回合還在執行；稍後重送 |
+| `413` | body 超過 `max_body_bytes` |
+| `429` | 超過 `rate_limit_per_minute`（預設每分鐘 30 次） |
+
+**注意**
+
+- `approval_mode: yolo` 會讓外部事件在無人看守下執行危險指令；除非充分信任來源，否則保持預設 `deny-dangerous`。若 profile 本身鎖定 `deny-dangerous`，hook 的 `yolo` 會被覆寫。
+- GitHub 風格簽章不涵蓋時間戳，因此沒有可驗證的重放防護；重送的事件會各自產生新的執行紀錄（不做 delivery ID 去重）。
+- Webhook 會跑完整 Agent 回合：事件量大時請在來源端節流。
 
 ### 8-12 子代理與上下文壓縮
 
