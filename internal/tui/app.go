@@ -651,15 +651,19 @@ func (m *Model) refreshStats() {
 // ---------------------------------------------------------------------------
 
 // executeSlash dispatches a slash command. Everything runs synchronously
-// except /compress, which calls the summarizer and therefore runs off the UI
-// thread. /undo and /retry are special-cased because they change what the
+// except /compress and /goal, which run off the UI thread because they take
+// long. /undo and /retry are special-cased because they change what the
 // transcript shows and /retry immediately starts a new turn.
 func (m *Model) executeSlash(line string) tea.Cmd {
-	if slashName(line) == "compress" {
+	if name := slashName(line); name == "compress" || name == "goal" {
 		session := m.sess
 		ctx := m.baseCtx
 		m.slashPending = true
-		m.appendNotice("compressing context…")
+		if name == "compress" {
+			m.appendNotice("compressing context…")
+		} else {
+			m.appendNotice("running goal loop…")
+		}
 		m.wg.Add(1)
 		return func() tea.Msg {
 			defer m.wg.Done()

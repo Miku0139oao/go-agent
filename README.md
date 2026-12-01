@@ -27,6 +27,9 @@ binary runs on Windows, Linux and macOS.
   progressive-disclosure skills, and `go-agent skills install` from GitHub.
 - **Conversation control** — `/undo`, `/retry`, `/export`, plus `/model`,
   `/effort`, `/compress`, `/memory`; sessions live in pure-Go SQLite with FTS5.
+- **Goal loops** — `go-agent goal "<task>" --verify "<cmd>"` (and `/goal`)
+  repeats agent turns until a shell check exits 0, feeding each failure back
+  and stopping on `[BLOCKED: reason]`, `--max-cycles`, or a budget pause.
 - **Reliability & safety** — retry with backoff and `Retry-After`, fallback
   provider/model, Docker sandbox, deny-by-default allowlists, remote approvals,
   and automatic `[REDACTED]` secret masking in tool output and exports.
@@ -56,6 +59,7 @@ echo "what changed today?" | ./go-agent -q - # prompt from stdin
 ./go-agent --resume <session-id>             # continue a saved session
 ./go-agent --yolo                            # auto-approve for this run
 ./go-agent --provider anthropic --model claude-sonnet-4-5
+./go-agent goal "make the tests pass" --verify "go test ./..."   # fix until verified
 ./go-agent acp                               # ACP server for editors (stdio)
 ```
 
@@ -153,6 +157,15 @@ directory up to the Git root, and folds the first hit into the system prompt.
 During the session, reading a file in a deeper subdirectory loads that
 directory's `AGENTS.md` / `.go-agent.md` once as a system message, so a monorepo
 can keep rules next to the code.
+
+### Goal loops
+
+`go-agent goal "<task>" --verify "<shell command>"` (or `/goal "<task>"
+--verify "<cmd>"` in the TUI/REPL) alternates agent turns with the verification
+command: exit 0 ends the run, a failure feeds its exit code and output tail into
+the next cycle, and `--max-cycles` (default 10, capped at 50), a
+`[BLOCKED: reason]` reply or a budget pause stops it. The CLI exits non-zero
+unless the goal was verified.
 
 ### Sessions and skills
 

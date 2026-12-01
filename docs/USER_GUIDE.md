@@ -461,6 +461,8 @@ echo "幫我摘要這段文字：..." | ./go-agent -q -
 | `/compress` | `/compress` | 立刻把舊對話壓縮成摘要 |
 | `/skills` | `/skills [pending\|approve\|discard]` | 列出已安裝技能；`pending` 檢視待審核的技能寫入，`approve`／`discard [id\|all]` 核准或丟棄 |
 | `/memory` | `/memory [pending\|approve\|discard]` | 顯示 `MEMORY.md`／`USER.md` 的字數使用率；子指令同上 |
+| `/agents` | `/agents [list\|status <id>\|cancel <id>\|steer <id> <訊息>]` | 檢視或控制背景子代理任務 |
+| `/goal` | `/goal "<目標>" --verify "<指令>" [--max-cycles N]` | 自動「執行→驗證」循環，直到指令結束碼 0（見 [8-17](#8-17-目標迴圈goal-與-go-agent-goal)） |
 | `/yolo` | `/yolo [ask\|ask-all\|yolo\|deny]` | 切換本次會話的審批模式；不給參數則在 `ask`／`yolo` 間切換 |
 | `/sessions` | `/sessions` | 列出最近 10 個會話 |
 | `/resume` | `/resume <session-id>` | 接續指定會話 |
@@ -475,6 +477,7 @@ echo "幫我摘要這段文字：..." | ./go-agent -q -
 /export debug-notes.md
 /resume 3f9a1c2e
 /yolo deny
+/goal "讓測試通過" --verify "go test ./..." --max-cycles 5
 ```
 
 > `/undo` 會真的刪除資料庫中該回合的訊息，適合「剛才那個回答不對，重來」。想保留內容又想換方向，用 `/new` 或直接補充說明。
@@ -529,6 +532,7 @@ deny <id>        # 拒絕
 | `go-agent sessions list [--limit 20]` | 列出會話 |
 | `go-agent sessions search "<關鍵字>" [--limit 10]` | 全文搜尋所有歷史訊息 |
 | `go-agent sessions delete <id>` | 刪除會話與其訊息 |
+| `go-agent goal "<目標>" --verify "<指令>" [--max-cycles N]` | 自動修到驗證指令結束碼 0（見 [8-17](#8-17-目標迴圈goal-與-go-agent-goal)） |
 | `go-agent skills list` | 列出技能 |
 | `go-agent skills view <name> [support-file]` | 查看技能內容或附屬檔案 |
 | `go-agent skills install <owner/repo-or-url>` | 從 GitHub 安裝技能 |
@@ -1844,6 +1848,34 @@ Agent 的長期學習除了背景記憶審查（見 [6-1](#6-1-記憶memorymd-�
 - 暫存檔是 0600 JSON，包含動作、目標與 diff；核准後才透過正常的 Memory Store／Skills Manager 套用。
 - TUI 內同樣可用 `/memory pending|approve|discard` 與 `/skills pending|approve|discard`。
 
+### 8-17 目標迴圈：`/goal` 與 `go-agent goal`
+
+想要「自動修到驗證通過」時，除了下一道指令，還可以給一個**目標**加一條**驗證指令**：
+
+```bash
+./go-agent goal "讓測試全部通過" --verify "go test ./..." --max-cycles 10
+```
+
+TUI／Plain REPL 內也可以用 slash 指令：
+
+```text
+/goal "修好 lint 錯誤" --verify "golangci-lint run" --max-cycles 5
+```
+
+每一輪（cycle）的流程：
+
+1. Agent 用正常的工具迴圈推進目標。
+2. 該輪回覆結束後，自動在你目前的工作目錄執行 `--verify` 指令。
+3. 結束碼 0 → 目標達成並停止。
+4. 非 0 → 把結束碼與輸出尾段（stdout＋stderr 合併，最多約 8 KB）餵回下一輪，讓 Agent 針對失敗修復。
+5. 直到通過、`--max-cycles`（預設 10，上限 50）用完，或 Agent 明確回覆 `[BLOCKED: 原因]`。
+
+- 驗證指令與終端機工具使用同一個 shell：Windows 是 PowerShell，其他平台是 bash；單次驗證預設 10 分鐘逾時，逾時視為該輪失敗。
+- 每一輪的模型呼叫照常計入用量帳本與 `budget.*` 上限；觸發 `pause` 時迴圈會停在該錯誤。
+- TUI 的 `/goal` 在背景執行，畫面不會凍住；`go-agent goal` 的串流文字輸出到 stdout，工具動態與每輪通知輸出到 stderr。
+- CLI 在未達成、逾時或被 `[BLOCKED]` 時以非 0 結束碼退出，方便放進 CI；TUI 只顯示摘要。
+- 驗證指令請放可重複執行、無副作用的檢查（測試、lint、build），不要放會改動外部狀態的操作。
+
 ## 9. 常見問題排除
 
 ### Q1：點 Discord 邀請連結出現 `Integration requires code grant.`
@@ -2079,6 +2111,10 @@ go-agent --resume <session-id>
 go-agent --provider openai --model gpt-4o-mini -q "..."
 go-agent --yolo                   # 本次執行全放行
 go-agent --workdir D:\project
+
+# 目標迴圈（自動修到驗證通過）
+go-agent goal "讓測試全部通過" --verify "go test ./..."
+go-agent goal "修好 lint" --verify "golangci-lint run" --max-cycles 5
 
 # ACP（由編輯器啟動）
 go-agent acp

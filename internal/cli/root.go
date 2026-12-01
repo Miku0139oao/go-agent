@@ -100,6 +100,7 @@ skills, scheduled jobs, MCP tool servers, and WhatsApp/Discord gateways.`,
 		newSetupCmd(),
 		newProfileCmd(),
 		newACPCmd(),
+		newGoalCmd(),
 	)
 	return cmd
 }

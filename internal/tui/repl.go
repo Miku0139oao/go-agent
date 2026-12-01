@@ -106,6 +106,7 @@ func slashRegistry() []slashSpec {
 		{name: "skills", usage: "/skills [pending|approve|discard] [id|all]", summary: "list skills or review staged skill writes", run: slashSkills},
 		{name: "memory", usage: "/memory [pending|approve|discard] [id|all]", summary: "show curated memory usage or review staged writes", run: slashMemory},
 		{name: "agents", usage: "/agents [list|status <id>|cancel <id>|steer <id> <message>]", summary: "inspect or control background subagent jobs", run: slashAgents},
+		{name: "goal", usage: `/goal "<goal>" --verify "<cmd>" [--max-cycles N]`, summary: "run agent/verification cycles until a command passes", run: slashGoal},
 		{name: "yolo", usage: "/yolo [ask|yolo|deny]", summary: "toggle command approval mode", run: slashYolo},
 		{name: "sessions", usage: "/sessions", summary: "list recent sessions", run: slashSessions},
 		{name: "resume", usage: "/resume <id>", summary: "resume a session by id", run: slashResume},
@@ -124,6 +125,15 @@ func HandleSlashCommand(ctx context.Context, s *Session, line string) (handled b
 	fields := strings.Fields(trimmed)
 	name := strings.ToLower(strings.TrimPrefix(fields[0], "/"))
 	args := fields[1:]
+	if name == "goal" {
+		// /goal carries free-form text plus shell commands, so it needs
+		// quote-aware splitting instead of plain Fields.
+		parsed, splitErr := splitGoalArgs(trimmed)
+		if splitErr != nil {
+			return true, "", false, splitErr
+		}
+		args = parsed[1:]
+	}
 	for _, spec := range slashRegistry() {
 		if spec.name == name {
 			out, quit, runErr := spec.run(ctx, s, args)
