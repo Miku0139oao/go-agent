@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"go-agent/internal/embeddings"
 	"go-agent/internal/store"
 )
 
@@ -48,7 +51,27 @@ func newSessionsCmd() *cobra.Command {
 		},
 	}
 
-	cmd.AddCommand(listCmd, searchCmd, deleteCmd)
+	var (
+		reindexLimit int
+		reindexReset bool
+	)
+	reindexCmd := &cobra.Command{
+		Use:   "reindex",
+		Short: "Build or refresh semantic embeddings for past messages",
+		Long: "Build or refresh semantic embeddings for past messages.\n" +
+			"Requires embeddings.enabled and uses the configured endpoint and model;\n" +
+			"it runs in the foreground, one batch at a time, and prints how many\n" +
+			"messages it indexed. --reset first deletes embeddings made by a\n" +
+			"previous model.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSessionsReindex(cmd, reindexLimit, reindexReset)
+		},
+	}
+	reindexCmd.Flags().IntVar(&reindexLimit, "limit", 0, "maximum messages to index (0 = all)")
+	reindexCmd.Flags().BoolVar(&reindexReset, "reset", false, "delete embeddings from other models first")
+
+	cmd.AddCommand(listCmd, searchCmd, deleteCmd, reindexCmd)
 	return cmd
 }
 
@@ -133,5 +156,81 @@ func runSessionsDelete(cmd *cobra.Command, id string) error {
 		return err
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "deleted session %s\n", id)
+	return nil
+}
+
+// runSessionsReindex embeds every message that lacks a current embedding. It
+// runs RunOnce in a loop so a large backfill proceeds batch by batch (with the
+// per-call time budget) and stops at --limit or when nothing is left. Errors
+// are printed and returned so the command exits non-zero.
+func runSessionsReindex(cmd *cobra.Command, limit int, reset bool) error {
+	cfg, _, err := loadConfigForHome(cmd)
+	if err != nil {
+		return err
+	}
+	ec := cfg.Embeddings
+	if !ec.Enabled {
+		return errors.New("embeddings are disabled; enable them with `go-agent config set embeddings.enabled true`")
+	}
+	keyEnv := strings.TrimSpace(ec.APIKeyEnv)
+	apiKey := strings.TrimSpace(os.Getenv(keyEnv))
+	if apiKey == "" {
+		return fmt.Errorf("embeddings: %s is not set; add it to your .env file", keyEnv)
+	}
+	model := strings.TrimSpace(ec.Model)
+	client, err := embeddings.NewClient(embeddings.ClientConfig{
+		BaseURL:    ec.BaseURL,
+		APIKey:     apiKey,
+		Model:      model,
+		Dimensions: ec.Dimensions,
+		Timeout:    time.Duration(ec.TimeoutSecs) * time.Second,
+		BatchSize:  ec.BatchSize,
+	})
+	if err != nil {
+		return err
+	}
+
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+	ctx := context.Background()
+
+	out := cmd.OutOrStdout()
+	if reset {
+		removed, err := st.PruneMessageEmbeddings(ctx, model)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "reset: removed %d embedding(s) from other models\n", removed)
+	}
+
+	indexer := embeddings.NewIndexer(st, client, model, ec.BatchSize,
+		time.Duration(ec.IndexEverySecs)*time.Second, ec.Dimensions, 0, nil, nil)
+	total := 0
+	for {
+		// Cap each call at the remaining budget so --limit is exact even when
+		// one RunOnce would otherwise index its full 256-message allowance.
+		maxMessages := 256
+		if limit > 0 && limit-total < maxMessages {
+			maxMessages = limit - total
+		}
+		indexed, err := indexer.RunOnce(ctx, 30*time.Second, maxMessages)
+		total += indexed
+		if err != nil {
+			return fmt.Errorf("reindex failed after %d message(s): %w", total, err)
+		}
+		if indexed == 0 {
+			break
+		}
+		if limit > 0 && total >= limit {
+			break
+		}
+	}
+	fmt.Fprintf(out, "indexed %d message(s) with %s\n", total, model)
+	if skipped := indexer.SkippedMessages(); skipped > 0 {
+		fmt.Fprintf(out, "skipped %d message(s) after repeated embedding failures\n", skipped)
+	}
 	return nil
 }
