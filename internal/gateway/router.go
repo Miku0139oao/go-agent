@@ -167,6 +167,84 @@ type chatState struct {
 	cancelMu     sync.Mutex
 	activeCancel context.CancelFunc
 	activeRunner *agent.SessionRunner
+
+	// arrival orders the chat's turns by message arrival. Tickets are stamped
+	// where the adapter delivers a message, before its goroutine starts, so
+	// two quickly sent messages run in send order instead of goroutine order.
+	arrival chatFIFO
+}
+
+// chatFIFO hands out arrival-ordered tickets for one chat. A message that
+// does not become a turn (a slash command such as /stop) releases its slot
+// immediately with skip, so queued turns keep their order without waiting
+// behind commands that already answered.
+type chatFIFO struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	next    uint64
+	serving uint64
+	skipped map[uint64]struct{}
+}
+
+// take issues the next arrival ticket.
+func (f *chatFIFO) take() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cond == nil {
+		f.cond = sync.NewCond(&f.mu)
+	}
+	t := f.next
+	f.next++
+	return t
+}
+
+// wait blocks until ticket t may proceed: every earlier ticket has finished
+// or been skipped.
+func (f *chatFIFO) wait(t uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for t != f.serving {
+		f.cond.Wait()
+	}
+}
+
+// skip releases ticket t without running; a skip for a slot that is not being
+// served yet is remembered and passed over when the queue reaches it.
+func (f *chatFIFO) skip(t uint64) {
+	f.mu.Lock()
+	if f.skipped == nil {
+		f.skipped = make(map[uint64]struct{})
+	}
+	f.skipped[t] = struct{}{}
+	f.advanceLocked()
+	if f.cond != nil {
+		f.cond.Broadcast()
+	}
+	f.mu.Unlock()
+}
+
+// done finishes the turn holding ticket t.
+func (f *chatFIFO) done(t uint64) {
+	f.mu.Lock()
+	if t == f.serving {
+		f.serving++
+	}
+	f.advanceLocked()
+	if f.cond != nil {
+		f.cond.Broadcast()
+	}
+	f.mu.Unlock()
+}
+
+// advanceLocked steps serving past skipped slots.
+func (f *chatFIFO) advanceLocked() {
+	for {
+		if _, ok := f.skipped[f.serving]; !ok {
+			return
+		}
+		delete(f.skipped, f.serving)
+		f.serving++
+	}
 }
 
 // NewRouter creates a router. A nil Config falls back to the defaults, and a
@@ -320,6 +398,16 @@ func (r *Router) Start(ctx context.Context) error {
 					r.msgMu.Unlock()
 					return
 				}
+				// Stamp the arrival order here, on the adapter's event loop,
+				// before the goroutine exists: the goroutine may start after
+				// the next message's and must not overtake it.
+				if strings.TrimSpace(msg.Target.Platform) == "" {
+					msg.Target.Platform = a.Name()
+				}
+				if strings.TrimSpace(msg.Target.ChatID) != "" {
+					msg.arrival = r.chatFor(msg.Target).arrival.take()
+					msg.hasArrival = true
+				}
 				r.msgWG.Add(1)
 				r.msgMu.Unlock()
 				go func() {
@@ -468,6 +556,11 @@ func (r *Router) HandleMessage(ctx context.Context, adapter Adapter, msg Incomin
 	closed := r.msgClosed
 	r.msgMu.Unlock()
 	if closed {
+		// The message was accepted and stamped just before shutdown began;
+		// release its slot so a restarted router's queue cannot stall behind it.
+		if msg.hasArrival {
+			r.chatFor(msg.Target).arrival.skip(msg.arrival)
+		}
 		return
 	}
 	if ctx == nil {
@@ -476,22 +569,35 @@ func (r *Router) HandleMessage(ctx context.Context, adapter Adapter, msg Incomin
 	if strings.TrimSpace(msg.Target.Platform) == "" {
 		msg.Target.Platform = adapter.Name()
 	}
-	text := strings.TrimSpace(msg.Text)
-	// Image-only messages are legitimate prompts: keep them.
-	if text == "" && len(msg.Images) == 0 {
-		return
-	}
 	if strings.TrimSpace(msg.Target.ChatID) == "" {
+		if msg.hasArrival {
+			r.chatFor(msg.Target).arrival.skip(msg.arrival)
+		}
 		r.logf("gateway: dropping message without a chat id on %s", msg.Target.Platform)
 		return
 	}
-
 	ch := r.chatFor(msg.Target)
+	text := strings.TrimSpace(msg.Text)
+	// Image-only messages are legitimate prompts: keep them.
+	if text == "" && len(msg.Images) == 0 {
+		if msg.hasArrival {
+			ch.arrival.skip(msg.arrival)
+		}
+		return
+	}
+	ticket := msg.arrival
+	if !msg.hasArrival {
+		ticket = ch.arrival.take()
+	}
+
 	if strings.HasPrefix(text, "/") {
+		// Commands answer immediately — a /stop must reach a running turn —
+		// and release their arrival slot so queued turns proceed in order.
+		ch.arrival.skip(ticket)
 		r.handleSlash(ctx, adapter, msg, ch, text)
 		return
 	}
-	r.runTurn(ctx, adapter, msg, ch, text)
+	r.runTurnAt(ctx, adapter, msg, ch, text, ticket)
 }
 
 // handleSlash dispatches a slash command. Every command consumes the message;
@@ -555,10 +661,19 @@ func (r *Router) commandSteer(ctx context.Context, adapter Adapter, msg Incoming
 	r.runTurn(ctx, adapter, msg, ch, text)
 }
 
-// runTurn executes one agent turn for a chat. The whole turn, including the
-// reply, runs under ch.mu, so messages in the same chat queue up while other
-// chats proceed independently.
+// runTurn executes one agent turn for a chat, taking a fresh arrival ticket.
+// It serves callers that decide mid-message to run a turn (a /steer or /retry
+// with no active turn).
 func (r *Router) runTurn(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, text string) {
+	r.runTurnAt(ctx, adapter, msg, ch, text, ch.arrival.take())
+}
+
+// runTurnAt executes a turn holding the message's arrival ticket: it waits
+// until every earlier message in the chat has finished its turn, then holds
+// both the ticket and the chat's turn lock for the whole turn.
+func (r *Router) runTurnAt(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, text string, ticket uint64) {
+	ch.arrival.wait(ticket)
+	defer ch.arrival.done(ticket)
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 	r.runTurnLocked(ctx, adapter, msg, ch, text)

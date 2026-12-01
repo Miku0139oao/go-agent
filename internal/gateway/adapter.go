@@ -70,6 +70,14 @@ type IncomingMessage struct {
 	// Images holds the downloaded image attachments of the message, at most
 	// MaxImagesPerMessage, each at most MaxImageBytesPerFile.
 	Images []ImageAttachment
+
+	// arrival is the message's position in its chat's arrival order, stamped
+	// synchronously by the router's adapter callback before the per-message
+	// goroutine starts; hasArrival reports whether it is set. Without it,
+	// goroutine scheduling decides which of two quickly sent messages runs
+	// first.
+	arrival    uint64
+	hasArrival bool
 }
 
 // EditableAdapter is an optional adapter capability: sending a message that can
@@ -301,6 +309,12 @@ func (b *ApprovalBroker) TryParseTextReply(text, actorUserID string) (handled bo
 		return false, ""
 	}
 	actorUserID = strings.TrimSpace(actorUserID)
+
+	// With nothing awaiting approval, "yes" or "no thanks" is ordinary chat
+	// for the agent; parsing it as an approval answer would swallow it.
+	if len(b.pendingIDsFor(actorUserID)) == 0 {
+		return false, ""
+	}
 
 	if len(fields) == 1 {
 		ids := b.pendingIDsFor(actorUserID)
