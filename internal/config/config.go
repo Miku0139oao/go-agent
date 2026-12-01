@@ -1025,7 +1025,9 @@ func resolveAPIKeyFromEnv(apiKeyEnv, provider string) string {
 // provider, in preference order.
 func providerAPIKeyEnvNames(provider string) []string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "anthropic":
+	case "anthropic", "claude":
+		// "claude" is the Anthropic Messages API under its subscription-login
+		// name (internal/llm aliases it); its key is an Anthropic key.
 		return []string{"ANTHROPIC_API_KEY"}
 	case "openrouter":
 		return []string{"OPENROUTER_API_KEY", "OPENAI_API_KEY"}

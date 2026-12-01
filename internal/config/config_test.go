@@ -552,6 +552,18 @@ func TestResolveAPIKey(t *testing.T) {
 			want:     "",
 		},
 		{
+			name:     "claude alias uses the anthropic key",
+			provider: "claude",
+			values:   map[string]string{"ANTHROPIC_API_KEY": "sk-ant", "OPENAI_API_KEY": "sk-openai"},
+			want:     "sk-ant",
+		},
+		{
+			name:     "claude alias never reads the openai key",
+			provider: "claude",
+			values:   map[string]string{"OPENAI_API_KEY": "sk-openai"},
+			want:     "",
+		},
+		{
 			name:     "openai prefers openai key",
 			provider: "openai",
 			values:   map[string]string{"OPENAI_API_KEY": "sk-openai", "OPENROUTER_API_KEY": "sk-or"},
