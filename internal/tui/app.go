@@ -748,6 +748,7 @@ func (m *Model) executeSlash(line string) tea.Cmd {
 	if err != nil {
 		m.appendNotice("✗ " + err.Error())
 	}
+	m.resetRefCompletion()
 	m.refreshStats()
 	m.rerender()
 	if quit {
