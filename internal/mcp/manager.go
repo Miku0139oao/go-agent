@@ -62,16 +62,28 @@ type Manager struct {
 	servers map[string]*serverConn
 	tools   []tools.Tool
 	closed  bool
+	// done is closed by Close so reconnect backoff stops promptly.
+	done chan struct{}
 
 	// dialFunc overrides transport dialing in tests.
 	dialFunc func(ctx context.Context, cfg ServerConfig) (*serverConn, error)
 	// reconnectBase is the first reconnect delay (default 1s).
 	reconnectBase time.Duration
+	// reconnectTimeout bounds one reconnect attempt (default
+	// defaultReconnectTimeout) so a hung server cannot pin the watcher.
+	reconnectTimeout time.Duration
 }
+
+// defaultReconnectTimeout bounds one reconnect dial.
+const defaultReconnectTimeout = 60 * time.Second
 
 // NewManager creates an empty manager.
 func NewManager() *Manager {
-	return &Manager{servers: make(map[string]*serverConn), reconnectBase: time.Second}
+	return &Manager{
+		servers:       make(map[string]*serverConn),
+		done:          make(chan struct{}),
+		reconnectBase: time.Second,
+	}
 }
 
 // ConnectAll connects every configured server concurrently. Failures are
@@ -184,6 +196,10 @@ func (m *Manager) ServerNames() []string {
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	m.closed = true
+	if m.done != nil {
+		close(m.done)
+		m.done = nil
+	}
 	conns := m.servers
 	m.servers = make(map[string]*serverConn)
 	m.tools = nil
@@ -326,26 +342,61 @@ func (m *Manager) watch(conn *serverConn) {
 }
 
 // reconnect retries cfg with exponential backoff until it succeeds, the
-// manager closes, or the attempt budget is exhausted.
+// manager closes, or the attempt budget is exhausted. Each attempt is bounded
+// by reconnectTimeout: a server that accepts the connection and then hangs
+// must not pin the watcher goroutine forever.
 func (m *Manager) reconnect(cfg ServerConfig) {
 	backoff := m.reconnectBase
 	if backoff <= 0 {
 		backoff = time.Second
 	}
+	timeout := m.reconnectTimeout
+	if timeout <= 0 {
+		timeout = defaultReconnectTimeout
+	}
 	for attempt := 0; attempt < 6; attempt++ {
-		time.Sleep(backoff)
+		if !m.sleepReconnect(backoff) {
+			return
+		}
 		m.mu.RLock()
 		closed := m.closed
 		m.mu.RUnlock()
 		if closed {
 			return
 		}
-		if err := m.ConnectServer(context.Background(), cfg); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		err := m.ConnectServer(ctx, cfg)
+		cancel()
+		if err == nil {
 			return
 		}
 		if backoff < 30*time.Second {
 			backoff *= 2
 		}
+	}
+}
+
+// sleepReconnect waits d unless the manager closes first; it reports whether
+// the full wait completed.
+func (m *Manager) sleepReconnect(d time.Duration) bool {
+	m.mu.RLock()
+	done := m.done
+	closed := m.closed
+	m.mu.RUnlock()
+	if closed {
+		return false
+	}
+	if done == nil {
+		time.Sleep(d)
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
