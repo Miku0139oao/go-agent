@@ -138,6 +138,10 @@ func TestCompareSemver(t *testing.T) {
 		{"0.1.0-rc.1", "0.1.0", -1},
 		{"0.1.0", "0.1.0-rc.1", 1},
 		{"0.1.0-rc.1", "0.1.0-rc.2", -1},
+		{"0.1.0-rc.2", "0.1.0-rc.10", -1},
+		{"0.1.0-2", "0.1.0-10", -1},
+		{"0.1.0-alpha", "0.1.0-alpha.1", -1},
+		{"0.1.0-alpha.1", "0.1.0-alpha.beta", -1},
 	}
 	for _, c := range cases {
 		av, ok := parseSemver(c.a)
@@ -336,6 +340,10 @@ func TestUpgradeReplacesBinary(t *testing.T) {
 // TestReplaceExecutableWindowsPath exercises the rename-aside flow with a
 // temp file; it does not need to run on Windows to cover the code path.
 func TestReplaceExecutableWindowsPath(t *testing.T) {
+	oldStart := startWatchdog
+	startWatchdog = func(string, string) *upgradeWatchdog { return nil }
+	t.Cleanup(func() { startWatchdog = oldStart })
+
 	dir := t.TempDir()
 	target := filepath.Join(dir, "go-agent.exe")
 	if err := os.WriteFile(target, []byte("old"), 0o755); err != nil {
@@ -372,12 +380,115 @@ func TestCleanupOldBinaryAt(t *testing.T) {
 	if err := os.WriteFile(exe+".old", []byte("old"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(exe+".old.12345", []byte("unique"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cleanupOldBinaryAt(exe)
 	if _, err := os.Stat(exe + ".old"); !os.IsNotExist(err) {
 		t.Fatalf(".old still present: %v", err)
 	}
+	if _, err := os.Stat(exe + ".old.12345"); !os.IsNotExist(err) {
+		t.Fatalf("unique .old.* still present: %v", err)
+	}
 	if _, err := os.Stat(exe); err != nil {
 		t.Fatalf("current executable removed: %v", err)
+	}
+}
+
+func TestAsideNameFallsBackWhenOldCannotBeRemoved(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "go-agent.exe")
+	if err := os.WriteFile(target, []byte("exe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A non-empty directory cannot be removed by os.Remove, so the fixed
+	// .old name is unavailable and asideName must pick a unique one.
+	if err := os.MkdirAll(filepath.Join(target+".old", "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := asideName(target)
+	if err != nil {
+		t.Fatalf("asideName: %v", err)
+	}
+	if old == target+".old" {
+		t.Fatalf("asideName reused a blocked .old name")
+	}
+	if err := os.Rename(target, old); err != nil {
+		t.Fatalf("rename to unique aside name: %v", err)
+	}
+}
+
+func TestWatchdogRestoresMissingTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "go-agent.exe")
+	old := target + ".old"
+	if err := os.WriteFile(old, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runUpgradeWatchdog(target, old, strings.NewReader(""))
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("target was not restored: %v", err)
+	}
+	if string(got) != "old-binary" {
+		t.Fatalf("restored content = %q", got)
+	}
+}
+
+func TestWatchdogLeavesInstalledTargetAlone(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "go-agent.exe")
+	old := target + ".old"
+	if err := os.WriteFile(target, []byte("new-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old, []byte("old-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runUpgradeWatchdog(target, old, strings.NewReader(""))
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "new-binary" {
+		t.Fatalf("target changed: %q, %v", got, err)
+	}
+	if _, err := os.Stat(old); err != nil {
+		t.Fatalf("old removed while target exists: %v", err)
+	}
+}
+
+func TestExtractRejectsOversizedEntry(t *testing.T) {
+	dir := t.TempDir()
+	payload := bytes.Repeat([]byte("x"), 2048)
+	tarPath := filepath.Join(dir, "go-agent.tar.gz")
+	if err := os.WriteFile(tarPath, tarGzBytes(t, "go-agent", payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractBinaryLimited(tarPath, "linux", filepath.Join(dir, "out"), 1024); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("tar limit err = %v, want an exceeds error", err)
+	}
+	zipPath := filepath.Join(dir, "go-agent.zip")
+	if err := os.WriteFile(zipPath, zipBytes(t, "go-agent.exe", payload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractBinaryLimited(zipPath, "windows", filepath.Join(dir, "out.exe"), 1024); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("zip limit err = %v, want an exceeds error", err)
+	}
+}
+
+func TestUpgradeCheckDevWithForceExplainsNoOp(t *testing.T) {
+	srv := newUpgradeTestServer(t, "v0.2.0", nil)
+	var out bytes.Buffer
+	err := runUpgrade(context.Background(), upgradeOptions{
+		APIBaseURL:     srv.URL,
+		CurrentVersion: "dev",
+		Check:          true,
+		Force:          true,
+		Out:            &out,
+	})
+	if err != nil {
+		t.Fatalf("runUpgrade: %v", err)
+	}
+	if !strings.Contains(out.String(), "nothing was installed") {
+		t.Fatalf("check --force should explain the no-op:\n%s", out.String())
 	}
 }
 

@@ -100,7 +100,10 @@ entrypoint is `/go-agent`, and the default command is
 docker pull ghcr.io/miku0139oao/go-agent:latest
 ```
 
-Tags: `latest` and the release (`v0.1.0` and `0.1.0`).
+Tags: `latest` and the release (`v0.1.0` and `0.1.0`). `:latest` follows the
+newest stable release; prerelease tags and republished older tags do not move
+it. The image pre-creates `/home/nonroot/.go-agent` with nonroot ownership, so
+a fresh named volume mounted there is writable by the agent.
 
 Configure a persistent home once (interactive `setup`):
 

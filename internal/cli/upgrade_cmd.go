@@ -27,9 +27,15 @@ const (
 	upgradeRepoOwner = "Miku0139oao"
 	upgradeRepoName  = "go-agent"
 	upgradeAPIBase   = "https://api.github.com"
-	// upgradeMaxAssetSize bounds the downloaded archive (and therefore the
-	// extracted binary); a release asset should be a few megabytes.
+	// UpgradeWatchdogArg is the hidden argv[1] used to re-exec this binary as
+	// the Windows swap watchdog; cmd/agent intercepts it before Cobra.
+	UpgradeWatchdogArg = "__upgrade_watchdog"
+	// upgradeMaxAssetSize bounds the downloaded archive only; the extracted
+	// executable is bounded separately by upgradeMaxBinarySize.
 	upgradeMaxAssetSize = 256 << 20
+	// upgradeMaxBinarySize caps the extracted executable so a decompression
+	// bomb cannot fill the disk.
+	upgradeMaxBinarySize = 256 << 20
 )
 
 // upgradeOptions carries the injectable pieces of `go-agent upgrade` so tests
@@ -134,7 +140,11 @@ func runUpgrade(ctx context.Context, opts upgradeOptions) error {
 	if opts.Check {
 		fmt.Fprintf(out, "latest release: %s\n", latestLabel)
 		if devBuild {
-			fmt.Fprintf(out, "current build is %q (source build); re-run with --force to install %s\n", opts.CurrentVersion, latestLabel)
+			if opts.Force {
+				fmt.Fprintf(out, "current build is %q (source build); --check only reports, so nothing was installed; re-run without --check to install %s\n", opts.CurrentVersion, latestLabel)
+			} else {
+				fmt.Fprintf(out, "current build is %q (source build); re-run with --force to install %s\n", opts.CurrentVersion, latestLabel)
+			}
 			return nil
 		}
 		fmt.Fprintf(out, "current version: v%s\n", current.String())
@@ -365,14 +375,18 @@ func verifyChecksum(file string, checksums []byte, name string) error {
 // dest. Only an entry whose base name matches is read; nothing else from the
 // archive touches the filesystem.
 func extractBinary(archivePath, goos, dest string) error {
+	return extractBinaryLimited(archivePath, goos, dest, upgradeMaxBinarySize)
+}
+
+// extractBinaryLimited is extractBinary with an explicit decompressed-size
+// cap; tests use a small limit to exercise bomb rejection.
+func extractBinaryLimited(archivePath, goos, dest string, limit int64) error {
 	name := "go-agent"
 	if goos == "windows" {
 		name = "go-agent.exe"
+		return extractZipBinary(archivePath, name, dest, limit)
 	}
-	if goos == "windows" {
-		return extractZipBinary(archivePath, name, dest)
-	}
-	return extractTarGzBinary(archivePath, name, dest)
+	return extractTarGzBinary(archivePath, name, dest, limit)
 }
 
 func createExecutable(dest string) (*os.File, error) {
@@ -387,7 +401,7 @@ func createExecutable(dest string) (*os.File, error) {
 	return f, nil
 }
 
-func extractTarGzBinary(archivePath, name, dest string) error {
+func extractTarGzBinary(archivePath, name, dest string, limit int64) error {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return fmt.Errorf("upgrade: open archive: %w", err)
@@ -414,9 +428,14 @@ func extractTarGzBinary(archivePath, name, dest string) error {
 		if err != nil {
 			return fmt.Errorf("upgrade: create binary: %w", err)
 		}
-		if _, err := io.Copy(out, tr); err != nil {
+		written, copyErr := io.Copy(out, io.LimitReader(tr, limit+1))
+		if copyErr != nil {
 			_ = out.Close()
-			return fmt.Errorf("upgrade: extract binary: %w", err)
+			return fmt.Errorf("upgrade: extract binary: %w", copyErr)
+		}
+		if written > limit {
+			_ = out.Close()
+			return fmt.Errorf("upgrade: archive entry %s exceeds %d bytes", name, limit)
 		}
 		if err := out.Close(); err != nil {
 			return fmt.Errorf("upgrade: write binary: %w", err)
@@ -426,7 +445,7 @@ func extractTarGzBinary(archivePath, name, dest string) error {
 	return fmt.Errorf("upgrade: archive does not contain %s", name)
 }
 
-func extractZipBinary(archivePath, name, dest string) error {
+func extractZipBinary(archivePath, name, dest string, limit int64) error {
 	zr, err := zip.OpenReader(archivePath)
 	if err != nil {
 		return fmt.Errorf("upgrade: open archive: %w", err)
@@ -435,6 +454,9 @@ func extractZipBinary(archivePath, name, dest string) error {
 	for _, zf := range zr.File {
 		if zf.FileInfo().IsDir() || path.Base(zf.Name) != name {
 			continue
+		}
+		if limit >= 0 && zf.UncompressedSize64 > uint64(limit) {
+			return fmt.Errorf("upgrade: archive entry %s exceeds %d bytes", name, limit)
 		}
 		rc, err := zf.Open()
 		if err != nil {
@@ -445,11 +467,15 @@ func extractZipBinary(archivePath, name, dest string) error {
 			_ = rc.Close()
 			return fmt.Errorf("upgrade: create binary: %w", err)
 		}
-		_, copyErr := io.Copy(out, rc)
+		written, copyErr := io.Copy(out, io.LimitReader(rc, limit+1))
 		_ = rc.Close()
 		if copyErr != nil {
 			_ = out.Close()
 			return fmt.Errorf("upgrade: extract binary: %w", copyErr)
+		}
+		if written > limit {
+			_ = out.Close()
+			return fmt.Errorf("upgrade: archive entry %s exceeds %d bytes", name, limit)
 		}
 		if err := out.Close(); err != nil {
 			return fmt.Errorf("upgrade: write binary: %w", err)
@@ -464,25 +490,35 @@ func extractZipBinary(archivePath, name, dest string) error {
 // aside first; the caller removes the leftover .old on the next start.
 func replaceExecutable(target, newBinary, goos string) error {
 	dir := filepath.Dir(target)
-	staged := filepath.Join(dir, "."+filepath.Base(target)+".upgrade."+strconv.Itoa(os.Getpid()))
-	if err := copyFile(newBinary, staged); err != nil {
+	staged, err := stageBinary(dir, filepath.Base(target), newBinary)
+	if err != nil {
 		return fmt.Errorf("upgrade: stage new binary next to %s: %w", target, err)
 	}
 	defer os.Remove(staged)
 
 	if goos == "windows" {
-		old := target + ".old"
-		_ = os.Remove(old)
+		old, err := asideName(target)
+		if err != nil {
+			return err
+		}
+		// Keep a watchdog alive across the two-rename window: if this
+		// process dies after moving the target aside but before the new
+		// binary lands, the watchdog restores the old executable.
+		watchdog := startWatchdog(target, old)
 		if err := os.Rename(target, old); err != nil {
+			stopUpgradeWatchdog(watchdog)
 			return fmt.Errorf("upgrade: rename the running binary aside: %w", err)
 		}
 		if err := os.Rename(staged, target); err != nil {
 			// Roll back so the installation keeps working.
 			if rollbackErr := os.Rename(old, target); rollbackErr != nil {
-				return fmt.Errorf("upgrade: install new binary (%v) and rollback failed (%v); restore %s manually from %s", err, rollbackErr, target, old)
+				stopUpgradeWatchdog(watchdog)
+				return fmt.Errorf("upgrade: install new binary (%v) and rollback failed (%v); the watchdog restores %s from %s", err, rollbackErr, target, old)
 			}
+			stopUpgradeWatchdog(watchdog)
 			return fmt.Errorf("upgrade: install new binary: %w", err)
 		}
+		stopUpgradeWatchdog(watchdog)
 		return nil
 	}
 	if err := os.Rename(staged, target); err != nil {
@@ -491,28 +527,57 @@ func replaceExecutable(target, newBinary, goos string) error {
 	return nil
 }
 
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
+// asideName picks the name the running binary is renamed to. The fixed
+// ".old" name is reused when possible; when a previous upgrade's .old is
+// still mapped by another running go-agent, it falls back to a unique name.
+func asideName(target string) (string, error) {
+	old := target + ".old"
+	err := os.Remove(old)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return old, nil
 	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	return os.Chmod(dst, 0o755)
+	return target + ".old." + strconv.Itoa(os.Getpid()), nil
 }
 
-// cleanupOldBinary removes the ".old" file left behind by a Windows
-// self-upgrade. It is best effort and safe on every platform.
+// stageBinary writes src into an exclusively-created temporary file in dir.
+// os.CreateTemp uses O_EXCL, so a pre-planted symlink or hard link at the
+// chosen path can never be followed, and the file is synced before the
+// rename so a crash cannot publish an empty binary.
+func stageBinary(dir, base, src string) (string, error) {
+	out, err := os.CreateTemp(dir, "."+base+".upgrade-*")
+	if err != nil {
+		return "", err
+	}
+	staged := out.Name()
+	fail := func(err error) (string, error) {
+		_ = out.Close()
+		_ = os.Remove(staged)
+		return "", err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return fail(err)
+	}
+	defer in.Close()
+	if _, err := io.Copy(out, in); err != nil {
+		return fail(err)
+	}
+	if err := out.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := out.Chmod(0o755); err != nil {
+		return fail(err)
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(staged)
+		return "", err
+	}
+	return staged, nil
+}
+
+// cleanupOldBinary removes the artifacts of a previous Windows self-upgrade
+// (the renamed-aside binary) and always sweeps staged files left by an
+// interrupted upgrade. It runs before Cobra dispatches any command.
 func cleanupOldBinary() {
 	exe, err := os.Executable()
 	if err != nil {
@@ -521,11 +586,43 @@ func cleanupOldBinary() {
 	if resolved, resolveErr := filepath.EvalSymlinks(exe); resolveErr == nil {
 		exe = resolved
 	}
-	cleanupOldBinaryAt(exe)
+	sweepStagedUpgrades(exe)
+	if runtime.GOOS == "windows" {
+		cleanupOldBinaryAt(exe)
+	}
+}
+
+// sweepStagedUpgrades removes staging files older than an hour, so a
+// concurrent upgrade's in-flight file is never touched.
+func sweepStagedUpgrades(exe string) {
+	matches, err := filepath.Glob(filepath.Join(filepath.Dir(exe), "."+filepath.Base(exe)+".upgrade-*"))
+	if err != nil {
+		return
+	}
+	for _, p := range matches {
+		info, statErr := os.Stat(p)
+		if statErr != nil || info.IsDir() || time.Since(info.ModTime()) < time.Hour {
+			continue
+		}
+		_ = os.Remove(p)
+	}
 }
 
 func cleanupOldBinaryAt(exe string) {
 	_ = os.Remove(exe + ".old")
+	// A previous upgrade may have used a unique aside name (when the fixed
+	// .old was still mapped by a running process); sweep those too.
+	matches, err := filepath.Glob(exe + ".old.*")
+	if err != nil {
+		return
+	}
+	for _, p := range matches {
+		info, statErr := os.Stat(p)
+		if statErr != nil || info.IsDir() {
+			continue
+		}
+		_ = os.Remove(p)
+	}
 }
 
 // semver is a minimal semantic version: numeric major.minor.patch plus an
@@ -588,17 +685,48 @@ func compareSemver(a, b semver) int {
 	if c := compareInt(a.patch, b.patch); c != 0 {
 		return c
 	}
+	return comparePrerelease(a.pre, b.pre)
+}
+
+// comparePrerelease orders prerelease strings per SemVer 2.0.0 section 11:
+// dot-separated identifiers, numeric identifiers numerically and before
+// alphanumeric ones, and a shorter identifier list sorts before a longer one
+// when all shared identifiers are equal.
+func comparePrerelease(a, b string) int {
 	switch {
-	case a.pre == b.pre:
+	case a == b:
 		return 0
-	case a.pre == "":
+	case a == "":
 		return 1
-	case b.pre == "":
+	case b == "":
 		return -1
-	case a.pre < b.pre:
+	}
+	as := strings.Split(a, ".")
+	bs := strings.Split(b, ".")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		if c := comparePrereleaseIdentifier(as[i], bs[i]); c != 0 {
+			return c
+		}
+	}
+	return compareInt(len(as), len(bs))
+}
+
+func comparePrereleaseIdentifier(a, b string) int {
+	an, aErr := strconv.Atoi(a)
+	bn, bErr := strconv.Atoi(b)
+	switch {
+	case aErr == nil && bErr == nil:
+		return compareInt(an, bn)
+	case aErr == nil:
+		return -1 // numeric identifiers sort before alphanumeric ones
+	case bErr == nil:
+		return 1
+	case a < b:
 		return -1
+	case a > b:
+		return 1
 	default:
-		return 1
+		return 0
 	}
 }
 

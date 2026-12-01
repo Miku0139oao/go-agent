@@ -34,8 +34,9 @@ $Binary = "go-agent"
 if ($env:OS -ne "Windows_NT") {
     throw "install.ps1 targets Windows; use install.sh on Linux or macOS"
 }
-if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") {
-    throw "only windows/amd64 builds are published (detected $env:PROCESSOR_ARCHITECTURE)"
+$machineArch = if ([string]::IsNullOrWhiteSpace($env:PROCESSOR_ARCHITEW6432)) { $env:PROCESSOR_ARCHITECTURE } else { $env:PROCESSOR_ARCHITEW6432 }
+if ($machineArch -notin @("AMD64", "ARM64")) {
+    throw "only windows/amd64 builds are published (detected $machineArch)"
 }
 
 if ($PSVersionTable.PSVersion.Major -lt 6) {
@@ -48,18 +49,45 @@ function Get-LatestTag {
         "User-Agent" = "go-agent-installer"
         "Accept"     = "application/vnd.github+json"
     }
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
-    if ([string]::IsNullOrWhiteSpace($release.tag_name)) {
-        throw "could not determine the latest release"
+    try {
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $headers
+        if (-not [string]::IsNullOrWhiteSpace($release.tag_name)) {
+            return $release.tag_name
+        }
     }
-    return $release.tag_name
+    catch {
+        # Rate limit or API outage: fall through to the API-free redirect.
+    }
+    try {
+        $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = "go-agent-installer"
+        $req.Method = "HEAD"
+        try {
+            $resp = $req.GetResponse()
+        }
+        catch [System.Net.WebException] {
+            $resp = $_.Exception.Response
+        }
+        if ($null -ne $resp -and $resp.Headers["Location"]) {
+            if ($resp.Headers["Location"] -match '/tag/(.+)$') {
+                return $Matches[1]
+            }
+        }
+    }
+    catch {
+    }
+    throw "could not determine the latest release"
 }
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
     $Version = Get-LatestTag
 }
 $tag = $Version.Trim()
-if (-not $tag.StartsWith("v")) {
+if ($tag.StartsWith("v", [StringComparison]::OrdinalIgnoreCase)) {
+    $tag = "v" + $tag.Substring(1)
+}
+else {
     $tag = "v$tag"
 }
 $ver = $tag.Substring(1)

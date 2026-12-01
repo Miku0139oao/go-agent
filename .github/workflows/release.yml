@@ -71,6 +71,8 @@ jobs:
           # Tag names come from refs or the dispatch input; passing them
           # through the environment keeps shell metacharacters inert.
           TAG: ${{ inputs.tag || github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tag="$TAG"
@@ -78,8 +80,31 @@ jobs:
             v*) ;;
             *) echo "::error::Release tag '$tag' must start with 'v'"; exit 1 ;;
           esac
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "value=${tag#v}" >> "$GITHUB_OUTPUT"
+          value="${tag#v}"
+          tags="ghcr.io/miku0139oao/go-agent:${tag}"$'\n'"ghcr.io/miku0139oao/go-agent:${value}"
+          if printf '%s' "$tag" | grep -q -- '-'; then
+            echo "pre-release tag: :latest is not updated"
+          else
+            api_json="$(curl -fsSL \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$REPO/releases/latest" || true)"
+            api_latest="$(printf '%s' "$api_json" \
+              | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+              | head -n 1)"
+            if [ "$api_latest" = "$tag" ]; then
+              tags="${tags}"$'\n'"ghcr.io/miku0139oao/go-agent:latest"
+            else
+              echo "tag $tag is not the latest stable release (${api_latest:-unknown}): :latest is not updated"
+            fi
+          fi
+          {
+            echo "tag=$tag"
+            echo "value=$value"
+            echo "tags<<EOF"
+            printf '%s\n' "$tags"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v4
         with:
@@ -101,10 +126,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           build-args: |
             VERSION=${{ steps.version.outputs.value }}
-          tags: |
-            ghcr.io/miku0139oao/go-agent:${{ steps.version.outputs.tag }}
-            ghcr.io/miku0139oao/go-agent:${{ steps.version.outputs.value }}
-            ghcr.io/miku0139oao/go-agent:latest
+          tags: ${{ steps.version.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/Miku0139oao/go-agent
             org.opencontainers.image.version=${{ steps.version.outputs.value }}

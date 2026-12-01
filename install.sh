@@ -120,7 +120,7 @@ if [ -z "$VERSION" ]; then
 	[ -n "$VERSION" ] || fail "could not determine the latest release"
 fi
 case "$VERSION" in
-v*) tag="$VERSION" ;;
+[vV]*) tag="v${VERSION#?}" ;;
 *) tag="v$VERSION" ;;
 esac
 ver="${tag#v}"
@@ -164,7 +164,8 @@ cp "$tmp/$BINARY" "$staged"
 chmod 0755 "$staged"
 mv -f "$staged" "$INSTALL_DIR/$BINARY"
 
-echo "Installed $("$INSTALL_DIR/$BINARY" --version) to $INSTALL_DIR/$BINARY"
+installed_version="$("$INSTALL_DIR/$BINARY" --version)" || fail "installed binary at $INSTALL_DIR/$BINARY cannot run"
+echo "Installed $installed_version to $INSTALL_DIR/$BINARY"
 
 case ":$PATH:" in
 *":$INSTALL_DIR:"*) ;;

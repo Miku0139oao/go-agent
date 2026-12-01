@@ -20,9 +20,15 @@ RUN GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     -ldflags "-s -w -X github.com/Miku0139oao/go-agent/internal/cli.BuildVersion=${VERSION}" \
     -o /out/go-agent ./cmd/agent
 
+# A directory owned by nonroot for the agent home. A named volume mounted at
+# /home/nonroot/.go-agent inherits this ownership when Docker first
+# initializes it, so the nonroot user can create state.db and config there.
+RUN mkdir -p /out/home && chown 65532:65532 /out/home
+
 FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=build /out/go-agent /go-agent
+COPY --from=build --chown=65532:65532 /out/home /home/nonroot/.go-agent
 
 USER nonroot:nonroot
 ENTRYPOINT ["/go-agent"]
