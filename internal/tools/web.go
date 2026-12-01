@@ -548,35 +548,36 @@ func (t *WebExtractTool) client() *http.Client {
 }
 
 // validateFetchURL enforces http/https and, unless allowPrivate, blocks
-// addresses that are not safe to reach (SSRF protection).
+// addresses that are not safe to reach (SSRF protection). It is shared by
+// web_extract and vision_analyze.
 func validateFetchURL(ctx context.Context, u *url.URL, allowPrivate bool) error {
 	if u == nil {
-		return errors.New("web_extract: url is required")
+		return errors.New("fetch: url is required")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("web_extract: unsupported URL scheme %q (only http and https are allowed)", u.Scheme)
+		return fmt.Errorf("fetch: unsupported URL scheme %q (only http and https are allowed)", u.Scheme)
 	}
 	host := u.Hostname()
 	if host == "" {
-		return fmt.Errorf("web_extract: URL %q has no host", u.String())
+		return fmt.Errorf("fetch: URL %q has no host", u.String())
 	}
 	if allowPrivate {
 		return nil
 	}
 	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
-		return fmt.Errorf("web_extract: refusing to fetch local address %q", host)
+		return fmt.Errorf("fetch: refusing to fetch local address %q", host)
 	}
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
-		return fmt.Errorf("web_extract: cannot resolve host %q: %w", host, err)
+		return fmt.Errorf("fetch: cannot resolve host %q: %w", host, err)
 	}
 	if len(ips) == 0 {
-		return fmt.Errorf("web_extract: host %q resolved to no addresses", host)
+		return fmt.Errorf("fetch: host %q resolved to no addresses", host)
 	}
 	for _, ip := range ips {
 		if blockedIP(ip.IP) {
-			return fmt.Errorf("web_extract: refusing to fetch %s: host %q resolves to blocked address %s", u.String(), host, ip.IP)
+			return fmt.Errorf("fetch: refusing to fetch %s: host %q resolves to blocked address %s", u.String(), host, ip.IP)
 		}
 	}
 	return nil
@@ -610,7 +611,7 @@ func safeDialContext(allowPrivate bool) func(ctx context.Context, network, addr 
 			}
 			for _, ip := range ips {
 				if blockedIP(ip.IP) {
-					return nil, fmt.Errorf("web_extract: refusing to connect to blocked address %s", ip.IP)
+					return nil, fmt.Errorf("fetch: refusing to connect to blocked address %s", ip.IP)
 				}
 			}
 		}

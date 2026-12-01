@@ -28,6 +28,11 @@ import (
 // waits for it; sessions can begin while servers are still connecting.
 const mcpConnectTimeout = 30 * time.Second
 
+// visionToolSystemPrompt keeps vision_analyze answers literal and grounded.
+const visionToolSystemPrompt = "You are the vision analyzer inside a coding agent. Answer the user's question about the attached image. " +
+	"Be concrete: quote visible text verbatim, describe layout and noteworthy details, and say plainly when something is not visible. " +
+	"Do not speculate beyond the image."
+
 // Runtime is the shared, process-wide state every CLI front end needs: the
 // loaded configuration, the home paths, the SQLite store, memory/skills, the
 // MCP connections and the chat provider.
@@ -687,6 +692,32 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		Extra:              extras,
 		MaxConcurrent:      cfg.Subagent.MaxConcurrent,
 	})
+	// vision_analyze: analyze image files or URLs with the session's model.
+	// Registered here rather than in BuildStandardRegistry so the tool gets a
+	// one-shot call bound to this session's provider and model; subagents
+	// inherit it through BaseRegistry below.
+	if provider != nil {
+		registry.Register(tools.NewVisionTool(workDir, func(ctx context.Context, req tools.VisionRequest) (string, error) {
+			visionCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+			defer cancel()
+			resp, err := llm.Collect(visionCtx, provider, llm.ChatRequest{
+				Model:        model,
+				SystemPrompt: visionToolSystemPrompt,
+				Messages: []llm.Message{{
+					Role:    llm.RoleUser,
+					Content: req.Prompt,
+					Images:  []llm.ImagePart{{MIMEType: req.MIMEType, Data: req.Data, Filename: req.Filename}},
+				}},
+				MaxTokens: 1500,
+			}, nil)
+			if err != nil {
+				return "", err
+			}
+			rt.recordUsage("vision", provider.Name(), model, resp.Usage)
+			return resp.Content, nil
+		}))
+	}
+
 	if cfg.Subagent.MaxDepth <= 0 {
 		return registry, pm, nil, nil
 	}

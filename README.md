@@ -21,8 +21,9 @@ binary runs on Windows, Linux and macOS.
   config, `.env`, sessions, memory and skills; the `guest` preset locks down
   dangerous commands, gateways, MCP and subagents.
 - **Real agent loop** — streaming tool-calling, compression, prompt caching,
-  subagents, vision (`--image`, chat attachments), effort `off` … `xhigh`, and
-  the `run_go` tool for fast, type-checked Go scripts instead of ad-hoc Python.
+  subagents, vision (`--image`, chat attachments, and the `vision_analyze`
+  tool for image files and URLs), effort `off` … `xhigh`, and the `run_go`
+  tool for fast, type-checked Go scripts instead of ad-hoc Python.
 - **Learning** — bounded `MEMORY.md`/`USER.md`, optional background review,
   progressive-disclosure skills, and `go-agent skills install` from GitHub.
 - **Conversation control** — `/undo`, `/retry`, `/rollback` (restore the
@@ -487,6 +488,7 @@ internal/{memory,skills,redact}   curated memory, skill loader/installer, maskin
 internal/tools     files, terminal, Docker sandbox, run_go, web, session search
 internal/{mcp,cron,gateway}       MCP client, scheduler, WhatsApp/Discord (disgo)
 internal/service   systemd/launchd/Scheduled Task install for the gateway
+internal/server    optional read-only local dashboard (go-agent serve)
 internal/tui       TUI, plain REPL, single-query runner, slash commands
 ```
 

@@ -1406,6 +1406,14 @@ Effort 控制模型「想多深」。等級越高，越適合難題，但也更�
 - 非圖片附件（文件、壓縮檔、語音）不會送給模型。
 - Discord 只從 Discord CDN 下載附件，降低 SSRF 風險。
 
+#### `vision_analyze` 工具
+
+除了把圖片附在訊息裡，模型也能主動用 `vision_analyze` 工具分析圖片：給它本機路徑
+或 http(s) URL，再加上想問的問題（限 PNG／JPEG／WebP／GIF、5 MiB；URL 下載同樣
+禁止 localhost 與私有網段）。適合「使用者只提到檔名」或一次要看很多張圖的情境。
+分析使用目前會話的主模型，因此模型必須支援視覺輸入；用量會記入
+`go-agent usage --by-source` 的 `vision` 來源。
+
 #### 隱私
 
 圖片二進位不會存進 `state.db`；歷史紀錄只保留 `[attached image: 檔名]` 這類標記。換句話說，**下一個會話看不到上一張圖的內容**，需要重新附上。

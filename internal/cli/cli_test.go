@@ -1244,3 +1244,46 @@ func TestServeRefusesNonLoopbackWithoutToken(t *testing.T) {
 		t.Fatalf("serve with non-loopback server.listen = %v, want a bearer_token_env error", err)
 	}
 }
+
+func TestVisionAnalyzeToolWiredToProvider(t *testing.T) {
+	home := t.TempDir()
+	bodies := setupCapturingLLM(t, home)
+
+	ctx := context.Background()
+	rt, err := LoadRuntime(ctx, RuntimeOptions{HomeDir: home})
+	if err != nil {
+		t.Fatalf("LoadRuntime: %v", err)
+	}
+	defer func() { _ = rt.Close() }()
+
+	workDir := t.TempDir()
+	imagePath := filepath.Join(workDir, "chart.png")
+	png := append([]byte("\x89PNG\r\n\x1a\n"), []byte("fake-image-body")...)
+	if err := os.WriteFile(imagePath, png, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, _, _, err := rt.BuildRegistry(workDir, rt.Provider, rt.Cfg.Model, rt.ApprovalGuard(""), func() string { return "" }, nil)
+	if err != nil {
+		t.Fatalf("BuildRegistry: %v", err)
+	}
+	tool, ok := reg.Get("vision_analyze")
+	if !ok {
+		t.Fatal("registry is missing vision_analyze")
+	}
+	out, err := tool.Execute(ctx, json.RawMessage(`{"image":"chart.png","prompt":"read the chart"}`))
+	if err != nil {
+		t.Fatalf("vision_analyze: %v", err)
+	}
+	if out != "canned response" {
+		t.Fatalf("output = %q", out)
+	}
+	body := nextBody(t, bodies)
+	url := userImageURL(body)
+	if !strings.HasPrefix(url, "data:image/png;base64,") {
+		t.Fatalf("provider request image = %q, want a PNG data URL", url)
+	}
+	if !strings.Contains(fmt.Sprint(body["messages"]), "read the chart") {
+		t.Fatalf("provider request is missing the prompt: %v", body["messages"])
+	}
+}
