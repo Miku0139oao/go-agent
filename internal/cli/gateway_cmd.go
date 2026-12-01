@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -13,6 +14,7 @@ import (
 	"go-agent/internal/cron"
 	"go-agent/internal/gateway"
 	"go-agent/internal/stt"
+	"go-agent/internal/webhook"
 )
 
 func newGatewayCmd() *cobra.Command {
@@ -22,16 +24,19 @@ func newGatewayCmd() *cobra.Command {
 	}
 
 	var cronOnly bool
+	var noWebhook bool
 	startCmd := &cobra.Command{
 		Use:   "start",
-		Short: "Start the enabled messaging adapters and the cron scheduler",
+		Short: "Start the enabled messaging adapters, webhook endpoint and cron scheduler",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runGatewayStart(cmd, cronOnly)
+			return runGatewayStart(cmd, cronOnly, noWebhook)
 		},
 	}
 	startCmd.Flags().BoolVar(&cronOnly, "cron-only", false,
 		"run only the cron scheduler, without any messaging adapters")
+	startCmd.Flags().BoolVar(&noWebhook, "no-webhook", false,
+		"skip the inbound webhook endpoint even when webhook.enabled is true")
 
 	loginCmd := &cobra.Command{
 		Use:   "whatsapp-login",
@@ -55,9 +60,9 @@ func newGatewayCmd() *cobra.Command {
 	return cmd
 }
 
-// runGatewayStart starts the messaging adapters and the cron scheduler, then
-// blocks until SIGINT/SIGTERM.
-func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
+// runGatewayStart starts the messaging adapters, the inbound webhook endpoint
+// and the cron scheduler, then blocks until SIGINT/SIGTERM.
+func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	ctx, stop := commandSignalContext(cmd)
 	defer stop()
 
@@ -82,12 +87,13 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 	}
 	waEnabled := cfg.Gateway.WhatsApp.Enabled
 	discordEnabled := cfg.Gateway.Discord.Enabled
-	if !waEnabled && !discordEnabled && !cronOnly {
+	if !waEnabled && !discordEnabled && !cfg.Webhook.Enabled && !cronOnly {
 		return fmt.Errorf(
 			"gateway: no messaging adapters are enabled\n"+
 				"  enable one in %s, e.g.\n"+
 				"    go-agent config set gateway.whatsapp.enabled true\n"+
 				"    go-agent config set gateway.discord.enabled true\n"+
+				"  enable the webhook endpoint with `go-agent config set webhook.enabled true`\n"+
 				"  or pass --cron-only to run just the scheduler",
 			rt.Paths.ConfigFile)
 	}
@@ -135,12 +141,34 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 	if err != nil {
 		return err
 	}
-	printGatewaySummary(cmd, cfg, waEnabled, discordEnabled, len(enabledJobs))
+
+	// The inbound webhook endpoint shares the router's Deliver, so delivery
+	// reuses the platform adapters registered above. Binding the listener
+	// here fails startup instead of degrading silently.
+	var (
+		webhookServer  *webhook.Server
+		webhookHandler *webhook.Handler
+		webhookAddr    string
+		webhookHooks   int
+	)
+	if cfg.Webhook.Enabled && !noWebhook {
+		webhookServer, webhookHandler, webhookHooks, err = newWebhookServer(rt, router.Deliver, nil)
+		if err != nil {
+			return fmt.Errorf("gateway: webhook: %w", err)
+		}
+		webhookAddr = webhookServer.Addr().String()
+	}
+	printGatewaySummary(cmd, cfg, waEnabled, discordEnabled, len(enabledJobs), webhookAddr, webhookHooks)
 
 	schedCtx, cancelSched := context.WithCancel(ctx)
 	defer cancelSched()
 	schedErrCh := make(chan error, 1)
 	go func() { schedErrCh <- scheduler.Start(schedCtx) }()
+
+	webhookErrCh := make(chan error, 1)
+	if webhookServer != nil {
+		go func() { webhookErrCh <- webhookServer.Serve() }()
+	}
 
 	var runErr error
 	if waEnabled || discordEnabled {
@@ -151,6 +179,19 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 	cancelSched()
 	scheduler.Wait()
 
+	if webhookServer != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_ = webhookServer.Shutdown(shutdownCtx)
+		cancel()
+		webhookHandler.Close()
+		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = webhookHandler.Drain(drainCtx)
+		cancel()
+		if err := <-webhookErrCh; err != nil && runErr == nil {
+			runErr = err
+		}
+	}
+
 	if err := <-schedErrCh; err != nil && runErr == nil {
 		runErr = err
 	}
@@ -158,7 +199,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly bool) error {
 }
 
 // printGatewaySummary reports what is running.
-func printGatewaySummary(cmd *cobra.Command, cfg *config.Config, waEnabled, discordEnabled bool, enabledJobs int) {
+func printGatewaySummary(cmd *cobra.Command, cfg *config.Config, waEnabled, discordEnabled bool, enabledJobs int, webhookAddr string, webhookHooks int) {
 	out := cmd.OutOrStdout()
 	fmt.Fprintln(out, "go-agent gateway")
 	if waEnabled {
@@ -176,6 +217,11 @@ func printGatewaySummary(cmd *cobra.Command, cfg *config.Config, waEnabled, disc
 		fmt.Fprintln(out, "  discord:  disabled")
 	}
 	fmt.Fprintf(out, "  cron:     active (%d enabled job(s))\n", enabledJobs)
+	if webhookAddr != "" {
+		fmt.Fprintf(out, "  webhook:  listening on %s (%d hook(s))\n", webhookAddr, webhookHooks)
+	} else {
+		fmt.Fprintln(out, "  webhook:  disabled")
+	}
 	fmt.Fprintf(out, "  approval: %s\n", cfg.ApprovalMode)
 	if waEnabled || discordEnabled {
 		fmt.Fprintln(out, "  allowlist: deny by default — add allowed senders or everyone is ignored")
