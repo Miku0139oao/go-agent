@@ -73,6 +73,9 @@ type DiscordAdapter struct {
 	started     bool
 	wg          sync.WaitGroup
 	transcriber stt.Transcriber
+	// skillLister supplies /skill autocomplete choices. Optional; nil leaves
+	// the option free-form.
+	skillLister SkillLister
 
 	// orderMu guards orders, the per-channel arrival FIFO. Tickets are taken
 	// synchronously on disgo's gateway read loop, before the per-message
@@ -199,6 +202,7 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 		bot.WithEventListenerFunc(a.onMessageCreate),
 		bot.WithEventListenerFunc(a.onComponentInteractionCreate),
 		bot.WithEventListenerFunc(a.onApplicationCommand),
+		bot.WithEventListenerFunc(a.onAutocompleteInteraction),
 	)
 	if err != nil {
 		return fmt.Errorf("discord: create client: %w", err)

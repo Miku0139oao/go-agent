@@ -841,34 +841,39 @@ func (m *Model) jumpView() string {
 // nil when the input is not a bare slash token. Matching is fuzzy: prefix
 // matches rank first, then subsequence matches (/stus → /status), like the
 // reference's nucleo matcher. A trailing space ends the token, so a completed
-// command stops matching.
+// command stops matching. Installed skills follow the builtins, each group
+// ranked on its own, so a builtin always outranks a skill.
 func (m *Model) slashMatches() []slashSpec {
 	value := m.input.Value()
 	if !strings.HasPrefix(value, "/") || strings.ContainsAny(value, " \t\n") {
 		return nil
 	}
 	query := strings.ToLower(strings.TrimPrefix(value, "/"))
-	type hit struct {
-		spec  slashSpec
-		score int
-	}
-	var hits []hit
-	for _, spec := range slashRegistry() {
-		if score, ok := fuzzyScore(strings.ToLower(spec.name), query); ok {
-			hits = append(hits, hit{spec: spec, score: score})
+	rank := func(specs []slashSpec) []slashSpec {
+		type hit struct {
+			spec  slashSpec
+			score int
 		}
-	}
-	sort.SliceStable(hits, func(i, j int) bool {
-		if hits[i].score != hits[j].score {
-			return hits[i].score > hits[j].score
+		var hits []hit
+		for _, spec := range specs {
+			if score, ok := fuzzyScore(strings.ToLower(spec.name), query); ok {
+				hits = append(hits, hit{spec: spec, score: score})
+			}
 		}
-		return hits[i].spec.name < hits[j].spec.name
-	})
-	out := make([]slashSpec, 0, len(hits))
-	for _, h := range hits {
-		out = append(out, h.spec)
+		sort.SliceStable(hits, func(i, j int) bool {
+			if hits[i].score != hits[j].score {
+				return hits[i].score > hits[j].score
+			}
+			return hits[i].spec.name < hits[j].spec.name
+		})
+		out := make([]slashSpec, 0, len(hits))
+		for _, h := range hits {
+			out = append(out, h.spec)
+		}
+		return out
 	}
-	return out
+	out := rank(slashRegistry())
+	return append(out, rank(skillSpecs(m.skillCommandList()))...)
 }
 
 // composerStatus is the model/effort/approval text embedded in the bottom

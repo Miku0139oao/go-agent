@@ -9,6 +9,8 @@ import (
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
+
+	"github.com/Miku0139oao/go-agent/internal/skills"
 )
 
 // Native Discord application commands. The gateway's slash commands are
@@ -116,6 +118,21 @@ func discordSlashCommands() []discord.ApplicationCommandCreate {
 				stringOption("server", "Show one server's tools", false),
 			},
 		},
+		discord.SlashCommandCreate{
+			Name:        "skill",
+			Description: "Load an installed skill into the conversation",
+			Options: []discord.ApplicationCommandOption{
+				// One /skill command with autocomplete instead of one command
+				// per skill: Discord caps global commands at 100, and the skill
+				// library changes at runtime.
+				discord.ApplicationCommandOptionString{
+					Name:         "name",
+					Description:  "Installed skill (start typing to search)",
+					Autocomplete: true,
+				},
+				stringOption("args", "Extra instructions for this run", false),
+			},
+		},
 	}
 }
 
@@ -131,15 +148,21 @@ var discordCommandOptionOrder = map[string][]string{
 	"btw":    {"question"},
 	"bg":     {"task"},
 	"mcp":    {"server"},
+	"skill":  {"name", "args"},
 }
 
 // slashCommandText rebuilds the "/command args" text from an interaction so a
-// native command runs through the same pipeline as typing it.
+// native command runs through the same pipeline as typing it. For /skill the
+// name and args options stay separated by skillNameSeparator: the gateway
+// already knows which skill the user picked from autocomplete, and re-splitting
+// the joined text could resolve a longer skill name that merely starts with
+// the selected one.
 func slashCommandText(data discord.SlashCommandInteractionData) string {
 	name := strings.ToLower(strings.TrimSpace(data.CommandName()))
 	var b strings.Builder
 	b.WriteString("/")
 	b.WriteString(name)
+	wroteName := false
 	for _, optionName := range discordCommandOptionOrder[name] {
 		option, ok := data.Options[optionName]
 		if !ok || option.Type != discord.ApplicationCommandOptionTypeString {
@@ -149,7 +172,24 @@ func slashCommandText(data discord.SlashCommandInteractionData) string {
 		if value == "" {
 			continue
 		}
-		b.WriteString(" ")
+		sep := " "
+		if name == "skill" {
+			switch optionName {
+			case "name":
+				wroteName = true
+			case "args":
+				if !wroteName {
+					// No skill name was chosen: keep the text as a bare
+					// "/skill" so the gateway answers with its usage line.
+					// A separator here would become part of the command token
+					// (strings.Fields does not split on NUL) and the command
+					// would never dispatch.
+					continue
+				}
+				sep = skillNameSeparator
+			}
+		}
+		b.WriteString(sep)
 		b.WriteString(value)
 	}
 	return b.String()
@@ -285,6 +325,109 @@ func (a *DiscordAdapter) handleApplicationCommand(ctx context.Context, e *events
 			a.logf("discord: delete slash command placeholder: %v", err)
 		}
 	}
+}
+
+// SkillLister supplies the installed skills for /skill autocomplete.
+type SkillLister func() []skills.SkillMeta
+
+const (
+	// maxAutocompleteChoices is Discord's cap on autocomplete suggestions.
+	maxAutocompleteChoices = 25
+	// autocompleteNameRunes is Discord's cap on a choice's display name.
+	autocompleteNameRunes = 100
+	// autocompleteTimeout bounds answering one autocomplete interaction.
+	autocompleteTimeout = 10 * time.Second
+)
+
+// SetSkillLister installs the source for /skill autocomplete choices. Nil
+// leaves the name option free-form (a typed name still resolves).
+func (a *DiscordAdapter) SetSkillLister(lister SkillLister) {
+	a.mu.Lock()
+	a.skillLister = lister
+	a.mu.Unlock()
+}
+
+// onAutocompleteInteraction answers the /skill name option with the installed
+// skill command names. Choice values are command names, not skill names: skill
+// names may contain spaces, and the command name is what /skill resolves.
+// The answer runs off disgo's gateway read loop so a slow skill scan cannot
+// delay heartbeats or other events.
+func (a *DiscordAdapter) onAutocompleteInteraction(e *events.AutocompleteInteractionCreate) {
+	if e == nil || !strings.EqualFold(e.Data.CommandName, "skill") {
+		return
+	}
+	focused, ok := e.Data.Option("name")
+	if !ok || !focused.Focused {
+		return
+	}
+	a.mu.Lock()
+	lister := a.skillLister
+	ctx := a.runCtx
+	started := a.started
+	a.mu.Unlock()
+	answer := func() {
+		reqCtx, cancel := context.WithTimeout(context.WithoutCancel(nonNilCtx(ctx)), autocompleteTimeout)
+		defer cancel()
+		// Autocomplete interactions may omit the channel object; IsAllowed
+		// falls back to the mention rule when no channel is attached.
+		channel := ""
+		if ch := e.Channel(); ch.MessageChannel != nil {
+			channel = ch.ID().String()
+		}
+		var choices []discord.AutocompleteChoice
+		if lister != nil && a.IsAllowed(e.User(), channel, e.GuildID() == nil, true) {
+			query := strings.ToLower(strings.TrimSpace(focused.String()))
+			for _, cmd := range skills.Commands(lister(), gatewayReservedCommands()) {
+				if len(choices) >= maxAutocompleteChoices {
+					break
+				}
+				if !autocompleteMatches(cmd, query) {
+					continue
+				}
+				label := cmd.Name
+				if desc := skills.OneLine(cmd.Skill.Description); desc != "" {
+					label += " — " + desc
+				}
+				choices = append(choices, discord.AutocompleteChoiceString{
+					Name:  clipAutocompleteName(label),
+					Value: cmd.Name,
+				})
+			}
+		}
+		if err := e.AutocompleteResult(choices, rest.WithCtx(reqCtx)); err != nil {
+			a.logf("discord: answer /skill autocomplete: %v", err)
+		}
+	}
+	if !started {
+		answer()
+		return
+	}
+	go answer()
+}
+
+// autocompleteMatches filters a skill command by the focused query: empty
+// shows everything, otherwise the command name, the skill's own name or its
+// description must contain the query.
+func autocompleteMatches(cmd skills.Command, query string) bool {
+	if query == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(cmd.Name), query) {
+		return true
+	}
+	if strings.Contains(strings.ToLower(cmd.Skill.Name), query) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(cmd.Skill.Description), query)
+}
+
+// clipAutocompleteName caps a choice label at Discord's 100-rune limit.
+func clipAutocompleteName(label string) string {
+	runes := []rune(label)
+	if len(runes) <= autocompleteNameRunes {
+		return label
+	}
+	return strings.TrimSpace(string(runes[:autocompleteNameRunes-1])) + "…"
 }
 
 // startCommandRegistration publishes the command set after Ready without

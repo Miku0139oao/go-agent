@@ -14,6 +14,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/cron"
 	"github.com/Miku0139oao/go-agent/internal/gateway"
 	"github.com/Miku0139oao/go-agent/internal/retention"
+	"github.com/Miku0139oao/go-agent/internal/skills"
 	"github.com/Miku0139oao/go-agent/internal/stt"
 	"github.com/Miku0139oao/go-agent/internal/webhook"
 )
@@ -141,6 +142,18 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		}
 		adapter := gateway.NewDiscordAdapter(cfg.Gateway.Discord, token)
 		adapter.SetTranscriber(transcriber)
+		// /skill autocompletes the installed skills; the loader rescans on
+		// every query so a skill installed mid-run shows up without a restart.
+		adapter.SetSkillLister(func() []skills.SkillMeta {
+			if rt.SkillsLoader == nil {
+				return nil
+			}
+			list, err := rt.SkillsLoader.List()
+			if err != nil {
+				return nil
+			}
+			return list
+		})
 		// Persist per-chat inbound cursors so a restart can replay messages
 		// users sent while the bot was offline, continuing the session.
 		adapter.SetInboundCursorStore(rt.Store)

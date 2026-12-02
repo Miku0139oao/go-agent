@@ -42,8 +42,8 @@ func TestSlashMenuOpensAboveComposer(t *testing.T) {
 	if m.menu == nil || m.menu.kind != menuSlash {
 		t.Fatalf("typing / did not open the slash menu")
 	}
-	if got, want := len(m.menu.items), len(slashRegistry()); got != want {
-		t.Fatalf("menu items = %d, want all %d commands", got, want)
+	if got, want := len(m.menu.items), len(slashRegistry())+len(skillSpecs(m.skillCommandList())); got != want {
+		t.Fatalf("menu items = %d, want all %d commands (builtins + installed skills)", got, want)
 	}
 	if m.layout.viewportHeight != viewportHeight {
 		t.Fatalf("menu changed the viewport height (%d → %d); it must float",

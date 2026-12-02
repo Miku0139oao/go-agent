@@ -248,11 +248,17 @@ func SlashCommands() []string {
 	return names
 }
 
-func slashHelp(context.Context, *Session, []string) (string, bool, error) {
+func slashHelp(_ context.Context, s *Session, _ []string) (string, bool, error) {
 	var b strings.Builder
 	b.WriteString("commands:\n")
 	for _, spec := range slashRegistry() {
 		fmt.Fprintf(&b, "  %-24s %s\n", spec.usage, spec.summary)
+	}
+	if cmds := skillCommandsFor(s); len(cmds) > 0 {
+		b.WriteString("\nskills (invoking one loads its instructions and starts a turn):\n")
+		for _, cmd := range cmds {
+			fmt.Fprintf(&b, "  %-24s %s\n", "/"+cmd.Name+" [args]", skillSummary(cmd))
+		}
 	}
 	b.WriteString("\nanything else is sent to the agent")
 	return b.String(), false, nil
@@ -1281,6 +1287,17 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 			}
 			fmt.Fprintf(errOut, "  ↻ retrying: %s\n", clipLine(retryPrompt, 100))
 			line = retryPrompt
+			skipExpand = true
+		} else if cmd, ok := replSkillCommand(session, line); ok {
+			// /<skill> [args] loads the skill's instructions into the turn;
+			// the composed prompt is literal text and must not expand @ refs.
+			prompt, skillErr := replSkillPrompt(ctx, session, cmd, line)
+			if skillErr != nil {
+				fmt.Fprintf(errOut, "  ✗ %v\n", skillErr)
+				continue
+			}
+			fmt.Fprintf(errOut, "  ⚡ skill %s\n", cmd.Skill.Name)
+			line = prompt
 			skipExpand = true
 		} else if handled, output, quit, cmdErr := HandleSlashCommand(ctx, session, line); handled {
 			if output != "" {

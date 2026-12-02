@@ -19,6 +19,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/clipboard"
 	"github.com/Miku0139oao/go-agent/internal/curator"
 	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/skills"
 	"github.com/Miku0139oao/go-agent/internal/store"
 	"github.com/Miku0139oao/go-agent/internal/toolfmt"
 	"github.com/Miku0139oao/go-agent/internal/tools"
@@ -247,6 +248,14 @@ type Model struct {
 	pendingApproval *approvalRequest
 	approvalQueue   []approvalRequest
 	slashPending    bool
+
+	// skillCmds caches the installed skills as slash commands; the loader
+	// scans the disk, so the completion menu cannot re-list per keystroke.
+	// Invalidated whenever a turn or slash command may have changed the set,
+	// and refreshed after skillCmdsTTL to catch external installs.
+	skillCmds      []skills.Command
+	skillCmdsValid bool
+	skillCmdsAt    time.Time
 
 	history   []string
 	histIndex int
@@ -1249,6 +1258,10 @@ func (m *Model) submit() tea.Cmd {
 				m.rerender()
 				return nil
 			}
+		} else if cmd, ok := m.skillCommandFor(value); ok {
+			// /<skill> [args] loads the skill and starts a turn; it cannot go
+			// through the synchronous slash dispatcher.
+			return m.runSkillCommand(value, cmd)
 		} else {
 			return m.executeSlash(value)
 		}
@@ -1442,8 +1455,9 @@ func (m *Model) finishTurn(msg turnDoneMsg) {
 		}
 	}
 	m.refreshStats()
-	m.invalidateSessionCache() // the finished turn just updated this session's row
-	m.menu = nil               // the ref index was just dropped; the menu is stale
+	m.invalidateSessionCache()  // the finished turn just updated this session's row
+	m.invalidateSkillCommands() // a turn may have installed or removed skills
+	m.menu = nil                // the ref index was just dropped; the menu is stale
 }
 
 // settleRunningTools marks cards whose ToolEnd never arrived (for example a
@@ -1729,6 +1743,9 @@ func (m *Model) executeSlash(line string) tea.Cmd {
 	// Any slash may create, switch or delete sessions (/new /resume /fork
 	// /undo /retry /compress /goal), so the cached /resume list is stale.
 	m.invalidateSessionCache()
+	// /skills approve can stage new skills into the library, so the skill
+	// command table is refreshed after every slash command.
+	m.invalidateSkillCommands()
 	if name := slashName(line); name == "model" && len(strings.Fields(line)) == 1 {
 		// Bare /model opens the picker; /model <name> takes the usual path.
 		if m.busy {

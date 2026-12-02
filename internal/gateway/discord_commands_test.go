@@ -187,6 +187,7 @@ func TestDiscordNativeCommandDispatch(t *testing.T) {
 		{command: "clear", options: map[string]string{"confirm": "confirm"}, want: "/clear confirm"},
 		{command: "effort", options: map[string]string{"level": "high"}, want: "/effort high"},
 		{command: "mcp", options: map[string]string{"server": "fs"}, want: "/mcp fs"},
+		{command: "skill", options: map[string]string{"name": "demo", "args": "rotate it"}, want: "/skill demo" + skillNameSeparator + "rotate it"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.command, func(t *testing.T) {
@@ -292,7 +293,7 @@ func TestDiscordNativeCommandRegistration(t *testing.T) {
 	for _, name := range names {
 		set[name] = true
 	}
-	for _, want := range []string{"help", "status", "stop", "steer", "new", "reset", "mcp", "btw", "bg", "clear", "yolo", "effort", "model", "undo", "retry", "export", "skills", "memory", "compress"} {
+	for _, want := range []string{"help", "status", "stop", "steer", "new", "reset", "mcp", "btw", "bg", "clear", "yolo", "effort", "model", "undo", "retry", "export", "skills", "skill", "memory", "compress"} {
 		if !set[want] {
 			t.Fatalf("registered set is missing %q: %v", want, names)
 		}

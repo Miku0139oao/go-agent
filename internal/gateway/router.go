@@ -79,6 +79,7 @@ const helpText = `Available commands:
 /export — send the session transcript as Markdown
 /effort [off|low|medium|high|xhigh] — show or set reasoning effort
 /skills — list available skills
+/skill <name> [args] — load an installed skill into the conversation and start a turn
 /memory — show MEMORY.md and USER.md snapshots with usage
 /yolo [on|off|ask|ask-all|deny] — set the approval mode for this chat
 /clear [confirm] — delete recent chat messages and this chat's stored history
@@ -712,8 +713,9 @@ func (r *Router) HandleMessage(ctx context.Context, adapter Adapter, msg Incomin
 	if strings.HasPrefix(text, "/") {
 		// Commands answer immediately — a /stop must reach a running turn —
 		// and release their arrival slot so queued turns proceed in order.
-		ch.arrival.skip(ticket)
-		r.handleSlash(ctx, adapter, msg, ch, text)
+		// handleSlash decides per command: /skill starts a turn and keeps the
+		// slot instead.
+		r.handleSlash(ctx, adapter, msg, ch, text, ticket)
 		return
 	}
 	r.runTurnAt(ctx, adapter, msg, ch, text, ticket)
@@ -721,10 +723,21 @@ func (r *Router) HandleMessage(ctx context.Context, adapter Adapter, msg Incomin
 
 // handleSlash dispatches a slash command. Every command consumes the message;
 // unknown commands get a short pointer at /help instead of reaching the model.
-func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, text string) {
+// ticket is the message's arrival slot: everything but /skill releases it
+// before answering, so a quick command cannot hold up queued turns.
+func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, text string, ticket uint64) {
 	fields := strings.Fields(text)
 	cmd := strings.ToLower(fields[0])
 	args := strings.TrimSpace(text[len(fields[0]):])
+
+	// /skill starts a turn, so it keeps its arrival slot and holds it for the
+	// whole turn: releasing it would let a message sent right after the
+	// command start its turn first.
+	if cmd == "/skill" {
+		r.commandSkill(ctx, adapter, msg, ch, args, ticket)
+		return
+	}
+	ch.arrival.skip(ticket)
 
 	switch cmd {
 	case "/stop":
@@ -2533,16 +2546,17 @@ func (r *Router) skillsSummary() string {
 	if r.cfg.SkillsLoader == nil {
 		return "Skills are not configured."
 	}
-	list, err := r.cfg.SkillsLoader.List()
+	cmds, err := r.gatewaySkillCommands()
 	if err != nil {
 		return "Could not list skills: " + err.Error()
 	}
-	if len(list) == 0 {
+	if len(cmds) == 0 {
 		return "No skills are installed."
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Available skills (%d):", len(list))
-	for _, meta := range list {
+	fmt.Fprintf(&b, "Available skills (%d):", len(cmds))
+	for _, cmd := range cmds {
+		meta := cmd.Skill
 		b.WriteString("\n- ")
 		b.WriteString(meta.Name)
 		if meta.Category != "" {
@@ -2550,11 +2564,19 @@ func (r *Router) skillsSummary() string {
 			b.WriteString(meta.Category)
 			b.WriteString("]")
 		}
-		if desc := strings.TrimSpace(meta.Description); desc != "" {
+		if desc := skills.OneLine(meta.Description); desc != "" {
 			b.WriteString(": ")
 			b.WriteString(desc)
 		}
+		if cmd.Renamed {
+			b.WriteString(" (use /skill ")
+			b.WriteString(cmd.Name)
+			b.WriteString(": /")
+			b.WriteString(skills.CommandSlug(meta.Name))
+			b.WriteString(" is taken)")
+		}
 	}
+	b.WriteString("\nSend /skill <name> [args] to load one into the conversation.")
 	return b.String()
 }
 
