@@ -148,6 +148,38 @@ func isOpenAIReasoningModel(model string) bool {
 	return false
 }
 
+// openAIWireEffort translates the shared effort vocabulary into the chat
+// wire's reasoning_effort value. DeepSeek honors its own four-level enum
+// (none/low/high/max), so the shared levels fold onto it (medium→high,
+// xhigh→max); other OpenAI-compatible servers receive the level verbatim.
+// "off" omits the field for OpenAI-compatible servers (provider default);
+// for DeepSeek it maps to "none", the only value that actually disables
+// thinking.
+func openAIWireEffort(model, effort string) string {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort == "" {
+		return ""
+	}
+	if isDeepSeekModel(model) {
+		switch effort {
+		case "off":
+			return "none"
+		case "low":
+			return "low"
+		case "medium", "high":
+			return "high"
+		case "xhigh", "max":
+			return "max"
+		default:
+			return ""
+		}
+	}
+	if effort == "off" {
+		return ""
+	}
+	return effort
+}
+
 // openAIUserContent renders user-message content. Text-only turns keep the
 // historical plain-string form; turns carrying images use an array of content
 // parts with each image inlined as a base64 data URL.
@@ -224,13 +256,23 @@ func buildOpenAIMessages(system string, msgs []Message) []openAIMessagePayload {
 	return out
 }
 
+// openAIReasoningShape reports whether the request should use the reasoning
+// request shape (max_completion_tokens, no temperature). The decision follows
+// the requested semantic level, not the translated wire value: DeepSeek's
+// "off" translates to the non-empty "none", which must still count as no
+// reasoning so the request keeps max_tokens exactly as before.
+func openAIReasoningShape(kind, model, requestedEffort string) bool {
+	if isOpenAIReasoningModel(model) {
+		return true
+	}
+	requested := strings.ToLower(strings.TrimSpace(requestedEffort))
+	return kind == KindOpenAI && requested != "" && requested != "off"
+}
+
 // Stream implements Provider.
 func (p *OpenAIProvider) Stream(ctx context.Context, req ChatRequest) (<-chan StreamEvent, error) {
-	effort := strings.ToLower(strings.TrimSpace(req.ReasoningEffort))
-	if effort == "off" {
-		effort = ""
-	}
-	useReasoningShape := isOpenAIReasoningModel(req.Model) || (p.kind == KindOpenAI && effort != "")
+	effort := openAIWireEffort(req.Model, req.ReasoningEffort)
+	useReasoningShape := openAIReasoningShape(p.kind, req.Model, req.ReasoningEffort)
 	body := openAIRequestBody{
 		Model:           req.Model,
 		Messages:        buildOpenAIMessages(req.SystemPrompt, req.Messages),
@@ -291,7 +333,7 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req ChatRequest) (<-chan St
 		httpReq.Header.Set("X-Session-Id", req.PromptCacheKey)
 	}
 
-	return streamHTTP(ctx, p.client, httpReq, func(r io.Reader, ch chan<- StreamEvent) error {
+	return streamHTTP(ctx, p.client, httpReq, effort, func(r io.Reader, ch chan<- StreamEvent) error {
 		return p.parseStream(ctx, r, ch)
 	}), nil
 }

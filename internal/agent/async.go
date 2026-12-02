@@ -123,6 +123,18 @@ func (m *AsyncAgentManager) running(id string) (*asyncJob, bool) {
 	return job, ok
 }
 
+// LiveCount reports how many background jobs are currently running for this
+// manager. It takes only the manager's own lock, never the session runner's
+// turn-held mutex, so callers on the hot path can consult it safely.
+func (m *AsyncAgentManager) LiveCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.live)
+}
+
 // List implements tools.AgentJobManager, returning the newest jobs first.
 // Only the owning session's jobs are visible; an unscoped manager (nil
 // sessionID) is an explicit all-sessions read kept for non-session contexts.

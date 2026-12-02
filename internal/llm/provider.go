@@ -174,6 +174,33 @@ func newHTTPStatusError(statusCode int, status string, body []byte) *HTTPStatusE
 // utf8RuneStart reports whether b begins a UTF-8 encoding sequence.
 func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
 
+// annotateEffortRejection appends a user-facing hint when a 4xx response looks
+// like a rejection of the reasoning-effort parameter. Sending effort is a
+// client-side decision; when a provider's API answers that it does not support
+// the level, the user should see a pointer to /effort rather than a bare
+// status dump.
+func annotateEffortRejection(body string, statusCode int, effort string) string {
+	if effort == "" || statusCode < 400 || statusCode >= 500 {
+		return body
+	}
+	lower := strings.ToLower(body)
+	rejected := false
+	for _, marker := range []string{"reasoning_effort", "reasoning effort", "reasoning.effort", "output_config", "budget_tokens", "thinking"} {
+		if strings.Contains(lower, marker) {
+			rejected = true
+			break
+		}
+	}
+	if !rejected {
+		return body
+	}
+	hint := fmt.Sprintf("(the provider did not accept reasoning effort %q — /effort can change or clear it)", effort)
+	if body == "" {
+		return hint
+	}
+	return body + "\n" + hint
+}
+
 // StreamAPIError is an error a provider delivered in-band on its event stream
 // (an SSE "error" event) rather than as an HTTP status. Providers fill in the
 // error class; some also carry a status code, which classifies it like a
@@ -273,7 +300,11 @@ func sendError(ctx context.Context, ch chan<- StreamEvent, err error) {
 // The returned channel is closed when the goroutine exits. If ctx is
 // cancelled the goroutine stops promptly: parsing aborts at the next read and
 // event sends are abandoned.
-func streamHTTP(ctx context.Context, client *http.Client, req *http.Request, parse func(io.Reader, chan<- StreamEvent) error) <-chan StreamEvent {
+// streamHTTP runs one streaming request and forwards its events. effort is
+// the wire-level reasoning-effort value the request carried ("" when none);
+// it is only used to turn a provider's "unsupported" rejection into a clear
+// notice instead of a bare status dump.
+func streamHTTP(ctx context.Context, client *http.Client, req *http.Request, effort string, parse func(io.Reader, chan<- StreamEvent) error) <-chan StreamEvent {
 	ch := make(chan StreamEvent)
 	go func() {
 		defer close(ch)
@@ -290,6 +321,7 @@ func streamHTTP(ctx context.Context, client *http.Client, req *http.Request, par
 		if resp.StatusCode < 200 || resp.StatusCode > 299 {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, int64(maxErrorBodyBytes)+1))
 			httpErr := newHTTPStatusError(resp.StatusCode, resp.Status, body)
+			httpErr.Body = annotateEffortRejection(httpErr.Body, resp.StatusCode, effort)
 			httpErr.RetryAfter = parseRetryAfter(resp.Header)
 			sendError(ctx, ch, httpErr)
 			return

@@ -1433,7 +1433,7 @@ func (r *SessionRunner) callModelToolsEffort(ctx context.Context, msgs []llm.Mes
 	}
 	req := llm.ChatRequest{
 		Model:           r.modelName,
-		SystemPrompt:    r.systemPrompt,
+		SystemPrompt:    r.systemPromptForEffort(effort),
 		Messages:        wire,
 		Tools:           toolDefs,
 		MaxTokens:       maxTokens,
@@ -1917,18 +1917,48 @@ func (r *SessionRunner) ReasoningEffort() string {
 }
 
 // SetReasoningEffort changes the reasoning effort for subsequent requests. It
-// accepts "", "off", "low", "medium", "high" and "xhigh" (case-insensitive).
+// accepts "", "off", "low", "medium", "high", "xhigh" and "max"
+// (case-insensitive).
 func (r *SessionRunner) SetReasoningEffort(level string) error {
 	normalized := strings.ToLower(strings.TrimSpace(level))
 	switch normalized {
-	case "", "off", "low", "medium", "high", "xhigh":
+	case "", "off", "low", "medium", "high", "xhigh", "max":
 	default:
-		return fmt.Errorf("agent: invalid reasoning effort %q (want off, low, medium, high or xhigh)", level)
+		return fmt.Errorf("agent: invalid reasoning effort %q (want off, low, medium, high, xhigh or max)", level)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.reasoningEffort = normalized
 	return nil
+}
+
+// effortPromptDirective returns the system-prompt reinforcement for an effort
+// level. Providers may ignore the wire-level effort parameter, and the client
+// sends effort by policy regardless of provider support; the directive makes
+// the intent explicit to the model itself, so a high setting still pushes
+// deeper reasoning through prompting alone. Levels below "high" need none.
+func effortPromptDirective(level string) string {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "high":
+		return "Reasoning effort: high. Work through the problem carefully and check the result against the request before answering."
+	case "xhigh":
+		return "Reasoning effort: xhigh. Reason very thoroughly: consider alternatives, question your assumptions, and verify the result before answering."
+	case "max":
+		return "Reasoning effort: max. Reason exhaustively: decompose the problem, explore alternatives, double-check each step, and verify the final answer before responding."
+	}
+	return ""
+}
+
+// systemPromptForEffort returns the base system prompt plus the effort
+// directive for the given level. The runner appends it to every request so the
+// setting reaches models whose provider ignores the wire parameter. Callers
+// inside a turn hold r.mu; the base prompt itself is immutable after
+// construction.
+func (r *SessionRunner) systemPromptForEffort(level string) string {
+	if d := effortPromptDirective(level); d != "" {
+		return r.systemPrompt + "\n\n" + d
+	}
+	return r.systemPrompt
 }
 
 // SetContextWindowOverride pins this runner's context window in tokens,
@@ -2242,7 +2272,7 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 	if err != nil {
 		return err
 	}
-	estimated := EstimateTokens(r.systemPrompt, r.frozenTools, wire)
+	estimated := EstimateTokens(r.systemPromptForEffort(r.reasoningEffort), r.frozenTools, wire)
 	// Trigger when either our heuristic or the provider's last reported prompt
 	// size crosses the threshold.
 	size := max(estimated, r.lastPromptTokens)
@@ -2278,6 +2308,10 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 			r.recordCompressionSuccess(sink, res)
 			if res != nil && res.CompressedCount > 0 {
 				result.Compressed = true
+				// The prepared span was committed here, so the meter must drop
+				// now, not on the next provider call (which could be cancelled
+				// or omit usage).
+				r.refreshPromptEstimateLocked(ctx)
 				// The prepare goroutine already recorded the usage; only the
 				// turn-facing events and the hook remain.
 				r.announceCompression(ctx, sink, res, prep.Provider, prep.Model)
@@ -2365,12 +2399,31 @@ func (r *SessionRunner) compress(ctx context.Context, sink EventSink) (*Compress
 		return nil, err
 	}
 	r.recordCompressionSuccess(sink, res)
+	// lastPromptTokens still describes the pre-compression history; re-estimate
+	// from the compacted messages so the context meter and the next trigger
+	// check reflect the smaller prompt immediately.
+	if res.CompressedCount > 0 {
+		r.refreshPromptEstimateLocked(ctx)
+	}
 	providerName := provider.Name()
 	if res.CompressedCount > 0 {
 		r.recordUsageLedger(ctx, "compression", providerName, model, res.Usage)
 	}
 	r.announceCompression(ctx, sink, res, providerName, model)
 	return res, nil
+}
+
+// refreshPromptEstimateLocked re-estimates the active prompt after a
+// compression pass was committed to the store, so Stats().PromptTokens (the
+// TUI context meter) and the next trigger check reflect the compacted history
+// immediately instead of the pre-compression provider-reported size. Callers
+// hold r.mu.
+func (r *SessionRunner) refreshPromptEstimateLocked(ctx context.Context) {
+	wire, err := r.wireMessages(ctx, false, 0, nil, nil, nil)
+	if err != nil {
+		return
+	}
+	r.lastPromptTokens = EstimateTokens(r.systemPromptForEffort(r.reasoningEffort), r.frozenTools, wire)
 }
 
 // announceCompression emits the turn-facing events and the outbound hook for

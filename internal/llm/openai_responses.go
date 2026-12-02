@@ -256,7 +256,8 @@ func responsesEffort(effort string) string {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "", "off":
 		return ""
-	case "xhigh":
+	// The Responses enum tops out at xhigh; max degrades to it.
+	case "xhigh", "max":
 		return "xhigh"
 	case "low", "medium", "high":
 		return strings.ToLower(strings.TrimSpace(effort))
@@ -301,7 +302,7 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req ChatRequest) (
 		httpReq.Header.Set("X-Session-Id", req.PromptCacheKey)
 	}
 
-	return streamHTTP(ctx, p.client, httpReq, func(r io.Reader, ch chan<- StreamEvent) error {
+	return streamHTTP(ctx, p.client, httpReq, responsesEffort(req.ReasoningEffort), func(r io.Reader, ch chan<- StreamEvent) error {
 		return p.parseStream(ctx, r, ch)
 	}), nil
 }

@@ -133,7 +133,7 @@ func (p *GeminiProvider) Stream(ctx context.Context, req ChatRequest) (<-chan St
 	for k, v := range p.extraHeaders {
 		httpReq.Header.Set(k, v)
 	}
-	return streamHTTP(ctx, p.client, httpReq, func(r io.Reader, ch chan<- StreamEvent) error {
+	return streamHTTP(ctx, p.client, httpReq, strings.ToLower(strings.TrimSpace(req.ReasoningEffort)), func(r io.Reader, ch chan<- StreamEvent) error {
 		return p.parseStream(ctx, r, ch)
 	}), nil
 }
@@ -460,6 +460,8 @@ func geminiThinkingBudget(effort string) int {
 		return 16384
 	case "xhigh":
 		return 24576
+	case "max":
+		return 32768
 	default:
 		return 0
 	}

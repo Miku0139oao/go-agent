@@ -163,7 +163,8 @@ type Config struct {
 	// ApprovalMode is one of "ask", "ask-all", "deny-dangerous" or "yolo".
 	ApprovalMode string `yaml:"approval_mode"`
 	// ReasoningEffort optionally tunes thinking/reasoning effort ("off",
-	// "low", "medium", "high", "xhigh"). Empty leaves the model default.
+	// "low", "medium", "high", "xhigh", "max"). Empty leaves the model
+	// default.
 	ReasoningEffort string `yaml:"reasoning_effort,omitempty"`
 	// MaxIterations caps tool-calling iterations per user turn.
 	MaxIterations int `yaml:"max_iterations"`
@@ -993,6 +994,17 @@ type GatewayConfig struct {
 	// turn, matching the TUI; "queue" waits for the next turn and replies with
 	// the queue position. Only the user who started the turn may steer it.
 	MidTurn string `yaml:"mid_turn"`
+	// SessionResetSeconds starts a fresh session once a chat's conversation
+	// has been inactive for this long: the first message after the window
+	// begins a new session instead of resuming the old one. 0 (the default)
+	// keeps conversations continuous until /new, matching previous behavior.
+	// The check uses the stored session's last activity, so it holds across
+	// gateway restarts too. Read-only commands (/status, /export, /skills, …)
+	// keep acting on the existing session without resetting it; commands that
+	// act on the session (/model, /effort) refresh its activity so the change
+	// they just made survives. A reset is deferred while background subagent
+	// jobs are still running in the session.
+	SessionResetSeconds int `yaml:"session_reset_seconds"`
 	// Outbox persists final answers and cron/webhook deliveries and retries
 	// them across restarts.
 	Outbox OutboxConfig `yaml:"outbox"`
@@ -1772,10 +1784,13 @@ func (c *Config) Validate() error {
 	if err := c.Gateway.Outbox.validate(); err != nil {
 		return err
 	}
+	if c.Gateway.SessionResetSeconds < 0 {
+		return errors.New("config: gateway.session_reset_seconds must not be negative")
+	}
 	switch strings.ToLower(strings.TrimSpace(c.ReasoningEffort)) {
-	case "", "off", "low", "medium", "high", "xhigh":
+	case "", "off", "low", "medium", "high", "xhigh", "max":
 	default:
-		return fmt.Errorf("config: invalid reasoning_effort %q (want off, low, medium, high or xhigh)", c.ReasoningEffort)
+		return fmt.Errorf("config: invalid reasoning_effort %q (want off, low, medium, high, xhigh or max)", c.ReasoningEffort)
 	}
 	backend := strings.ToLower(strings.TrimSpace(c.Sandbox.Backend))
 	switch backend {

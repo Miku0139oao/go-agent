@@ -78,7 +78,7 @@ func discordSlashCommands() []discord.ApplicationCommandCreate {
 			Name:        "effort",
 			Description: "Show or set the reasoning effort",
 			Options: []discord.ApplicationCommandOption{
-				stringOption("level", "Reasoning effort", false, "off", "low", "medium", "high", "xhigh"),
+				stringOption("level", "Reasoning effort", false, "off", "low", "medium", "high", "xhigh", "max"),
 			},
 		},
 		discord.SlashCommandCreate{Name: "skills", Description: "List available skills"},
@@ -217,11 +217,13 @@ func (a *DiscordAdapter) onApplicationCommand(e *events.ApplicationCommandIntera
 	)
 	if channelID := e.Channel().ID(); channelID != 0 && started {
 		// A native command joins its channel's arrival queue like a message,
-		// so it cannot overtake older messages still downloading. /stop
-		// preempts the queue, exactly as it does on the text path.
+		// so it cannot overtake older messages still downloading. /stop and
+		// the read-only listings (/help, /skills, /memory, /mcp) preempt the
+		// queue and answer mid-turn; everything else, /steer included, keeps
+		// message order (a /steer with no active turn becomes a prompt).
 		preempt := false
 		if e.Data != nil {
-			preempt = strings.EqualFold(e.Data.CommandName(), "stop")
+			preempt = preemptsArrivalQueue(e.Data.CommandName())
 		}
 		if !preempt {
 			order = a.channelOrder(channelID.String())
@@ -488,4 +490,17 @@ func (a *DiscordAdapter) registerSlashCommands(ctx context.Context, appID snowfl
 			a.logf("discord: register slash commands in guild %s: %v", guild.ID, err)
 		}
 	}
+}
+
+// preemptsArrivalQueue reports whether a native slash command answers without
+// joining its channel's arrival queue. /stop and the read-only listings
+// (/help, /skills, /memory, /mcp) answer immediately even mid-turn; every
+// other command queues like a message so it cannot overtake an earlier message
+// (notably /steer with no active turn, which becomes an ordinary prompt).
+func preemptsArrivalQueue(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "stop", "help", "skills", "memory", "mcp":
+		return true
+	}
+	return false
 }

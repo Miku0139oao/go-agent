@@ -108,7 +108,7 @@ unfinished goal exits non-zero.`,
 	cmd.Flags().IntVar(&maxIterSet, "max-iterations", 0, "override the maximum tool-calling iterations per cycle (0 uses config)")
 	cmd.Flags().StringVar(&provider, "provider", "", "override the configured provider for this run")
 	cmd.Flags().StringVar(&model, "model", "", "override the configured model for this run")
-	cmd.Flags().StringVar(&effort, "effort", "", "override reasoning effort for this run (off, low, medium, high, xhigh)")
+	cmd.Flags().StringVar(&effort, "effort", "", "override reasoning effort for this run (off, low, medium, high, xhigh, max)")
 	cmd.Flags().BoolVar(&yolo, "yolo", false, "run with approval mode yolo for this run")
 	return cmd
 }

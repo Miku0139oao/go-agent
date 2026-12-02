@@ -154,7 +154,12 @@ type slashSpec struct {
 	// falls back to the literal alternatives in usage.
 	argSource slashArgSource
 	argArity  slashArity
-	run       func(ctx context.Context, s *Session, args []string) (output string, quit bool, err error)
+	// midTurn marks commands safe to run while a turn is in flight: they must
+	// never touch the runner's turn-held mutex (no Stats, no model/effort
+	// changes, no session switches). The TUI lets these through submit's busy
+	// gate instead of asking the user to wait.
+	midTurn bool
+	run     func(ctx context.Context, s *Session, args []string) (output string, quit bool, err error)
 }
 
 // slashRegistry is the single source of truth for the help text, the TUI's
@@ -163,7 +168,7 @@ type slashSpec struct {
 // cycle.
 func slashRegistry() []slashSpec {
 	return []slashSpec{
-		{name: "help", usage: "/help", summary: "show this help", noArgs: true, run: slashHelp},
+		{name: "help", usage: "/help", summary: "show this help", noArgs: true, midTurn: true, run: slashHelp},
 		{name: "status", usage: "/status", summary: "session, model, token and approval status", noArgs: true, run: slashStatus},
 		{name: "steer", usage: "/steer <guidance>", summary: "redirect the running turn (the TUI also steers on any message while busy)", run: slashSteer},
 		{name: "new", usage: "/new", summary: "start a new session", noArgs: true, run: slashNew},
@@ -173,17 +178,51 @@ func slashRegistry() []slashSpec {
 		{name: "rollback", usage: "/rollback [turn_id|list]", summary: "restore files to before a turn's edits", run: slashRollback},
 		{name: "retry", usage: "/retry", summary: "run the last prompt again", noArgs: true, run: slashRetry},
 		{name: "export", usage: "/export [path]", summary: "export the transcript as Markdown", noArgs: true, run: slashExport},
-		{name: "effort", usage: "/effort [off|low|medium|high|xhigh]", summary: "show or set reasoning effort", argSource: slashArgEffort, argArity: slashArityRest, run: slashEffort},
-		{name: "skills", usage: "/skills [pending|approve|discard] [id|all]", summary: "list skills or review staged skill writes", run: slashSkills},
-		{name: "memory", usage: "/memory [pending|approve|discard] [id|all]", summary: "show curated memory usage or review staged writes", run: slashMemory},
-		{name: "agents", usage: "/agents [list|status <id>|cancel <id>|steer <id> <message>]", summary: "inspect or control background subagent jobs", noArgs: true, run: slashAgents},
+		{name: "effort", usage: "/effort [off|low|medium|high|xhigh|max]", summary: "show or set reasoning effort", argSource: slashArgEffort, argArity: slashArityRest, run: slashEffort},
+		{name: "skills", usage: "/skills [pending|approve|discard] [id|all]", summary: "list skills or review staged skill writes", midTurn: true, run: slashSkills},
+		{name: "memory", usage: "/memory [pending|approve|discard] [id|all]", summary: "show curated memory usage or review staged writes", midTurn: true, run: slashMemory},
+		{name: "agents", usage: "/agents [list|status <id>|cancel <id>|steer <id> <message>]", summary: "inspect or control background subagent jobs", noArgs: true, midTurn: true, run: slashAgents},
 		{name: "goal", usage: `/goal "<goal>" --verify "<cmd>" [--max-cycles N]`, summary: "run agent/verification cycles until a command passes", run: slashGoal},
 		{name: "yolo", usage: "/yolo [ask|yolo|deny]", summary: "toggle command approval mode", run: slashYolo},
-		{name: "sessions", usage: "/sessions", summary: "list recent sessions", noArgs: true, run: slashSessions},
+		{name: "sessions", usage: "/sessions", summary: "list recent sessions", noArgs: true, midTurn: true, run: slashSessions},
 		{name: "fork", usage: "/fork [seq]", summary: "branch this session at a message seq", noArgs: true, run: slashFork},
 		{name: "resume", usage: "/resume <id>", summary: "resume a session by id", argSource: slashArgResume, argArity: slashArityRest, run: slashResume},
 		{name: "quit", usage: "/quit", summary: "exit", noArgs: true, run: slashQuit},
 	}
+}
+
+// SlashAllowsMidTurn reports whether a slash command may run while a turn is
+// in flight. Such a command must not take the runner's mutex; see the midTurn
+// field on slashSpec.
+func SlashAllowsMidTurn(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(name, "/")))
+	for _, spec := range slashRegistry() {
+		if spec.name == name {
+			return spec.midTurn
+		}
+	}
+	return false
+}
+
+// reviewCommandApplies reports whether a slash line invokes the mutating
+// approve/discard form of /skills or /memory. Those apply staged file writes
+// shared with the running turn's skill_manage/memory tools, so they wait for
+// the turn to finish even though the listing command itself is safe mid-turn.
+func reviewCommandApplies(line string) bool {
+	fields := strings.Fields(strings.TrimPrefix(strings.TrimSpace(line), "/"))
+	if len(fields) < 2 {
+		return false
+	}
+	switch strings.ToLower(fields[0]) {
+	case "skills", "memory":
+	default:
+		return false
+	}
+	switch strings.ToLower(fields[1]) {
+	case "approve", "accept", "discard", "reject":
+		return true
+	}
+	return false
 }
 
 // HandleSlashCommand dispatches a slash command. It reports handled=false for
@@ -355,9 +394,9 @@ func slashModel(ctx context.Context, s *Session, args []string) (string, bool, e
 			effort = ""
 		}
 		switch effort {
-		case "", "off", "low", "medium", "high", "xhigh":
+		case "", "off", "low", "medium", "high", "xhigh", "max":
 		default:
-			return "", false, fmt.Errorf("invalid effort %q (want off, low, medium, high or xhigh)", args[2])
+			return "", false, fmt.Errorf("invalid effort %q (want off, low, medium, high, xhigh or max)", args[2])
 		}
 	}
 	if len(args) > 3 {

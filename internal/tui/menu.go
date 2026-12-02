@@ -834,7 +834,7 @@ func (m *Model) effortArgItems(provider, model, query string) []menuItem {
 	for _, level := range llm.EffortLevels {
 		desc := ""
 		if level == "off" {
-			desc = "provider default"
+			desc = "disable reasoning where supported"
 		}
 		supported := llm.SupportsEffort(provider, model, level)
 		if !supported {

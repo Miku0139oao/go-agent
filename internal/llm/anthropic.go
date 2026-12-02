@@ -153,7 +153,7 @@ func anthropicThinkingBudget(effort string) int {
 		return 8192
 	case "high":
 		return 16384
-	case "xhigh":
+	case "xhigh", "max":
 		return 32768
 	default:
 		return 0
@@ -495,7 +495,7 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req ChatRequest) (<-chan
 		httpReq.Header.Set("X-Session-Id", req.PromptCacheKey)
 	}
 
-	return streamHTTP(ctx, p.client, httpReq, func(r io.Reader, ch chan<- StreamEvent) error {
+	return streamHTTP(ctx, p.client, httpReq, normalizeAnthropicEffort(req.ReasoningEffort), func(r io.Reader, ch chan<- StreamEvent) error {
 		return p.parseStream(ctx, r, ch)
 	}), nil
 }

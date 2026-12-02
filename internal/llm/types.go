@@ -105,7 +105,7 @@ type ChatRequest struct {
 	Tools           []ToolDef
 	MaxTokens       int
 	Temperature     *float64
-	ReasoningEffort string // "", "off", "low", "medium", "high", "xhigh"
+	ReasoningEffort string // "", "off", "low", "medium", "high", "xhigh", "max"
 	// PromptCacheKey opts into provider-side cache routing/correlation
 	// (OpenAI-compatible prompt_cache_key). Empty omits the field entirely.
 	PromptCacheKey string

@@ -210,13 +210,13 @@ func runSetup(cmd *cobra.Command) error {
 	}
 
 	effortDefault := normalizeReasoningEffort(cfg.ReasoningEffort)
-	effort, err := prompt.ask("Reasoning effort (off / low / medium / high)", effortDefault)
+	effort, err := prompt.ask("Reasoning effort (off / low / medium / high / xhigh / max)", effortDefault)
 	if err != nil {
 		return err
 	}
 	effort = strings.ToLower(strings.TrimSpace(effort))
 	switch effort {
-	case "off", "low", "medium", "high", "xhigh":
+	case "off", "low", "medium", "high", "xhigh", "max":
 	default:
 		fmt.Fprintf(out, "  unrecognized effort %q; using off\n", effort)
 		effort = "off"
@@ -485,8 +485,12 @@ func normalizeReasoningEffort(effort string) string {
 		return "low"
 	case "medium":
 		return "medium"
-	case "high", "xhigh":
+	case "high":
 		return "high"
+	case "xhigh":
+		return "xhigh"
+	case "max":
+		return "max"
 	default:
 		return "off"
 	}

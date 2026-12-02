@@ -10,6 +10,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
@@ -257,16 +258,32 @@ func TestModelArgCompletion(t *testing.T) {
 	if m.menu == nil || m.menu.sigActive != 2 {
 		t.Fatalf("effort slot did not open: %+v", m.menu)
 	}
-	for _, it := range m.menu.items {
-		if it.label == "xhigh" && !it.disabled {
-			t.Fatal("xhigh selectable for a non-reasoning deepseek model")
+	// Selection is client-side: every level, including max, stays selectable
+	// regardless of the chosen model.
+	for _, want := range []string{"xhigh", "max"} {
+		found := false
+		for _, it := range m.menu.items {
+			if it.label != want {
+				continue
+			}
+			found = true
+			if it.disabled {
+				t.Fatalf("%s is disabled for deepseek-chat; level selection must stay client-side", want)
+			}
+			if strings.Contains(it.desc, "ignored by") {
+				t.Fatalf("%s description = %q, want no capability gating", want, it.desc)
+			}
+		}
+		if !found {
+			t.Fatalf("level %q missing from the effort menu", want)
 		}
 	}
 }
 
-// TestEffortArgMenuFollowsProviderCaps pins the capability filter and the
-// current-row default.
-func TestEffortArgMenuFollowsProviderCaps(t *testing.T) {
+// TestEffortArgMenuOffersFullVocabulary pins the client-side effort policy:
+// every level is offered and selectable regardless of provider support, the
+// menu never marks a level as ignored, and the current-row default holds.
+func TestEffortArgMenuOffersFullVocabulary(t *testing.T) {
 	m := newBlockModel(t)
 	m.curProvider = "openai"
 	m.curModel = "gpt-4.1"
@@ -282,12 +299,17 @@ func TestEffortArgMenuFollowsProviderCaps(t *testing.T) {
 	if def < 0 || m.menu.selected != def {
 		t.Fatalf("initial effort selection = %d, want default at %d", m.menu.selected, def)
 	}
-	for _, it := range m.menu.items {
-		if it.label == "xhigh" && !it.disabled {
-			t.Fatal("xhigh offered for a non-reasoning OpenAI model")
+	for _, level := range llm.EffortLevels {
+		idx := menuValueIndex(m, level)
+		if idx < 0 {
+			t.Fatalf("level %q missing from the effort menu", level)
 		}
-		if it.label == "xhigh" && !strings.Contains(it.desc, "ignored by openai") {
-			t.Fatalf("xhigh description = %q", it.desc)
+		it := m.menu.items[idx]
+		if it.disabled {
+			t.Fatalf("level %q disabled for gpt-4.1; selection must stay client-side", level)
+		}
+		if strings.Contains(it.desc, "ignored by") {
+			t.Fatalf("level %q description = %q, want no capability gating", level, it.desc)
 		}
 	}
 
@@ -296,10 +318,10 @@ func TestEffortArgMenuFollowsProviderCaps(t *testing.T) {
 	if labels := menuLabels(m); len(labels) != 2 || labels[0] != "high" || labels[1] != "xhigh" {
 		t.Fatalf("filtered effort labels = %v", labels)
 	}
-	// Arrow navigation refuses to land on a disabled level.
+	// Arrow navigation moves through every level: nothing is skipped.
 	_, _ = m.Update(keyPress("down"))
-	if it := m.menu.items[m.menu.selected]; it.disabled || it.label != "high" {
-		t.Fatalf("selection landed on %+v", it)
+	if it := m.menu.items[m.menu.selected]; it.label != "xhigh" {
+		t.Fatalf("selection after down = %+v, want xhigh", it)
 	}
 
 	// An explicit "off" keeps "off" current; "default" must not also claim it.

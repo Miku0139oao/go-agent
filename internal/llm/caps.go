@@ -3,116 +3,49 @@ package llm
 import "strings"
 
 // EffortLevels is the reasoning-effort vocabulary shared by the runner, the
-// slash commands and the providers, ordered from least to most effort. "off"
-// disables reasoning where the provider allows it.
-var EffortLevels = []string{"off", "low", "medium", "high", "xhigh"}
+// slash commands and the providers, ordered from least to most effort.
+// Selection is client-side: every level is offered for every provider. The
+// wire layer translates each level into the provider's native form where one
+// exists (DeepSeek's enum is none/low/high/max; the Responses API tops out at
+// xhigh; Gemini maps levels onto thinking budgets), and the agent appends a
+// prompt-level directive for the upper levels, so raising effort never
+// depends on a provider honoring the parameter.
+var EffortLevels = []string{"off", "low", "medium", "high", "xhigh", "max"}
 
-// Effort family classification. The wire mappings live with each provider:
-// Anthropic forwards low/medium/high/xhigh as output_config.effort, Gemini maps
-// the same names onto thinkingBudget, the Responses API forwards them as
-// reasoning.effort, and the OpenAI-compatible chat wire forwards
-// reasoning_effort verbatim (off is omitted).
-const (
-	effortFamilyUnknown = iota
-	effortFamilyOpenAI
-	effortFamilyAnthropic
-	effortFamilyGemini
-	effortFamilyResponses
-)
-
-// EffortsFor reports which of EffortLevels a provider/model pair honors, in
-// the canonical order. A nil result means the provider is not recognized and
-// every level is allowed without a guarantee (the caller shows them plain).
+// EffortsFor reports the effort levels offered for a provider/model pair. The
+// full vocabulary is always offered — provider support is a wire-mapping
+// detail, not a selection gate.
 func EffortsFor(provider, model string) []string {
-	switch effortFamilyFor(provider, model) {
-	case effortFamilyAnthropic, effortFamilyGemini, effortFamilyResponses:
-		return append([]string(nil), EffortLevels...)
-	case effortFamilyOpenAI:
-		if openAIEffortModel(model) {
-			return append([]string(nil), EffortLevels...)
-		}
-		// Non-reasoning OpenAI-compatible models ignore or reject xhigh; the
-		// lower levels are forwarded and harmless (off omits the field).
-		return []string{"off", "low", "medium", "high"}
-	default:
-		return nil
-	}
+	return append([]string(nil), EffortLevels...)
 }
 
-// MaxEffort returns the strongest effort level a provider/model honors, or
-// "xhigh" when the pair is unknown (the safest display assumption).
+// MaxEffort returns the strongest effort level in the vocabulary.
 func MaxEffort(provider, model string) string {
-	levels := EffortsFor(provider, model)
-	if len(levels) == 0 {
-		return "xhigh"
-	}
-	for i := len(levels) - 1; i >= 0; i-- {
-		if levels[i] != "off" {
-			return levels[i]
+	for i := len(EffortLevels) - 1; i >= 0; i-- {
+		if EffortLevels[i] != "off" {
+			return EffortLevels[i]
 		}
 	}
 	return "off"
 }
 
-// SupportsEffort reports whether an effort level is honored by the pair. A nil
-// capability table (unknown provider) accepts every level.
+// SupportsEffort reports whether an effort level is part of the vocabulary.
+// The client decides what to send; nothing is gated on provider capability.
 func SupportsEffort(provider, model, level string) bool {
 	level = strings.ToLower(strings.TrimSpace(level))
-	levels := EffortsFor(provider, model)
-	if len(levels) == 0 {
-		return level == "" || containsString(EffortLevels, level)
-	}
-	return level == "" || containsString(levels, level)
+	return level == "" || containsString(EffortLevels, level)
 }
 
-func effortFamilyFor(provider, model string) int {
-	// The model name wins over the provider: OpenRouter and Antigravity serve
-	// Claude and Gemini models through their own endpoints.
+// isDeepSeekModel reports whether the model is served by DeepSeek, which uses
+// its own reasoning_effort enum (none/low/high/max). The model name is the
+// signal because DeepSeek models are also served through custom base URLs and
+// OpenAI-compatible relays where the provider name says nothing.
+func isDeepSeekModel(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if i := strings.LastIndexByte(m, '/'); i >= 0 {
 		m = m[i+1:]
 	}
-	switch {
-	case strings.HasPrefix(m, "claude"):
-		return effortFamilyAnthropic
-	case strings.HasPrefix(m, "gemini"):
-		return effortFamilyGemini
-	case isOpenAIReasoningModel(m):
-		return effortFamilyOpenAI
-	}
-	p := strings.ToLower(strings.TrimSpace(provider))
-	switch p {
-	case "anthropic", "claude":
-		return effortFamilyAnthropic
-	case "gemini", "antigravity", "google", "vertex", "vertexai":
-		return effortFamilyGemini
-	case "openai-responses", "responses", "codex", "chatgpt":
-		return effortFamilyResponses
-	case "openai", "openrouter", "ollama", "lmstudio", "xai", "deepseek",
-		"groq", "mistral", "moonshot", "kimi", "zhipu", "qwen", "together",
-		"fireworks", "perplexity":
-		return effortFamilyOpenAI
-	}
-	return effortFamilyUnknown
-}
-
-// openAIEffortModel reports whether an OpenAI-compatible model exposes more
-// than the baseline effort knob (reasoning models also accept xhigh).
-func openAIEffortModel(model string) bool {
-	if isOpenAIReasoningModel(model) {
-		return true
-	}
-	m := strings.ToLower(strings.TrimSpace(model))
-	for _, marker := range []string{"reasoner", "-reasoning", "thinking", "qwq"} {
-		if strings.Contains(m, marker) {
-			return true
-		}
-	}
-	// DeepSeek R1 and friends: a trailing "-r1" or bare "r1".
-	if m == "r1" || strings.HasSuffix(m, "-r1") {
-		return true
-	}
-	return false
+	return strings.HasPrefix(m, "deepseek")
 }
 
 func containsString(list []string, want string) bool {

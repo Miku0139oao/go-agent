@@ -30,7 +30,7 @@ func (r *Router) commandBG(ctx context.Context, adapter Adapter, msg IncomingMes
 			r.reply(ctx, adapter, msg.Target, "A turn is starting — send /bg again in a moment.")
 			return
 		}
-		_, err := r.ensureRunner(ctx, ch, msg.Target)
+		_, err := r.ensureRunner(ctx, ch, msg.Target, false)
 		ch.mu.Unlock()
 		if err != nil {
 			r.reply(ctx, adapter, msg.Target, "Could not start background task: "+err.Error())

@@ -1304,8 +1304,22 @@ func (m *Model) submit() tea.Cmd {
 // /steer works too; other slash commands need the turn to finish first.
 func (m *Model) submitWhileBusy(value string) tea.Cmd {
 	if strings.HasPrefix(value, "/") {
-		if slashName(value) != "steer" {
-			m.appendNotice("a turn is running — use /steer <guidance> or wait for it to finish")
+		name := slashName(value)
+		if name != "steer" {
+			if SlashAllowsMidTurn(name) {
+				// The listings are lock-free, but their approve/discard
+				// subcommands apply staged file writes that can race the
+				// running turn's skill_manage/memory tools; those wait.
+				if reviewCommandApplies(value) {
+					m.appendNotice("a turn is running — approving or discarding staged writes waits for it to finish")
+					m.rerender()
+					return nil
+				}
+				m.input.Reset()
+				m.resetRefCompletion()
+				return m.executeSlash(value)
+			}
+			m.appendNotice("a turn is running — /steer <guidance> redirects it; /help /skills /memory /sessions /agents work now, other commands wait for the turn to finish")
 			m.rerender()
 			return nil
 		}

@@ -77,7 +77,7 @@ const helpText = `Available commands:
 /undo — remove the last turn from history
 /retry — undo the last turn and run its prompt again
 /export — send the session transcript as Markdown
-/effort [off|low|medium|high|xhigh] — show or set reasoning effort
+/effort [off|low|medium|high|xhigh|max] — show or set reasoning effort
 /skills — list available skills
 /skill <name> [args] — load an installed skill into the conversation and start a turn
 /memory — show MEMORY.md and USER.md snapshots with usage
@@ -879,7 +879,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		return
 	}
 
-	runner, err := r.ensureRunner(ctx, ch, msg.Target)
+	runner, err := r.ensureRunner(ctx, ch, msg.Target, true)
 	if err != nil {
 		r.reply(ctx, adapter, msg.Target, "Sorry — I could not start a session: "+err.Error())
 		return
@@ -1715,9 +1715,13 @@ func (l *liveTurn) sendFinal(ctx context.Context, text, replyTo string) {
 	_ = l.adapter.SendText(ctx, l.target, text)
 }
 
-// ensureRunner returns the chat's runner, resuming the most recent persisted
-// session for the chat on first use. ch.mu must be held.
-func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target) (*agent.SessionRunner, error) {
+// ensureRunner returns the chat's runner for a turn. On first use it resumes
+// the chat's most recent persisted session. resetIdle enables the
+// gateway.session_reset_seconds policy: when the chat's stored session has
+// been inactive longer than the window, the conversation starts a fresh
+// session instead of resuming the old one (read-only commands pass false so
+// they keep acting on the existing session). ch.mu must be held.
+func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target, resetIdle bool) (*agent.SessionRunner, error) {
 	// resetFresh marks a chat whose cached runner's stored session was
 	// deleted: the recovery starts a new session instead of resuming whatever
 	// older session the chat still has. FindLatestSessionByExternalChat would
@@ -1726,18 +1730,39 @@ func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target)
 	// the user already moved on from while the one-shot notice promises a
 	// fresh session.
 	resetFresh := false
+	window := time.Duration(0)
+	if resetIdle {
+		window = r.sessionResetWindow()
+	}
 	if ch.runner != nil {
 		gone, err := r.runnerSessionGone(ctx, ch.runner)
 		if err != nil {
 			return nil, fmt.Errorf("check session: %w", err)
 		}
-		if !gone {
-			return ch.runner, nil
+		if gone {
+			// The stored session was deleted while the chat was idle: reset
+			// before the turn so the user does not lose a message to the
+			// foreign key.
+			r.noteDeletedSession(ch, ch.runner)
+			resetFresh = true
+		} else {
+			if window > 0 {
+				if idle, expired := r.sessionIdleFor(ctx, ch.runner.SessionID(), window); expired {
+					if hasLiveBackgroundJobs(ch.runner) {
+						// A background job is still working in this session.
+						// Retiring the runner would strand the job where
+						// agent_manage can no longer list, steer or cancel it;
+						// the reset waits until the jobs finish.
+						return ch.runner, nil
+					}
+					r.noteIdleReset(ch, ch.runner.SessionID(), idle)
+					resetFresh = true
+				}
+			}
+			if !resetFresh {
+				return ch.runner, nil
+			}
 		}
-		// The stored session was deleted while the chat was idle: reset before
-		// the turn so the user does not lose a message to the foreign key.
-		r.noteDeletedSession(ch, ch.runner)
-		resetFresh = true
 	}
 	if r.cfg.Store == nil {
 		return nil, errors.New("router has no store")
@@ -1748,7 +1773,15 @@ func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target)
 		sess, err := r.cfg.Store.FindLatestSessionByExternalChat(ctx, ch.platform, ch.chatID)
 		switch {
 		case err == nil && sess != nil:
-			resumeID = sess.ID
+			if window > 0 {
+				if idle := r.now().Sub(sess.UpdatedAt); idle >= window {
+					r.noteIdleReset(ch, sess.ID, idle)
+				} else {
+					resumeID = sess.ID
+				}
+			} else {
+				resumeID = sess.ID
+			}
 		case errors.Is(err, store.ErrNotFound):
 			// Fresh chat: start a new session.
 		case err != nil:
@@ -1767,6 +1800,60 @@ func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target)
 	}
 	ch.runner = runner
 	return runner, nil
+}
+
+// sessionResetWindow returns the configured idle-reset window, or 0 when the
+// feature is off (the default).
+func (r *Router) sessionResetWindow() time.Duration {
+	seconds := r.config().Gateway.SessionResetSeconds
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// sessionIdleFor reports how long the stored session has been inactive and
+// whether that reaches the idle-reset window. A session row that cannot be
+// read (deleted concurrently) is not treated as idle-expired; the
+// gone-session path handles those.
+func (r *Router) sessionIdleFor(ctx context.Context, sessionID string, window time.Duration) (time.Duration, bool) {
+	if r.cfg.Store == nil {
+		return 0, false
+	}
+	sess, err := r.cfg.Store.GetSession(ctx, sessionID)
+	if err != nil {
+		return 0, false
+	}
+	idle := r.now().Sub(sess.UpdatedAt)
+	return idle, idle >= window
+}
+
+// hasLiveBackgroundJobs reports whether the runner still has background
+// subagent jobs in flight. An idle reset retires the runner and rebinds the
+// chat's delegate, which would strand those jobs where agent_manage can no
+// longer list, steer or cancel them; the reset waits until they finish.
+func hasLiveBackgroundJobs(runner *agent.SessionRunner) bool {
+	if runner == nil {
+		return false
+	}
+	jobs := runner.AgentJobs()
+	return jobs != nil && jobs.LiveCount() > 0
+}
+
+// noteIdleReset retires the chat's cached runner (when one is live) and
+// records a one-shot notice: the conversation was inactive long enough that
+// this turn starts a fresh session. ch.mu must be held.
+func (r *Router) noteIdleReset(ch *chatState, sessionID string, idle time.Duration) {
+	r.logf("gateway: chat %s: session %s idle for %s; starting a fresh session",
+		ch.key, shortSessionID(sessionID), idle.Round(time.Second))
+	if ch.runner != nil {
+		ch.retireRunner(ch.runner)
+		ch.runner = nil
+		ch.setDelegate(nil)
+	}
+	ch.sessionNotice = fmt.Sprintf(
+		"(This chat was idle for %s; this message starts a new session.)\n\n",
+		idle.Round(time.Second))
 }
 
 // ensureExistingRunner returns the chat's runner, resuming a persisted session
@@ -2365,7 +2452,7 @@ func (r *Router) commandModel(ctx context.Context, ch *chatState, target Target,
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 
-	runner, err := r.ensureRunner(ctx, ch, target)
+	runner, err := r.ensureRunner(ctx, ch, target, false)
 	if err != nil {
 		return "Could not start a session: " + err.Error()
 	}
@@ -2503,7 +2590,7 @@ func (r *Router) commandRetry(ctx context.Context, adapter Adapter, msg Incoming
 func (r *Router) commandExport(ctx context.Context, ch *chatState, target Target) string {
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	runner, err := r.ensureRunner(ctx, ch, target)
+	runner, err := r.ensureRunner(ctx, ch, target, false)
 	if err != nil {
 		return "Could not start a session: " + err.Error()
 	}
@@ -2522,7 +2609,7 @@ func (r *Router) commandEffort(ctx context.Context, ch *chatState, target Target
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
 
-	runner, err := r.ensureRunner(ctx, ch, target)
+	runner, err := r.ensureRunner(ctx, ch, target, false)
 	if err != nil {
 		return "Could not start a session: " + err.Error()
 	}
@@ -2536,9 +2623,26 @@ func (r *Router) commandEffort(ctx context.Context, ch *chatState, target Target
 		arg = ""
 	}
 	if err := runner.SetReasoningEffort(arg); err != nil {
-		return "Usage: /effort [off|low|medium|high|xhigh|default]"
+		return "Usage: /effort [off|low|medium|high|xhigh|max|default]"
 	}
+	// Setting the level is an act on this session, like /model: refresh the
+	// stored activity so the automatic idle reset does not retire this runner
+	// on the very next message and silently drop the level the user just set.
+	r.touchSessionActivity(ctx, runner)
 	return "Reasoning effort set to " + effortLabel(runner.ReasoningEffort()) + "."
+}
+
+// touchSessionActivity bumps the stored session's updated_at without changing
+// any field, marking explicit user interaction for the idle-reset policy. A
+// failure is logged, never surfaced: the command itself already succeeded and
+// the worst case is an idle reset later forgetting the in-memory change.
+func (r *Router) touchSessionActivity(ctx context.Context, runner *agent.SessionRunner) {
+	if r.cfg.Store == nil || runner == nil {
+		return
+	}
+	if err := r.cfg.Store.UpdateSession(ctx, runner.SessionID(), "", "", ""); err != nil {
+		r.logf("gateway: touch session %s: %v", shortSessionID(runner.SessionID()), err)
+	}
 }
 
 // skillsSummary renders /skills.
