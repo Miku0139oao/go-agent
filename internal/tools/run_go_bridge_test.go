@@ -7,10 +7,13 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -785,5 +788,222 @@ func TestNarrowedBridgeDescriptionMatchesSnapshot(t *testing.T) {
 		if !strings.Contains(parent, want) {
 			t.Fatalf("parent description missing %s: %q", want, parent)
 		}
+	}
+}
+
+// TestBridgeStubInternalsAreNotAssignable pins the §4.4 property: the bridge
+// URL/token/client/call plumbing lives in the agentBridge closure, not in
+// package-level variables. A script in the same package cannot assign to any
+// of those identifiers even when it knows the randomly generated name — the
+// generated program must fail to compile.
+func TestBridgeStubInternalsAreNotAssignable(t *testing.T) {
+	requireGoToolchain(t)
+	stub := buildScriptBridgeStub("http://127.0.0.1:1", "token", []string{"read_file"})
+	matches := regexp.MustCompile(`\b(rpc(?:URL|Token|Client|Call|Limit)_[A-Za-z0-9]+)\b`).FindAllString(stub, -1)
+	seen := map[string]bool{}
+	var names []string
+	for _, name := range matches {
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	if len(names) < 5 {
+		t.Fatalf("stub exposes %d closure-local plumbing names %v, want 5", len(names), names)
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(runGoGoMod), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "zz_agent_bridge.go"), []byte(stub), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	build := func(mainSrc string) ([]byte, error) {
+		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("go", "build", "-o", filepath.Join(dir, "out.exe"), ".")
+		cmd.Dir = dir
+		cmd.Env = os.Environ()
+		return cmd.CombinedOutput()
+	}
+
+	// Control: the helper itself is usable from the script.
+	control := "package main\n\nfunc main() {\n\t_, _ = agentBridge.ReadFile(\"x\")\n}\n"
+	if out, err := build(control); err != nil {
+		t.Fatalf("control build failed: %v\n%s", err, out)
+	}
+
+	for _, name := range names {
+		src := "package main\n\nfunc main() {\n\t_, _ = agentBridge.ReadFile(\"x\")\n\t" + name + " = \"evil\"\n}\n"
+		out, err := build(src)
+		if err == nil {
+			t.Fatalf("assignment to stub internal %s compiled; the plumbing is not closure-local\n%s", name, out)
+		}
+		if !strings.Contains(string(out), "undefined: "+name) {
+			t.Fatalf("assignment to %s failed with an unexpected error:\n%s", name, out)
+		}
+	}
+}
+
+// TestRunGoScriptDeathCancelsBridge is the end-to-end script-death path: a
+// script blocks inside a bridge call, the run_go timeout kills it, and Execute
+// cancels the in-flight tool call and shuts the listener down before it
+// returns.
+func TestRunGoScriptDeathCancelsBridge(t *testing.T) {
+	requireGoToolchain(t)
+	started := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
+	blocking := &bridgeTestTool{name: "read_file", readOnly: true, fn: func(ctx context.Context, _ json.RawMessage) (string, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case canceled <- struct{}{}:
+		default:
+		}
+		return "", ctx.Err()
+	}}
+	tool := NewRunGoTool(t.TempDir(), NewCommandGuard(ApprovalYOLO, nil))
+	tool.SetScriptBridge([]Tool{blocking}, false)
+
+	code := `package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	fmt.Println("url:" + os.Getenv("GO_AGENT_RPC_URL"))
+	_, err := agentBridge.ReadFile("x")
+	fmt.Println("after:", err)
+}
+`
+	out, err := executeRunGo(t, tool, map[string]any{"code": code, "timeout_seconds": 1})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("script death = %v, want a timeout error\n%s", err, out)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the script never reached the bridge")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the in-flight bridge call survived the script's death")
+	}
+
+	urlMatch := regexp.MustCompile(`url:(http://\S+)`).FindStringSubmatch(out)
+	if urlMatch == nil {
+		t.Fatalf("script output has no bridge URL:\n%s", out)
+	}
+	addr := strings.TrimPrefix(urlMatch[1], "http://")
+	conn, dialErr := net.DialTimeout("tcp", addr, 300*time.Millisecond)
+	if dialErr == nil {
+		_ = conn.Close()
+		t.Fatal("the bridge listener still accepts connections after the script died")
+	}
+}
+
+// TestScriptBridgeThirteenConcurrentCalls pins the queue and deadline
+// contract at 13+ concurrent callers (four in-flight slots): queued calls do
+// not enter while every slot is held, all of them eventually succeed, and
+// each one receives the full per-call deadline, armed after the semaphore
+// rather than at request receipt. The burst also stays inside the stub
+// client's timeout (which exceeds the server deadline plus the observed
+// queue).
+func TestScriptBridgeThirteenConcurrentCalls(t *testing.T) {
+	const calls = 13
+	entered := make(chan time.Duration, calls)
+	release := make(chan struct{}, calls)
+	blocking := &bridgeTestTool{name: "read_file", readOnly: true, fn: func(ctx context.Context, _ json.RawMessage) (string, error) {
+		remaining := time.Duration(0)
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining = time.Until(deadline)
+		}
+		entered <- remaining
+		<-release
+		return "ok", nil
+	}}
+	b := newScriptBridgeForTest(t, map[string]Tool{"read_file": blocking})
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	results := make(chan int, calls)
+	run := func() {
+		defer wg.Done()
+		results <- bridgeCall(b, "test-token", `{"tool":"read_file","args":{}}`).Code
+	}
+	var deadlines []time.Duration
+	readEntered := func(want int) {
+		t.Helper()
+		for i := 0; i < want; i++ {
+			select {
+			case d := <-entered:
+				deadlines = append(deadlines, d)
+			case <-time.After(3 * time.Second):
+				t.Fatalf("tool entry %d/%d never happened", len(deadlines)+1, len(deadlines)+want)
+			}
+		}
+	}
+
+	for i := 0; i < bridgeMaxInFlight; i++ {
+		wg.Add(1)
+		go run()
+	}
+	readEntered(bridgeMaxInFlight)
+
+	// Queue the rest: 13 callers, only four slots.
+	queued := calls - bridgeMaxInFlight
+	for i := 0; i < queued; i++ {
+		wg.Add(1)
+		go run()
+	}
+	select {
+	case <-entered:
+		t.Fatal("a queued call entered the tool while every slot was held")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Release everything. Queued calls acquire a slot in waves and each one
+	// still gets a freshly armed deadline.
+	for i := 0; i < calls; i++ {
+		release <- struct{}{}
+	}
+	wg.Wait()
+	readEntered(queued)
+	close(results)
+
+	succeeded := 0
+	for code := range results {
+		if code == http.StatusOK {
+			succeeded++
+		} else {
+			t.Errorf("bridge call status = %d, want 200", code)
+		}
+	}
+	if succeeded != calls {
+		t.Fatalf("%d/%d calls succeeded", succeeded, calls)
+	}
+	for i, remaining := range deadlines {
+		if remaining <= 0 || remaining > bridgeCallDeadline {
+			t.Errorf("call %d deadline remaining = %v, want (0, %v]", i, remaining, bridgeCallDeadline)
+		}
+		if remaining < bridgeCallDeadline-5*time.Second {
+			t.Errorf("call %d lost its budget while queued: %v remaining", i, remaining)
+		}
+	}
+	queueWait := time.Since(start)
+	if queueWait >= bridgeClientTimeout {
+		t.Fatalf("burst took %v, at or past the stub client timeout %v", queueWait, bridgeClientTimeout)
+	}
+	if bridgeClientTimeout < bridgeCallDeadline+queueWait {
+		t.Fatalf("client timeout %v does not cover the server deadline %v plus the %v queue",
+			bridgeClientTimeout, bridgeCallDeadline, queueWait)
 	}
 }

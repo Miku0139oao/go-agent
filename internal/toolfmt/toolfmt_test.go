@@ -176,6 +176,69 @@ func TestFitPathKeepsBasename(t *testing.T) {
 	}
 }
 
+// TestFitPathBasenameBudgets pins MUST-4 with fixed expected strings for every
+// budget from 8 to 25: the basename survives whenever it can, the remaining
+// budget goes to the directory tail behind one leading ellipsis, and a full
+// path that fits is returned untouched. Wide runes never straddle the
+// boundary (the CJK case at 9/10 gives back a cell).
+func TestFitPathBasenameBudgets(t *testing.T) {
+	cases := []struct {
+		path   string
+		budget int
+		want   string
+	}{
+		{"pkg/dir/sub/file.go", 8, "…file.go"},
+		{"pkg/dir/sub/file.go", 9, "…/file.go"},
+		{"pkg/dir/sub/file.go", 10, "…b/file.go"},
+		{"pkg/dir/sub/file.go", 11, "…ub/file.go"},
+		{"pkg/dir/sub/file.go", 12, "…sub/file.go"},
+		{"pkg/dir/sub/file.go", 13, "…/sub/file.go"},
+		{"pkg/dir/sub/file.go", 14, "…r/sub/file.go"},
+		{"pkg/dir/sub/file.go", 15, "…ir/sub/file.go"},
+		{"pkg/dir/sub/file.go", 16, "…dir/sub/file.go"},
+		{"pkg/dir/sub/file.go", 17, "…/dir/sub/file.go"},
+		{"pkg/dir/sub/file.go", 18, "…g/dir/sub/file.go"},
+		{"pkg/dir/sub/file.go", 19, "pkg/dir/sub/file.go"},
+		{"pkg/dir/sub/file.go", 20, "pkg/dir/sub/file.go"},
+		{"pkg/dir/sub/file.go", 21, "pkg/dir/sub/file.go"},
+		{"pkg/dir/sub/file.go", 22, "pkg/dir/sub/file.go"},
+		{"pkg/dir/sub/file.go", 23, "pkg/dir/sub/file.go"},
+		{"pkg/dir/sub/file.go", 24, "pkg/dir/sub/file.go"},
+		{"pkg/dir/sub/file.go", 25, "pkg/dir/sub/file.go"},
+		{"src/深層/檔案.go", 8, "…檔案.go"},
+		{"src/深層/檔案.go", 9, "…/檔案.go"},
+		{"src/深層/檔案.go", 10, "…/檔案.go"},
+		{"src/深層/檔案.go", 11, "…層/檔案.go"},
+		{"src/深層/檔案.go", 12, "…層/檔案.go"},
+		{"src/深層/檔案.go", 13, "…深層/檔案.go"},
+		{"src/深層/檔案.go", 14, "…/深層/檔案.go"},
+		{"src/深層/檔案.go", 15, "…c/深層/檔案.go"},
+		{"src/深層/檔案.go", 16, "src/深層/檔案.go"},
+		{"src/深層/檔案.go", 17, "src/深層/檔案.go"},
+		{"src/深層/檔案.go", 18, "src/深層/檔案.go"},
+		{"src/深層/檔案.go", 19, "src/深層/檔案.go"},
+		{"src/深層/檔案.go", 20, "src/深層/檔案.go"},
+		{"src/深層/檔案.go", 21, "src/深層/檔案.go"},
+		{"src/深層/檔案.go", 22, "src/深層/檔案.go"},
+		{"src/深層/檔案.go", 23, "src/深層/檔案.go"},
+		{"src/深層/檔案.go", 24, "src/深層/檔案.go"},
+		{"src/深層/檔案.go", 25, "src/深層/檔案.go"},
+	}
+	for _, tc := range cases {
+		got := Fit(tc.path, tc.budget, Path)
+		if got != tc.want {
+			t.Errorf("Fit(%q, %d, Path) = %q, want %q", tc.path, tc.budget, got, tc.want)
+		}
+		if w := ansi.StringWidth(got); w > tc.budget {
+			t.Errorf("Fit(%q, %d, Path) = %q is %d cells, over budget", tc.path, tc.budget, got, w)
+		}
+		base := tc.path[strings.LastIndexByte(tc.path, '/')+1:]
+		if ansi.StringWidth(base) <= tc.budget && !strings.HasSuffix(got, base) {
+			t.Errorf("Fit(%q, %d, Path) = %q lost the basename %q", tc.path, tc.budget, got, base)
+		}
+	}
+}
+
 func TestEndStatusWhitelist(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -250,6 +313,9 @@ func TestDurationBuckets(t *testing.T) {
 		59*time.Second + 600*time.Millisecond: "59.6s",
 		90 * time.Second:                      "1m30s",
 		61*time.Minute + 29*time.Second:       "1h1m0s",
+		// The duration cap: a huge (or corrupt) measurement must stay a
+		// printable string, not wrap or overflow the meta column.
+		time.Duration(1<<63 - 1): "2562047h47m0s",
 	}
 	for d, want := range cases {
 		if got := Duration(d); got != want {
@@ -264,6 +330,7 @@ func TestLiveDurationIsCoarse(t *testing.T) {
 		1400 * time.Millisecond:               "1s",
 		59*time.Second + 600*time.Millisecond: "1m0s",
 		61*time.Minute + 29*time.Second:       "1h1m0s",
+		time.Duration(1<<63 - 1):              "2562047h47m0s",
 	}
 	for d, want := range cases {
 		if got := LiveDuration(d); got != want {

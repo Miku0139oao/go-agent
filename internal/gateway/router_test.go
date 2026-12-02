@@ -2623,3 +2623,52 @@ func TestLiveTurnEvictedToolEndCountsOnce(t *testing.T) {
 		t.Fatalf("orphan end total = %d, want %d", total, n+1)
 	}
 }
+
+// TestRouterNonEditableSendsFinalAnswerOnly pins the non-editable platform
+// contract: no progress traffic of any kind reaches the platform while the
+// turn runs, and the turn produces exactly one message — the final answer.
+func TestRouterNonEditableSendsFinalAnswerOnly(t *testing.T) {
+	f := newRouterFixture(t, echoTool{})
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	f.provider.setFn(func(ctx context.Context, _ llm.ChatRequest) (*llm.CompletionResponse, error) {
+		if calls.Add(1) == 1 {
+			return &llm.CompletionResponse{ToolCalls: []llm.ToolCall{{
+				ID: "call-1", Name: "echo_extra", Arguments: "{}",
+			}}}, nil
+		}
+		startOnce.Do(func() { close(started) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return &llm.CompletionResponse{Content: "Only the answer."}, nil
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.send("chat-plain", "do the thing")
+	}()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the turn never reached its second model call")
+	}
+	if got := f.adapter.sentMessages(); len(got) != 0 {
+		t.Fatalf("non-editable platform received progress traffic mid-turn: %+v", got)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the turn did not finish")
+	}
+	texts := f.adapter.sentTexts()
+	if len(texts) != 1 || texts[0] != "Only the answer." {
+		t.Fatalf("sent texts = %q, want exactly the final answer", texts)
+	}
+}

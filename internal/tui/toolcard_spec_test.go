@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -215,5 +216,129 @@ func TestToolCardCancelledWithErrorStaysCancelled(t *testing.T) {
 	}
 	if !strings.Contains(expanded, "status: canceled") {
 		t.Fatalf("expanded cancelled card lost its status line: %q", expanded)
+	}
+}
+
+// TestToolCardStateWidthArgMatrix pins the full render matrix: four states
+// (running, success, failed, cancelled) × five widths × four argument shapes
+// (ASCII, CJK, key=value, empty). Folded states stay exactly one line, a
+// failure unfolds, every line fits the transcript, the status glyph is right,
+// and no raw JSON leaks into model-visible chrome. The event→status wiring is
+// covered by the dedicated tests above; this matrix drives the renderer.
+func TestToolCardStateWidthArgMatrix(t *testing.T) {
+	type fixture struct{ name, args string }
+	fixtures := []fixture{
+		{"read_file", `{"path":"internal/tui/components.go"}`},
+		{"read_file", `{"path":"專案/內部/元件/超長的中文檔名測試.go"}`},
+		{"mystery_tool", `{"workng_dir":"/tmp/a b","n":2}`},
+		{"skills_list", ``},
+		{"skills_list", `{}`},
+	}
+	type state struct {
+		name     string
+		status   toolfmt.Status
+		running  bool
+		duration time.Duration
+		output   string
+		err      error
+		glyph    string
+		folded   bool
+	}
+	states := []state{
+		{name: "running", status: toolfmt.Running, running: true, glyph: "◌", folded: true},
+		{name: "success", status: toolfmt.OK, duration: 1230 * time.Millisecond, output: "ok", glyph: "✓", folded: true},
+		{name: "failed", status: toolfmt.Failed, duration: 1200 * time.Millisecond, output: "boom", err: errors.New("boom"), glyph: "✗", folded: false},
+		{name: "cancelled", status: toolfmt.Cancelled, duration: 900 * time.Millisecond, output: "status: canceled", err: context.Canceled, glyph: "⊘", folded: true},
+	}
+	for _, width := range []int{40, 60, 80, 100, 140} {
+		for _, fx := range fixtures {
+			for _, st := range states {
+				name := fmt.Sprintf("%s/%d/%s/%q", st.name, width, fx.name, fx.args)
+				t.Run(name, func(t *testing.T) {
+					m := newBlockModel(t)
+					_, _ = m.Update(tea.WindowSizeMsg{Width: width, Height: 30})
+					analysis := toolfmt.Analyze(fx.name, fx.args)
+					b := &block{kind: blockTool, folded: st.folded, at: time.Now(), tool: &toolCard{
+						id: "matrix", name: fx.name, args: fx.args,
+						summary: analysis.Summary, kind: analysis.Kind, fields: analysis.Fields,
+						status: st.status, running: st.running, duration: st.duration,
+						output: st.output, err: st.err,
+					}}
+					lines := m.renderedBlockLines(b)
+					if st.folded && len(lines) != 1 {
+						t.Fatalf("folded card rendered %d lines: %q", len(lines), lines)
+					}
+					for i, ln := range lines {
+						if w := ansi.StringWidth(ln); w > m.contentWidth() {
+							t.Fatalf("line %d is %d cells, want <= %d: %q", i, w, m.contentWidth(), stripANSI(ln))
+						}
+					}
+					plain := stripANSI(strings.Join(lines, "\n"))
+					if !strings.Contains(stripANSI(lines[0]), st.glyph) {
+						t.Fatalf("header %q missing the %s glyph", stripANSI(lines[0]), st.glyph)
+					}
+					if strings.Contains(plain, `{"`) || strings.Contains(plain, `":`) {
+						t.Fatalf("raw JSON leaked into the card: %q", plain)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestToolCardStatusRowWhenNameCannotFit pins the L3 fallback of the header
+// budget ladder: when the reserved meta leaves no room for the name, the card
+// drops the name and keeps one status row that still ends exactly at the
+// content edge. The duration cap is exercised separately.
+func TestToolCardStatusRowWhenNameCannotFit(t *testing.T) {
+	m := newBlockModel(t)
+	// width 18 -> contentWidth() == 16, the minimum. A long-but-fitting meta
+	// (11 cells + "· ") forces L3: 16 - 1(meta gap) - 13(meta) < prefix.
+	duration := 123456 * time.Hour
+	if got := toolfmt.Duration(duration); got != "123456h0m0s" {
+		t.Fatalf("duration = %q", got)
+	}
+	b := toolCardAt(t, m, 18, "read_file", `{"path":"internal/tui/components.go"}`)
+	endTool(t, m, b, "ok", nil, duration)
+
+	lines := m.renderedBlockLines(b)
+	if len(lines) != 1 {
+		t.Fatalf("L3 card wrapped to %d lines: %q", len(lines), lines)
+	}
+	plain := stripANSI(lines[0])
+	if strings.Contains(plain, "read_file") {
+		t.Fatalf("L3 card kept a name that cannot fit: %q", plain)
+	}
+	if !strings.Contains(plain, "✓") || !strings.Contains(plain, "123456h0m0s") {
+		t.Fatalf("L3 status row lost the glyph or meta: %q", plain)
+	}
+	if w := ansi.StringWidth(lines[0]); w != m.contentWidth() {
+		t.Fatalf("L3 status row is %d cells, want exactly %d: %q", w, m.contentWidth(), plain)
+	}
+
+	// The expanded header follows the same ladder with the ▾ marker.
+	b.folded = false
+	b.touch()
+	lines = m.renderedBlockLines(b)
+	plain = stripANSI(lines[0])
+	if !strings.Contains(plain, "▾") || strings.Contains(plain, "read_file") {
+		t.Fatalf("expanded L3 header = %q", plain)
+	}
+	for i, ln := range lines {
+		if w := ansi.StringWidth(ln); w > m.contentWidth() {
+			t.Fatalf("expanded L3 line %d is %d cells: %q", i, w, stripANSI(ln))
+		}
+	}
+
+	// The duration cap must degrade gracefully at the same width: even the
+	// maximum duration may not wrap the card.
+	cap := toolCardAt(t, m, 18, "read_file", `{"path":"x"}`)
+	endTool(t, m, cap, "ok", nil, time.Duration(1<<63-1))
+	lines = m.renderedBlockLines(cap)
+	if len(lines) != 1 {
+		t.Fatalf("duration-cap card rendered %d lines: %q", len(lines), lines)
+	}
+	if w := ansi.StringWidth(lines[0]); w > m.contentWidth() {
+		t.Fatalf("duration-cap card is %d cells: %q", w, stripANSI(lines[0]))
 	}
 }
