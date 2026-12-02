@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -214,6 +215,12 @@ type Config struct {
 	// Fallback selects an alternate provider/model when the primary fails.
 	// It is disabled (and ignored) while Model is empty.
 	Fallback FallbackConfig `yaml:"fallback"`
+	// Credentials configures ordered API-key pools per provider kind. It is
+	// ignored in subscription auth mode and inert for unknown provider kinds.
+	Credentials CredentialsConfig `yaml:"credentials"`
+	// FallbackProviders is the ordered fallback chain, tried after primary
+	// retries are exhausted. When non-empty it wins over legacy Fallback.
+	FallbackProviders []FallbackProviderConfig `yaml:"fallback_providers"`
 	// Guardrails tunes the tool-loop guardrail controller (repeat/stall
 	// detection and per-turn tool caps). Zero fields keep the built-in
 	// defaults, so an absent section is exactly the historical behavior.
@@ -550,6 +557,37 @@ func (f FallbackConfig) ResolveAPIKey(defaultProvider string) string {
 	return resolveAPIKeyFromEnv(f.APIKeyEnv, provider)
 }
 
+// CredentialConfig is one API key slot in a provider's ordered pool. Only the
+// name of an environment variable is accepted; inline secrets belong in .env.
+type CredentialConfig struct {
+	Env string `yaml:"env"`
+	// BaseURL optionally gives this key its own endpoint.
+	BaseURL string `yaml:"base_url,omitempty"`
+}
+
+// CredentialsConfig configures per-provider ordered API-key pools. Pools are
+// ignored in subscription auth mode, where one OAuth credential serves every
+// request.
+type CredentialsConfig struct {
+	// AuthCooldownSeconds rests a key after a 401/403; zero means 600.
+	AuthCooldownSeconds int `yaml:"auth_cooldown_seconds"`
+	// RateLimitCooldownSeconds rests a key after a 429 (a larger Retry-After
+	// wins); zero means 60.
+	RateLimitCooldownSeconds int                           `yaml:"rate_limit_cooldown_seconds"`
+	Providers                map[string][]CredentialConfig `yaml:"providers,omitempty"`
+}
+
+// FallbackProviderConfig is one entry of the ordered fallback chain. Model is
+// required; Reasons restricts which failures route to this provider (empty
+// means the default transient set; "auth" must be listed explicitly).
+type FallbackProviderConfig struct {
+	Provider  string   `yaml:"provider"`
+	Model     string   `yaml:"model"`
+	BaseURL   string   `yaml:"base_url,omitempty"`
+	APIKeyEnv string   `yaml:"api_key_env,omitempty"`
+	Reasons   []string `yaml:"reasons,omitempty"`
+}
+
 // GuardrailsConfig tunes the tool-loop guardrail controller. Every zero field
 // keeps the built-in default (the historical constants), so omitting the
 // section reproduces the previous behavior exactly.
@@ -673,6 +711,98 @@ func (r RetentionConfig) validate() error {
 		if field.value < -1 {
 			return fmt.Errorf("config: %s must be -1 or greater, got %d", field.key, field.value)
 		}
+	}
+	return nil
+}
+
+// envNamePattern matches a POSIX-style environment variable name. Credential
+// entries may only reference variables; inline secrets never appear in YAML.
+var envNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// validFallbackReasons is the set of reason keys accepted in fallback_providers.
+var validFallbackReasons = map[string]struct{}{
+	"rate_limit": {},
+	"overloaded": {},
+	"server":     {},
+	"transport":  {},
+	"timeout":    {},
+	"setup":      {},
+	"auth":       {},
+}
+
+// validate rejects impossible credential-pool settings: unknown provider
+// kinds, malformed environment variable names, duplicate keys and bad URLs.
+func (c CredentialsConfig) validate() error {
+	if c.AuthCooldownSeconds < 0 {
+		return fmt.Errorf("config: credentials.auth_cooldown_seconds must not be negative, got %d", c.AuthCooldownSeconds)
+	}
+	if c.RateLimitCooldownSeconds < 0 {
+		return fmt.Errorf("config: credentials.rate_limit_cooldown_seconds must not be negative, got %d", c.RateLimitCooldownSeconds)
+	}
+	for kind, entries := range c.Providers {
+		normalizedKind := strings.ToLower(strings.TrimSpace(kind))
+		if _, ok := knownProviders[normalizedKind]; !ok {
+			return fmt.Errorf("config: credentials.providers names unknown provider %q", kind)
+		}
+		seen := map[string]struct{}{}
+		for i, entry := range entries {
+			env := strings.TrimSpace(entry.Env)
+			if env == "" {
+				return fmt.Errorf("config: credentials.providers.%s[%d].env must not be empty", kind, i)
+			}
+			if !envNamePattern.MatchString(env) {
+				return fmt.Errorf("config: credentials.providers.%s[%d].env %q is not a valid environment variable name", kind, i, entry.Env)
+			}
+			if _, dup := seen[env]; dup {
+				return fmt.Errorf("config: credentials.providers.%s lists %s twice", kind, env)
+			}
+			seen[env] = struct{}{}
+			if err := validateOptionalBaseURL(fmt.Sprintf("credentials.providers.%s[%d].base_url", kind, i), entry.BaseURL); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// validateFallbackProviders rejects malformed ordered fallback chain entries.
+func (c *Config) validateFallbackProviders() error {
+	for i, fb := range c.FallbackProviders {
+		kind := strings.ToLower(strings.TrimSpace(fb.Provider))
+		if _, ok := knownProviders[kind]; !ok {
+			return fmt.Errorf("config: fallback_providers[%d].provider %q is not a known provider", i, fb.Provider)
+		}
+		if strings.TrimSpace(fb.Model) == "" {
+			return fmt.Errorf("config: fallback_providers[%d].model must not be empty", i)
+		}
+		if err := validateOptionalBaseURL(fmt.Sprintf("fallback_providers[%d].base_url", i), fb.BaseURL); err != nil {
+			return err
+		}
+		if env := strings.TrimSpace(fb.APIKeyEnv); env != "" && !envNamePattern.MatchString(env) {
+			return fmt.Errorf("config: fallback_providers[%d].api_key_env %q is not a valid environment variable name", i, fb.APIKeyEnv)
+		}
+		for _, reason := range fb.Reasons {
+			key := strings.ToLower(strings.TrimSpace(reason))
+			if key == "" {
+				return fmt.Errorf("config: fallback_providers[%d].reasons contains an empty entry", i)
+			}
+			if _, ok := validFallbackReasons[key]; !ok {
+				return fmt.Errorf("config: fallback_providers[%d].reasons contains unknown reason %q", i, reason)
+			}
+		}
+	}
+	return nil
+}
+
+// validateOptionalBaseURL accepts empty or an absolute http(s) URL.
+func validateOptionalBaseURL(key, raw string) error {
+	base := strings.TrimSpace(raw)
+	if base == "" {
+		return nil
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("config: invalid %s %q", key, raw)
 	}
 	return nil
 }
@@ -975,6 +1105,10 @@ func DefaultConfig() *Config {
 			InitialBackoffMs: DefaultRetryInitialBackoffMs,
 			MaxBackoffMs:     DefaultRetryMaxBackoffMs,
 		},
+		Credentials: CredentialsConfig{
+			AuthCooldownSeconds:      600,
+			RateLimitCooldownSeconds: 60,
+		},
 		Guardrails: GuardrailsConfig{
 			ExactWarn:              2,
 			ExactBlock:             5,
@@ -1069,6 +1203,20 @@ func (c *Config) registerActiveSecrets() {
 	for _, hook := range c.Webhook.Hooks {
 		redact.RegisterSecret(strings.TrimSpace(os.Getenv(hook.SecretEnv)))
 	}
+	for _, entries := range c.Credentials.Providers {
+		for _, entry := range entries {
+			redact.RegisterSecret(strings.TrimSpace(os.Getenv(entry.Env)))
+		}
+	}
+	for _, fb := range c.FallbackProviders {
+		redact.RegisterSecret(fb.ResolveAPIKey())
+	}
+}
+
+// ResolveAPIKey returns the API key for one ordered fallback entry, honoring
+// an explicit api_key_env and otherwise the provider's conventional variable.
+func (f FallbackProviderConfig) ResolveAPIKey() string {
+	return resolveAPIKeyFromEnv(f.APIKeyEnv, f.Provider)
 }
 
 // applyDefaults fills every zero/empty field with its default. Fields are
@@ -1259,6 +1407,41 @@ func (c *Config) applyDefaults() {
 	if c.Retention.VacuumMinFreedMB == 0 {
 		c.Retention.VacuumMinFreedMB = d.Retention.VacuumMinFreedMB
 	}
+	// Credentials: zero cooldowns mean the documented defaults; negative
+	// values are preserved so Validate rejects them. Provider kinds are
+	// lowercased to match the runtime lookup, and entries are trimmed.
+	if c.Credentials.AuthCooldownSeconds == 0 {
+		c.Credentials.AuthCooldownSeconds = d.Credentials.AuthCooldownSeconds
+	}
+	if c.Credentials.RateLimitCooldownSeconds == 0 {
+		c.Credentials.RateLimitCooldownSeconds = d.Credentials.RateLimitCooldownSeconds
+	}
+	if len(c.Credentials.Providers) > 0 {
+		normalized := make(map[string][]CredentialConfig, len(c.Credentials.Providers))
+		for kind, entries := range c.Credentials.Providers {
+			key := strings.ToLower(strings.TrimSpace(kind))
+			trimmed := make([]CredentialConfig, len(entries))
+			for i, entry := range entries {
+				entry.Env = strings.TrimSpace(entry.Env)
+				entry.BaseURL = strings.TrimSpace(entry.BaseURL)
+				trimmed[i] = entry
+			}
+			normalized[key] = append(normalized[key], trimmed...)
+		}
+		c.Credentials.Providers = normalized
+	}
+	for i := range c.FallbackProviders {
+		fb := &c.FallbackProviders[i]
+		fb.Provider = strings.ToLower(strings.TrimSpace(fb.Provider))
+		fb.Model = strings.TrimSpace(fb.Model)
+		fb.BaseURL = strings.TrimSpace(fb.BaseURL)
+		fb.APIKeyEnv = strings.TrimSpace(fb.APIKeyEnv)
+		// Reasons keep empty entries so Validate can reject them rather than
+		// silently widening the set; unknown entries fail there too.
+		for j, reason := range fb.Reasons {
+			fb.Reasons[j] = strings.ToLower(strings.TrimSpace(reason))
+		}
+	}
 }
 
 // Validate reports settings that are out of range or unknown. It is called by
@@ -1386,6 +1569,12 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.Retention.validate(); err != nil {
+		return err
+	}
+	if err := c.Credentials.validate(); err != nil {
+		return err
+	}
+	if err := c.validateFallbackProviders(); err != nil {
 		return err
 	}
 	for role, aux := range map[string]AuxModelConfig{
@@ -1655,6 +1844,18 @@ func DefaultYAML() string {
 	b.WriteString("#   max_retries         retries after the first attempt (0 disables retries)\n")
 	b.WriteString("#   initial_backoff_ms  first retry delay in milliseconds\n")
 	b.WriteString("#   max_backoff_ms      cap for the exponential backoff\n\n")
+	b.WriteString("# credentials configures ordered API-key pools per provider kind. Only\n")
+	b.WriteString("# env var names are accepted; secrets belong in .env. Pools are ignored\n")
+	b.WriteString("# in subscription auth mode. A rotation consumes retry budget, so a pool\n")
+	b.WriteString("# needs retry.max_retries >= len(pool)-1 to try every key in one request.\n")
+	b.WriteString("#   auth_cooldown_seconds        rest a key after 401/403 (0 = 600)\n")
+	b.WriteString("#   rate_limit_cooldown_seconds  rest a key after 429 (0 = 60; Retry-After wins)\n")
+	b.WriteString("#   providers.<kind>: [{env: NAME, base_url: optional}]\n\n")
+	b.WriteString("# fallback_providers is the ordered chain tried after primary retries are\n")
+	b.WriteString("# exhausted. When non-empty it wins over the legacy fallback section.\n")
+	b.WriteString("# Each entry needs provider + model; reasons defaults to the transient set\n")
+	b.WriteString("# (rate_limit, overloaded, server, transport, timeout, setup) and \"auth\"\n")
+	b.WriteString("# must be listed explicitly to move traffic after a 401/403.\n\n")
 	b.WriteString("# fallback selects an alternate provider/model when the primary fails.\n")
 	b.WriteString("# Set fallback.model to enable it; leave it empty to disable fallback.\n")
 	b.WriteString("# fallback.api_key_env names the environment variable holding its key;\n")

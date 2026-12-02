@@ -688,11 +688,11 @@ func TestResilientFallbackCooldownResetOnSuccess(t *testing.T) {
 	if _, err := Collect(context.Background(), p, ChatRequest{Model: "m"}, nil); err != nil {
 		t.Fatalf("Collect: %v", err)
 	}
-	p.fallbackMu.Lock()
-	fails := p.fallbackFails
-	blocked := p.fallbackBlocked
-	p.fallbackMu.Unlock()
-	if fails != 0 || !blocked.IsZero() {
+	states := p.targetStates()
+	if len(states) != 1 {
+		t.Fatalf("fallback target states = %+v", states)
+	}
+	if fails, blocked := states[0].fails, states[0].blockedUntil; fails != 0 || !blocked.IsZero() {
 		t.Fatalf("success left fallback cooldown state: fails=%d blocked=%v", fails, blocked)
 	}
 }

@@ -132,6 +132,7 @@ func (rt *Runtime) recordUsage(source, sessionID, provider, model string, usage 
 		SessionID:        sessionID,
 		Provider:         provider,
 		Model:            model,
+		Credential:       usage.Credential,
 		InputTokens:      usage.InputTokens,
 		OutputTokens:     usage.OutputTokens,
 		CacheReadTokens:  usage.CacheReadTokens,
@@ -323,13 +324,13 @@ func (rt *Runtime) auxProviderFor(role string, aux config.AuxModelConfig) (llm.P
 }
 
 // newProvider builds a provider for providerKind and wraps it with the
-// configured retry policy and optional fallback provider.
+// configured retry policy, credential pool and fallback chain.
 func (rt *Runtime) newProvider(providerKind string) (llm.Provider, error) {
 	primary, err := rt.buildProvider(providerKind)
 	if err != nil {
 		return nil, err
 	}
-	return rt.wrapResilient(primary), nil
+	return rt.wrapResilient(providerKind, primary), nil
 }
 
 // buildProvider constructs the bare provider for providerKind. BaseURL is
@@ -423,9 +424,11 @@ func (rt *Runtime) buildSubscriptionProvider(kind, baseURL string) (llm.Provider
 	})
 }
 
-// wrapResilient applies cfg.Retry to primary and, when configured, routes
-// failed requests to cfg.Fallback. A zero retry count disables retries.
-func (rt *Runtime) wrapResilient(primary llm.Provider) llm.Provider {
+// wrapResilient applies cfg.Retry to primary and, when configured, an API-key
+// pool for the provider kind and the ordered fallback chain (or the legacy
+// single fallback). A zero retry count disables retries; a pool needs
+// retry.max_retries >= len(pool)-1 to try every key within one request.
+func (rt *Runtime) wrapResilient(kind string, primary llm.Provider) llm.Provider {
 	if primary == nil || rt.Cfg == nil {
 		return primary
 	}
@@ -436,46 +439,207 @@ func (rt *Runtime) wrapResilient(primary llm.Provider) llm.Provider {
 			InitialBackoff: time.Duration(rt.Cfg.Retry.InitialBackoffMs) * time.Millisecond,
 			MaxBackoff:     time.Duration(rt.Cfg.Retry.MaxBackoffMs) * time.Millisecond,
 		},
+		AuthCooldown:      time.Duration(rt.Cfg.Credentials.AuthCooldownSeconds) * time.Second,
+		RateLimitCooldown: time.Duration(rt.Cfg.Credentials.RateLimitCooldownSeconds) * time.Second,
 	}
-	if rt.Cfg.Fallback.Enabled() {
-		kind := strings.ToLower(strings.TrimSpace(firstNonEmpty(rt.Cfg.Fallback.Provider, rt.Cfg.Provider)))
-		sameProvider := strings.EqualFold(kind, strings.TrimSpace(rt.Cfg.Provider))
-		baseURL := strings.TrimSpace(rt.Cfg.Fallback.BaseURL)
-		if baseURL == "" && sameProvider {
-			baseURL = rt.Cfg.BaseURL
+	if pool := rt.buildCredentialPool(kind); len(pool) > 0 {
+		// The pool replaces the single primary key; the wrapped primary is
+		// only kept as the documented fallback when every pool entry is unusable.
+		rc.Credentials = pool
+		rc.Primary = nil
+	}
+	if len(rt.Cfg.FallbackProviders) > 0 {
+		if rt.Cfg.Fallback.Enabled() {
+			rt.addWarning("fallback_providers is set; the legacy fallback section is ignored")
 		}
-		apiKey := rt.Cfg.Fallback.ResolveAPIKey(rt.Cfg.Provider)
-		if apiKey == "" && sameProvider && strings.TrimSpace(rt.Cfg.Fallback.APIKeyEnv) == "" {
-			apiKey = rt.Cfg.ResolveAPIKey()
-		}
-		var (
-			fallback llm.Provider
-			err      error
-		)
-		// A fallback on the subscription's own provider must reuse the OAuth
-		// token source; an API-key client would fail with 401.
-		if rt.Cfg.Auth.Mode == config.AuthModeSubscription {
-			if _, accepted, ok := authSubscriptionKinds(rt.Cfg.Auth.Provider); ok {
-				if _, match := accepted[kind]; match {
-					fallback, err = rt.buildSubscriptionProvider(kind, baseURL)
-				}
-			}
-		}
-		if fallback == nil && err == nil {
-			fallback, err = llm.NewProvider(llm.ProviderConfig{
-				Kind:    kind,
-				BaseURL: baseURL,
-				APIKey:  apiKey,
-			})
-		}
-		if err != nil {
-			rt.addWarning("fallback provider unavailable: " + err.Error())
-		} else {
+		rc.Fallbacks = rt.buildFallbackChain()
+	} else if rt.Cfg.Fallback.Enabled() {
+		if fallback := rt.buildLegacyFallback(); fallback != nil {
 			rc.Fallback = fallback
 			rc.FallbackModel = rt.Cfg.Fallback.Model
 		}
 	}
 	return llm.NewResilientProvider(rc)
+}
+
+// buildCredentialPool builds the ordered API-key pool for provider kind from
+// credentials.providers. It returns nil when no pool is configured (or in
+// subscription mode, where one OAuth credential serves every request), when
+// every entry is unusable, or when the kind is unknown. Entries with an unset
+// environment variable are skipped with a warning naming only the variable.
+func (rt *Runtime) buildCredentialPool(kind string) []llm.Credential {
+	if rt.Cfg == nil || rt.Cfg.Auth.Mode == config.AuthModeSubscription {
+		return nil
+	}
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	if kind == "" {
+		kind = rt.Cfg.Provider
+	}
+	entries := rt.Cfg.Credentials.Providers[kind]
+	if len(entries) == 0 {
+		return nil
+	}
+	pool := make([]llm.Credential, 0, len(entries))
+	for i, entry := range entries {
+		env := strings.TrimSpace(entry.Env)
+		apiKey := strings.TrimSpace(os.Getenv(env))
+		if apiKey == "" {
+			rt.addWarning(fmt.Sprintf("credentials.%s[%d]: env %s is unset; skipped", kind, i, env))
+			continue
+		}
+		baseURL := strings.TrimSpace(entry.BaseURL)
+		if baseURL == "" && strings.EqualFold(kind, rt.Cfg.Provider) {
+			baseURL = rt.Cfg.BaseURL
+		}
+		provider, err := llm.NewProvider(llm.ProviderConfig{
+			Kind:    kind,
+			BaseURL: baseURL,
+			APIKey:  apiKey,
+		})
+		if err != nil {
+			rt.addWarning(fmt.Sprintf("credentials.%s[%d]: %v", kind, i, err))
+			continue
+		}
+		pool = append(pool, llm.Credential{Label: env, Provider: provider})
+	}
+	if len(pool) == 0 {
+		rt.addWarning(fmt.Sprintf("credentials.%s: no usable entries; using the configured primary key", kind))
+		return nil
+	}
+	return pool
+}
+
+// buildFallbackChain builds the ordered fallback chain from
+// fallback_providers. Entries that cannot be built are warned and skipped.
+func (rt *Runtime) buildFallbackChain() []llm.FallbackTarget {
+	if rt.Cfg == nil {
+		return nil
+	}
+	chain := make([]llm.FallbackTarget, 0, len(rt.Cfg.FallbackProviders))
+	for i, fb := range rt.Cfg.FallbackProviders {
+		provider := rt.buildFallbackProvider(i, fb)
+		if provider == nil {
+			continue
+		}
+		chain = append(chain, llm.FallbackTarget{
+			Provider: provider,
+			Model:    strings.TrimSpace(fb.Model),
+			Reasons:  llmReasons(fb.Reasons),
+		})
+	}
+	if len(chain) == 0 {
+		rt.addWarning("fallback_providers: no usable entries; fallback is disabled")
+		return nil
+	}
+	return chain
+}
+
+// buildFallbackProvider constructs one chain entry, reusing the legacy
+// endpoint and subscription reuse rules.
+func (rt *Runtime) buildFallbackProvider(index int, fb config.FallbackProviderConfig) llm.Provider {
+	kind := strings.ToLower(strings.TrimSpace(fb.Provider))
+	sameProvider := strings.EqualFold(kind, strings.TrimSpace(rt.Cfg.Provider))
+	baseURL := strings.TrimSpace(fb.BaseURL)
+	if baseURL == "" && sameProvider {
+		baseURL = rt.Cfg.BaseURL
+	}
+	var (
+		provider llm.Provider
+		err      error
+	)
+	// A fallback on the subscription's own provider must reuse the OAuth
+	// token source; an API-key client would fail with 401.
+	if rt.Cfg.Auth.Mode == config.AuthModeSubscription {
+		if _, accepted, ok := authSubscriptionKinds(rt.Cfg.Auth.Provider); ok {
+			if _, match := accepted[kind]; match {
+				provider, err = rt.buildSubscriptionProvider(kind, baseURL)
+			} else {
+				err = fmt.Errorf("subscription login %q cannot serve provider %q", rt.Cfg.Auth.Provider, kind)
+			}
+		} else {
+			err = fmt.Errorf("auth: subscription provider %q is not supported", rt.Cfg.Auth.Provider)
+		}
+	} else {
+		apiKey := fb.ResolveAPIKey()
+		if apiKey == "" && sameProvider && strings.TrimSpace(fb.APIKeyEnv) == "" {
+			apiKey = rt.Cfg.ResolveAPIKey()
+		}
+		provider, err = llm.NewProvider(llm.ProviderConfig{
+			Kind:    kind,
+			BaseURL: baseURL,
+			APIKey:  apiKey,
+		})
+	}
+	if err != nil {
+		rt.addWarning(fmt.Sprintf("fallback_providers[%d] unavailable: %v", index, err))
+		return nil
+	}
+	return provider
+}
+
+// llmReasons maps configured reason keys to the llm constants. Validation
+// already restricted the set; unknown keys are dropped (the default set
+// applies only when the resulting slice is empty).
+func llmReasons(reasons []string) []llm.FallbackReason {
+	out := make([]llm.FallbackReason, 0, len(reasons))
+	for _, reason := range reasons {
+		switch key := strings.ToLower(strings.TrimSpace(reason)); key {
+		case string(llm.ReasonRateLimit):
+			out = append(out, llm.ReasonRateLimit)
+		case string(llm.ReasonOverloaded):
+			out = append(out, llm.ReasonOverloaded)
+		case string(llm.ReasonServer):
+			out = append(out, llm.ReasonServer)
+		case string(llm.ReasonTransport):
+			out = append(out, llm.ReasonTransport)
+		case string(llm.ReasonTimeout):
+			out = append(out, llm.ReasonTimeout)
+		case string(llm.ReasonSetup):
+			out = append(out, llm.ReasonSetup)
+		case string(llm.ReasonAuth):
+			out = append(out, llm.ReasonAuth)
+		}
+	}
+	return out
+}
+
+// buildLegacyFallback constructs the single legacy fallback provider.
+func (rt *Runtime) buildLegacyFallback() llm.Provider {
+	kind := strings.ToLower(strings.TrimSpace(firstNonEmpty(rt.Cfg.Fallback.Provider, rt.Cfg.Provider)))
+	sameProvider := strings.EqualFold(kind, strings.TrimSpace(rt.Cfg.Provider))
+	baseURL := strings.TrimSpace(rt.Cfg.Fallback.BaseURL)
+	if baseURL == "" && sameProvider {
+		baseURL = rt.Cfg.BaseURL
+	}
+	apiKey := rt.Cfg.Fallback.ResolveAPIKey(rt.Cfg.Provider)
+	if apiKey == "" && sameProvider && strings.TrimSpace(rt.Cfg.Fallback.APIKeyEnv) == "" {
+		apiKey = rt.Cfg.ResolveAPIKey()
+	}
+	var (
+		fallback llm.Provider
+		err      error
+	)
+	// A fallback on the subscription's own provider must reuse the OAuth
+	// token source; an API-key client would fail with 401.
+	if rt.Cfg.Auth.Mode == config.AuthModeSubscription {
+		if _, accepted, ok := authSubscriptionKinds(rt.Cfg.Auth.Provider); ok {
+			if _, match := accepted[kind]; match {
+				fallback, err = rt.buildSubscriptionProvider(kind, baseURL)
+			}
+		}
+	}
+	if fallback == nil && err == nil {
+		fallback, err = llm.NewProvider(llm.ProviderConfig{
+			Kind:    kind,
+			BaseURL: baseURL,
+			APIKey:  apiKey,
+		})
+	}
+	if err != nil {
+		rt.addWarning("fallback provider unavailable: " + err.Error())
+		return nil
+	}
+	return fallback
 }
 
 // buildExecBackend returns a Docker backend when sandbox.backend is "docker"

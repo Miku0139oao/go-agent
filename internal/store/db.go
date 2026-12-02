@@ -233,6 +233,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"cron_jobs", "last_error_notified", `ALTER TABLE cron_jobs ADD COLUMN last_error_notified TEXT DEFAULT ''`},
 		{"sessions", "parent_session_id", `ALTER TABLE sessions ADD COLUMN parent_session_id TEXT DEFAULT ''`},
 		{"sessions", "archived_at", `ALTER TABLE sessions ADD COLUMN archived_at DATETIME DEFAULT NULL`},
+		{"usage_ledger", "credential", `ALTER TABLE usage_ledger ADD COLUMN credential TEXT DEFAULT ''`},
 	} {
 		exists, err := columnExists(ctx, tx, col.table, col.name)
 		if err != nil {

@@ -9,11 +9,14 @@ import (
 
 // UsageEntry is one API call recorded in usage_ledger.
 type UsageEntry struct {
-	Profile          string
-	Source           string
-	SessionID        string
-	Provider         string
-	Model            string
+	Profile   string
+	Source    string
+	SessionID string
+	Provider  string
+	Model     string
+	// Credential is the pool entry label (an environment variable name, never
+	// the secret) that served the call; empty for single-key setups.
+	Credential       string
 	InputTokens      int
 	OutputTokens     int
 	CacheReadTokens  int
@@ -52,10 +55,10 @@ func (s *Store) RecordUsage(ctx context.Context, e UsageEntry) error {
 	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO usage_ledger
-		 (profile, source, session_id, provider, model,
+		 (profile, source, session_id, provider, model, credential,
 		  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, estimated_usd)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		e.Profile, e.Source, nullString(e.SessionID), e.Provider, e.Model,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		e.Profile, e.Source, nullString(e.SessionID), e.Provider, e.Model, e.Credential,
 		e.InputTokens, e.OutputTokens, e.CacheReadTokens, e.CacheWriteTokens, e.EstimatedUSD)
 	if err != nil {
 		return fmt.Errorf("store: record usage: %w", err)

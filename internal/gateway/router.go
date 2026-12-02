@@ -1711,6 +1711,7 @@ func (r *Router) recordUsage(source, sessionID, provider, model string, usage ll
 		SessionID:        sessionID,
 		Provider:         provider,
 		Model:            model,
+		Credential:       usage.Credential,
 		InputTokens:      usage.InputTokens,
 		OutputTokens:     usage.OutputTokens,
 		CacheReadTokens:  usage.CacheReadTokens,

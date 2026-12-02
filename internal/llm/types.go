@@ -79,6 +79,10 @@ type Usage struct {
 	// must read these first. Empty means the caller's configured pair.
 	Provider string `json:"-"`
 	Model    string `json:"-"`
+	// Credential names the pool entry (its environment variable) that served
+	// the request. It is a label, never a secret, and empty for single-key
+	// setups and fallback providers.
+	Credential string `json:"-"`
 }
 
 // Serving returns the provider and model that actually produced this usage:

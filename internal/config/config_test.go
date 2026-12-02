@@ -1618,3 +1618,167 @@ func TestRetentionConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestCredentialsConfig(t *testing.T) {
+	def := DefaultConfig().Credentials
+	if def.AuthCooldownSeconds != 600 || def.RateLimitCooldownSeconds != 60 {
+		t.Fatalf("default credentials = %+v", def)
+	}
+
+	// The documented block decodes through the strict decoder (yaml tags).
+	doc := "credentials:\n" +
+		"  auth_cooldown_seconds: 120\n" +
+		"  rate_limit_cooldown_seconds: 30\n" +
+		"  providers:\n" +
+		"    openai:\n" +
+		"      - env: OPENAI_API_KEY_1\n" +
+		"      - env: OPENAI_API_KEY_2\n" +
+		"        base_url: https://api2.example.com/v1\n" +
+		"    anthropic:\n" +
+		"      - env: ANTHROPIC_API_KEY_WORK\n"
+	cfg := DefaultConfig()
+	if err := decodeConfigYAML([]byte(doc), cfg); err != nil {
+		t.Fatalf("decode credentials: %v", err)
+	}
+	openai := cfg.Credentials.Providers["openai"]
+	if len(openai) != 2 || openai[0].Env != "OPENAI_API_KEY_1" ||
+		openai[1].Env != "OPENAI_API_KEY_2" || openai[1].BaseURL != "https://api2.example.com/v1" {
+		t.Fatalf("decoded openai pool = %+v", openai)
+	}
+	anthropic := cfg.Credentials.Providers["anthropic"]
+	if len(anthropic) != 1 || anthropic[0].Env != "ANTHROPIC_API_KEY_WORK" {
+		t.Fatalf("decoded anthropic pool = %+v", anthropic)
+	}
+	if err := decodeConfigYAML([]byte("credentials:\n  auth_cooldown: 5\n"), DefaultConfig()); err == nil {
+		t.Fatal("misspelled credentials key was accepted")
+	}
+
+	// applyDefaults: zero -> default, negatives preserved, kinds lowercased.
+	zeroed := DefaultConfig()
+	zeroed.Credentials = CredentialsConfig{
+		Providers: map[string][]CredentialConfig{"OpenAI": {{Env: " OPENAI_API_KEY_1 "}}},
+	}
+	zeroed.applyDefaults()
+	if zeroed.Credentials.AuthCooldownSeconds != 600 || zeroed.Credentials.RateLimitCooldownSeconds != 60 {
+		t.Fatalf("applyDefaults credentials = %+v", zeroed.Credentials)
+	}
+	entries := zeroed.Credentials.Providers["openai"]
+	if len(entries) != 1 || entries[0].Env != "OPENAI_API_KEY_1" {
+		t.Fatalf("normalized pool = %+v", zeroed.Credentials.Providers)
+	}
+	negative := DefaultConfig()
+	negative.Credentials.AuthCooldownSeconds = -1
+	negative.applyDefaults()
+	if negative.Credentials.AuthCooldownSeconds != -1 {
+		t.Fatalf("applyDefaults masked a negative cooldown: %+v", negative.Credentials)
+	}
+	if err := negative.Validate(); err == nil {
+		t.Fatal("negative auth cooldown accepted")
+	}
+
+	for _, bad := range []CredentialsConfig{
+		{Providers: map[string][]CredentialConfig{"nope": {{Env: "SOME_KEY"}}}},
+		{Providers: map[string][]CredentialConfig{"openai": {{Env: ""}}}},
+		{Providers: map[string][]CredentialConfig{"openai": {{Env: "1BAD"}}}},
+		{Providers: map[string][]CredentialConfig{"openai": {{Env: "BAD-NAME"}}}},
+		{Providers: map[string][]CredentialConfig{"openai": {{Env: "DUP"}, {Env: "DUP"}}}},
+		{Providers: map[string][]CredentialConfig{"openai": {{Env: "OK", BaseURL: "ftp://example.com"}}}},
+		{Providers: map[string][]CredentialConfig{"openai": {{Env: "OK", BaseURL: "not a url"}}}},
+		{AuthCooldownSeconds: -1},
+		{RateLimitCooldownSeconds: -1},
+	} {
+		probe := DefaultConfig()
+		probe.Credentials = bad
+		if err := probe.Validate(); err == nil {
+			t.Fatalf("invalid credentials accepted: %+v", bad)
+		}
+	}
+
+	// Pool keys are registered for redaction (labels only are ever logged).
+	const poolEnv = "GO_AGENT_TEST_POOL_SECRET"
+	t.Setenv(poolEnv, "pool-secret-value-77")
+	reg := DefaultConfig()
+	reg.Credentials.Providers = map[string][]CredentialConfig{"openai": {{Env: poolEnv}}}
+	reg.registerActiveSecrets()
+	if got := redact.Default().Redact("x pool-secret-value-77 y"); strings.Contains(got, "pool-secret-value-77") {
+		t.Fatalf("pool secret was not registered for redaction: %q", got)
+	}
+}
+
+func TestFallbackProvidersConfig(t *testing.T) {
+	doc := "fallback_providers:\n" +
+		"  - provider: openrouter\n" +
+		"    model: deepseek/deepseek-v3.2\n" +
+		"    api_key_env: OPENROUTER_API_KEY\n" +
+		"    reasons: [rate_limit, auth]\n" +
+		"  - provider: anthropic\n" +
+		"    model: claude-sonnet-4-5\n" +
+		"    base_url: https://proxy.example.com\n"
+	cfg := DefaultConfig()
+	if err := decodeConfigYAML([]byte(doc), cfg); err != nil {
+		t.Fatalf("decode fallback_providers: %v", err)
+	}
+	if len(cfg.FallbackProviders) != 2 {
+		t.Fatalf("decoded chain = %+v", cfg.FallbackProviders)
+	}
+	first := cfg.FallbackProviders[0]
+	if first.Provider != "openrouter" || first.Model != "deepseek/deepseek-v3.2" ||
+		first.APIKeyEnv != "OPENROUTER_API_KEY" ||
+		len(first.Reasons) != 2 || first.Reasons[0] != "rate_limit" || first.Reasons[1] != "auth" {
+		t.Fatalf("first entry = %+v", first)
+	}
+	if got := cfg.FallbackProviders[1].BaseURL; got != "https://proxy.example.com" {
+		t.Fatalf("second entry base_url = %q", got)
+	}
+	if err := decodeConfigYAML([]byte("fallback_provider:\n  - provider: openai\n"), DefaultConfig()); err == nil {
+		t.Fatal("misspelled fallback_providers key was accepted")
+	}
+
+	// applyDefaults normalizes case and whitespace.
+	normalized := DefaultConfig()
+	normalized.FallbackProviders = []FallbackProviderConfig{{Provider: " OpenRouter ", Model: " m ", Reasons: []string{"AUTH"}}}
+	normalized.applyDefaults()
+	if fb := normalized.FallbackProviders[0]; fb.Provider != "openrouter" || fb.Model != "m" || fb.Reasons[0] != "auth" {
+		t.Fatalf("normalized entry = %+v", fb)
+	}
+
+	for _, bad := range []FallbackProviderConfig{
+		{Provider: "nope", Model: "m"},
+		{Provider: "openai", Model: ""},
+		{Provider: "openai", Model: "m", Reasons: []string{"weird"}},
+		{Provider: "openai", Model: "m", Reasons: []string{""}},
+		{Provider: "openai", Model: "m", APIKeyEnv: "BAD NAME"},
+		{Provider: "openai", Model: "m", BaseURL: "ftp://example.com"},
+	} {
+		probe := DefaultConfig()
+		probe.FallbackProviders = []FallbackProviderConfig{bad}
+		if err := probe.Validate(); err == nil {
+			t.Fatalf("invalid fallback entry accepted: %+v", bad)
+		}
+	}
+	valid := DefaultConfig()
+	valid.FallbackProviders = []FallbackProviderConfig{
+		{Provider: "openrouter", Model: "m", Reasons: []string{"rate_limit", "auth"}},
+	}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid fallback entry rejected: %v", err)
+	}
+
+	// Fallback keys are registered for redaction.
+	const fbEnv = "GO_AGENT_TEST_FALLBACK_SECRET"
+	t.Setenv(fbEnv, "fallback-secret-value-88")
+	reg := DefaultConfig()
+	reg.FallbackProviders = []FallbackProviderConfig{{Provider: "openrouter", Model: "m", APIKeyEnv: fbEnv}}
+	reg.registerActiveSecrets()
+	if got := redact.Default().Redact("x fallback-secret-value-88 y"); strings.Contains(got, "fallback-secret-value-88") {
+		t.Fatalf("fallback secret was not registered for redaction: %q", got)
+	}
+
+	// DefaultYAML documents both new sections.
+	yamlText := DefaultYAML()
+	for _, key := range []string{"credentials:", "fallback_providers is the ordered chain", "rate_limit_cooldown_seconds"} {
+		if !strings.Contains(yamlText, key) {
+			t.Fatalf("DefaultYAML missing %q", key)
+		}
+	}
+}

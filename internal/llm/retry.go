@@ -201,107 +201,302 @@ func IsContextOverflow(err error) bool {
 	return false
 }
 
-// ResilientConfig configures a ResilientProvider. Primary is required.
+// Credential is one ordered credential slot for a provider kind. Label names
+// the environment variable (or a short tag); it is never the secret and is
+// safe to log, stamp into usage and name in errors.
+type Credential struct {
+	Label    string
+	Provider Provider
+}
+
+// FallbackReason classifies why a primary attempt failed. The zero value means
+// "not eligible for fallback": deterministic 4xx rejections, context-overflow
+// errors and unclassifiable stream errors never move traffic to another
+// provider unless an operator explicitly opts in.
+type FallbackReason string
+
+const (
+	ReasonRateLimit  FallbackReason = "rate_limit" // 429 / rate-limit stream error
+	ReasonOverloaded FallbackReason = "overloaded" // 503 / 529
+	ReasonServer     FallbackReason = "server"     // other 5xx, server_error
+	ReasonTransport  FallbackReason = "transport"  // net.Error, io.EOF, 408
+	ReasonTimeout    FallbackReason = "timeout"
+	ReasonSetup      FallbackReason = "setup" // non-HTTP, non-context errors
+	ReasonAuth       FallbackReason = "auth"  // 401/403; opt-in for fallback
+)
+
+// DefaultFallbackReasons is the fail-closed default set: everything transient,
+// plus setup failures (the backup provider has its own credentials). Auth is
+// deliberately absent so an expired key cannot silently move traffic to a
+// different vendor.
+func DefaultFallbackReasons() []FallbackReason {
+	return []FallbackReason{
+		ReasonRateLimit, ReasonOverloaded, ReasonServer, ReasonTransport, ReasonTimeout, ReasonSetup,
+	}
+}
+
+// ClassifyFailure maps an error to its fallback/rotation reason. Context
+// cancellation, context-overflow rejections and deterministic 4xx errors
+// return the zero value.
+func ClassifyFailure(err error) FallbackReason {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return ""
+	}
+	if IsContextOverflow(err) {
+		return ""
+	}
+	var hs *HTTPStatusError
+	if errors.As(err, &hs) {
+		return classifyStatus(hs.StatusCode)
+	}
+	var se *StreamAPIError
+	if errors.As(err, &se) {
+		if se.StatusCode != 0 {
+			return classifyStatus(se.StatusCode)
+		}
+		text := strings.ToLower(strings.TrimSpace(se.Type + " " + se.Message))
+		switch {
+		case strings.Contains(text, "rate_limit"), strings.Contains(text, "rate limit"),
+			strings.Contains(text, "too many requests"):
+			return ReasonRateLimit
+		case strings.Contains(text, "overloaded"), strings.Contains(text, "529"):
+			return ReasonOverloaded
+		case strings.Contains(text, "unauthorized"), strings.Contains(text, "authentication"),
+			strings.Contains(text, "invalid api key"), strings.Contains(text, "permission"),
+			strings.Contains(text, "forbidden"):
+			return ReasonAuth
+		case strings.Contains(text, "timeout"), strings.Contains(text, "timed out"):
+			return ReasonTimeout
+		case strings.Contains(text, "server_error"), strings.Contains(text, "api_error"),
+			strings.Contains(text, "internal"), strings.Contains(text, "unavailable"),
+			strings.Contains(text, "temporarily"):
+			return ReasonServer
+		default:
+			return ""
+		}
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		if ne.Timeout() {
+			return ReasonTimeout
+		}
+		return ReasonTransport
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return ReasonTransport
+	}
+	return ReasonSetup
+}
+
+// classifyStatus maps an HTTP status code to a fallback reason.
+func classifyStatus(code int) FallbackReason {
+	switch code {
+	case http.StatusTooManyRequests:
+		return ReasonRateLimit
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return ReasonAuth
+	case StatusOverloaded:
+		return ReasonOverloaded
+	case http.StatusServiceUnavailable:
+		return ReasonOverloaded
+	case http.StatusRequestTimeout:
+		return ReasonTransport
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusGatewayTimeout:
+		return ReasonServer
+	default:
+		if code >= 500 {
+			return ReasonServer
+		}
+		return ""
+	}
+}
+
+// FallbackTarget is one ordered fallback provider. Model overrides the request
+// model when non-empty; Reasons restricts which failures route to this target
+// (nil/empty means DefaultFallbackReasons).
+type FallbackTarget struct {
+	Provider Provider
+	Model    string
+	Reasons  []FallbackReason
+}
+
+// ResilientConfig configures a ResilientProvider. Primary is required unless
+// Credentials is non-empty, in which case the pool replaces it.
 type ResilientConfig struct {
-	Primary  Provider
-	Fallback Provider // optional backup provider
+	Primary Provider
+	// Credentials is an ordered API-key pool for one provider kind. Pool
+	// semantics (sticky health, rotation, cooldowns) apply only when it holds
+	// at least two entries; a single entry behaves exactly like Primary.
+	Credentials []Credential
+	Fallback    Provider // optional legacy single fallback
 	// FallbackModel, when non-empty, overrides the request model on the
-	// fallback attempt.
+	// legacy fallback attempt.
 	FallbackModel string
-	Policy        RetryPolicy
+	// Fallbacks is the ordered fallback chain, tried after Primary. When both
+	// Fallback and Fallbacks are set, Fallback is prepended unless already
+	// covered.
+	Fallbacks []FallbackTarget
+	Policy    RetryPolicy
 	// OnRetry is invoked before each retry with the 1-based retry number,
 	// the error that triggered it, and the delay about to be slept.
 	OnRetry func(attempt int, err error, delay time.Duration)
-	// OnFallback is invoked when a request is routed to Fallback, with the
-	// final primary error and the fallback provider name and model.
+	// OnFallback is invoked when a request is routed to a fallback target,
+	// with the preceding error and the fallback provider name and model.
 	OnFallback func(primaryErr error, fallbackProvider, fallbackModel string)
+	// OnCredentialSwitch is invoked when a pool moves to another credential,
+	// with labels only (never secrets) and the reason for the move.
+	OnCredentialSwitch func(from, to string, reason FallbackReason)
+	// Now is the clock used for cooldowns; nil means time.Now.
+	Now func() time.Time
+	// AuthCooldown is how long a 401/403 rests that credential; zero means
+	// 600s. RateLimitCooldown is how long a 429 rests it (Retry-After wins
+	// when larger); zero means 60s.
+	AuthCooldown      time.Duration
+	RateLimitCooldown time.Duration
 }
 
-// ResilientProvider wraps a primary Provider with retries and an optional
-// fallback provider. Retries happen only while nothing has been streamed to
-// the caller yet, so consumers never see duplicated output.
+// Cooldown defaults for credential pools.
+const (
+	defaultAuthCooldown      = 600 * time.Second
+	defaultRateLimitCooldown = 60 * time.Second
+)
+
+// credState is one credential slot's process-local health.
+type credState struct {
+	index      int
+	label      string
+	provider   Provider
+	coolUntil  time.Time
+	authCooled bool // coolUntil was armed by 401/403
+	lastErr    error
+}
+
+// targetState is one fallback target's cooldown state.
+type targetState struct {
+	fails        int
+	blockedUntil time.Time
+}
+
+// ResilientProvider wraps a provider (or an ordered credential pool) with
+// retries, in-pool credential rotation and an ordered fallback chain. Retries
+// happen only while nothing has been streamed to the caller, so consumers
+// never see duplicated output.
 type ResilientProvider struct {
 	cfg    ResilientConfig
 	policy RetryPolicy
+	now    func() time.Time
 
-	// fallbackMu guards the fallback cooldown. A backup endpoint that keeps
+	authCooldown      time.Duration
+	rateLimitCooldown time.Duration
+
+	// poolMu guards the credential pool. Only pools with two or more entries
+	// use cooldowns and rotation; a single credential keeps the historical
+	// retry behavior.
+	poolMu  sync.Mutex
+	pool    []*credState
+	current int
+	lastErr error
+
+	// targetMu guards the fallback cooldowns. A backup endpoint that keeps
 	// failing is given a rest instead of being paid on every primary failure.
-	fallbackMu      sync.Mutex
-	fallbackFails   int
-	fallbackBlocked time.Time
+	targetMu sync.Mutex
+	targets  []targetState
 }
 
 // fallbackFailureBackoff paces fallback attempts after backup failures.
 var fallbackFailureBackoff = []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute}
 
-// fallbackAvailable reports whether the fallback cooldown has expired.
-func (p *ResilientProvider) fallbackAvailable() bool {
-	p.fallbackMu.Lock()
-	defer p.fallbackMu.Unlock()
-	return !time.Now().Before(p.fallbackBlocked)
-}
+// errPrimaryReported marks a failure whose terminal event was already sent.
+var errPrimaryReported = errors.New("llm: primary failure already reported")
 
-// recordFallbackFailure arms the fallback cooldown.
-func (p *ResilientProvider) recordFallbackFailure() {
-	p.fallbackMu.Lock()
-	defer p.fallbackMu.Unlock()
-	p.fallbackFails++
-	idx := min(p.fallbackFails-1, len(fallbackFailureBackoff)-1)
-	p.fallbackBlocked = time.Now().Add(fallbackFailureBackoff[idx])
-}
-
-// recordFallbackSuccess clears the fallback cooldown.
-func (p *ResilientProvider) recordFallbackSuccess() {
-	p.fallbackMu.Lock()
-	defer p.fallbackMu.Unlock()
-	p.fallbackFails = 0
-	p.fallbackBlocked = time.Time{}
-}
-
-// shouldFallback reports whether a failed primary attempt is worth repeating
-// on the backup provider. Retryable errors (overloads, rate limits, 5xx,
-// transport failures) qualify; so do non-HTTP setup failures such as missing
-// credentials, because the backup has its own. A deterministic HTTP rejection
-// (bad request, auth, missing model) does not: routing it to the backup hides
-// the real error behind a provider mismatch.
-func shouldFallback(err error) bool {
-	if err == nil {
-		return false
-	}
-	var hs *HTTPStatusError
-	if errors.As(err, &hs) {
-		return retryableStatus(hs.StatusCode) || hs.StatusCode >= 500
-	}
-	var se *StreamAPIError
-	if errors.As(err, &se) {
-		if se.StatusCode != 0 {
-			return retryableStatus(se.StatusCode) || se.StatusCode >= 500
-		}
-		return retryableStreamType(se.Type, se.Message)
-	}
-	return true
-}
-
-// NewResilientProvider constructs a ResilientProvider, filling in any unset
-// RetryPolicy defaults.
+// NewResilientProvider constructs a ResilientProvider, normalizing the pool,
+// the fallback chain and any unset RetryPolicy fields.
 func NewResilientProvider(cfg ResilientConfig) *ResilientProvider {
-	return &ResilientProvider{cfg: cfg, policy: cfg.Policy.withDefaults()}
+	p := &ResilientProvider{cfg: cfg, policy: cfg.Policy.withDefaults()}
+	p.now = cfg.Now
+	if p.now == nil {
+		p.now = time.Now
+	}
+	p.authCooldown = cfg.AuthCooldown
+	if p.authCooldown <= 0 {
+		p.authCooldown = defaultAuthCooldown
+	}
+	p.rateLimitCooldown = cfg.RateLimitCooldown
+	if p.rateLimitCooldown <= 0 {
+		p.rateLimitCooldown = defaultRateLimitCooldown
+	}
+
+	creds := cfg.Credentials
+	if len(creds) == 0 && cfg.Primary != nil {
+		creds = []Credential{{Provider: cfg.Primary}}
+	}
+	for _, cred := range creds {
+		if cred.Provider == nil {
+			continue
+		}
+		p.pool = append(p.pool, &credState{
+			index:    len(p.pool),
+			label:    cred.Label,
+			provider: cred.Provider,
+		})
+	}
+
+	targets := make([]FallbackTarget, 0, len(cfg.Fallbacks)+1)
+	if cfg.Fallback != nil && !hasFallbackTarget(cfg.Fallbacks, cfg.Fallback, cfg.FallbackModel) {
+		targets = append(targets, FallbackTarget{Provider: cfg.Fallback, Model: cfg.FallbackModel})
+	}
+	targets = append(targets, cfg.Fallbacks...)
+	normalized := make([]FallbackTarget, 0, len(targets))
+	for _, target := range targets {
+		if target.Provider == nil {
+			continue
+		}
+		if len(target.Reasons) == 0 {
+			target.Reasons = DefaultFallbackReasons()
+		} else {
+			target.Reasons = append([]FallbackReason(nil), target.Reasons...)
+		}
+		normalized = append(normalized, target)
+	}
+	p.cfg.Fallbacks = normalized
+	p.targets = make([]targetState, len(normalized))
+	return p
+}
+
+// hasFallbackTarget reports whether chain already contains provider at the
+// given model, so a legacy Fallback is not attempted twice.
+func hasFallbackTarget(chain []FallbackTarget, provider Provider, model string) bool {
+	for _, target := range chain {
+		if target.Provider == nil || target.Provider.Name() != provider.Name() {
+			continue
+		}
+		if target.Model == model {
+			return true
+		}
+	}
+	return false
 }
 
 // Name implements Provider. It reports the primary provider's name.
 func (p *ResilientProvider) Name() string {
-	if p.cfg.Primary == nil {
-		return "resilient"
+	if p.cfg.Primary != nil {
+		return p.cfg.Primary.Name()
 	}
-	return p.cfg.Primary.Name()
+	if len(p.pool) > 0 {
+		return p.pool[0].provider.Name()
+	}
+	return "resilient"
 }
 
 // Stream implements Provider. The request runs on a background goroutine so
-// that retries and fallback are transparent to the caller: only the final
-// stream (or its terminal error) reaches the channel.
+// that retries, rotation and fallback are transparent to the caller: only the
+// final stream (or its terminal error) reaches the channel.
 func (p *ResilientProvider) Stream(ctx context.Context, req ChatRequest) (<-chan StreamEvent, error) {
-	if p.cfg.Primary == nil {
-		return nil, fmt.Errorf("llm: resilient: primary provider is required")
+	if p.cfg.Primary == nil && len(p.pool) == 0 {
+		return nil, fmt.Errorf("llm: resilient: a primary provider or credential pool is required")
 	}
 	ch := make(chan StreamEvent)
 	go func() {
@@ -311,72 +506,384 @@ func (p *ResilientProvider) Stream(ctx context.Context, req ChatRequest) (<-chan
 	return ch, nil
 }
 
-// run performs the request with retries and fallback, forwarding events to
-// out and delivering a terminal failure as an EventError.
+// run performs the request with retries/rotation and fallback, forwarding
+// events to out and delivering a terminal failure as an EventError.
 func (p *ResilientProvider) run(ctx context.Context, req ChatRequest, out chan<- StreamEvent) {
-	committed, err := streamAttempt(ctx, p.cfg.Primary, req, out)
-
-	for retry := 1; err != nil && retry <= p.policy.MaxRetries; retry++ {
-		if committed || !IsRetryable(err) || ctx.Err() != nil {
-			break
-		}
-		delay := p.retryDelay(retry, err)
-		if p.cfg.OnRetry != nil {
-			p.cfg.OnRetry(retry, err, delay)
-		}
-		if sleepErr := p.policy.Sleep(ctx, delay); sleepErr != nil {
-			sendError(ctx, out, sleepErr)
-			return
-		}
-		committed, err = streamAttempt(ctx, p.cfg.Primary, req, out)
-	}
-
-	if err == nil {
+	committed, err := p.runPrimary(ctx, req, out)
+	if err == nil || errors.Is(err, errPrimaryReported) {
 		return
 	}
 	if ctx.Err() != nil {
 		// Cancelled or timed out; the consumer observes the context error.
 		return
 	}
+	if committed {
+		sendError(ctx, out, err)
+		return
+	}
+	if err = p.runFallbacks(ctx, req, out, err); err != nil {
+		sendError(ctx, out, err)
+	}
+}
 
-	if p.cfg.Fallback != nil && !committed && shouldFallback(err) && p.fallbackAvailable() {
-		primaryErr := err
-		fbModel := p.cfg.FallbackModel
-		if p.cfg.OnFallback != nil {
-			p.cfg.OnFallback(primaryErr, p.cfg.Fallback.Name(), fbModel)
+// runPrimary runs the primary attempts, rotating through a credential pool
+// when one is configured. It returns whether anything was streamed and the
+// final error.
+func (p *ResilientProvider) runPrimary(ctx context.Context, req ChatRequest, out chan<- StreamEvent) (committed bool, err error) {
+	poolMode := len(p.pool) > 1
+	maxAttempts := 1 + p.policy.MaxRetries
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var (
+		lastLabel  string
+		lastReason FallbackReason
+		usedCred   bool
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		last := attempt == maxAttempts-1
+		var cred *credState
+		if poolMode {
+			var (
+				wait    time.Duration
+				allAuth bool
+				poolErr error
+			)
+			cred, wait, allAuth, poolErr = p.acquire()
+			if cred == nil {
+				if poolErr != nil {
+					err = poolErr
+				} else if err == nil {
+					err = errors.New("llm: no usable credential")
+				}
+				// Auth cooldowns have no key worth waiting for; a rate-limit
+				// cooldown longer than the Retry-After ceiling is surfaced
+				// instead of slept. With no attempt left, waiting is pointless.
+				if allAuth || wait <= 0 || wait > maxRetryAfter || last {
+					return false, err
+				}
+				if p.cfg.OnRetry != nil {
+					p.cfg.OnRetry(attempt+1, err, wait)
+				}
+				if sleepErr := p.policy.Sleep(ctx, wait); sleepErr != nil {
+					sendError(ctx, out, sleepErr)
+					return false, errPrimaryReported
+				}
+				continue
+			}
+			if usedCred && lastLabel != cred.label && p.cfg.OnCredentialSwitch != nil {
+				p.cfg.OnCredentialSwitch(lastLabel, cred.label, lastReason)
+			}
+			usedCred = true
+			lastLabel = cred.label
+		} else {
+			if len(p.pool) == 0 {
+				return false, errors.New("llm: no provider configured")
+			}
+			cred = p.pool[0]
+		}
+
+		committed, err = streamAttempt(ctx, cred.provider, cred.label, req, out)
+		reason := ClassifyFailure(err)
+		p.recordCredentialResult(cred, reason, err)
+		if err == nil {
+			return committed, nil
+		}
+		if committed {
+			return true, err
+		}
+		if ctx.Err() != nil {
+			return committed, err
+		}
+		lastReason = reason
+		if last {
+			return false, err
+		}
+
+		if !poolMode {
+			if !IsRetryable(err) {
+				return false, err
+			}
+			delay := p.retryDelay(attempt+1, err)
+			if p.cfg.OnRetry != nil {
+				p.cfg.OnRetry(attempt+1, err, delay)
+			}
+			if sleepErr := p.policy.Sleep(ctx, delay); sleepErr != nil {
+				sendError(ctx, out, sleepErr)
+				return false, errPrimaryReported
+			}
+			continue
+		}
+
+		// Pool mode: auth rotation is allowed even though a 401 is not
+		// retryable; rate limits rotate to a healthy key immediately, while
+		// other retryable failures back off normally.
+		if !IsRetryable(err) && reason != ReasonAuth && reason != ReasonRateLimit {
+			return false, err
+		}
+		delay := time.Duration(0)
+		if !p.otherHealthyCredential(cred) {
+			if !p.anyRecoverableCredential() {
+				// Every slot is cooling after an auth failure: waiting cannot
+				// produce a usable key, so surface the error immediately.
+				return false, p.poolExhaustedError(err)
+			}
+			delay = p.retryDelay(attempt+1, err)
+			if p.cfg.OnRetry != nil {
+				p.cfg.OnRetry(attempt+1, err, delay)
+			}
+		}
+		if delay > 0 {
+			if sleepErr := p.policy.Sleep(ctx, delay); sleepErr != nil {
+				sendError(ctx, out, sleepErr)
+				return false, errPrimaryReported
+			}
+		}
+	}
+	return false, err
+}
+
+// runFallbacks walks the ordered chain. The target's eligibility is decided by
+// the classification of the error from the previous attempt (a failed target
+// can therefore steer the chain onward). It returns the final error, or nil
+// when a target succeeded or the turn was cancelled.
+func (p *ResilientProvider) runFallbacks(ctx context.Context, req ChatRequest, out chan<- StreamEvent, primaryErr error) error {
+	err := primaryErr
+	for i, target := range p.cfg.Fallbacks {
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !p.targetAvailable(i) {
+			continue
+		}
+		reason := ClassifyFailure(err)
+		if reason == "" || !reasonEligible(target, reason) {
+			continue
 		}
 		fbReq := req
-		if fbModel != "" {
-			fbReq.Model = fbModel
+		if target.Model != "" {
+			fbReq.Model = target.Model
 		}
-		fbCommitted, fbErr := streamAttempt(ctx, p.cfg.Fallback, fbReq, out)
-		switch {
-		case fbErr == nil:
-			p.recordFallbackSuccess()
-			return
-		case ctx.Err() != nil:
-			return
-		case fbCommitted:
+		if p.cfg.OnFallback != nil {
+			p.cfg.OnFallback(err, target.Provider.Name(), target.Model)
+		}
+		fbCommitted, fbErr := streamAttempt(ctx, target.Provider, "", fbReq, out)
+		if fbErr == nil {
+			p.recordTargetSuccess(i)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if fbCommitted {
 			// Part of the fallback stream was already shown; surface the
 			// failure rather than starting yet another stream.
-			p.recordFallbackFailure()
-			sendError(ctx, out, fbErr)
-			return
+			p.recordTargetFailure(i)
+			return fbErr
 		}
-		p.recordFallbackFailure()
-		err = fmt.Errorf("llm: fallback provider %q failed: %w (primary: %v)", p.cfg.Fallback.Name(), fbErr, primaryErr)
+		p.recordTargetFailure(i)
+		err = fmt.Errorf("llm: fallback provider %q failed: %w (primary: %v)",
+			target.Provider.Name(), fbErr, primaryErr)
 	}
+	return err
+}
 
-	sendError(ctx, out, err)
+// reasonEligible reports whether target accepts failures classified as reason.
+func reasonEligible(target FallbackTarget, reason FallbackReason) bool {
+	reasons := target.Reasons
+	if len(reasons) == 0 {
+		reasons = DefaultFallbackReasons()
+	}
+	for _, candidate := range reasons {
+		if candidate == reason {
+			return true
+		}
+	}
+	return false
+}
+
+// acquire selects the next healthy credential: the sticky one first, then the
+// rest in order. With no healthy credential it reports whether every cooldown
+// was auth-driven (do not wait) and, otherwise, the earliest recovery.
+func (p *ResilientProvider) acquire() (cred *credState, wait time.Duration, allAuth bool, lastErr error) {
+	p.poolMu.Lock()
+	defer p.poolMu.Unlock()
+	n := len(p.pool)
+	if n == 0 {
+		return nil, 0, false, p.lastErr
+	}
+	now := p.now()
+	for offset := 0; offset < n; offset++ {
+		candidate := p.pool[(p.current+offset)%n]
+		if candidate.coolUntil.IsZero() || !now.Before(candidate.coolUntil) {
+			p.current = candidate.index
+			return candidate, 0, false, p.lastErr
+		}
+	}
+	allAuth = true
+	var earliest time.Time
+	for _, candidate := range p.pool {
+		if !candidate.authCooled {
+			allAuth = false
+		}
+		if earliest.IsZero() || candidate.coolUntil.Before(earliest) {
+			earliest = candidate.coolUntil
+		}
+		if candidate.lastErr != nil {
+			lastErr = candidate.lastErr
+		}
+	}
+	if lastErr == nil {
+		lastErr = p.lastErr
+	}
+	if allAuth {
+		return nil, 0, true, p.poolExhaustedErrorLocked(lastErr)
+	}
+	return nil, earliest.Sub(now), false, lastErr
+}
+
+// poolExhaustedError wraps err with the pool's credential labels (never a
+// secret) so an operator can tell which keys were rejected.
+func (p *ResilientProvider) poolExhaustedError(err error) error {
+	p.poolMu.Lock()
+	defer p.poolMu.Unlock()
+	return p.poolExhaustedErrorLocked(err)
+}
+
+// poolExhaustedErrorLocked is poolExhaustedError for callers already holding
+// poolMu.
+func (p *ResilientProvider) poolExhaustedErrorLocked(err error) error {
+	labels := poolLabels(p.pool)
+	if err == nil {
+		return fmt.Errorf("llm: pool exhausted after auth failures (credentials: %s)", labels)
+	}
+	return fmt.Errorf("llm: pool exhausted after auth failures (credentials: %s): %w", labels, err)
+}
+
+// poolLabels renders the labels of every slot in pool order.
+func poolLabels(pool []*credState) string {
+	labels := make([]string, 0, len(pool))
+	for _, candidate := range pool {
+		label := candidate.label
+		if label == "" {
+			label = "unnamed"
+		}
+		labels = append(labels, label)
+	}
+	return strings.Join(labels, ", ")
+}
+
+// otherHealthyCredential reports whether any credential other than failed is
+// healthy now, so the retry loop can rotate without sleeping.
+func (p *ResilientProvider) otherHealthyCredential(failed *credState) bool {
+	p.poolMu.Lock()
+	defer p.poolMu.Unlock()
+	now := p.now()
+	for _, candidate := range p.pool {
+		if candidate == failed {
+			continue
+		}
+		if candidate.coolUntil.IsZero() || !now.Before(candidate.coolUntil) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyRecoverableCredential reports whether some slot may serve again later:
+// either it is healthy now or it is resting from a rate limit (an auth-cooled
+// slot has no key worth waiting for).
+func (p *ResilientProvider) anyRecoverableCredential() bool {
+	p.poolMu.Lock()
+	defer p.poolMu.Unlock()
+	now := p.now()
+	for _, candidate := range p.pool {
+		if candidate.coolUntil.IsZero() || !now.Before(candidate.coolUntil) {
+			return true
+		}
+		if !candidate.authCooled {
+			return true
+		}
+	}
+	return false
+}
+
+// recordCredentialResult updates one slot's health. Pool semantics only apply
+// when at least two credentials exist; a single credential keeps the
+// historical behavior (no cooldowns).
+func (p *ResilientProvider) recordCredentialResult(cred *credState, reason FallbackReason, err error) {
+	p.poolMu.Lock()
+	defer p.poolMu.Unlock()
+	if err == nil {
+		cred.coolUntil = time.Time{}
+		cred.authCooled = false
+		cred.lastErr = nil
+		p.current = cred.index
+		p.lastErr = nil
+		return
+	}
+	cred.lastErr = err
+	p.lastErr = err
+	if len(p.pool) <= 1 {
+		return
+	}
+	now := p.now()
+	switch reason {
+	case ReasonAuth:
+		cred.coolUntil = now.Add(p.authCooldown)
+		cred.authCooled = true
+	case ReasonRateLimit:
+		cool := p.rateLimitCooldown
+		if hint := retryAfterHint(err); hint > cool {
+			cool = hint
+		}
+		if cool > maxRetryAfter {
+			cool = maxRetryAfter
+		}
+		cred.coolUntil = now.Add(cool)
+		cred.authCooled = false
+	}
+}
+
+// targetAvailable reports whether fallback target i may be attempted.
+func (p *ResilientProvider) targetAvailable(i int) bool {
+	p.targetMu.Lock()
+	defer p.targetMu.Unlock()
+	return !p.now().Before(p.targets[i].blockedUntil)
+}
+
+// recordTargetFailure arms fallback target i's cooldown.
+func (p *ResilientProvider) recordTargetFailure(i int) {
+	p.targetMu.Lock()
+	defer p.targetMu.Unlock()
+	state := &p.targets[i]
+	state.fails++
+	idx := min(state.fails-1, len(fallbackFailureBackoff)-1)
+	state.blockedUntil = p.now().Add(fallbackFailureBackoff[idx])
+}
+
+// recordTargetSuccess clears fallback target i's cooldown.
+func (p *ResilientProvider) recordTargetSuccess(i int) {
+	p.targetMu.Lock()
+	defer p.targetMu.Unlock()
+	p.targets[i] = targetState{}
+}
+
+// targetStates returns a copy of the fallback cooldown states (tests only).
+func (p *ResilientProvider) targetStates() []targetState {
+	p.targetMu.Lock()
+	defer p.targetMu.Unlock()
+	return append([]targetState(nil), p.targets...)
 }
 
 // streamAttempt performs one stream against provider, forwarding every
 // non-error event to out. It reports whether any event was forwarded before
 // the failure (the caller already saw output) and the first error encountered:
 // a setup error from Stream or the first EventError. Usage events are stamped
-// with the provider and model that actually served the request, so a fallback
-// that took over is priced and accounted with its own usage encoding.
-func streamAttempt(ctx context.Context, provider Provider, req ChatRequest, out chan<- StreamEvent) (committed bool, err error) {
+// with the provider, model and credential label that actually served the
+// request, so a fallback that took over is priced and accounted with its own
+// usage encoding and a pool rotation is attributable.
+func streamAttempt(ctx context.Context, provider Provider, credentialLabel string, req ChatRequest, out chan<- StreamEvent) (committed bool, err error) {
 	ch, err := provider.Stream(ctx, req)
 	if err != nil {
 		return false, err
@@ -392,6 +899,7 @@ func streamAttempt(ctx context.Context, provider Provider, req ChatRequest, out 
 			served := *ev.Usage
 			served.Provider = provider.Name()
 			served.Model = req.Model
+			served.Credential = credentialLabel
 			ev.Usage = &served
 		}
 		if !sendEvent(ctx, out, ev) {
