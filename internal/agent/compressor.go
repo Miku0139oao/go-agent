@@ -145,6 +145,15 @@ func isWideTokenRune(r rune) bool {
 	return false
 }
 
+// compressionSpan is SelectCompressionSpan's plan with the active-message
+// slice boundaries exposed; End is exclusive.
+type compressionSpan struct {
+	Start, End int
+	IDs        []int64
+	Middle     []*store.Message
+	SummarySeq int
+}
+
 // SelectCompressionSpan picks the active messages a compression pass may
 // replace with a summary.
 //
@@ -160,9 +169,19 @@ func isWideTokenRune(r rune) bool {
 // returns zero values when the conversation is too short or nothing is left to
 // compress.
 func SelectCompressionSpan(msgs []*store.Message, headKeep, tailKeep int) (middleIDs []int64, middleMsgs []*store.Message, summarySeq int) {
+	span, ok := planCompressionSpan(msgs, headKeep, tailKeep)
+	if !ok {
+		return nil, nil, 0
+	}
+	return span.IDs, span.Middle, span.SummarySeq
+}
+
+// planCompressionSpan is SelectCompressionSpan with the slice boundaries the
+// prepare-ahead fingerprint needs. ok is false when nothing is compressible.
+func planCompressionSpan(msgs []*store.Message, headKeep, tailKeep int) (compressionSpan, bool) {
 	cfg := CompressionConfig{HeadKeep: headKeep, TailKeep: tailKeep}.withDefaults()
 	if len(msgs) < cfg.HeadKeep+cfg.TailKeep+2 {
-		return nil, nil, 0
+		return compressionSpan{}, false
 	}
 
 	start := cfg.HeadKeep
@@ -213,7 +232,7 @@ func SelectCompressionSpan(msgs []*store.Message, headKeep, tailKeep int) (middl
 		end = len(msgs)
 	}
 	if end <= start {
-		return nil, nil, 0
+		return compressionSpan{}, false
 	}
 
 	middle := msgs[start:end]
@@ -231,9 +250,15 @@ func SelectCompressionSpan(msgs []*store.Message, headKeep, tailKeep int) (middl
 		}
 	}
 	if len(ids) == 0 {
-		return nil, nil, 0
+		return compressionSpan{}, false
 	}
-	return ids, kept, kept[0].Seq
+	return compressionSpan{
+		Start:      start,
+		End:        end,
+		IDs:        ids,
+		Middle:     kept,
+		SummarySeq: kept[0].Seq,
+	}, true
 }
 
 // isToolResult reports whether m is a tool-result message.
@@ -338,7 +363,7 @@ func CompressSession(ctx context.Context, st *store.Store, provider llm.Provider
 
 	transcript := renderCompressionTranscript(middle)
 	beforeTokens := estimateTextTokens(transcript)
-	summary, usage, err := summarizeSpan(ctx, provider, model, cfg, transcript)
+	summary, _, usage, err := summarizeSpan(ctx, provider, model, cfg, transcript)
 	if err != nil {
 		return nil, fmt.Errorf("agent: compress: %w", err)
 	}
@@ -360,6 +385,154 @@ func CompressSession(ctx context.Context, st *store.Store, provider llm.Provider
 	}, nil
 }
 
+// PreparedCompression is a summary generated ahead of the trigger. It carries
+// the fingerprint SplicePreparedCompression re-checks before committing.
+type PreparedCompression struct {
+	SessionID    string
+	StartIndex   int     // plan.Start at prepare time
+	EndIndex     int     // plan.End at prepare time (exclusive)
+	PrefixIDs    []int64 // IDs of msgs[0:EndIndex] at prepare time (anchor)
+	SpanIDs      []int64 // plan.IDs: messages the summary covers
+	SummarySeq   int
+	MiddleCount  int // len(plan.Middle), for KeptCount reporting
+	Summary      string
+	FinishReason string // accepted summarizer attempt
+	Usage        llm.Usage
+	Provider     string
+	Model        string
+	CreatedAt    time.Time
+	// BeforeTokens estimates the summarized transcript, for observability.
+	BeforeTokens int
+}
+
+// PrepareCompression plans the span SelectCompressionSpan would compress now
+// and runs the summarizer without touching stored history. usage is the summed
+// cost of every attempt and is returned even when err != nil; a conversation
+// with nothing to compress returns (nil, zero usage, nil).
+func PrepareCompression(ctx context.Context, st *store.Store, provider llm.Provider, model, sessionID string, cfg CompressionConfig) (*PreparedCompression, llm.Usage, error) {
+	if st == nil {
+		return nil, llm.Usage{}, errors.New("agent: prepare compression: nil store")
+	}
+	if provider == nil {
+		return nil, llm.Usage{}, errors.New("agent: prepare compression: nil provider")
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return nil, llm.Usage{}, errors.New("agent: prepare compression: empty session id")
+	}
+
+	msgs, err := st.GetActiveMessages(ctx, sessionID)
+	if err != nil {
+		return nil, llm.Usage{}, fmt.Errorf("agent: prepare compression: load history: %w", err)
+	}
+
+	cfg = cfg.withDefaults()
+	span, ok := planCompressionSpan(msgs, cfg.HeadKeep, cfg.TailKeep)
+	if !ok {
+		return nil, llm.Usage{}, nil
+	}
+
+	transcript := renderCompressionTranscript(span.Middle)
+	summary, finishReason, usage, err := summarizeSpan(ctx, provider, model, cfg, transcript)
+	if err != nil {
+		return nil, usage, fmt.Errorf("agent: prepare compression: %w", err)
+	}
+
+	prefix := make([]int64, span.End)
+	for i := 0; i < span.End; i++ {
+		prefix[i] = msgs[i].ID
+	}
+	return &PreparedCompression{
+		SessionID:    sessionID,
+		StartIndex:   span.Start,
+		EndIndex:     span.End,
+		PrefixIDs:    prefix,
+		SpanIDs:      append([]int64(nil), span.IDs...),
+		SummarySeq:   span.SummarySeq,
+		MiddleCount:  len(span.Middle),
+		Summary:      summary,
+		FinishReason: finishReason,
+		Usage:        usage,
+		Provider:     provider.Name(),
+		Model:        model,
+		CreatedAt:    time.Now(),
+		BeforeTokens: estimateTextTokens(transcript),
+	}, usage, nil
+}
+
+// SplicePreparedCompression applies prep only if its span anchor still holds:
+// history may only have grown by appending. Any mismatch (undo, a foreign
+// compression, a tampered record) returns (nil, false, nil) so the caller
+// falls back to an inline pass; staleness is not an error. A store failure
+// returns (nil, false, err).
+func SplicePreparedCompression(ctx context.Context, st *store.Store, sessionID string, prep *PreparedCompression, cfg CompressionConfig) (*CompressionResult, bool, error) {
+	if st == nil {
+		return nil, false, errors.New("agent: splice compression: nil store")
+	}
+	if prep == nil || strings.TrimSpace(sessionID) == "" || prep.SessionID != sessionID {
+		return nil, false, nil
+	}
+	// Structural fingerprint checks that need no store read.
+	if prep.EndIndex <= prep.StartIndex || prep.EndIndex < 0 {
+		return nil, false, nil
+	}
+	if len(prep.PrefixIDs) != prep.EndIndex || len(prep.SpanIDs) == 0 {
+		return nil, false, nil
+	}
+	if validateSummary(prep.Summary, prep.FinishReason) != nil {
+		return nil, false, nil
+	}
+
+	fresh, err := st.GetActiveMessages(ctx, sessionID)
+	if err != nil {
+		return nil, false, fmt.Errorf("agent: splice compression: load history: %w", err)
+	}
+	if prep.EndIndex > len(fresh) {
+		return nil, false, nil
+	}
+	for i := 0; i < prep.EndIndex; i++ {
+		if fresh[i].ID != prep.PrefixIDs[i] {
+			return nil, false, nil
+		}
+	}
+
+	// The fresh plan must keep the prepared head boundary and not pull the
+	// prepared cut into what is now the protected tail.
+	cfg = cfg.withDefaults()
+	span, ok := planCompressionSpan(fresh, cfg.HeadKeep, cfg.TailKeep)
+	if !ok {
+		return nil, false, nil
+	}
+	if span.Start != prep.StartIndex || span.End < prep.EndIndex {
+		return nil, false, nil
+	}
+	if prep.SummarySeq != span.SummarySeq {
+		return nil, false, nil
+	}
+	// Every message to compress must be inside the validated span; otherwise
+	// a tail message would be folded into a summary that never saw it.
+	inSpan := make(map[int64]struct{}, prep.EndIndex-prep.StartIndex)
+	for i := prep.StartIndex; i < prep.EndIndex; i++ {
+		inSpan[fresh[i].ID] = struct{}{}
+	}
+	for _, id := range prep.SpanIDs {
+		if _, ok := inSpan[id]; !ok {
+			return nil, false, nil
+		}
+	}
+
+	if _, err := st.CompressMessages(ctx, sessionID, prep.SpanIDs, prep.Summary, prep.SummarySeq); err != nil {
+		return nil, false, fmt.Errorf("agent: splice compression: store: %w", err)
+	}
+	return &CompressionResult{
+		CompressedCount: len(prep.SpanIDs),
+		KeptCount:       len(fresh) - prep.MiddleCount + 1,
+		Summary:         prep.Summary,
+		Usage:           prep.Usage,
+		BeforeTokens:    prep.BeforeTokens,
+		AfterTokens:     estimateTextTokens(prep.Summary),
+	}, true, nil
+}
+
 // summarizerAttempt is one request shape for the summarization completion.
 type summarizerAttempt struct {
 	maxTokens int
@@ -379,15 +552,16 @@ var summarizerAttempts = []summarizerAttempt{
 
 // summarizeSpan runs the summarizer over transcript, retrying once after a
 // reply that fails validateSummary. The usage of every attempt is summed so the
-// caller records what was actually spent.
-func summarizeSpan(ctx context.Context, provider llm.Provider, model string, cfg CompressionConfig, transcript string) (string, llm.Usage, error) {
+// caller records what was actually spent. finishReason belongs to the accepted
+// attempt so a prepared summary can be re-validated before it is spliced.
+func summarizeSpan(ctx context.Context, provider llm.Provider, model string, cfg CompressionConfig, transcript string) (string, string, llm.Usage, error) {
 	var (
-		usage    llm.Usage
+		usageSum llm.Usage
 		firstErr error
 	)
 	for i, attempt := range summarizerAttempts {
 		if i > 0 && ctx.Err() != nil {
-			return "", usage, fmt.Errorf("%w (retry skipped: %v)", firstErr, ctx.Err())
+			return "", "", usageSum, fmt.Errorf("%w (retry skipped: %v)", firstErr, ctx.Err())
 		}
 		resp, err := llm.Collect(ctx, provider, llm.ChatRequest{
 			Model:        model,
@@ -406,27 +580,27 @@ func summarizeSpan(ctx context.Context, provider llm.Provider, model string, cfg
 		}, nil)
 		if err != nil {
 			if firstErr != nil {
-				return "", usage, fmt.Errorf("%v (retry failed: %w)", firstErr, err)
+				return "", "", usageSum, fmt.Errorf("%v (retry failed: %w)", firstErr, err)
 			}
-			return "", usage, fmt.Errorf("summarize: %w", err)
+			return "", "", usageSum, fmt.Errorf("summarize: %w", err)
 		}
-		usage.InputTokens += resp.Usage.InputTokens
-		usage.OutputTokens += resp.Usage.OutputTokens
-		usage.CacheReadTokens += resp.Usage.CacheReadTokens
-		usage.CacheCreationTokens += resp.Usage.CacheCreationTokens
+		usageSum.InputTokens += resp.Usage.InputTokens
+		usageSum.OutputTokens += resp.Usage.OutputTokens
+		usageSum.CacheReadTokens += resp.Usage.CacheReadTokens
+		usageSum.CacheCreationTokens += resp.Usage.CacheCreationTokens
 
-		summary := strings.TrimSpace(resp.Content)
-		verr := validateSummary(summary, resp.FinishReason)
+		text := strings.TrimSpace(resp.Content)
+		verr := validateSummary(text, resp.FinishReason)
 		if verr == nil {
-			return summary, usage, nil
+			return text, resp.FinishReason, usageSum, nil
 		}
 		if firstErr == nil {
 			firstErr = diagnoseSummaryFailure(verr, resp)
 			continue
 		}
-		return "", usage, diagnoseSummaryFailure(verr, resp)
+		return "", "", usageSum, diagnoseSummaryFailure(verr, resp)
 	}
-	return "", usage, firstErr
+	return "", "", usageSum, firstErr
 }
 
 // diagnoseSummaryFailure enriches a summary-validation failure. When the

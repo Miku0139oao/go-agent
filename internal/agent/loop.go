@@ -203,6 +203,14 @@ type SessionRunner struct {
 	compressNoProgress int
 	compressTripped    bool
 
+	// prepare holds the prepare-ahead summary state; prepareWG bounds the
+	// background pass and prepareTurnAttempts (guarded by mu) caps starts per
+	// turn. closed stops detached bookkeeping once ShutdownBackground begins.
+	prepare             compressionPreparer
+	prepareWG           sync.WaitGroup
+	prepareTurnAttempts int
+	closed              atomic.Bool
+
 	// Per-runner overrides set from the TUI (/compress <ratio>,
 	// /model <model> <window>). Zero means "use the configuration". They are
 	// intentionally runner-local: the loaded *config.Config is shared by every
@@ -594,6 +602,10 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	r.compressTurnAttempts = 0
 	r.compressTurnSkips = 0
 	r.compressNoticeSent = false
+	r.prepareTurnAttempts = 0
+	// A background prepare must not outlive the turn, but a completed one is
+	// kept for a later trigger (history only grows within a turn chain).
+	defer r.cancelPreparedCompression()
 
 	// Auto-compression before the first model call.
 	if err := r.maybeCompress(ctx, sink, result); err != nil {
@@ -1793,6 +1805,7 @@ func (r *SessionRunner) compressThresholdLocked() float64 {
 func (r *SessionRunner) UndoLastTurn(ctx context.Context) (removedPrompt string, removedCount int, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.abortPreparedCompression()
 	removedPrompt, removedCount, err = r.cfg.Store.DeleteLastTurn(ctx, r.session.ID)
 	if err == nil {
 		r.lastPromptTokens = 0
@@ -1816,17 +1829,21 @@ func (r *SessionRunner) ExportMarkdown(ctx context.Context) (string, error) {
 	return renderTranscriptMarkdown(sess, msgs), nil
 }
 
-// WaitBackground blocks until any scheduled background review pass finishes.
-// It is intended for graceful shutdown and for tests.
+// WaitBackground blocks until any scheduled background review pass and any
+// prepare-ahead summarization finish. It is intended for graceful shutdown and
+// for tests; call it only after the active turn has returned.
 func (r *SessionRunner) WaitBackground() {
 	if r.reviewer != nil {
 		r.reviewer.Wait()
 	}
+	r.prepareWG.Wait()
 }
 
-// ShutdownBackground cancels any in-flight background review pass and waits
-// until it exits or ctx expires.
+// ShutdownBackground cancels any in-flight background work (review pass,
+// prepare-ahead summarization) and waits until it exits or ctx expires.
 func (r *SessionRunner) ShutdownBackground(ctx context.Context) error {
+	r.closed.Store(true)
+	r.abortPreparedCompression()
 	var errs []error
 	if r.reviewer != nil {
 		errs = append(errs, r.reviewer.Shutdown(ctx))
@@ -1834,6 +1851,7 @@ func (r *SessionRunner) ShutdownBackground(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		r.titleWG.Wait()
+		r.prepareWG.Wait()
 		close(done)
 	}()
 	select {
@@ -2033,11 +2051,48 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 	estimated := EstimateTokens(r.systemPrompt, r.frozenTools, wire)
 	// Trigger when either our heuristic or the provider's last reported prompt
 	// size crosses the threshold.
-	if float64(estimated) < limit && float64(r.lastPromptTokens) < limit {
+	size := max(estimated, r.lastPromptTokens)
+	// In the band just below the trigger, start the summary in the background
+	// so the eventual pass can splice a ready result instead of waiting on the
+	// summarizer. Outside the band this is a cheap no-op.
+	r.maybePrepareAhead(ctx, float64(size), limit)
+	if float64(size) < limit {
 		return nil
 	}
 
 	r.compressTurnAttempts++
+	if prep := r.takePreparedCompression(); prep != nil {
+		// Hand the span to the reviewer while it is still distinct history.
+		r.flushMemoryBeforeCompression(ctx)
+		res, spliced, spliceErr := SplicePreparedCompression(ctx, r.cfg.Store, r.session.ID, prep, CompressionConfig{
+			HeadKeep: DefaultHeadKeep,
+			TailKeep: r.compressionTailKeep(),
+		})
+		if spliceErr != nil {
+			r.recordCompressionFailure()
+			r.compressTurnSkips = compressionFailureTurnSkips
+			if !r.compressNoticeSent {
+				r.compressNoticeSent = true
+				emit(sink, Event{
+					Type: EventNotice,
+					Text: "context compression skipped — no action needed, do not investigate: " + spliceErr.Error(),
+				})
+			}
+			return nil
+		}
+		if spliced {
+			r.recordCompressionSuccess(sink, res)
+			if res != nil && res.CompressedCount > 0 {
+				result.Compressed = true
+				// The prepare goroutine already recorded the usage; only the
+				// turn-facing events and the hook remain.
+				r.announceCompression(ctx, sink, res, prep.Provider, prep.Model)
+			}
+			return nil
+		}
+		// The prepared span no longer matches the history; fall through to the
+		// inline pass. The attempt was already counted once above.
+	}
 	res, err := r.compress(ctx, sink)
 	if err != nil {
 		r.compressTurnSkips = compressionFailureTurnSkips
@@ -2061,6 +2116,7 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 // retrying the identical prompt cannot succeed. The overflow is an emergency,
 // so it bypasses the failure backoff and the no-progress breaker.
 func (r *SessionRunner) forceCompress(ctx context.Context, sink EventSink, result *TurnResult) error {
+	r.abortPreparedCompression()
 	r.compressCooldown = time.Time{}
 	r.compressTripped = false
 	r.compressTurnAttempts++
@@ -2079,6 +2135,7 @@ func (r *SessionRunner) forceCompress(ctx context.Context, sink EventSink, resul
 func (r *SessionRunner) Compress(ctx context.Context, sink EventSink) (*CompressionResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.abortPreparedCompression()
 	return r.compress(ctx, sink)
 }
 
@@ -2114,29 +2171,39 @@ func (r *SessionRunner) compress(ctx context.Context, sink EventSink) (*Compress
 		return nil, err
 	}
 	r.recordCompressionSuccess(sink, res)
+	providerName := provider.Name()
 	if res.CompressedCount > 0 {
-		r.recordUsageLedger(ctx, "compression", provider.Name(), model, res.Usage)
-		emit(sink, Event{
-			Type: EventCompressed,
-			Text: fmt.Sprintf("compressed %d messages into a summary (%d kept)", res.CompressedCount, res.KeptCount),
-		})
-		usage := res.Usage
-		emit(sink, Event{Type: EventUsage, Usage: &usage})
-		// Fire-and-forget observability: a hook failure is logged, never
-		// surfaced into the turn.
-		if r.cfg.Hooks != nil {
-			r.cfg.Hooks.SessionCompressAsync(ctx, hooks.Event{
-				SessionID:       r.session.ID,
-				Provider:        provider.Name(),
-				Model:           model,
-				CompressedCount: res.CompressedCount,
-				KeptCount:       res.KeptCount,
-				BeforeTokens:    res.BeforeTokens,
-				AfterTokens:     res.AfterTokens,
-			})
-		}
+		r.recordUsageLedger(ctx, "compression", providerName, model, res.Usage)
 	}
+	r.announceCompression(ctx, sink, res, providerName, model)
 	return res, nil
+}
+
+// announceCompression emits the turn-facing events and the outbound hook for
+// a compression pass that has already been committed to the store.
+func (r *SessionRunner) announceCompression(ctx context.Context, sink EventSink, res *CompressionResult, provider, model string) {
+	if res == nil || res.CompressedCount == 0 {
+		return
+	}
+	emit(sink, Event{
+		Type: EventCompressed,
+		Text: fmt.Sprintf("compressed %d messages into a summary (%d kept)", res.CompressedCount, res.KeptCount),
+	})
+	usage := res.Usage
+	emit(sink, Event{Type: EventUsage, Usage: &usage})
+	// Fire-and-forget observability: a hook failure is logged, never
+	// surfaced into the turn.
+	if r.cfg.Hooks != nil {
+		r.cfg.Hooks.SessionCompressAsync(ctx, hooks.Event{
+			SessionID:       r.session.ID,
+			Provider:        provider,
+			Model:           model,
+			CompressedCount: res.CompressedCount,
+			KeptCount:       res.KeptCount,
+			BeforeTokens:    res.BeforeTokens,
+			AfterTokens:     res.AfterTokens,
+		})
+	}
 }
 
 // compressionTailKeep resolves how many trailing messages compression

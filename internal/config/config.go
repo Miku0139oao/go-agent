@@ -241,6 +241,12 @@ type CompressionConfig struct {
 	// rewrites. Tool-call/tool-result pairs are always kept together even when
 	// the boundary has to slide.
 	ProtectLastN int `yaml:"protect_last_n"`
+	// PrepareAhead, when enabled, starts a summarization in the background once
+	// the prompt reaches 88% of the compression trigger, so the eventual pass
+	// can splice a ready summary instead of waiting on the summarizer. It
+	// sends the same span to the same summarizer the inline pass would use and
+	// is off by default.
+	PrepareAhead bool `yaml:"prepare_ahead"`
 }
 
 // knownContextWindows maps lowercase model-name prefixes to their documented
@@ -1932,6 +1938,10 @@ func DefaultYAML() string {
 	b.WriteString("# tools.syntax_check (default true) warns when write_file or patch leaves\n")
 	b.WriteString("# a .go file that does not parse. The check is in-process (go/parser), is\n")
 	b.WriteString("# syntax-only, and never reverts the write; set false to disable it.\n\n")
+	b.WriteString("# compression.prepare_ahead (default false) starts a background\n")
+	b.WriteString("# summarization once the prompt reaches 88% of the compression trigger,\n")
+	b.WriteString("# so a later pass can splice the ready summary instead of waiting on\n")
+	b.WriteString("# the summarizer. It uses the same summarizer model and records usage.\n\n")
 	b.WriteString("# skills.curate optionally runs the deterministic skills curator in the\n")
 	b.WriteString("# background. Both triggers are off by default; `go-agent skills curate`\n")
 	b.WriteString("# always works manually, and pinned/locked skills are never touched.\n")
