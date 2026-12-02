@@ -792,6 +792,127 @@ func parseChannelID(raw string) (snowflake.ID, error) {
 	return id, nil
 }
 
+// HistoryPurger is implemented by DiscordAdapter for /clear.
+var _ HistoryPurger = (*DiscordAdapter)(nil)
+
+// discordBulkDeleteWindow is Discord's bulk-delete age limit: messages older
+// than two weeks cannot be bulk deleted.
+const discordBulkDeleteWindow = 14 * 24 * time.Hour
+
+// discordPurgePage is the API's per-request message limit for both fetching
+// and bulk deleting.
+const discordPurgePage = 100
+
+// PurgeHistory implements HistoryPurger: it deletes the channel's messages
+// inside Discord's 14-day bulk-delete window, newest first, up to limit.
+// Messages at or newer than beforeID (the /clear confirm message) and messages
+// older than the window are left in place.
+func (a *DiscordAdapter) PurgeHistory(ctx context.Context, target Target, beforeID string, limit int) (int, bool, error) {
+	client := a.client()
+	if client == nil {
+		return 0, false, errors.New("discord: not started")
+	}
+	channelID, err := parseChannelID(target.ChatID)
+	if err != nil {
+		return 0, false, err
+	}
+	if limit <= 0 {
+		return 0, false, nil
+	}
+	ctx = nonNilCtx(ctx)
+	cutoff := time.Now().Add(-discordBulkDeleteWindow)
+	capacity := limit
+	if capacity > discordPurgePage {
+		capacity = discordPurgePage
+	}
+	ids := make([]snowflake.ID, 0, capacity)
+	var before snowflake.ID
+	if raw := strings.TrimSpace(beforeID); raw != "" {
+		if id, err := snowflake.Parse(raw); err == nil {
+			before = id
+		}
+	}
+	exhausted := false
+	for len(ids) < limit {
+		want := discordPurgePage
+		if rem := limit - len(ids); rem < want {
+			want = rem
+		}
+		msgs, err := client.Rest.GetMessages(channelID, 0, before, 0, want, rest.WithCtx(ctx))
+		if err != nil {
+			return 0, false, fmt.Errorf("discord: fetch messages in %s: %w", target.ChatID, err)
+		}
+		if len(msgs) == 0 {
+			exhausted = true
+			break
+		}
+		before = msgs[len(msgs)-1].ID
+		for _, m := range msgs {
+			if m.CreatedAt.Before(cutoff) {
+				exhausted = true
+				break
+			}
+			ids = append(ids, m.ID)
+			if len(ids) == limit {
+				break
+			}
+		}
+		if exhausted || len(msgs) < want {
+			exhausted = true
+			break
+		}
+	}
+	deleted, err := deleteDiscordMessages(ctx, client.Rest, channelID, ids)
+	if err != nil {
+		return deleted, false, err
+	}
+	return deleted, !exhausted, nil
+}
+
+// deleteDiscordMessages removes ids in bulk-delete-sized chunks and reports
+// how many were actually deleted (including ids that were already gone). A
+// failed bulk delete falls back to single deletes so one stubborn message (a
+// pin, an id that vanished between the fetch and the delete) does not strand
+// the rest of the chunk.
+func deleteDiscordMessages(ctx context.Context, client rest.Rest, channelID snowflake.ID, ids []snowflake.ID) (int, error) {
+	deleted := 0
+	for start := 0; start < len(ids); start += discordPurgePage {
+		end := start + discordPurgePage
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		if len(chunk) == 1 {
+			switch err := client.DeleteMessage(channelID, chunk[0], rest.WithCtx(ctx)); {
+			case err == nil, discordMessageGone(err):
+				deleted++
+			default:
+				return deleted, fmt.Errorf("discord: delete message: %w", err)
+			}
+			continue
+		}
+		if err := client.BulkDeleteMessages(channelID, chunk, rest.WithCtx(ctx)); err == nil {
+			deleted += len(chunk)
+			continue
+		}
+		for _, id := range chunk {
+			switch err := client.DeleteMessage(channelID, id, rest.WithCtx(ctx)); {
+			case err == nil, discordMessageGone(err):
+				deleted++
+			default:
+				return deleted, fmt.Errorf("discord: delete message: %w", err)
+			}
+		}
+	}
+	return deleted, nil
+}
+
+// discordMessageGone reports whether a delete error means the message no
+// longer exists (someone else deleted it, or an earlier attempt did).
+func discordMessageGone(err error) bool {
+	return rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMessage)
+}
+
 // imageAttachmentMIME returns the normalized MIME type of att when it is a
 // supported image, falling back to the filename extension. Empty means the
 // attachment must be skipped.

@@ -106,6 +106,19 @@ type DeleteAdapter interface {
 	DeleteText(ctx context.Context, target Target, messageID string) error
 }
 
+// HistoryPurger is an optional adapter capability: deleting recent messages in
+// a chat. The router uses it for /clear; adapters without it clear stored
+// history only.
+type HistoryPurger interface {
+	// PurgeHistory deletes up to limit of the chat's recent messages and
+	// reports how many were removed. beforeID, when set, is the platform ID
+	// of the message that triggered the clear: that message and anything
+	// newer are left alone, so a turn that starts during the purge is never
+	// touched. capped reports that the limit stopped the purge while older
+	// recent messages may remain.
+	PurgeHistory(ctx context.Context, target Target, beforeID string, limit int) (deleted int, capped bool, err error)
+}
+
 // NormalizeImageMIME lowercases a MIME type, strips parameters such as
 // "; charset=binary", and maps the legacy image/jpg spelling to image/jpeg.
 func NormalizeImageMIME(mime string) string {

@@ -884,6 +884,242 @@ func TestStopCancelsInflightTurnImmediately(t *testing.T) {
 	}
 }
 
+// purgerAdapter is a mockAdapter that also implements HistoryPurger, so
+// /clear can be tested end to end without a Discord connection.
+type purgerAdapter struct {
+	*mockAdapter
+
+	mu      sync.Mutex
+	purges  []purgeCall
+	deleted int
+	capped  bool
+	err     error
+}
+
+type purgeCall struct {
+	Target   Target
+	BeforeID string
+	Limit    int
+}
+
+func newPurgerAdapter(name string) *purgerAdapter {
+	return &purgerAdapter{mockAdapter: newMockAdapter(name)}
+}
+
+func (a *purgerAdapter) PurgeHistory(_ context.Context, target Target, beforeID string, limit int) (int, bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.purges = append(a.purges, purgeCall{Target: target, BeforeID: beforeID, Limit: limit})
+	return a.deleted, a.capped, a.err
+}
+
+func (a *purgerAdapter) purgeCalls() []purgeCall {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]purgeCall(nil), a.purges...)
+}
+
+// TestCommandClearConfirmsAndDeletes pins the destructive /clear flow: the
+// first message only arms it, another user cannot confirm, and the requester's
+// confirm purges the channel and every stored session of that chat.
+func TestCommandClearConfirmsAndDeletes(t *testing.T) {
+	f := newRouterFixture(t)
+	adapter := newPurgerAdapter("discord")
+	adapter.deleted = 7
+	r := f.makeRouterWith(adapter, 0)
+
+	sendMessage(t, r, adapter, "chat-clear", "user-1", "hello there")
+	sendMessage(t, r, adapter, "chat-other", "user-1", "hello there")
+	doomed := f.sessionFor("chat-clear")
+	kept := f.sessionFor("chat-other")
+
+	sendMessage(t, r, adapter, "chat-clear", "user-1", "/clear")
+	if got := adapter.lastText(); !strings.Contains(got, "/clear confirm") {
+		t.Fatalf("/clear reply = %q", got)
+	}
+	if calls := adapter.purgeCalls(); len(calls) != 0 {
+		t.Fatalf("armed /clear purged already: %v", calls)
+	}
+	if _, err := f.store.GetSession(context.Background(), doomed.ID); err != nil {
+		t.Fatalf("armed /clear deleted the session: %v", err)
+	}
+
+	// A user without their own armed request cannot confirm anything.
+	sendMessage(t, r, adapter, "chat-clear", "user-2", "/clear confirm")
+	if got := adapter.lastText(); !strings.Contains(got, "Nothing to clear") {
+		t.Fatalf("other-user confirm reply = %q", got)
+	}
+	if calls := adapter.purgeCalls(); len(calls) != 0 {
+		t.Fatalf("other-user confirm purged: %v", calls)
+	}
+	if _, err := f.store.GetSession(context.Background(), doomed.ID); err != nil {
+		t.Fatalf("other-user confirm deleted the session: %v", err)
+	}
+
+	// Another user's arm must not cancel the requester's pending confirmation.
+	sendMessage(t, r, adapter, "chat-clear", "user-2", "/clear")
+
+	// The requester confirms; the pending request survived both refusals.
+	sendMessage(t, r, adapter, "chat-clear", "user-1", "/clear confirm")
+	calls := adapter.purgeCalls()
+	if len(calls) != 1 {
+		t.Fatalf("purge calls = %v, want one", calls)
+	}
+	if calls[0].Target.ChatID != "chat-clear" || calls[0].Limit != clearHistoryCap {
+		t.Fatalf("purge call = %+v", calls[0])
+	}
+	// The confirm message itself is the newest message and must survive.
+	if want := "msg-/clear confirm"; calls[0].BeforeID != want {
+		t.Fatalf("purge beforeID = %q, want %q", calls[0].BeforeID, want)
+	}
+	if _, err := f.store.GetSession(context.Background(), doomed.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("session survived /clear confirm: %v", err)
+	}
+	if _, err := f.store.GetSession(context.Background(), kept.ID); err != nil {
+		t.Fatalf("other chat lost its session: %v", err)
+	}
+	got := adapter.lastText()
+	for _, want := range []string{"deleted 7", "deleted 1 session(s)", "fresh session"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("/clear confirm reply %q missing %q", got, want)
+		}
+	}
+	ch := r.chatFor(Target{Platform: "discord", ChatID: "chat-clear"})
+	ch.mu.Lock()
+	runner := ch.runner
+	ch.mu.Unlock()
+	if runner != nil {
+		t.Fatal("/clear kept the chat's runner")
+	}
+}
+
+// TestCommandClearConfirmStates pins the non-destructive refusals: nothing
+// pending, an expired request, and an adapter that cannot delete messages but
+// still clears stored history.
+func TestCommandClearConfirmStates(t *testing.T) {
+	f := newRouterFixture(t)
+
+	t.Run("nothing pending", func(t *testing.T) {
+		f.send("chat-none", "/clear confirm")
+		if got := f.lastText(); !strings.Contains(got, "Nothing to clear") {
+			t.Fatalf("reply = %q", got)
+		}
+	})
+
+	t.Run("expired", func(t *testing.T) {
+		adapter := newPurgerAdapter("discord")
+		r := f.makeRouterWith(adapter, 0)
+		sendMessage(t, r, adapter, "chat-exp", "user-1", "/clear")
+		ch := r.chatFor(Target{Platform: "discord", ChatID: "chat-exp"})
+		ch.clearMu.Lock()
+		ch.clearPending = map[string]time.Time{"user-1": time.Now().Add(-time.Second)}
+		ch.clearMu.Unlock()
+		sendMessage(t, r, adapter, "chat-exp", "user-1", "/clear confirm")
+		if got := adapter.lastText(); !strings.Contains(got, "expired") {
+			t.Fatalf("reply = %q", got)
+		}
+		if calls := adapter.purgeCalls(); len(calls) != 0 {
+			t.Fatalf("expired confirm purged: %v", calls)
+		}
+	})
+
+	t.Run("platform without purge", func(t *testing.T) {
+		// The fixture's mockAdapter does not implement HistoryPurger.
+		f.send("chat-nopurger", "hello")
+		doomed := f.sessionFor("chat-nopurger")
+		f.send("chat-nopurger", "/clear")
+		f.send("chat-nopurger", "/clear confirm")
+		got := f.lastText()
+		if !strings.Contains(got, "cannot delete messages") {
+			t.Fatalf("reply = %q", got)
+		}
+		if !strings.Contains(got, "deleted 1 session(s)") {
+			t.Fatalf("reply = %q", got)
+		}
+		if _, err := f.store.GetSession(context.Background(), doomed.ID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("stored history survived: %v", err)
+		}
+	})
+
+	t.Run("store delete failure", func(t *testing.T) {
+		// Its own fixture: the store is closed to force the delete to fail.
+		ff := newRouterFixture(t)
+		adapter := newPurgerAdapter("discord")
+		r := ff.makeRouterWith(adapter, 0)
+		sendMessage(t, r, adapter, "chat-fail", "user-1", "hello")
+		if err := ff.store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		sendMessage(t, r, adapter, "chat-fail", "user-1", "/clear")
+		sendMessage(t, r, adapter, "chat-fail", "user-1", "/clear confirm")
+		got := adapter.lastText()
+		if !strings.Contains(got, "delete failed") {
+			t.Fatalf("reply = %q", got)
+		}
+		if !strings.Contains(got, "NOT cleared") {
+			t.Fatalf("reply does not admit the failure: %q", got)
+		}
+		if strings.Contains(got, "A fresh session") {
+			t.Fatalf("reply promised a fresh session: %q", got)
+		}
+		ch := r.chatFor(Target{Platform: "discord", ChatID: "chat-fail"})
+		ch.mu.Lock()
+		runner := ch.runner
+		ch.mu.Unlock()
+		if runner == nil {
+			t.Fatal("failed delete did not restore the chat's runner")
+		}
+	})
+}
+
+// TestCommandClearRefusesActiveTurn pins the safety check: confirming while a
+// turn holds the chat answers immediately, clears nothing, and the pending
+// request survives so it can be confirmed after /stop.
+func TestCommandClearRefusesActiveTurn(t *testing.T) {
+	f := newRouterFixture(t)
+	started := make(chan struct{}, 1)
+	f.provider.setFn(func(ctx context.Context, _ llm.ChatRequest) (*llm.CompletionResponse, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	turnDone := make(chan struct{})
+	go func() {
+		defer close(turnDone)
+		f.send("chat-busy", "long task")
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("turn never reached the model")
+	}
+
+	f.send("chat-busy", "/clear")
+	f.send("chat-busy", "/clear confirm")
+	if got := f.lastText(); !strings.Contains(got, "turn is still running") {
+		t.Fatalf("busy confirm reply = %q", got)
+	}
+	f.send("chat-busy", "/stop")
+	select {
+	case <-turnDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled turn did not finish")
+	}
+	if _, err := f.store.FindLatestSessionByExternalChat(context.Background(), "discord", "chat-busy"); err != nil {
+		t.Fatalf("busy confirm deleted the session: %v", err)
+	}
+
+	// The pending request survived the refusal and now executes.
+	f.send("chat-busy", "/clear confirm")
+	if got := f.lastText(); !strings.Contains(got, "deleted 1 session(s)") {
+		t.Fatalf("post-stop confirm reply = %q", got)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // slash commands
 // ---------------------------------------------------------------------------
@@ -899,7 +1135,7 @@ func TestRouterSlashCommands(t *testing.T) {
 	t.Run("help", func(t *testing.T) {
 		f.send("chat-1", "/help")
 		got := f.lastText()
-		for _, want := range []string{"/stop", "/new", "/reset", "/status", "/compress", "/model", "/skills", "/memory", "/yolo"} {
+		for _, want := range []string{"/stop", "/new", "/reset", "/status", "/compress", "/model", "/skills", "/memory", "/yolo", "/clear"} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("/help missing %q:\n%s", want, got)
 			}

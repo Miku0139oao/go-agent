@@ -356,6 +356,78 @@ func TestFindLatestSessionByExternalChat(t *testing.T) {
 	}
 }
 
+func TestDeleteSessionsByExternalChat(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	base := testTime()
+
+	create := func(source, chat string, at time.Time) *Session {
+		sess := &Session{
+			Source: source, ExternalChatID: chat,
+			Provider: "openai", Model: "gpt-4o",
+			CreatedAt: at, UpdatedAt: at,
+		}
+		if err := s.CreateSession(ctx, sess); err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		return sess
+	}
+	first := create("discord", "chat-9", base)
+	second := create("discord", "chat-9", base.Add(time.Minute))
+	otherChat := create("discord", "chat-other", base)
+	otherSource := create("whatsapp", "chat-9", base)
+	for _, sess := range []*Session{first, second} {
+		if err := s.AppendMessage(ctx, &Message{SessionID: sess.ID, Role: "user", Content: "hello"}); err != nil {
+			t.Fatalf("AppendMessage: %v", err)
+		}
+	}
+	// Subagent job rows carry child output but have no foreign key; the chat
+	// purge must remove them explicitly and leave other chats' jobs alone.
+	if err := s.CreateSubagentJob(ctx, &SubagentJob{
+		ID: "job-doomed", SessionID: first.ID, Goal: "x", Status: "succeeded", CreatedAt: base, UpdatedAt: base,
+	}); err != nil {
+		t.Fatalf("CreateSubagentJob: %v", err)
+	}
+	if err := s.CreateSubagentJob(ctx, &SubagentJob{
+		ID: "job-kept", SessionID: otherChat.ID, Goal: "x", Status: "succeeded", CreatedAt: base, UpdatedAt: base,
+	}); err != nil {
+		t.Fatalf("CreateSubagentJob: %v", err)
+	}
+
+	n, err := s.DeleteSessionsByExternalChat(ctx, "discord", "chat-9")
+	if err != nil || n != 2 {
+		t.Fatalf("DeleteSessionsByExternalChat = %d, %v; want 2", n, err)
+	}
+	for _, gone := range []*Session{first, second} {
+		if _, err := s.GetSession(ctx, gone.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("session %s still present: %v", gone.ID, err)
+		}
+		if msgs, err := s.GetAllMessages(ctx, gone.ID); err != nil || len(msgs) != 0 {
+			t.Fatalf("messages of %s survived: %d, %v", gone.ID, len(msgs), err)
+		}
+	}
+	for _, kept := range []*Session{otherChat, otherSource} {
+		if _, err := s.GetSession(ctx, kept.ID); err != nil {
+			t.Fatalf("session %s was deleted: %v", kept.ID, err)
+		}
+	}
+	if jobs, err := s.ListSubagentJobs(ctx, first.ID, 10); err != nil || len(jobs) != 0 {
+		t.Fatalf("subagent jobs of the cleared chat survived: %d, %v", len(jobs), err)
+	}
+	if jobs, err := s.ListSubagentJobs(ctx, otherChat.ID, 10); err != nil || len(jobs) != 1 {
+		t.Fatalf("subagent job of another chat = %d, %v; want 1", len(jobs), err)
+	}
+	if n, err := s.DeleteSessionsByExternalChat(ctx, "discord", "chat-9"); err != nil || n != 0 {
+		t.Fatalf("second delete = %d, %v; want 0", n, err)
+	}
+	if n, err := s.DeleteSessionsByExternalChat(ctx, "", "chat-9"); err != nil || n != 0 {
+		t.Fatalf("empty source delete = %d, %v; want 0", n, err)
+	}
+	if n, err := s.DeleteSessionsByExternalChat(ctx, "discord", "  "); err != nil || n != 0 {
+		t.Fatalf("blank chat delete = %d, %v; want 0", n, err)
+	}
+}
+
 func TestAppendAndQueryMessages(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()

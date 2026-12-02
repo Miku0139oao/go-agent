@@ -56,6 +56,12 @@ const (
 
 	// shortSessionIDRunes is how much of a session UUID is shown to humans.
 	shortSessionIDRunes = 8
+
+	// clearConfirmTTL bounds how long an armed /clear waits for its confirm.
+	clearConfirmTTL = 2 * time.Minute
+
+	// clearHistoryCap bounds how many channel messages one /clear removes.
+	clearHistoryCap = 1000
 )
 
 // helpText is the reply for /help.
@@ -73,6 +79,7 @@ const helpText = `Available commands:
 /skills — list available skills
 /memory — show MEMORY.md and USER.md snapshots with usage
 /yolo [on|off|ask|ask-all|deny] — set the approval mode for this chat
+/clear [confirm] — delete recent chat messages and this chat's stored history
 /help — this message`
 
 // RouterConfig configures a Router. Config, Store and ProviderFactory are the
@@ -183,6 +190,11 @@ type chatState struct {
 	// where the adapter delivers a message, before its goroutine starts, so
 	// two quickly sent messages run in send order instead of goroutine order.
 	arrival chatFIFO
+
+	// clearMu guards clearPending, the per-user /clear confirmations. It is
+	// independent of mu so arming and confirming never wait behind a turn.
+	clearMu      sync.Mutex
+	clearPending map[string]time.Time
 }
 
 // chatFIFO hands out arrival-ordered tickets for one chat. A message that
@@ -676,6 +688,8 @@ func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingM
 		r.reply(ctx, adapter, msg.Target, r.commandEffort(ctx, ch, msg.Target, args))
 	case "/yolo":
 		r.reply(ctx, adapter, msg.Target, r.commandYolo(ch, args))
+	case "/clear":
+		r.commandClear(ctx, adapter, msg, ch, args)
 	case "/help", "/?":
 		r.reply(ctx, adapter, msg.Target, helpText)
 	default:
@@ -1800,6 +1814,109 @@ func (r *Router) commandNew(ctx context.Context, ch *chatState, target Target) s
 	return "Started a new session " + shortSessionID(runner.SessionID()) + "."
 }
 
+// commandClear handles /clear [confirm]. The first message arms a destructive
+// clear; only the user who armed it may confirm, within clearConfirmTTL. A
+// confirmed clear deletes the chat's recent channel messages (where the
+// adapter supports it) and every stored session tied to the chat.
+func (r *Router) commandClear(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, args string) {
+	arg := ""
+	if fields := strings.Fields(args); len(fields) > 0 {
+		arg = strings.ToLower(fields[0])
+	}
+	if arg != "confirm" {
+		ch.armClear(msg.Target.UserID)
+		target := "this chat's stored agent history"
+		if _, ok := adapter.(HistoryPurger); ok {
+			target = fmt.Sprintf("up to %d of the newest messages from the last 14 days in this channel and this chat's stored agent history", clearHistoryCap)
+		} else {
+			target += " (this platform cannot delete channel messages)"
+		}
+		r.reply(ctx, adapter, msg.Target, fmt.Sprintf(
+			"This deletes %s.\nSend /clear confirm within %s to proceed.", target, clearConfirmTTL))
+		return
+	}
+	// TryLock instead of Lock: a confirm must answer immediately, not park
+	// behind a running turn.
+	if !ch.mu.TryLock() {
+		if ch.turnActive() {
+			r.reply(ctx, adapter, msg.Target, "A turn is still running — send /stop first, then /clear confirm.")
+		} else {
+			r.reply(ctx, adapter, msg.Target, "The chat is busy — try /clear confirm again in a moment.")
+		}
+		return
+	}
+	switch ch.takeClear(msg.Target.UserID) {
+	case clearNone:
+		ch.mu.Unlock()
+		r.reply(ctx, adapter, msg.Target, "Nothing to clear — send /clear first.")
+		return
+	case clearExpired:
+		ch.mu.Unlock()
+		r.reply(ctx, adapter, msg.Target, "That /clear request expired — send /clear again.")
+		return
+	}
+	// The stored history is deleted under the lock so a queued turn cannot
+	// create a session between the retire and the delete. The network-bound
+	// channel purge runs after the unlock so the chat stays responsive; it
+	// leaves the confirm message and anything newer untouched, so a turn
+	// that starts meanwhile is never purged.
+	storeLine, cleared := r.clearStoredHistory(ctx, ch)
+	ch.mu.Unlock()
+	var b strings.Builder
+	b.WriteString(r.purgeChannelHistory(ctx, adapter, msg.Target, msg.ID))
+	b.WriteString(storeLine)
+	if cleared {
+		b.WriteString("A fresh session starts with your next message.")
+	} else {
+		b.WriteString("Stored history was NOT cleared; your next message resumes the existing session.")
+	}
+	r.reply(ctx, adapter, msg.Target, b.String())
+}
+
+// clearStoredHistory deletes the chat's stored sessions and retires the runner
+// so the next turn starts fresh. ch.mu must be held. It returns the reply line
+// and whether the stored history is really gone; a failed delete restores the
+// runner so the reply and the next turn agree that the history still exists.
+func (r *Router) clearStoredHistory(ctx context.Context, ch *chatState) (string, bool) {
+	prev := ch.runner
+	if prev != nil {
+		ch.retiredRunners = append(ch.retiredRunners, prev)
+		ch.runner = nil
+	}
+	if r.cfg.Store == nil {
+		return "Stored history: no store configured\n", true
+	}
+	n, err := r.cfg.Store.DeleteSessionsByExternalChat(ctx, ch.platform, ch.chatID)
+	if err != nil {
+		if prev != nil {
+			ch.retiredRunners = ch.retiredRunners[:len(ch.retiredRunners)-1]
+			ch.runner = prev
+		}
+		return fmt.Sprintf("Stored history: delete failed: %v\n", err), false
+	}
+	return fmt.Sprintf("Stored history: deleted %d session(s)\n", n), true
+}
+
+// purgeChannelHistory deletes the chat's recent platform messages when the
+// adapter supports it. Messages at or newer than beforeID are left alone.
+func (r *Router) purgeChannelHistory(ctx context.Context, adapter Adapter, target Target, beforeID string) string {
+	purger, ok := adapter.(HistoryPurger)
+	if !ok {
+		return "Channel messages: this platform cannot delete messages\n"
+	}
+	deleted, capped, err := purger.PurgeHistory(ctx, target, beforeID, clearHistoryCap)
+	switch {
+	case err != nil && deleted > 0:
+		return fmt.Sprintf("Channel messages: deleted %d before failing: %v\n", deleted, err)
+	case err != nil:
+		return fmt.Sprintf("Channel messages: purge failed: %v\n", err)
+	case capped:
+		return fmt.Sprintf("Channel messages: deleted %d (stopped at the %d-message safety cap; older recent messages may remain)\n", deleted, clearHistoryCap)
+	default:
+		return fmt.Sprintf("Channel messages: deleted %d\n", deleted)
+	}
+}
+
 // commandStatus renders /status.
 func (r *Router) commandStatus(ctx context.Context, ch *chatState) string {
 	ch.mu.Lock()
@@ -2282,6 +2399,51 @@ func (c *chatState) stopActive() bool {
 	}
 	cancel()
 	return true
+}
+
+// clearState is the outcome of takeClear.
+type clearState int
+
+const (
+	// clearNone means no /clear is pending for the user.
+	clearNone clearState = iota
+	// clearExpired means the user's pending /clear timed out.
+	clearExpired
+	// clearReady means the caller may execute the clear.
+	clearReady
+)
+
+// armClear records that user asked to clear the chat, for clearConfirmTTL.
+// Requests are tracked per user, so one member arming /clear never cancels
+// another member's pending confirmation.
+func (c *chatState) armClear(user string) {
+	now := time.Now()
+	c.clearMu.Lock()
+	defer c.clearMu.Unlock()
+	if c.clearPending == nil {
+		c.clearPending = make(map[string]time.Time)
+	}
+	for u, until := range c.clearPending {
+		if now.After(until) {
+			delete(c.clearPending, u)
+		}
+	}
+	c.clearPending[user] = now.Add(clearConfirmTTL)
+}
+
+// takeClear consumes user's pending /clear when it is still valid.
+func (c *chatState) takeClear(user string) clearState {
+	c.clearMu.Lock()
+	defer c.clearMu.Unlock()
+	until, ok := c.clearPending[user]
+	if !ok {
+		return clearNone
+	}
+	delete(c.clearPending, user)
+	if time.Now().After(until) {
+		return clearExpired
+	}
+	return clearReady
 }
 
 // drainBackground cancels and waits for the chat's active and retired runners
