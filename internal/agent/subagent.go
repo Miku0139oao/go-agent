@@ -342,11 +342,20 @@ func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInp
 
 	var finalText strings.Builder
 	iterations := 0
+	guard := newTurnGuardrails()
+	var guardrailNotes []string
+	windDownSent := false
 	for iterations < r.cfg.MaxIterations {
 		if err := ctx.Err(); err != nil {
 			return finalText.String(), iterations, err
 		}
 		iterations++
+		if !windDownSent && r.cfg.MaxIterations-iterations <= guardrailWindDownRounds {
+			windDownSent = true
+			guardrailNotes = append(guardrailNotes, fmt.Sprintf(
+				"iteration budget: only %d model calls remain; stop exploring and converge on the final answer (or state [partial] for what remains unfinished)",
+				r.cfg.MaxIterations-iterations))
+		}
 
 		// Parent guidance sent while the child was working lands before this
 		// model call, so it can redirect the rest of the task.
@@ -357,6 +366,13 @@ func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInp
 					Content: subagentSteerPrefix + text,
 				})
 			}
+		}
+		if len(guardrailNotes) > 0 {
+			messages = append(messages, llm.Message{
+				Role:    llm.RoleUser,
+				Content: guardrailGuidancePrefix + strings.Join(guardrailNotes, "\n- "),
+			})
+			guardrailNotes = nil
 		}
 
 		// Delegated work spends the same money as the parent turn: apply the
@@ -401,22 +417,88 @@ func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInp
 			return capString(strings.TrimSpace(finalText.String()), subagentOutputCap), iterations, nil
 		}
 
-		for _, call := range resp.ToolCalls {
-			content := r.invokeChildTool(ctx, registry, call)
-			if err := ctx.Err(); err != nil {
-				return capString(strings.TrimSpace(finalText.String()), subagentOutputCap), iterations, err
+		guardCalls := guardrailCallsFor(registry, resp.ToolCalls)
+		blocked := make([]bool, len(resp.ToolCalls))
+		outs := make([]toolOutcome, len(resp.ToolCalls))
+		for i, call := range resp.ToolCalls {
+			if reason := guard.blockReason(guardCalls[i]); reason != "" {
+				blocked[i] = true
+				outs[i] = toolOutcome{text: "blocked by guardrail: " + reason, err: errors.New(reason)}
+			} else {
+				content := r.invokeChildTool(ctx, registry, call)
+				outs[i] = childToolOutcome(content)
 			}
 			messages = append(messages, llm.Message{
 				Role:       llm.RoleTool,
-				Content:    content,
+				Content:    outs[i].text,
 				ToolCallID: call.ID,
 				ToolName:   call.Name,
 			})
+			if err := ctx.Err(); err != nil {
+				return capString(strings.TrimSpace(finalText.String()), subagentOutputCap), iterations, err
+			}
+		}
+		notes, halt := guard.observe(guardCalls, outs, blocked)
+		guardrailNotes = append(guardrailNotes, notes...)
+		if halt != "" {
+			return capString(strings.TrimSpace(finalText.String()), subagentOutputCap), iterations,
+				fmt.Errorf("subagent guardrail halt: %s", halt)
 		}
 	}
 
+	// The child exhausted its budget: spend one no-tools call on a wrap-up so
+	// the parent gets a marked partial result instead of only an error (P2-23).
+	if ctx.Err() == nil {
+		if text, serr := r.iterationLimitSummary(ctx, systemPrompt, messages); serr == nil {
+			return capString(text, subagentOutputCap), iterations,
+				fmt.Errorf("subagent reached max iterations (%d); returning a partial summary", r.cfg.MaxIterations)
+		}
+	}
 	return capString(strings.TrimSpace(finalText.String()), subagentOutputCap), iterations,
 		fmt.Errorf("subagent reached max iterations (%d) without finishing", r.cfg.MaxIterations)
+}
+
+// childToolOutcome classifies a child tool result for the guardrail
+// controller: invokeChildTool renders failures as "error: ..." text (or an
+// appended "error:" line), and terminal-style non-zero exits are caught by the
+// shared status-line check.
+func childToolOutcome(content string) toolOutcome {
+	out := toolOutcome{text: content}
+	trimmed := strings.TrimSpace(content)
+	if strings.HasPrefix(trimmed, "error:") || strings.Contains(content, "\nerror: ") {
+		out.err = errors.New("child tool reported an error")
+	}
+	return out
+}
+
+// iterationLimitSummary asks the child model for the no-tools wrap-up that
+// closes an exhausted run.
+func (r *SubagentRunner) iterationLimitSummary(ctx context.Context, systemPrompt string, messages []llm.Message) (string, error) {
+	reqMessages := make([]llm.Message, 0, len(messages)+1)
+	reqMessages = append(reqMessages, messages...)
+	reqMessages = append(reqMessages, llm.Message{Role: llm.RoleUser, Content: iterationLimitSummaryInstruction})
+	resp, err := llm.Collect(ctx, r.cfg.Provider, llm.ChatRequest{
+		Model:        r.cfg.Model,
+		SystemPrompt: systemPrompt,
+		Messages:     reqMessages,
+		MaxTokens:    r.cfg.MaxTokens,
+		IdleTimeout:  r.cfg.IdleTimeout,
+	}, nil)
+	if err != nil {
+		return "", err
+	}
+	if r.cfg.OnUsage != nil {
+		sessionID := ""
+		if r.cfg.SessionID != nil {
+			sessionID = r.cfg.SessionID()
+		}
+		r.cfg.OnUsage(sessionID, r.cfg.Provider.Name(), r.cfg.Model, resp.Usage)
+	}
+	text := strings.TrimSpace(resp.Content)
+	if text == "" {
+		return "", errors.New("iteration limit summary returned no text")
+	}
+	return text, nil
 }
 
 // invokeChildTool runs one tool call, converting unknown tools, bad JSON and

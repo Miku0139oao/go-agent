@@ -19,8 +19,12 @@ const (
 	DefaultHeadKeep = 2
 	// DefaultTailKeep is how many trailing active messages are never compressed.
 	DefaultTailKeep = 12
-	// defaultSummaryMaxTokens caps the summarization completion.
+	// defaultSummaryMaxTokens caps the first summarization completion.
 	defaultSummaryMaxTokens = 1500
+	// retrySummaryMaxTokens caps the automatic retry after a reply that failed
+	// validation. Reasoning-heavy models can spend the first budget on thinking
+	// and return no text at all, so the retry is larger and turns reasoning off.
+	retrySummaryMaxTokens = 4000
 	// compressionTranscriptMaxRunes caps one message's contribution to the
 	// summarization transcript.
 	compressionTranscriptMaxRunes = 4000
@@ -328,30 +332,15 @@ func CompressSession(ctx context.Context, st *store.Store, provider llm.Provider
 	}
 
 	transcript := renderCompressionTranscript(middle)
-	resp, err := llm.Collect(ctx, provider, llm.ChatRequest{
-		Model:        model,
-		SystemPrompt: compressionSystemPrompt,
-		Messages: []llm.Message{{
-			Role:    llm.RoleUser,
-			Content: "Summarize the following conversation segment.\n\n<conversation>\n" + transcript + "\n</conversation>",
-		}},
-		MaxTokens:      defaultSummaryMaxTokens,
-		PromptCacheKey: cfg.PromptCacheKey,
-		IdleTimeout:    cfg.IdleTimeout,
-	}, nil)
+	summary, usage, err := summarizeSpan(ctx, provider, model, cfg, transcript)
 	if err != nil {
-		return nil, fmt.Errorf("agent: compress: summarize: %w", err)
-	}
-
-	summary := strings.TrimSpace(resp.Content)
-	if err := validateSummary(summary, resp.FinishReason); err != nil {
 		return nil, fmt.Errorf("agent: compress: %w", err)
 	}
 
 	if _, err := st.CompressMessages(ctx, sessionID, ids, summary, summarySeq); err != nil {
 		return nil, fmt.Errorf("agent: compress: store: %w", err)
 	}
-	if err := st.AddTokenUsage(ctx, sessionID, resp.Usage.InputTokens, resp.Usage.OutputTokens, resp.Usage.CacheReadTokens); err != nil {
+	if err := st.AddTokenUsage(ctx, sessionID, usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens); err != nil {
 		return nil, fmt.Errorf("agent: compress: record usage: %w", err)
 	}
 
@@ -359,8 +348,85 @@ func CompressSession(ctx context.Context, st *store.Store, provider llm.Provider
 		CompressedCount: len(ids),
 		KeptCount:       len(msgs) - len(middle) + 1,
 		Summary:         summary,
-		Usage:           resp.Usage,
+		Usage:           usage,
 	}, nil
+}
+
+// summarizerAttempt is one request shape for the summarization completion.
+type summarizerAttempt struct {
+	maxTokens int
+	reasoning string
+}
+
+// summarizerAttempts is the attempt sequence: the default budget first, then
+// one automatic retry with a larger output budget and reasoning explicitly off.
+// A summary that failed validation (empty, truncated at the output limit, or a
+// refusal) may still be produced by a more forgiving request; a truncated or
+// empty summary committed as history would compound its losses with every
+// later compression, so one retry is worth the call.
+var summarizerAttempts = []summarizerAttempt{
+	{maxTokens: defaultSummaryMaxTokens},
+	{maxTokens: retrySummaryMaxTokens, reasoning: "off"},
+}
+
+// summarizeSpan runs the summarizer over transcript, retrying once after a
+// reply that fails validateSummary. The usage of every attempt is summed so the
+// caller records what was actually spent.
+func summarizeSpan(ctx context.Context, provider llm.Provider, model string, cfg CompressionConfig, transcript string) (string, llm.Usage, error) {
+	var (
+		usage    llm.Usage
+		firstErr error
+	)
+	for i, attempt := range summarizerAttempts {
+		if i > 0 && ctx.Err() != nil {
+			return "", usage, fmt.Errorf("%w (retry skipped: %v)", firstErr, ctx.Err())
+		}
+		resp, err := llm.Collect(ctx, provider, llm.ChatRequest{
+			Model:        model,
+			SystemPrompt: compressionSystemPrompt,
+			Messages: []llm.Message{{
+				Role:    llm.RoleUser,
+				Content: "Summarize the following conversation segment.\n\n<conversation>\n" + transcript + "\n</conversation>",
+			}},
+			MaxTokens:       attempt.maxTokens,
+			ReasoningEffort: attempt.reasoning,
+			PromptCacheKey:  cfg.PromptCacheKey,
+			IdleTimeout:     cfg.IdleTimeout,
+		}, nil)
+		if err != nil {
+			if firstErr != nil {
+				return "", usage, fmt.Errorf("%v (retry failed: %w)", firstErr, err)
+			}
+			return "", usage, fmt.Errorf("summarize: %w", err)
+		}
+		usage.InputTokens += resp.Usage.InputTokens
+		usage.OutputTokens += resp.Usage.OutputTokens
+		usage.CacheReadTokens += resp.Usage.CacheReadTokens
+		usage.CacheCreationTokens += resp.Usage.CacheCreationTokens
+
+		summary := strings.TrimSpace(resp.Content)
+		verr := validateSummary(summary, resp.FinishReason)
+		if verr == nil {
+			return summary, usage, nil
+		}
+		if firstErr == nil {
+			firstErr = diagnoseSummaryFailure(verr, resp)
+			continue
+		}
+		return "", usage, diagnoseSummaryFailure(verr, resp)
+	}
+	return "", usage, firstErr
+}
+
+// diagnoseSummaryFailure enriches a summary-validation failure. When the
+// summarizer produced thinking but no content, its output budget was spent on
+// reasoning; the error must say so and point at the routing knobs, or the agent
+// will try to debug its own harness over a bare "empty summary".
+func diagnoseSummaryFailure(err error, resp *llm.CompletionResponse) error {
+	if resp == nil || strings.TrimSpace(resp.Content) != "" || strings.TrimSpace(resp.Thinking) == "" {
+		return err
+	}
+	return fmt.Errorf("%w (the summarizer spent its output budget on reasoning and returned no text; raise the budget or route summaries to a less reasoning-heavy model via summary_model or the compression model override)", err)
 }
 
 // renderCompressionTranscript renders the span for the summarizer, clipping

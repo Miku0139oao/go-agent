@@ -190,8 +190,15 @@ type SessionRunner struct {
 	compressFails        int
 	compressCooldown     time.Time
 	compressTurnAttempts int
-	compressNoProgress   int
-	compressTripped      bool
+	// compressTurnSkips counts down automatic checks to pass over after a
+	// failed pass within the same turn, so a long turn does not pay a failing
+	// summarizer call per tool batch. compressNoticeSent makes the failure
+	// notice once-per-turn: a notice per attempt would read as a live problem
+	// and send the agent debugging its own harness.
+	compressTurnSkips  int
+	compressNoticeSent bool
+	compressNoProgress int
+	compressTripped    bool
 
 	// Per-runner overrides set from the TUI (/compress <ratio>,
 	// /model <model> <window>). Zero means "use the configuration". They are
@@ -573,6 +580,8 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 
 	result := &TurnResult{}
 	r.compressTurnAttempts = 0
+	r.compressTurnSkips = 0
+	r.compressNoticeSent = false
 
 	// Auto-compression before the first model call.
 	if err := r.maybeCompress(ctx, sink, result); err != nil {
@@ -596,9 +605,21 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	// just as the final answer was produced) is still persisted before returning,
 	// so the next turn sees it as an ordinary user message instead of losing it.
 	defer r.flushLeftoverSteer()
+	// Per-turn tool-loop guardrails and the guidance they inject into the next
+	// request (P2-22). Wind-down notes start a few calls before the iteration
+	// cap so the model converges instead of slamming into it (P2-23).
+	guard := newTurnGuardrails()
+	var guardrailNotes []string
+	windDownSent := false
 	for iter := 0; iter < r.maxIterations; iter++ {
 		if err := ctx.Err(); err != nil {
 			return result, err
+		}
+		if !windDownSent && r.maxIterations-iter <= guardrailWindDownRounds {
+			windDownSent = true
+			guardrailNotes = append(guardrailNotes, fmt.Sprintf(
+				"iteration budget: only %d model calls remain this turn; stop exploring and converge on the final answer (or state [partial] for what remains unfinished)",
+				r.maxIterations-iter))
 		}
 
 		// Deliver any steer queued since the previous model call (for example
@@ -643,7 +664,15 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 		var combined, combinedThinking strings.Builder
 		for {
 			var callErr error
-			resp, callErr = callWithOverflow(extra)
+			reqExtra := extra
+			if len(guardrailNotes) > 0 {
+				reqExtra = append(append([]llm.Message{}, extra...), llm.Message{
+					Role:    llm.RoleUser,
+					Content: guardrailGuidancePrefix + strings.Join(guardrailNotes, "\n- "),
+				})
+				guardrailNotes = nil
+			}
+			resp, callErr = callWithOverflow(reqExtra)
 			if callErr != nil {
 				emit(sink, Event{Type: EventError, Err: callErr})
 				return result, callErr
@@ -752,8 +781,15 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 			}
 		}
 
-		outs := r.executeToolCalls(ctx, resp.ToolCalls, sink)
-		result.ToolCallsExecuted += len(outs)
+		guardCalls := guardrailCallsFor(r.registry, resp.ToolCalls)
+		blockedIdx := make(map[int]string)
+		for i, gc := range guardCalls {
+			if reason := guard.blockReason(gc); reason != "" {
+				blockedIdx[i] = reason
+			}
+		}
+		outs := r.executeToolCallsSkipping(ctx, resp.ToolCalls, blockedIdx, sink)
+		result.ToolCallsExecuted += len(outs) - len(blockedIdx)
 
 		// Persist every tool result with a detached bounded context so a mid-tool
 		// cancellation never leaves orphaned tool_calls in SQLite that brick the
@@ -791,6 +827,26 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 		// Local project instructions for directories this batch read from.
 		r.injectLocalContext(ctx, resp.ToolCalls, outs, sink)
 
+		// Guardrail pass: repeated identical failures, no-progress idempotent
+		// repeats, consecutive failures of one tool and A,B cycle patterns feed
+		// guidance into the next request; a tool that keeps failing halts the
+		// turn instead of burning the remaining budget.
+		blockedFlags := make([]bool, len(guardCalls))
+		for i := range blockedFlags {
+			_, blockedFlags[i] = blockedIdx[i]
+		}
+		notes, haltMsg := guard.observe(guardCalls, outs, blockedFlags)
+		for _, n := range notes {
+			emit(sink, Event{Type: EventNotice, Text: "guardrail: " + n})
+		}
+		guardrailNotes = append(guardrailNotes, notes...)
+		if haltMsg != "" {
+			r.finishTurn(usedTools)
+			haltErr := fmt.Errorf("agent: guardrail halt: %s", haltMsg)
+			emit(sink, Event{Type: EventError, Err: haltErr})
+			return result, haltErr
+		}
+
 		// A repeated batch whose calls all failed is a stall after fewer rounds:
 		// retrying the same broken command cannot make progress.
 		if repeatedBatches >= defaultFailedStallRepeats && allToolCallsFailed(outs) {
@@ -813,9 +869,48 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	}
 
 	r.finishTurn(usedTools)
-	err := fmt.Errorf("agent: reached max iterations (%d) without a final answer", r.maxIterations)
-	emit(sink, Event{Type: EventError, Err: err})
-	return result, err
+	limitErr := fmt.Errorf("agent: reached max iterations (%d) without a final answer", r.maxIterations)
+	// Instead of failing the turn outright, spend one no-tools call on a
+	// wrap-up (P2-23): the user gets what was completed, what is [partial] and
+	// the next step, and the transcript keeps a real final answer.
+	if ctx.Err() == nil {
+		if text, serr := r.iterationLimitSummary(ctx, sink, result, userMsg.ID, images, turnThinking, turnReasoning); serr == nil {
+			result.Truncated = true
+			persisted := &store.Message{SessionID: r.session.ID, Role: "assistant", Content: text}
+			if perr := r.cfg.Store.AppendMessage(ctx, persisted); perr == nil {
+				emit(sink, Event{Type: EventNotice, Text: fmt.Sprintf("iteration budget (%d) exhausted; returning a partial summary", r.maxIterations)})
+				emit(sink, Event{Type: EventDone, Text: text})
+				r.maybeScheduleReview(ctx, userMessage, text, result.ToolCallsExecuted)
+				return result, nil
+			}
+		}
+	}
+	emit(sink, Event{Type: EventError, Err: limitErr})
+	return result, limitErr
+}
+
+// iterationLimitSummary asks for the no-tools wrap-up that closes a turn which
+// exhausted its iteration budget. The reply is appended to result.FinalText by
+// the caller and marked truncated.
+func (r *SessionRunner) iterationLimitSummary(ctx context.Context, sink EventSink, result *TurnResult, imageMsgID int64, images []llm.ImagePart, turnThinking map[int64][]llm.ThinkingBlock, turnReasoning map[int64]string) (string, error) {
+	msgs, err := r.wireMessages(ctx, false, imageMsgID, images, turnThinking, turnReasoning)
+	if err != nil {
+		return "", err
+	}
+	resp, err := r.callModelTools(ctx, msgs, []llm.Message{{
+		Role:    llm.RoleUser,
+		Content: iterationLimitSummaryInstruction,
+	}}, 0, nil, sink, result)
+	if err != nil {
+		return "", err
+	}
+	result.Iterations++
+	text := strings.TrimSpace(resp.Content)
+	if text == "" {
+		return "", errors.New("iteration limit summary returned no text")
+	}
+	result.FinalText = text
+	return text, nil
 }
 
 // persistAbortedToolResults writes one tool message per abandoned call so an
@@ -1094,6 +1189,12 @@ func (r *SessionRunner) promptCacheKey() string {
 }
 
 func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, extra []llm.Message, maxTokens int, sink EventSink, result *TurnResult) (*llm.CompletionResponse, error) {
+	return r.callModelTools(ctx, msgs, extra, maxTokens, r.frozenTools, sink, result)
+}
+
+// callModelTools is callModel with an explicit tool surface; tools may be nil
+// for the no-tools wrap-up that closes an exhausted turn.
+func (r *SessionRunner) callModelTools(ctx context.Context, msgs []llm.Message, extra []llm.Message, maxTokens int, toolDefs []llm.ToolDef, sink EventSink, result *TurnResult) (*llm.CompletionResponse, error) {
 	if err := r.checkBudget(ctx, sink); err != nil {
 		return nil, err
 	}
@@ -1110,7 +1211,7 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, extra
 		Model:           r.modelName,
 		SystemPrompt:    r.systemPrompt,
 		Messages:        wire,
-		Tools:           r.frozenTools,
+		Tools:           toolDefs,
 		MaxTokens:       maxTokens,
 		ReasoningEffort: r.reasoningEffort,
 		PromptCacheKey:  r.promptCacheKey(),
@@ -1363,12 +1464,35 @@ func (r *SessionRunner) wireMessages(
 // concurrently; mutating tools run sequentially. Results are returned in
 // tool-call order regardless of completion order.
 func (r *SessionRunner) executeToolCalls(ctx context.Context, calls []llm.ToolCall, sink EventSink) []toolOutcome {
+	return r.executeToolCallsSkipping(ctx, calls, nil, sink)
+}
+
+// executeToolCallsSkipping runs a batch while replacing the calls the
+// guardrail controller blocked with a synthetic failure outcome; the blocked
+// call is not executed but still produces a tool result the model can read.
+func (r *SessionRunner) executeToolCallsSkipping(ctx context.Context, calls []llm.ToolCall, blocked map[int]string, sink EventSink) []toolOutcome {
 	outs := make([]toolOutcome, len(calls))
+	for i, reason := range blocked {
+		if i < 0 || i >= len(calls) {
+			continue
+		}
+		outs[i] = toolOutcome{
+			text: "blocked by guardrail: " + reason,
+			err:  fmt.Errorf("blocked by guardrail: %s", reason),
+		}
+	}
 	for start := 0; start < len(calls); {
+		if _, skip := blocked[start]; skip {
+			start++
+			continue
+		}
 		t, ok := r.registry.Get(calls[start].Name)
 		if ok && tools.IsReadOnly(t) {
 			end := start
 			for end < len(calls) {
+				if _, skip := blocked[end]; skip {
+					break
+				}
 				next, okNext := r.registry.Get(calls[end].Name)
 				if !okNext || !tools.IsReadOnly(next) {
 					break
@@ -1481,8 +1605,14 @@ func (r *SessionRunner) invokeTool(ctx context.Context, call llm.ToolCall) (stri
 		}()
 		text, err := t.Execute(callCtx, args)
 		// Defence in depth: no credential reaches the transcript, the event
-		// stream or a later request even if a tool forgot to redact.
+		// stream or a later request even if a tool forgot to redact. The note
+		// tells the model that the value is withheld by policy — without it a
+		// model that cannot distinguish "redacted" from "not found" keeps
+		// retrying the read with different spellings (P2-22 evidence).
 		text = redact.Redact(text)
+		if strings.Contains(text, redact.Placeholder) {
+			text += "\n\n[note: values marked " + redact.Placeholder + " were withheld by policy; retrying or reading them another way will not reveal them]"
+		}
 		if err != nil {
 			if redacted := redact.Redact(err.Error()); redacted != err.Error() {
 				err = errors.New(redacted)
@@ -1781,6 +1911,13 @@ var compressionFailureBackoff = []time.Duration{30 * time.Second, 2 * time.Minut
 // turn so a persistent threshold overshoot cannot loop the summarizer.
 const maxCompressionAttemptsPerTurn = 3
 
+// compressionFailureTurnSkips is how many subsequent automatic compression
+// checks within the same turn are passed over after a failed pass. The
+// time-based backoff alone can expire during a turn that runs many tool
+// batches, and paying a failing summarizer call per batch is exactly the cost
+// P2-16 exists to stop.
+const compressionFailureTurnSkips = 3
+
 // recordCompressionFailure arms the failure backoff. The caller holds r.mu.
 func (r *SessionRunner) recordCompressionFailure() {
 	r.compressFails++
@@ -1820,6 +1957,10 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 	if r.compressTripped || time.Now().Before(r.compressCooldown) || r.compressTurnAttempts >= maxCompressionAttemptsPerTurn {
 		return nil
 	}
+	if r.compressTurnSkips > 0 {
+		r.compressTurnSkips--
+		return nil
+	}
 	window := r.contextWindowLocked()
 	threshold := r.compressThresholdLocked()
 	limit := float64(window) * threshold
@@ -1846,7 +1987,14 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 	r.compressTurnAttempts++
 	res, err := r.compress(ctx, sink)
 	if err != nil {
-		emit(sink, Event{Type: EventNotice, Text: "context compression skipped: " + err.Error()})
+		r.compressTurnSkips = compressionFailureTurnSkips
+		if !r.compressNoticeSent {
+			r.compressNoticeSent = true
+			emit(sink, Event{
+				Type: EventNotice,
+				Text: "context compression skipped — no action needed, do not investigate: " + err.Error(),
+			})
+		}
 		return nil
 	}
 	if res != nil && res.CompressedCount > 0 {

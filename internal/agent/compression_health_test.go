@@ -82,18 +82,27 @@ func TestCompressionFailureBackoffAndAttemptCap(t *testing.T) {
 	if d := time.Until(runner.compressCooldown); d < 25*time.Second || d > 31*time.Second {
 		t.Fatalf("first failure backoff = %v, want ~30s", d)
 	}
+	if got := countNotices(notices, "context compression skipped"); got != 1 {
+		t.Fatalf("skipped notices after first failure = %d (%v), want 1", got, notices)
+	}
 
-	// While the cooldown holds, the automatic path must not call the summarizer.
+	// While the cooldown holds, the automatic path must not call the summarizer
+	// and must not repeat the notice within the same turn.
 	if err := runner.maybeCompress(ctx, sink, result); err != nil {
 		t.Fatalf("maybeCompress during cooldown: %v", err)
 	}
 	if got := summarizer.requestCount(); got != 1 {
 		t.Fatalf("summarizer calls during cooldown = %d, want 1", got)
 	}
+	if got := countNotices(notices, "context compression skipped"); got != 1 {
+		t.Fatalf("skipped notices within one turn = %d (%v), want 1", got, notices)
+	}
 
-	// Clearing the cooldown lets the second attempt through; its failure backs
-	// off longer (2m).
+	// Clearing the cooldown and starting a new turn lets the second attempt
+	// through; its failure backs off longer (2m).
 	runner.compressCooldown = time.Time{}
+	runner.compressTurnSkips = 0
+	runner.compressNoticeSent = false
 	if err := runner.maybeCompress(ctx, sink, result); err != nil {
 		t.Fatalf("maybeCompress: %v", err)
 	}
@@ -104,8 +113,10 @@ func TestCompressionFailureBackoffAndAttemptCap(t *testing.T) {
 		t.Fatalf("second failure backoff = %v, want ~2m", d)
 	}
 
-	// Third attempt (cooldown cleared again) backs off 10m.
+	// Third attempt (new turn, cooldown cleared again) backs off 10m.
 	runner.compressCooldown = time.Time{}
+	runner.compressTurnSkips = 0
+	runner.compressNoticeSent = false
 	if err := runner.maybeCompress(ctx, sink, result); err != nil {
 		t.Fatalf("maybeCompress: %v", err)
 	}
@@ -116,8 +127,10 @@ func TestCompressionFailureBackoffAndAttemptCap(t *testing.T) {
 		t.Fatalf("summarizer calls = %d, want 3", got)
 	}
 
-	// Even with the cooldown cleared, the per-turn cap blocks a fourth pass.
+	// Even with the cooldown cleared and the per-turn skip counter exhausted,
+	// the per-turn cap blocks a fourth pass.
 	runner.compressCooldown = time.Time{}
+	runner.compressTurnSkips = 0
 	if err := runner.maybeCompress(ctx, sink, result); err != nil {
 		t.Fatalf("maybeCompress past the cap: %v", err)
 	}
@@ -125,14 +138,115 @@ func TestCompressionFailureBackoffAndAttemptCap(t *testing.T) {
 		t.Fatalf("summarizer calls past the cap = %d, want 3", got)
 	}
 
-	skipped := 0
+	skipped := countNotices(notices, "context compression skipped")
+	if skipped != 3 {
+		t.Fatalf("skipped notices = %d (%v), want one per failing turn", skipped, notices)
+	}
 	for _, n := range notices {
-		if strings.Contains(n, "context compression skipped") {
-			skipped++
+		if strings.Contains(n, "context compression skipped") && !strings.Contains(n, "no action needed, do not investigate") {
+			t.Fatalf("compression notice lacks the do-not-investigate hint: %q", n)
 		}
 	}
-	if skipped != 3 {
-		t.Fatalf("skipped notices = %d (%v), want one per failed attempt", skipped, notices)
+}
+
+// countNotices counts notice lines containing substr.
+func countNotices(notices []string, substr string) int {
+	count := 0
+	for _, n := range notices {
+		if strings.Contains(n, substr) {
+			count++
+		}
+	}
+	return count
+}
+
+// TestCompressionTurnCooldownAndSingleNotice pins the P2-6/P2-16 turn-level
+// protection: after a failed pass, the next few automatic checks in the same
+// turn pass over compression even when the time backoff has expired, and the
+// failure notice appears once per turn so the model does not treat a harness
+// hiccup as a live problem to investigate.
+func TestCompressionTurnCooldownAndSingleNotice(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	cfg := h.cfg(&mockProvider{}, nil)
+	cfg.Config.CompressThreshold = 0.01
+	cfg.Config.ContextWindow = 2000
+	runner, err := NewSessionRunner(ctx, cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+	seedCompressibleHistory(t, h, runner)
+	runner.lastPromptTokens = 1 << 30
+
+	// Validation failures trigger the in-call retry, so each automatic pass
+	// costs two summarizer requests.
+	bad := func(llm.ChatRequest) *llm.CompletionResponse {
+		return &llm.CompletionResponse{
+			Content: "Sure, here is a quick recap.",
+			Usage:   llm.Usage{InputTokens: 7, OutputTokens: 3},
+		}
+	}
+	summarizer := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{bad, bad, bad, bad, bad, bad}}
+	runner.cfg.SummaryProvider = summarizer
+
+	var notices []string
+	sink := func(ev Event) {
+		if ev.Type == EventNotice {
+			notices = append(notices, ev.Text)
+		}
+	}
+	result := &TurnResult{}
+
+	if err := runner.maybeCompress(ctx, sink, result); err != nil {
+		t.Fatalf("maybeCompress: %v", err)
+	}
+	if got := summarizer.requestCount(); got != 2 {
+		t.Fatalf("summarizer calls for first pass = %d, want 2 (initial + retry)", got)
+	}
+	if got := countNotices(notices, "context compression skipped"); got != 1 {
+		t.Fatalf("notices after first failure = %d (%v), want 1", got, notices)
+	}
+	if !strings.Contains(notices[0], "no action needed, do not investigate") {
+		t.Fatalf("notice lacks the do-not-investigate wording: %q", notices[0])
+	}
+
+	// The time backoff expiring mid-turn must not reopen the summarizer during
+	// the skipped batches.
+	runner.compressCooldown = time.Time{}
+	for i := 0; i < compressionFailureTurnSkips; i++ {
+		if err := runner.maybeCompress(ctx, sink, result); err != nil {
+			t.Fatalf("maybeCompress while skipping: %v", err)
+		}
+	}
+	if got := summarizer.requestCount(); got != 2 {
+		t.Fatalf("summarizer calls during turn skips = %d, want 2", got)
+	}
+	if got := countNotices(notices, "context compression skipped"); got != 1 {
+		t.Fatalf("notices repeated within one turn: %d (%v)", got, notices)
+	}
+
+	// The next check after the skips is allowed through and fails again; the
+	// notice stays at one for this turn.
+	if err := runner.maybeCompress(ctx, sink, result); err != nil {
+		t.Fatalf("maybeCompress after skips: %v", err)
+	}
+	if got := summarizer.requestCount(); got != 4 {
+		t.Fatalf("summarizer calls after skips = %d, want 4", got)
+	}
+	if got := countNotices(notices, "context compression skipped"); got != 1 {
+		t.Fatalf("second failure in one turn emitted another notice: %d (%v)", got, notices)
+	}
+
+	// A new turn resets the skip counter and the notice latch.
+	runner.compressTurnSkips = 0
+	runner.compressNoticeSent = false
+	runner.compressCooldown = time.Time{}
+	if err := runner.maybeCompress(ctx, sink, result); err != nil {
+		t.Fatalf("maybeCompress in new turn: %v", err)
+	}
+	if got := countNotices(notices, "context compression skipped"); got != 2 {
+		t.Fatalf("new turn did not re-emit the notice: %d (%v)", got, notices)
 	}
 }
 
@@ -162,9 +276,11 @@ func TestCompressionSuccessResetsBackoff(t *testing.T) {
 		t.Fatalf("failure state not armed: fails=%d cooldown=%v", runner.compressFails, runner.compressCooldown)
 	}
 
-	// A later success (cooldown manually expired) clears the backoff.
+	// A later success (cooldown manually expired, new turn) clears the backoff.
 	runner.compressCooldown = time.Time{}
 	runner.compressTurnAttempts = 0
+	runner.compressTurnSkips = 0
+	runner.compressNoticeSent = false
 	ok := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{summaryOK}}
 	runner.cfg.SummaryProvider = ok
 	if err := runner.maybeCompress(ctx, nil, result); err != nil {

@@ -122,6 +122,12 @@ func runGoal(ctx context.Context, r *SessionRunner, opts GoalOptions, sink Event
 			// make progress, and verification can even pass already.
 			cycleRes.TurnError = turnErr.Error()
 			emit(sink, Event{Type: EventNotice, Text: "goal: agent loop ended early: " + turnErr.Error()})
+		} else if turn != nil && turn.Truncated {
+			// The loop is no longer a hard error when the iteration budget runs
+			// out — it returns a partial summary — but goal mode must still
+			// record that the cycle ended early.
+			cycleRes.TurnError = "iteration budget exhausted; partial summary returned"
+			emit(sink, Event{Type: EventNotice, Text: "goal: agent loop ended early: " + cycleRes.TurnError})
 		}
 		if reason, blocked := extractGoalBlocked(cycleRes.FinalText); blocked {
 			res.Blocked = reason

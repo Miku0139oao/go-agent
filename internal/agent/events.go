@@ -81,6 +81,9 @@ type TurnResult struct {
 	Usage llm.Usage
 	// Compressed reports whether compression ran during the turn.
 	Compressed bool
+	// Truncated reports that the turn exhausted its iteration budget and
+	// FinalText is the model's partial wrap-up rather than a normal answer.
+	Truncated bool
 }
 
 // SessionStats summarizes a session for status displays.

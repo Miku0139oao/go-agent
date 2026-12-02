@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/Miku0139oao/go-agent/internal/llm"
@@ -103,9 +104,19 @@ func TestCompressionRefusesTruncatedSummary(t *testing.T) {
 				Usage:        llm.Usage{InputTokens: 10, OutputTokens: 5},
 			}
 		},
+		func(llm.ChatRequest) *llm.CompletionResponse {
+			return &llm.CompletionResponse{
+				Content:      "## Decisions\n- still partial",
+				FinishReason: "length",
+				Usage:        llm.Usage{InputTokens: 20, OutputTokens: 10},
+			}
+		},
 	}}
 	if _, err := CompressSession(ctx, h.store, summarizer, "mock-1", sid, CompressionConfig{}); err == nil {
 		t.Fatal("truncated summary was committed")
+	}
+	if got := summarizer.requestCount(); got != 2 {
+		t.Fatalf("summarizer calls = %d, want initial + one retry", got)
 	}
 	after, err := h.store.GetActiveMessages(ctx, sid)
 	if err != nil {
@@ -131,9 +142,88 @@ func TestCompressionRefusesSectionlessSummary(t *testing.T) {
 			func(llm.ChatRequest) *llm.CompletionResponse {
 				return &llm.CompletionResponse{Content: reply, Usage: llm.Usage{InputTokens: 10, OutputTokens: 5}}
 			},
+			func(llm.ChatRequest) *llm.CompletionResponse {
+				return &llm.CompletionResponse{Content: reply, Usage: llm.Usage{InputTokens: 10, OutputTokens: 5}}
+			},
 		}}
 		if _, err := CompressSession(ctx, h.store, summarizer, "mock-1", sid, CompressionConfig{}); err == nil {
 			t.Fatalf("summary %q was committed", reply)
+		}
+		if got := summarizer.requestCount(); got != 2 {
+			t.Fatalf("summary %q: summarizer calls = %d, want initial + one retry", reply, got)
+		}
+	}
+}
+
+// TestCompressionRetryUsesBiggerBudgetAndNoReasoning pins the P2-6/P2-16
+// retry: a first summary that fails validation is retried once with a larger
+// output budget and reasoning explicitly off, and the usage of both attempts is
+// recorded.
+func TestCompressionRetryUsesBiggerBudgetAndNoReasoning(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	sid := appendCompressionFixture(t, h.store, "do the thing", 12)
+
+	summarizer := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		func(llm.ChatRequest) *llm.CompletionResponse {
+			return &llm.CompletionResponse{
+				Content:      "## Decisions\n- partial",
+				FinishReason: "length",
+				Usage:        llm.Usage{InputTokens: 10, OutputTokens: 5, CacheReadTokens: 2},
+			}
+		},
+		summaryOK,
+	}}
+	res, err := CompressSession(ctx, h.store, summarizer, "mock-1", sid, CompressionConfig{})
+	if err != nil {
+		t.Fatalf("CompressSession: %v", err)
+	}
+	if res.Summary == "" {
+		t.Fatal("retry success did not produce a summary")
+	}
+	if res.Usage.InputTokens != 15 || res.Usage.OutputTokens != 10 || res.Usage.CacheReadTokens != 2 {
+		t.Fatalf("usage = %+v, want both attempts summed", res.Usage)
+	}
+
+	summarizer.mu.Lock()
+	reqs := append([]llm.ChatRequest(nil), summarizer.requests...)
+	summarizer.mu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("summarizer requests = %d, want 2", len(reqs))
+	}
+	if reqs[0].MaxTokens != defaultSummaryMaxTokens || reqs[0].ReasoningEffort != "" {
+		t.Fatalf("first attempt = MaxTokens %d reasoning %q, want defaults", reqs[0].MaxTokens, reqs[0].ReasoningEffort)
+	}
+	if reqs[1].MaxTokens != retrySummaryMaxTokens || reqs[1].ReasoningEffort != "off" {
+		t.Fatalf("retry = MaxTokens %d reasoning %q, want %d/off", reqs[1].MaxTokens, reqs[1].ReasoningEffort, retrySummaryMaxTokens)
+	}
+}
+
+// TestCompressionEmptyContentWithThinkingNamesReasoningBudget pins the P2-6
+// diagnosis: when the summarizer thinks and returns no text, the error must
+// blame the output budget/reasoning and point at the model routing instead of a
+// bare "empty summary" the agent would try to debug.
+func TestCompressionEmptyContentWithThinkingNamesReasoningBudget(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	sid := appendCompressionFixture(t, h.store, "do the thing", 12)
+
+	thinkingOnly := func(llm.ChatRequest) *llm.CompletionResponse {
+		return &llm.CompletionResponse{
+			Content:      "",
+			Thinking:     "I should summarize the conversation but first let me consider several angles...",
+			FinishReason: "stop",
+			Usage:        llm.Usage{InputTokens: 10, OutputTokens: 1500},
+		}
+	}
+	summarizer := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{thinkingOnly, thinkingOnly}}
+	_, err := CompressSession(ctx, h.store, summarizer, "mock-1", sid, CompressionConfig{})
+	if err == nil {
+		t.Fatal("empty summary with only thinking was committed")
+	}
+	for _, want := range []string{"reasoning", "summary_model"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q does not mention %q", err, want)
 		}
 	}
 }
