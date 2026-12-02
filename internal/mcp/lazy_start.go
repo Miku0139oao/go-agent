@@ -68,6 +68,22 @@ func (m *Manager) SetSchemaCacheDir(dir string) {
 	m.mu.Unlock()
 }
 
+// SetMediaDir sets the directory where binary tool-result content (images)
+// is saved; "" disables saving and the transcript carries markers only. Call
+// it before any tool call.
+func (m *Manager) SetMediaDir(dir string) {
+	m.mu.Lock()
+	m.mediaDir = strings.TrimSpace(dir)
+	m.mu.Unlock()
+}
+
+// MediaDir reports the configured media directory ("" when unset).
+func (m *Manager) MediaDir() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.mediaDir
+}
+
 // AddLazy registers servers that should be dialed on first use instead of at
 // startup. It performs no dialing and no disk I/O. Empty names are skipped;
 // a duplicate replaces the previous entry.
@@ -456,10 +472,11 @@ func (m *Manager) maybeDropLazyConn(conn *serverConn) {
 func (m *Manager) tryCallLive(ctx context.Context, exposedName string, args json.RawMessage) (string, error, bool) {
 	m.mu.RLock()
 	var (
-		session *sdk.ClientSession
-		remote  string
-		server  string
-		dead    bool
+		session  *sdk.ClientSession
+		remote   string
+		server   string
+		mediaDir string
+		dead     bool
 	)
 	for _, t := range m.tools {
 		rt, ok := t.(*remoteTool)
@@ -470,6 +487,7 @@ func (m *Manager) tryCallLive(ctx context.Context, exposedName string, args json
 			session = conn.session
 			remote = rt.remoteName
 			server = rt.server
+			mediaDir = m.mediaDir
 			dead = conn.dead
 		}
 		break
@@ -478,6 +496,6 @@ func (m *Manager) tryCallLive(ctx context.Context, exposedName string, args json
 	if session == nil || dead {
 		return "", nil, false
 	}
-	out, err := callSession(ctx, session, exposedName, server, remote, args)
+	out, err := callSession(ctx, session, exposedName, server, remote, args, mediaDir)
 	return out, err, true
 }

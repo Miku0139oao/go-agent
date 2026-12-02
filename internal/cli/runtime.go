@@ -30,11 +30,6 @@ import (
 // waits for it; sessions can begin while servers are still connecting.
 const mcpConnectTimeout = 30 * time.Second
 
-// visionToolSystemPrompt keeps vision_analyze answers literal and grounded.
-const visionToolSystemPrompt = "You are the vision analyzer inside a coding agent. Answer the user's question about the attached image. " +
-	"Be concrete: quote visible text verbatim, describe layout and noteworthy details, and say plainly when something is not visible. " +
-	"Do not speculate beyond the image."
-
 // Runtime is the shared, process-wide state every CLI front end needs: the
 // loaded configuration, the home paths, the SQLite store, memory/skills, the
 // MCP connections and the chat provider.
@@ -250,6 +245,7 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	// All must be set before connectMCP.
 	rt.MCP.SetDenyNetwork(cfg.Security.NetworkOff())
 	rt.MCP.SetSchemaCacheDir(paths.MCPCacheDir)
+	rt.MCP.SetMediaDir(filepath.Join(paths.TmpDir, "mcp_media"))
 	rt.MCP.SetEnvResolver(rt.Env)
 	for _, warning := range st.Warnings() {
 		rt.addWarning(warning)
@@ -1177,7 +1173,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 			defer cancel()
 			resp, err := llm.Collect(visionCtx, provider, llm.ChatRequest{
 				Model:        model,
-				SystemPrompt: visionToolSystemPrompt,
+				SystemPrompt: llm.VisionToolSystemPrompt,
 				Messages: []llm.Message{{
 					Role:    llm.RoleUser,
 					Content: req.Prompt,

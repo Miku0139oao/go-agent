@@ -29,6 +29,12 @@ func copyHeaders(h map[string]string) map[string]string {
 	return out
 }
 
+// VisionToolSystemPrompt keeps vision_analyze answers literal and grounded.
+// The CLI and the gateway both register the tool, so the prompt lives here.
+const VisionToolSystemPrompt = "You are the vision analyzer inside a coding agent. Answer the user's question about the attached image. " +
+	"Be concrete: quote visible text verbatim, describe layout and noteworthy details, and say plainly when something is not visible. " +
+	"Do not speculate beyond the image."
+
 // Provider is a streaming chat-completion backend.
 type Provider interface {
 	// Name returns the provider's canonical identifier (e.g. "openai").

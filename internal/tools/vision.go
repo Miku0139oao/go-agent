@@ -45,17 +45,49 @@ type VisionTool struct {
 	// refused. Local files still work (the analysis itself is a model call,
 	// which uses the session provider the operator configured).
 	DenyNetwork bool
-	// confineToWorkDir rejects local paths that resolve outside workDir. The
-	// runtime sets it when the execution backend does not see the host
-	// workspace (SSH): the file tools are path-confined there, so this reader
-	// is too, and absolute paths outside the workspace must not slip through.
+	// confineToWorkDir rejects local paths that resolve outside workDir or any
+	// extra allowed root. The runtime sets it when the execution backend does
+	// not see the host workspace (SSH): the file tools are path-confined
+	// there, so this reader is too, and absolute paths outside the workspace
+	// must not slip through.
 	confineToWorkDir bool
+	// allowedRoots are additional directories local paths may resolve into
+	// while confined (for example the MCP media directory, where tool results
+	// save images).
+	allowedRoots []string
 }
 
 // SetConfined mirrors the file tools' sandbox confinement: local image paths
-// must resolve inside workDir.
+// must resolve inside workDir (or one of the allowed roots).
 func (t *VisionTool) SetConfined(confined bool) {
 	t.confineToWorkDir = confined
+}
+
+// SetAllowedRoots adds directories that stay readable while confined. Each
+// root is resolved and deduplicated; the work directory always stays allowed.
+func (t *VisionTool) SetAllowedRoots(roots []string) {
+	out := make([]string, 0, len(roots))
+	for _, root := range roots {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			continue
+		}
+		abs := root
+		if resolved, err := filepath.Abs(root); err == nil {
+			abs = resolved
+		}
+		dup := false
+		for _, existing := range out {
+			if existing == abs {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, abs)
+		}
+	}
+	t.allowedRoots = out
 }
 
 // NewVisionTool creates a vision_analyze tool rooted at workDir.
@@ -143,9 +175,12 @@ func (t *VisionTool) loadImage(ctx context.Context, image string) (VisionRequest
 	}
 	path := resolvePath(image, t.workDir)
 	if t.confineToWorkDir {
-		if err := ensureDirWithinWorkspace(t.workDir, path); err != nil {
+		if err := t.checkConfined(path); err != nil {
 			return VisionRequest{}, fmt.Errorf("vision_analyze: %w", err)
 		}
+	}
+	if reason := credentialDenyReason(path); reason != "" {
+		return VisionRequest{}, fmt.Errorf("vision_analyze: %s", reason)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
@@ -166,6 +201,26 @@ func (t *VisionTool) loadImage(ctx context.Context, image string) (VisionRequest
 		return VisionRequest{}, fmt.Errorf("vision_analyze: %s is not a supported image (want PNG, JPEG, WebP or GIF)", path)
 	}
 	return VisionRequest{MIMEType: mimeType, Data: data, Filename: filepath.Base(path)}, nil
+}
+
+// checkConfined rejects path when it resolves outside workDir and every
+// allowed root.
+func (t *VisionTool) checkConfined(path string) error {
+	if err := ensureDirWithinWorkspace(t.workDir, path); err == nil {
+		return nil
+	}
+	var lastErr error
+	for _, root := range t.allowedRoots {
+		if err := ensureDirWithinWorkspace(root, path); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return ensureDirWithinWorkspace(t.workDir, path)
 }
 
 // fetchImage downloads a remote image with the same SSRF guards as

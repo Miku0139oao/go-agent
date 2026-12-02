@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -254,6 +255,15 @@ func Sweep(ctx context.Context, opts Options) (Report, error) {
 		}
 		report.SpillFiles += files
 		report.FreedBytes += size
+		// MCP tool-result images share the tmp tree and the same age policy.
+		// Markers in the transcript name the file; re-reading just fails and
+		// the model can call the tool again.
+		mediaFiles, mediaSize, mediaErr := agent.PruneMCPMedia(filepath.Join(opts.TmpDir, "mcp_media"), now.AddDate(0, 0, -cfg.SpillDays))
+		if mediaErr != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("mcp media sweep: %v", mediaErr))
+		}
+		report.SpillFiles += mediaFiles
+		report.FreedBytes += mediaSize
 	}
 
 	// (8) Vacuum. "always" runs after every sweep; "auto" only when this

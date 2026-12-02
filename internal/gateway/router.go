@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -2019,6 +2020,16 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 	if tool := r.mediaToolFor(ch); tool != nil {
 		registry.Register(tool)
 	}
+	// vision_analyze: analyze image files or URLs with this session's model.
+	// Registered here so the tool gets a one-shot call bound to the chat's
+	// provider and model. Local image reads follow the same file-surface gate
+	// as the file tools: a backend that cannot see the host workspace gets
+	// the tool only with the explicit local-tools opt-in, confined to the
+	// workspace. MCP tool results save images under the home's MCP media
+	// directory, so a confined tool allows that directory as a root too.
+	if vision := r.visionToolFor(ch, provider, model, sessionID); vision != nil {
+		registry.Register(vision)
+	}
 	if cfg.Subagent.MaxDepth <= 0 {
 		return registry, nil, nil, nil
 	}
@@ -2060,6 +2071,60 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		registry.Register(tools.NewAgentManageTool(jobs))
 	}
 	return registry, jobs, tools.DelegateFunc(sub.RunTasks), nil
+}
+
+// visionToolFor builds the chat's vision_analyze tool, or nil when the
+// file-surface gate keeps it out (a backend that cannot see the host
+// workspace and no explicit local-tools opt-in).
+func (r *Router) visionToolFor(ch *chatState, provider llm.Provider, model string, sessionID func() string) tools.Tool {
+	cfg := r.config()
+	if provider == nil {
+		return nil
+	}
+	hostFS := tools.BackendSeesHostWorkspace(r.cfg.Backend)
+	if !hostFS && !cfg.Sandbox.SSH.AllowUnconfinedFileTools {
+		return nil
+	}
+	mediaDir := ""
+	if r.cfg.Paths.TmpDir != "" {
+		mediaDir = filepath.Join(r.cfg.Paths.TmpDir, "mcp_media")
+	}
+	vision := tools.NewVisionTool(r.cfg.WorkingDir, func(ctx context.Context, req tools.VisionRequest) (string, error) {
+		// Vision is a model call outside the main loop; enforce the same
+		// budget gate so pause mode stops it too.
+		budgetSession := ""
+		if sessionID != nil {
+			budgetSession = sessionID()
+		}
+		if exceeded, msg := agent.CheckSpendBudget(ctx, r.cfg.Store, cfg.Budget, budgetSession, time.Now()); exceeded &&
+			!strings.EqualFold(strings.TrimSpace(cfg.Budget.OnExceed), config.BudgetWarn) {
+			return "", fmt.Errorf("vision_analyze: %w: %s", agent.ErrBudgetExceeded, msg)
+		}
+		visionCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+		defer cancel()
+		resp, err := llm.Collect(visionCtx, provider, llm.ChatRequest{
+			Model:        model,
+			SystemPrompt: llm.VisionToolSystemPrompt,
+			Messages: []llm.Message{{
+				Role:    llm.RoleUser,
+				Content: req.Prompt,
+				Images:  []llm.ImagePart{{MIMEType: req.MIMEType, Data: req.Data, Filename: req.Filename}},
+			}},
+			MaxTokens: 1500,
+			CacheTTL:  "off", // one-shot
+		}, nil)
+		if err != nil {
+			return "", err
+		}
+		r.recordUsage("vision", budgetSession, provider.Name(), model, resp.Usage)
+		return resp.Content, nil
+	})
+	vision.DenyNetwork = cfg.Security.NetworkOff()
+	vision.SetConfined(!hostFS)
+	if mediaDir != "" {
+		vision.SetAllowedRoots([]string{mediaDir})
+	}
+	return vision
 }
 
 // recordUsage appends one auxiliary API call (delegated child work) to the

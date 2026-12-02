@@ -95,6 +95,9 @@ type Manager struct {
 	lazy map[string]*lazyServer
 	// cacheDir is the schema cache directory; "" disables the cache.
 	cacheDir string
+	// mediaDir stores binary tool-result content (images) as files; "" leaves
+	// such content unsaved and the transcript carries a marker only.
+	mediaDir string
 	// denyNetwork applies security.network=off to every dial.
 	denyNetwork bool
 	// Lazy dial timing knobs (test-tunable).
@@ -772,8 +775,10 @@ func (m *Manager) callTool(ctx context.Context, exposedName string, args json.Ra
 	}
 }
 
-// callSession performs one MCP tool call and renders its result.
-func callSession(ctx context.Context, session *sdk.ClientSession, exposedName, server, remoteName string, args json.RawMessage) (string, error) {
+// callSession performs one MCP tool call and renders its result. Binary
+// content (images, audio, resources) is saved under mediaDir and reduced to
+// a text marker: the transcript never carries base64.
+func callSession(ctx context.Context, session *sdk.ClientSession, exposedName, server, remoteName string, args json.RawMessage, mediaDir string) (string, error) {
 	var arguments any
 	if trimmed := bytes.TrimSpace(args); len(trimmed) > 0 && string(trimmed) != "null" {
 		arguments = json.RawMessage(trimmed)
@@ -786,16 +791,7 @@ func callSession(ctx context.Context, session *sdk.ClientSession, exposedName, s
 		return "", fmt.Errorf("mcp tool %q (%s): %w", exposedName, server, err)
 	}
 
-	var b strings.Builder
-	for _, content := range res.Content {
-		switch v := content.(type) {
-		case *sdk.TextContent:
-			b.WriteString(v.Text)
-		default:
-			fmt.Fprintf(&b, "[non-text content omitted: %T]", content)
-		}
-	}
-	out := b.String()
+	out := renderMCPContent(res.Content, mediaDir)
 	if out == "" && res.StructuredContent != nil {
 		if encoded, err := json.Marshal(res.StructuredContent); err == nil {
 			out = string(encoded)
