@@ -128,17 +128,46 @@ try {
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
 
     $target = Join-Path $Dir "$Binary.exe"
-    $staged = Join-Path $Dir ".$Binary.$PID.tmp"
-    Copy-Item -Path $exe -Destination $staged -Force
+    # Stage inside a fresh private directory. A predictable name like
+    # ".$Binary.$PID.tmp.exe" could already exist as a hard or symbolic link to
+    # the installed binary, and Copy-Item -Force would write through it,
+    # destroying the working install before the probe below could protect it.
+    $stageDir = Join-Path $Dir (".$Binary-install." + [guid]::NewGuid().ToString("N"))
     try {
-        Move-Item -Path $staged -Destination $target -Force
+        New-Item -ItemType Directory -Path $stageDir | Out-Null
+        $staged = Join-Path $stageDir "$Binary.exe"
+        Copy-Item -Path $exe -Destination $staged
+        # Prove the downloaded binary runs before replacing anything, so a
+        # broken or wrong-architecture build never takes out a working install.
+        try {
+            $null = & $staged --version
+            if ($LASTEXITCODE -ne 0) {
+                throw "downloaded $Binary.exe cannot run on this machine (exit code $LASTEXITCODE); $target was left unchanged"
+            }
+        }
+        catch {
+            Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            throw
+        }
+        try {
+            Move-Item -Path $staged -Destination $target -Force
+        }
+        catch {
+            Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+            throw "could not replace $target (is go-agent still running?): $($_.Exception.Message)"
+        }
     }
-    catch {
-        Remove-Item -Path $staged -Force -ErrorAction SilentlyContinue
-        throw "could not replace $target (is go-agent still running?): $($_.Exception.Message)"
+    finally {
+        # Interruptions (Ctrl+C, Stop-Process, a crash) never reach the catch
+        # blocks above; the finally still reclaims the staged copy.
+        Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 
-    Write-Host "Installed $(& $target --version) to $target"
+    $installedVersion = & $target --version
+    if ($LASTEXITCODE -ne 0) {
+        throw "installed binary at $target cannot run (exit code $LASTEXITCODE)"
+    }
+    Write-Host "Installed $installedVersion to $target"
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($null -eq $userPath) { $userPath = "" }

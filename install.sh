@@ -130,7 +130,10 @@ base_url="https://github.com/$REPO/releases/download/$tag"
 
 # --- download and verify ----------------------------------------------------
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/go-agent-install.XXXXXX")"
-trap 'rm -rf "$tmp"' EXIT
+# stage_dir is assigned only once the install phase starts; the trap checks
+# for it so an early failure still cleans up.
+stage_dir=""
+trap 'rm -rf "$tmp"; [ -z "$stage_dir" ] || rm -rf "$stage_dir"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
@@ -159,12 +162,29 @@ if [ -z "$INSTALL_DIR" ]; then
 fi
 mkdir -p "$INSTALL_DIR" || fail "cannot create $INSTALL_DIR"
 
-staged="$INSTALL_DIR/.$BINARY.$$"
+# Stage inside a fresh private directory. A predictable name like
+# .$BINARY.$$ could already exist as a hard or symbolic link to the installed
+# binary, and cp would write through it, destroying the working install
+# before the probe below could protect it; mktemp refuses an existing path.
+# The EXIT trap removes the staging directory (and anything left in it) even
+# when the install is interrupted mid-probe.
+stage_dir="$(mktemp -d "$INSTALL_DIR/.$BINARY-install.XXXXXX")" ||
+	fail "cannot create a staging directory inside $INSTALL_DIR"
+staged="$stage_dir/$BINARY"
+
 cp "$tmp/$BINARY" "$staged"
 chmod 0755 "$staged"
+# Prove the downloaded binary runs before replacing anything, so a build for
+# the wrong platform or a broken download never takes out a working install.
+staged_version="$("$staged" --version)" ||
+	{ rm -rf "$stage_dir"; fail "the downloaded binary cannot run on this machine; $INSTALL_DIR/$BINARY was not changed"; }
 mv -f "$staged" "$INSTALL_DIR/$BINARY"
+rm -rf "$stage_dir"
+# Re-check the installed binary itself: the move is the only step between the
+# probe above and the live path (an interrupted move, a filesystem edge).
+installed_version="$("$INSTALL_DIR/$BINARY" --version)" ||
+	fail "installed binary at $INSTALL_DIR/$BINARY cannot run"
 
-installed_version="$("$INSTALL_DIR/$BINARY" --version)" || fail "installed binary at $INSTALL_DIR/$BINARY cannot run"
 echo "Installed $installed_version to $INSTALL_DIR/$BINARY"
 
 case ":$PATH:" in

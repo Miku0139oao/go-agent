@@ -85,17 +85,32 @@ jobs:
           if printf '%s' "$tag" | grep -q -- '-'; then
             echo "pre-release tag: :latest is not updated"
           else
-            api_json="$(curl -fsSL \
-              -H "Authorization: Bearer $GH_TOKEN" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/$REPO/releases/latest" || true)"
-            api_latest="$(printf '%s' "$api_json" \
-              | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-              | head -n 1)"
+            # /releases/latest is eventually consistent right after GoReleaser
+            # creates the release, so retry before concluding this tag is not
+            # the latest stable release.
+            api_latest=""
+            for attempt in 1 2 3 4 5; do
+              api_json="$(curl -fsSL \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$REPO/releases/latest" || true)"
+              api_latest="$(printf '%s' "$api_json" \
+                | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                | head -n 1)"
+              if [ "$api_latest" = "$tag" ]; then
+                break
+              fi
+              if [ "$attempt" -lt 5 ]; then
+                echo "waiting for GitHub to report $tag as the latest release (attempt $attempt/5)"
+                sleep $((attempt * 2))
+              fi
+            done
             if [ "$api_latest" = "$tag" ]; then
               tags="${tags}"$'\n'"ghcr.io/miku0139oao/go-agent:latest"
             else
-              echo "tag $tag is not the latest stable release (${api_latest:-unknown}): :latest is not updated"
+              # Never skip :latest silently: the release is published but the
+              # floating tag just needs a re-run of this workflow later.
+              echo "::warning::tag $tag is not the latest stable release (${api_latest:-unknown}) after 5 attempts: :latest is not updated; re-run this workflow once GitHub reports it as latest"
             fi
           fi
           {

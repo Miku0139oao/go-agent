@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"io"
 	"os"
 )
@@ -11,6 +10,16 @@ import (
 // Windows.
 type upgradeWatchdog struct {
 	stop func()
+}
+
+// stopUpgradeWatchdog releases the watchdog by closing its stdin, after which
+// it verifies the target and exits. It is shared by every platform so the
+// swap path is one code path; startUpgradeWatchdog returns nil on Unix, where
+// the rename is atomic and no helper is needed.
+func stopUpgradeWatchdog(w *upgradeWatchdog) {
+	if w != nil && w.stop != nil {
+		w.stop()
+	}
 }
 
 // RunUpgradeWatchdog is the hidden entry point invoked as
@@ -27,9 +36,9 @@ func RunUpgradeWatchdog(args []string) int {
 
 func runUpgradeWatchdog(target, old string, stdin io.Reader) {
 	_, _ = io.Copy(io.Discard, stdin)
-	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
-		if _, oldErr := os.Stat(old); oldErr == nil {
-			_ = os.Rename(old, target)
-		}
-	}
+	// restoreOldBinary refuses to replace an existing target, so a binary
+	// installed by a concurrent upgrade is never clobbered; a missing target
+	// that cannot be restored (for example because <old> is gone) leaves the
+	// installation untouched and there is nobody left to report to.
+	_ = restoreOldBinary(target, old)
 }

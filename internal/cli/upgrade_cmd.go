@@ -513,7 +513,7 @@ func replaceExecutable(target, newBinary, goos string) error {
 			// Roll back so the installation keeps working.
 			if rollbackErr := os.Rename(old, target); rollbackErr != nil {
 				stopUpgradeWatchdog(watchdog)
-				return fmt.Errorf("upgrade: install new binary (%v) and rollback failed (%v); the watchdog restores %s from %s", err, rollbackErr, target, old)
+				return rollbackFailureError(err, rollbackErr, target, old, watchdog != nil)
 			}
 			stopUpgradeWatchdog(watchdog)
 			return fmt.Errorf("upgrade: install new binary: %w", err)
@@ -525,6 +525,16 @@ func replaceExecutable(target, newBinary, goos string) error {
 		return fmt.Errorf("upgrade: replace %s: %w", target, err)
 	}
 	return nil
+}
+
+// rollbackFailureError reports an install whose rollback also failed. Only a
+// started watchdog is mentioned, and only as having attempted the restore:
+// its own error is discarded, so the operator may still need to act.
+func rollbackFailureError(installErr, rollbackErr error, target, old string, watchdogStarted bool) error {
+	if watchdogStarted {
+		return fmt.Errorf("upgrade: install new binary (%v) and rollback failed (%v); a watchdog attempted to restore %s from %s and its own error is not checked, so restore it manually if it is still missing", installErr, rollbackErr, target, old)
+	}
+	return fmt.Errorf("upgrade: install new binary (%v) and rollback failed (%v); restore %s to %s manually", installErr, rollbackErr, old, target)
 }
 
 // asideName picks the name the running binary is renamed to. The fixed
@@ -611,12 +621,20 @@ func sweepStagedUpgrades(exe string) {
 func cleanupOldBinaryAt(exe string) {
 	_ = os.Remove(exe + ".old")
 	// A previous upgrade may have used a unique aside name (when the fixed
-	// .old was still mapped by a running process); sweep those too.
-	matches, err := filepath.Glob(exe + ".old.*")
+	// .old was still mapped by a running process); sweep those too. asideName
+	// only ever appends a numeric PID, so require the whole suffix to be
+	// digits instead of deleting unrelated user files such as
+	// "<exe>.old.backup" or a rotated "<exe>.old.20240101.bak" (the glob's
+	// trailing * alone would accept those).
+	matches, err := filepath.Glob(exe + ".old.[0-9]*")
 	if err != nil {
 		return
 	}
+	prefix := exe + ".old."
 	for _, p := range matches {
+		if !isNumericIdentifier(strings.TrimPrefix(p, prefix)) {
+			continue
+		}
 		info, statErr := os.Stat(p)
 		if statErr != nil || info.IsDir() {
 			continue
@@ -712,14 +730,29 @@ func comparePrerelease(a, b string) int {
 }
 
 func comparePrereleaseIdentifier(a, b string) int {
-	an, aErr := strconv.Atoi(a)
-	bn, bErr := strconv.Atoi(b)
+	aNumeric := isNumericIdentifier(a)
+	bNumeric := isNumericIdentifier(b)
 	switch {
-	case aErr == nil && bErr == nil:
-		return compareInt(an, bn)
-	case aErr == nil:
+	case aNumeric && bNumeric:
+		// Compare arbitrary-length digit strings as numbers: strip leading
+		// zeros, then the longer number is larger and equal lengths compare
+		// lexically (exact well beyond strconv.Atoi's int range).
+		an := strings.TrimLeft(a, "0")
+		bn := strings.TrimLeft(b, "0")
+		if c := compareInt(len(an), len(bn)); c != 0 {
+			return c
+		}
+		switch {
+		case an < bn:
+			return -1
+		case an > bn:
+			return 1
+		default:
+			return 0
+		}
+	case aNumeric:
 		return -1 // numeric identifiers sort before alphanumeric ones
-	case bErr == nil:
+	case bNumeric:
 		return 1
 	case a < b:
 		return -1
@@ -728,6 +761,20 @@ func comparePrereleaseIdentifier(a, b string) int {
 	default:
 		return 0
 	}
+}
+
+// isNumericIdentifier reports whether s consists only of ASCII digits, the
+// SemVer 2.0.0 definition of a numeric prerelease identifier.
+func isNumericIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func compareInt(a, b int) int {
