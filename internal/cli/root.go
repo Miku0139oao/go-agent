@@ -188,6 +188,7 @@ func runRoot(cmd *cobra.Command, f rootFlags) error {
 		Memory:        rt.Memory,
 		Skills:        rt.SkillsLoader,
 		SkillsManager: rt.SkillsManager,
+		Curator:       rt.Curator,
 		Guard:         guard,
 		NewSessionFn: func(ctx context.Context, resumeID string) (*agent.SessionRunner, error) {
 			next, err := rt.NewSessionRunner(ctx, RunnerOptions{
@@ -248,8 +249,12 @@ func runRoot(cmd *cobra.Command, f rootFlags) error {
 			replCtx, stopTerm = commandTermContext(cmd)
 			defer stopTerm()
 		}
+		// The startup pass must use the context this front end actually runs
+		// on; the signal ctx above is cancelled in the TTY branch.
+		rt.StartCurator(replCtx)
 		return tui.RunPlainREPL(replCtx, opts, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 	}
+	rt.StartCurator(ctx)
 	return tui.RunTUI(ctx, opts)
 }
 

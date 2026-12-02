@@ -15,6 +15,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/auth"
 	"github.com/Miku0139oao/go-agent/internal/config"
 	"github.com/Miku0139oao/go-agent/internal/cron"
+	"github.com/Miku0139oao/go-agent/internal/curator"
 	"github.com/Miku0139oao/go-agent/internal/embeddings"
 	"github.com/Miku0139oao/go-agent/internal/hooks"
 	"github.com/Miku0139oao/go-agent/internal/llm"
@@ -52,6 +53,9 @@ type Runtime struct {
 	SkillsLoader  *skills.Loader
 	SkillsManager *skills.Manager
 	MCP           *mcp.Manager
+	// Curator runs background skills curation (startup/idle triggers). Nil
+	// unless a trigger is enabled.
+	Curator *curator.Curator
 	// AuthStore holds subscription OAuth credentials under <home>/auth.
 	AuthStore *auth.Store
 	// Hooks runs the configured lifecycle hooks. Nil when none are configured.
@@ -247,6 +251,13 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	}
 	rt.SkillsManager.OnDelete = func(name string) {
 		_ = rt.Store.DeleteSkillMeta(context.Background(), name)
+	}
+	if cfg.Skills.Curate.OnStartup || cfg.Skills.Curate.IdleMinutes > 0 {
+		rt.Curator = curator.New(curator.Options{
+			Store:     rt.Store,
+			Loader:    rt.SkillsLoader,
+			SkillsDir: paths.SkillsDir,
+		})
 	}
 
 	rt.Provider, err = rt.newProvider(cfg.Provider)
@@ -740,6 +751,26 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 	}()
 }
 
+// StartCurator runs one startup curation pass when skills.curate.on_startup is
+// enabled. Callers pass the context of the long-lived front end they are about
+// to run (never a context that is cancelled immediately afterwards). The pass
+// runs in a goroutine; ErrBusy is ignored and errors become startup warnings.
+func (rt *Runtime) StartCurator(ctx context.Context) {
+	if rt == nil || rt.Curator == nil || rt.Cfg == nil || !rt.Cfg.Skills.Curate.OnStartup {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		_, err := rt.Curator.Run(ctx, curator.RunOptions{Trigger: curator.TriggerStartup})
+		if err != nil && !errors.Is(err, curator.ErrBusy) &&
+			!errors.Is(err, curator.ErrClosed) && !errors.Is(err, context.Canceled) {
+			rt.addWarning("curator: " + err.Error())
+		}
+	}()
+}
+
 // Close releases background processes, MCP sessions and the store.
 func (rt *Runtime) Close() error {
 	if rt == nil {
@@ -771,6 +802,13 @@ func (rt *Runtime) Close() error {
 	_ = rt.stopEmbeddings(shutdownCtx)
 
 	var errs []error
+	// The curator may still be writing skill flags/audit rows: cancel and wait
+	// for any in-flight pass before closing SQLite.
+	if rt.Curator != nil {
+		if err := rt.Curator.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			errs = append(errs, fmt.Errorf("curator: %w", err))
+		}
+	}
 	if rt.MCP != nil {
 		errs = append(errs, rt.MCP.Close())
 	}

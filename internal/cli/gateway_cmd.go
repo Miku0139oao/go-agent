@@ -80,6 +80,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	}
 	defer func() { _ = rt.Close() }()
 	printWarnings(cmd, rt.WarningsSnapshot())
+	rt.StartCurator(ctx)
 
 	cfg := rt.Cfg
 	waEnabled, discordEnabled, webhookEnabled := gatewaySurfaces(cronOnly, noWebhook, cfg)

@@ -59,6 +59,7 @@ func runACP(cmd *cobra.Command) error {
 
 	// Warnings must never reach stdout: stdout is the JSON-RPC channel.
 	printWarnings(cmd, rt.WarningsSnapshot())
+	rt.StartCurator(ctx)
 
 	server := acp.NewServer(backend, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 	return server.Serve(ctx)

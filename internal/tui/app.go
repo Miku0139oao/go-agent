@@ -17,6 +17,7 @@ import (
 
 	"github.com/Miku0139oao/go-agent/internal/agent"
 	"github.com/Miku0139oao/go-agent/internal/clipboard"
+	"github.com/Miku0139oao/go-agent/internal/curator"
 	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/store"
 	"github.com/Miku0139oao/go-agent/internal/toolfmt"
@@ -49,6 +50,15 @@ type turnDoneMsg struct {
 
 // approvalMsg hands one approval request from the approval bridge to Update.
 type approvalMsg struct{ req approvalRequest }
+
+// curatorTickMsg fires the idle-curation check.
+type curatorTickMsg struct{}
+
+// curatorDoneMsg reports the outcome of an idle curation pass.
+type curatorDoneMsg struct {
+	result curator.Result
+	err    error
+}
 
 // slashResultMsg carries the outcome of an asynchronous slash command.
 type slashResultMsg struct {
@@ -216,6 +226,14 @@ type Model struct {
 	sawError    bool
 	wg          sync.WaitGroup
 
+	// Idle curator: active only when Options.Curator is set and
+	// skills.curate.idle_minutes > 0. lastActivity/lastCuratorAt throttle the
+	// trigger so a pass runs at most once per idle window.
+	curator       *curator.Curator
+	curatorIdle   time.Duration
+	lastActivity  time.Time
+	lastCuratorAt time.Time
+
 	events    chan tea.Msg
 	approvals chan approvalRequest
 
@@ -365,6 +383,14 @@ func NewModel(ctx context.Context, opts Options) *Model {
 	m.syncComposerPlaceholder()
 	m.syncComposerFocus()
 
+	m.curator = opts.Curator
+	if m.curator != nil && opts.Config != nil && opts.Config.Skills.Curate.IdleMinutes > 0 {
+		m.curatorIdle = time.Duration(opts.Config.Skills.Curate.IdleMinutes) * time.Minute
+		now := time.Now()
+		m.lastActivity = now
+		m.lastCuratorAt = now
+	}
+
 	m.refreshStats()
 	m.rerender()
 	return m
@@ -372,7 +398,26 @@ func NewModel(ctx context.Context, opts Options) *Model {
 
 // Init implements tea.Model.
 func (m *Model) Init() tea.Cmd {
-	return tea.Batch(m.waitApproval(), func() tea.Msg { return tea.RequestBackgroundColor() })
+	cmds := []tea.Cmd{m.waitApproval(), func() tea.Msg { return tea.RequestBackgroundColor() }}
+	if m.curatorIdle > 0 && m.curator != nil {
+		cmds = append(cmds, m.curatorTick())
+	}
+	return tea.Batch(cmds...)
+}
+
+// curatorTick re-arms the 30-second idle check.
+func (m *Model) curatorTick() tea.Cmd {
+	return tea.Tick(30*time.Second, func(time.Time) tea.Msg { return curatorTickMsg{} })
+}
+
+// runCurator starts one idle curation pass off the UI thread.
+func (m *Model) runCurator() tea.Cmd {
+	cur := m.curator
+	ctx := m.baseCtx
+	return func() tea.Msg {
+		result, err := cur.Run(ctx, curator.RunOptions{Trigger: curator.TriggerIdle})
+		return curatorDoneMsg{result: result, err: err}
+	}
 }
 
 // View implements tea.Model.
@@ -529,6 +574,36 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case curatorTickMsg:
+		if m.curator == nil || m.curatorIdle <= 0 {
+			return m, nil
+		}
+		now := time.Now()
+		cmd := m.curatorTick()
+		if !m.busy &&
+			now.Sub(m.lastActivity) >= m.curatorIdle &&
+			now.Sub(m.lastCuratorAt) >= m.curatorIdle {
+			m.lastCuratorAt = now
+			return m, tea.Batch(cmd, m.runCurator())
+		}
+		return m, cmd
+
+	case curatorDoneMsg:
+		if msg.err != nil {
+			if !errors.Is(msg.err, curator.ErrBusy) && !errors.Is(msg.err, curator.ErrClosed) &&
+				!errors.Is(msg.err, context.Canceled) {
+				m.appendNotice("⊘ curator: " + msg.err.Error())
+				m.rerender()
+			}
+			return m, nil
+		}
+		if changed := msg.result.Archived + msg.result.MarkedStale + msg.result.ClearedStale + msg.result.ArchiveFailed; changed > 0 {
+			m.appendNotice(fmt.Sprintf("⊕ curator: archived %d, marked stale %d",
+				msg.result.Archived, msg.result.MarkedStale))
+			m.rerender()
+		}
+		return m, nil
+
 	case sessionsMsg:
 		if msg.gen != m.sessionCacheGen {
 			// The read started before a session-changing command; its rows are
@@ -575,6 +650,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleClick(msg)
 
 	case tea.PasteMsg:
+		m.lastActivity = time.Now()
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
 		refCmd := m.refreshContextCompletion()
@@ -595,6 +671,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyPressMsg:
+		m.lastActivity = time.Now()
 		return m.handleKey(msg)
 	}
 	return m, nil

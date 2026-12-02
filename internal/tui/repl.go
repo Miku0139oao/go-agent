@@ -18,10 +18,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Miku0139oao/go-agent/internal/agent"
 	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/curator"
 	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/memory"
 	"github.com/Miku0139oao/go-agent/internal/skills"
@@ -47,6 +49,9 @@ type Options struct {
 	Skills *skills.Loader
 	// SkillsManager applies staged skill writes for /skills approve.
 	SkillsManager *skills.Manager
+	// Curator, when set, runs idle curation passes when
+	// skills.curate.idle_minutes > 0 (TUI and plain REPL only).
+	Curator *curator.Curator
 	// Guard gates terminal commands. The TUI attaches its approval modal to
 	// this guard and /yolo toggles its mode.
 	Guard *tools.CommandGuard
@@ -1168,6 +1173,14 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 	printer := newStreamPrinter(out, errOut)
 	skipExpand := false
 
+	// Idle curator: one pass per idle window, off the read loop. It never runs
+	// while a turn is in flight, and it stops with the REPL context.
+	var idleCurator *replIdleCurator
+	if opts.Curator != nil && opts.Config != nil && opts.Config.Skills.Curate.IdleMinutes > 0 {
+		idleCurator = startREPLIdleCurator(ctx, opts.Curator,
+			time.Duration(opts.Config.Skills.Curate.IdleMinutes)*time.Minute)
+	}
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1204,6 +1217,9 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 		if !ok {
 			fmt.Fprintln(out)
 			return nil
+		}
+		if idleCurator != nil {
+			idleCurator.ping()
 		}
 		if res.err != nil && !errors.Is(res.err, io.EOF) {
 			fmt.Fprintln(out)
@@ -1265,7 +1281,14 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 			line = expanded.Prompt
 		}
 
+		if idleCurator != nil {
+			idleCurator.setBusy(true)
+		}
 		interrupted := runTurnWithInterrupt(ctx, runner, line, printer)
+		if idleCurator != nil {
+			idleCurator.setBusy(false)
+			idleCurator.ping()
+		}
 		if interrupted {
 			fmt.Fprintln(errOut, "  ⎿ interrupted")
 		}
@@ -1390,3 +1413,50 @@ func clipLine(s string, max int) string {
 	runes := []rune(s)
 	return string(runes[:max-1]) + "…"
 }
+
+// replIdleCurator runs one curator pass per idle window in the plain REPL. It
+// lives off the read loop, refuses to run while a turn is in flight, and stops
+// when the REPL context ends.
+type replIdleCurator struct {
+	cur      *curator.Curator
+	activity chan struct{}
+	busy     atomic.Bool
+}
+
+func startREPLIdleCurator(ctx context.Context, cur *curator.Curator, idle time.Duration) *replIdleCurator {
+	r := &replIdleCurator{cur: cur, activity: make(chan struct{}, 1)}
+	go func() {
+		timer := time.NewTimer(idle)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-r.activity:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(idle)
+			case <-timer.C:
+				if !r.busy.Load() {
+					_, _ = r.cur.Run(ctx, curator.RunOptions{Trigger: curator.TriggerIdle})
+				}
+				timer.Reset(idle)
+			}
+		}
+	}()
+	return r
+}
+
+// ping restarts the idle window (non-blocking; one pending ping suffices).
+func (r *replIdleCurator) ping() {
+	select {
+	case r.activity <- struct{}{}:
+	default:
+	}
+}
+
+func (r *replIdleCurator) setBusy(busy bool) { r.busy.Store(busy) }
