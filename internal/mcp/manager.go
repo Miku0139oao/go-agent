@@ -48,6 +48,18 @@ type ServerConfig struct {
 	TokenFile string
 }
 
+// IsNetworkTransport reports whether cfg talks to the server over the network
+// (the "http" transport, or an inferred one when Transport is empty and URL is
+// set) rather than a local stdio subprocess. security.network=off refuses
+// these servers instead of silently granting the session an egress channel.
+func IsNetworkTransport(cfg ServerConfig) bool {
+	transport := strings.ToLower(strings.TrimSpace(cfg.Transport))
+	if transport == "" {
+		return strings.TrimSpace(cfg.URL) != ""
+	}
+	return transport == "http" || transport == "sse" || transport == "streamable-http"
+}
+
 type serverConn struct {
 	cfg     ServerConfig
 	client  *sdk.Client

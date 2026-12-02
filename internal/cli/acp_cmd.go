@@ -102,7 +102,13 @@ func (b *acpBackend) openSession(ctx context.Context, resumeID, cwd string, serv
 		mgr = mcp.NewManager()
 		cfgs := make([]mcp.ServerConfig, 0, len(servers))
 		for _, spec := range servers {
-			cfgs = append(cfgs, mcpConfigFromACP(spec))
+			cfg := mcpConfigFromACP(spec)
+			if b.rt.Cfg.Security.NetworkOff() && mcp.IsNetworkTransport(cfg) {
+				// security.network=off also covers client-supplied MCP servers:
+				// refuse the network transport instead of granting egress.
+				continue
+			}
+			cfgs = append(cfgs, cfg)
 		}
 		mcpCtx, cancelMCP := context.WithTimeout(ctx, mcpConnectTimeout)
 		errs := mgr.ConnectAll(mcpCtx, cfgs)
@@ -111,10 +117,15 @@ func (b *acpBackend) openSession(ctx context.Context, resumeID, cwd string, serv
 			_ = mgr.Close()
 			return nil, errors.Join(errs...)
 		}
-		// Expose client-supplied MCP tools lazily too: one search/describe/call
-		// tool set keeps the session prompt small no matter how many tools the
-		// client's servers advertise.
-		extras = mcp.NewLazyTools(mgr)
+		if len(cfgs) == 0 {
+			_ = mgr.Close()
+			mgr = nil
+		} else {
+			// Expose client-supplied MCP tools lazily too: one search/describe/call
+			// tool set keeps the session prompt small no matter how many tools the
+			// client's servers advertise.
+			extras = mcp.NewLazyTools(mgr)
+		}
 	}
 
 	runner, err := b.rt.NewSessionRunner(ctx, RunnerOptions{

@@ -223,6 +223,24 @@ func TestTransportForValidation(t *testing.T) {
 	}
 }
 
+func TestIsNetworkTransport(t *testing.T) {
+	cases := []struct {
+		cfg  ServerConfig
+		want bool
+	}{
+		{ServerConfig{Transport: "http", URL: "https://x"}, true},
+		{ServerConfig{URL: "https://x"}, true}, // inferred
+		{ServerConfig{Transport: "stdio", Command: "srv"}, false},
+		{ServerConfig{Command: "srv"}, false},
+		{ServerConfig{Transport: "sse", URL: "https://x"}, true},
+	}
+	for i, tc := range cases {
+		if got := IsNetworkTransport(tc.cfg); got != tc.want {
+			t.Fatalf("case %d: IsNetworkTransport(%+v) = %v, want %v", i, tc.cfg, got, tc.want)
+		}
+	}
+}
+
 func TestHeaderTransport(t *testing.T) {
 	var got http.Header
 	base := roundTripFunc(func(r *http.Request) (*http.Response, error) {

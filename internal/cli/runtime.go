@@ -531,6 +531,12 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 			Exclude:   cfg.Exclude,
 			TokenFile: filepath.Join(rt.Paths.Home, "mcp_tokens.json"),
 		}
+		if rt.Cfg.Security.NetworkOff() && mcp.IsNetworkTransport(serverCfg) {
+			// The network policy must reach MCP too: an HTTP server would be an
+			// egress channel the operator explicitly disabled.
+			rt.addWarning(fmt.Sprintf("mcp server %q skipped: security.network is off and its transport uses the network", name))
+			continue
+		}
 		if cfg.OAuth != nil {
 			serverCfg.OAuth = &mcp.OAuthConfig{
 				ClientID:     strings.TrimSpace(cfg.OAuth.ClientID),
