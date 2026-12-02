@@ -508,7 +508,8 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 	target := Target{Platform: "discord", ChatID: channel, UserID: userID, DisplayName: displayName(author)}
 
 	if broker := a.broker; broker != nil && strings.TrimSpace(text) != "" {
-		if handled, reply := broker.TryParseTextReply(text, userID); handled {
+		scope := ApprovalScope{Platform: a.Name(), ChatID: channel, UserID: userID}
+		if handled, reply := broker.TryParseTextReply(text, scope); handled {
 			if strings.TrimSpace(reply) != "" {
 				_ = a.SendText(ctx, target, reply)
 			}
@@ -522,14 +523,16 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 	}
 
 	dispatch(cb, IncomingMessage{
-		ID:          msg.ID.String(),
-		Target:      target,
-		Text:        text,
-		IsDM:        isDM,
-		IsSelfChat:  false,
-		IsMentioned: isMentioned,
-		Timestamp:   timestamp,
-		Images:      images,
+		ID:           msg.ID.String(),
+		Target:       target,
+		Text:         text,
+		IsDM:         isDM,
+		IsSelfChat:   false,
+		IsMentioned:  isMentioned,
+		Timestamp:    timestamp,
+		Images:       images,
+		RouteChatIDs: []string{channel},
+		RouteUserIDs: []string{userID},
 	})
 }
 
@@ -577,9 +580,10 @@ func (a *DiscordAdapter) handleComponentInteraction(e *events.ComponentInteracti
 		return
 	}
 
+	scope := a.interactionApprovalScope(e.Channel().ID().String(), actor)
 	var matched bool
 	if broker := a.broker; broker != nil {
-		resolved, err := broker.Resolve(shortID, actor, decision)
+		resolved, err := broker.Resolve(shortID, scope, decision)
 		if err != nil {
 			// Wrong user: refuse without touching the pending request.
 			_ = e.CreateMessage(discord.NewMessageCreate().
@@ -596,6 +600,14 @@ func (a *DiscordAdapter) handleComponentInteraction(e *events.ComponentInteracti
 	_ = e.UpdateMessage(discord.NewMessageUpdate().
 		WithContent(content).
 		ClearComponents())
+}
+
+// interactionApprovalScope is the §9.2 scope for one approval button click:
+// the interaction's own channel — a thread message carries the thread's
+// channel ID, the same value the prompt was registered under from
+// Target.ChatID — plus the authorized clicking actor.
+func (a *DiscordAdapter) interactionApprovalScope(channelID, actorID string) ApprovalScope {
+	return ApprovalScope{Platform: a.Name(), ChatID: channelID, UserID: actorID}
 }
 
 // IsAllowed applies the deny-by-default allowlist:
@@ -1192,6 +1204,15 @@ func (a *DiscordAdapter) RequestApproval(ctx context.Context, target Target, req
 	if broker == nil {
 		return tools.DecisionDeny, errors.New("discord: no approval broker")
 	}
+	scope := ApprovalScope{Platform: a.Name(), ChatID: target.ChatID, UserID: target.UserID}
+	if scope.UserID == "" {
+		// Fail closed: an approval nobody can be verified to answer must not
+		// fall back to "anyone in the channel".
+		if a.logger != nil {
+			a.logger.Warn("discord: refusing approval without a requester identity", "chat", target.ChatID)
+		}
+		return tools.DecisionDeny, errors.New("discord: approval target has no requester identity")
+	}
 	client := a.client()
 	if client == nil {
 		return tools.DecisionDeny, errors.New("discord: not started")
@@ -1200,7 +1221,7 @@ func (a *DiscordAdapter) RequestApproval(ctx context.Context, target Target, req
 	if err != nil {
 		return tools.DecisionDeny, err
 	}
-	shortID, ch, cancel := broker.Register(target.UserID)
+	shortID, ch, cancel := broker.Register(scope)
 	defer cancel()
 
 	if _, err := client.Rest.CreateMessage(channelID, approvalMessage(req, shortID), rest.WithCtx(nonNilCtx(ctx))); err != nil {

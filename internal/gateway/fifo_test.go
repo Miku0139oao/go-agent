@@ -144,7 +144,7 @@ func TestHandleMessageTurnsRunInArrivalOrder(t *testing.T) {
 func TestTryParseTextReplyWithoutPendingApproval(t *testing.T) {
 	b := NewApprovalBroker(2 * time.Second)
 	for _, text := range []string{"yes", "no thanks", "approve ab12", "always check logs"} {
-		if handled, _ := b.TryParseTextReply(text, "user-a"); handled {
+		if handled, _ := b.TryParseTextReply(text, testApprovalScope("chan-1", "user-a")); handled {
 			t.Fatalf("%q was swallowed as an approval with nothing pending", text)
 		}
 	}

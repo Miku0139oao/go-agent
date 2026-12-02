@@ -17,7 +17,9 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	disgoevents "github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
+	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
@@ -215,6 +217,11 @@ func TestChunkTextTinyLimit(t *testing.T) {
 	}
 }
 
+// testApprovalScope builds the scope of one test conversation.
+func testApprovalScope(chat, user string) ApprovalScope {
+	return ApprovalScope{Platform: "discord", ChatID: chat, UserID: user}
+}
+
 func TestApprovalBrokerResolveFlow(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -231,10 +238,11 @@ func TestApprovalBrokerResolveFlow(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			b := NewApprovalBroker(2 * time.Second)
-			id, ch, cancel := b.Register("user-a")
+			scope := testApprovalScope("chan-1", "user-a")
+			id, ch, cancel := b.Register(scope)
 			defer cancel()
 
-			handled, reply := b.TryParseTextReply(tc.reply, "user-a")
+			handled, reply := b.TryParseTextReply(tc.reply, scope)
 			if !handled {
 				t.Fatalf("%q was not recognized", tc.reply)
 			}
@@ -254,10 +262,11 @@ func TestApprovalBrokerResolveFlow(t *testing.T) {
 
 func TestApprovalBrokerExplicitID(t *testing.T) {
 	b := NewApprovalBroker(2 * time.Second)
-	id, ch, cancel := b.Register("user-a")
+	scope := testApprovalScope("chan-1", "user-a")
+	id, ch, cancel := b.Register(scope)
 	defer cancel()
 
-	handled, reply := b.TryParseTextReply("always `"+id+"`", "user-a")
+	handled, reply := b.TryParseTextReply("always `"+id+"`", scope)
 	if !handled {
 		t.Fatal("explicit-ID reply not recognized")
 	}
@@ -271,24 +280,25 @@ func TestApprovalBrokerExplicitID(t *testing.T) {
 
 func TestApprovalBrokerBareReplyRequiresSinglePending(t *testing.T) {
 	b := NewApprovalBroker(2 * time.Second)
-	id1, ch1, c1 := b.Register("user-a")
-	id2, ch2, c2 := b.Register("user-a")
+	scope := testApprovalScope("chan-1", "user-a")
+	id1, ch1, c1 := b.Register(scope)
+	id2, ch2, c2 := b.Register(scope)
 	defer c1()
 	defer c2()
 
 	// Two requests are pending for this user: a bare "yes" is ambiguous.
-	if handled, _ := b.TryParseTextReply("yes", "user-a"); handled {
+	if handled, _ := b.TryParseTextReply("yes", scope); handled {
 		t.Fatal("bare reply with two pending requests must not be handled")
 	}
 	// An explicit ID always works.
-	if handled, _ := b.TryParseTextReply("approve "+id1, "user-a"); !handled {
+	if handled, _ := b.TryParseTextReply("approve "+id1, scope); !handled {
 		t.Fatal("explicit reply was not handled")
 	}
 	if d, err := b.Wait(context.Background(), id1, ch1); err != nil || d != tools.DecisionAllowOnce {
 		t.Fatalf("first Wait = %q, %v", d, err)
 	}
 	// Now exactly one remains, so a bare reply resolves it.
-	if handled, _ := b.TryParseTextReply("yes", "user-a"); !handled {
+	if handled, _ := b.TryParseTextReply("yes", scope); !handled {
 		t.Fatal("bare reply with one pending request should be handled")
 	}
 	if d, err := b.Wait(context.Background(), id2, ch2); err != nil || d != tools.DecisionAllowOnce {
@@ -298,29 +308,30 @@ func TestApprovalBrokerBareReplyRequiresSinglePending(t *testing.T) {
 
 func TestApprovalBrokerBareReplyIgnoresOtherUsers(t *testing.T) {
 	b := NewApprovalBroker(2 * time.Second)
-	_, _, cancel := b.Register("user-a")
+	_, _, cancel := b.Register(testApprovalScope("chan-1", "user-a"))
 	defer cancel()
 
-	if handled, _ := b.TryParseTextReply("yes", "user-b"); handled {
+	if handled, _ := b.TryParseTextReply("yes", testApprovalScope("chan-1", "user-b")); handled {
 		t.Fatal("bare reply from another user must not resolve someone else's request")
 	}
 	// Non-approval text is left for the agent.
-	if handled, _ := b.TryParseTextReply("please check the logs", "user-a"); handled {
+	if handled, _ := b.TryParseTextReply("please check the logs", testApprovalScope("chan-1", "user-a")); handled {
 		t.Fatal("ordinary text must not be treated as an approval")
 	}
 }
 
 func TestApprovalBrokerWrongUserRejected(t *testing.T) {
 	b := NewApprovalBroker(2 * time.Second)
-	id, ch, cancel := b.Register("user-a")
+	scope := testApprovalScope("chan-1", "user-a")
+	id, ch, cancel := b.Register(scope)
 	defer cancel()
 
-	matched, err := b.Resolve(id, "user-b", tools.DecisionAllowOnce)
+	matched, err := b.Resolve(id, testApprovalScope("chan-1", "user-b"), tools.DecisionAllowOnce)
 	if err == nil || matched {
 		t.Fatalf("Resolve by wrong user: matched=%v err=%v", matched, err)
 	}
 	// The request must still be pending for its real requester.
-	matched, err = b.Resolve(id, "user-a", tools.DecisionDeny)
+	matched, err = b.Resolve(id, scope, tools.DecisionDeny)
 	if err != nil || !matched {
 		t.Fatalf("Resolve by requester: matched=%v err=%v", matched, err)
 	}
@@ -328,14 +339,74 @@ func TestApprovalBrokerWrongUserRejected(t *testing.T) {
 		t.Fatalf("Wait = %q, %v", d, err)
 	}
 	// A second resolve finds nothing left.
-	if matched, err := b.Resolve(id, "user-a", tools.DecisionAllowOnce); err != nil || matched {
+	if matched, err := b.Resolve(id, scope, tools.DecisionAllowOnce); err != nil || matched {
 		t.Fatalf("double resolve: matched=%v err=%v", matched, err)
+	}
+}
+
+// TestApprovalBrokerScopeIsolation pins §9.2: the same user answering from a
+// different chat — or a different platform — can neither see nor resolve the
+// request.
+func TestApprovalBrokerScopeIsolation(t *testing.T) {
+	b := NewApprovalBroker(2 * time.Second)
+	owner := testApprovalScope("chan-1", "user-a")
+	id, ch, cancel := b.Register(owner)
+	defer cancel()
+
+	otherChat := testApprovalScope("chan-2", "user-a")
+	if handled, _ := b.TryParseTextReply("approve "+id, otherChat); handled {
+		t.Fatal("an approval reply from another chat was treated as handled")
+	}
+	if handled, _ := b.TryParseTextReply("yes", otherChat); handled {
+		t.Fatal("a bare reply from another chat was treated as handled")
+	}
+	if matched, err := b.Resolve(id, otherChat, tools.DecisionAllowOnce); err == nil || matched {
+		t.Fatalf("Resolve from another chat: matched=%v err=%v", matched, err)
+	}
+
+	otherPlatform := ApprovalScope{Platform: "whatsapp", ChatID: "chan-1", UserID: "user-a"}
+	if matched, err := b.Resolve(id, otherPlatform, tools.DecisionAllowOnce); err == nil || matched {
+		t.Fatalf("Resolve from another platform: matched=%v err=%v", matched, err)
+	}
+
+	// The request must still be answerable by its real owner.
+	matched, err := b.Resolve(id, owner, tools.DecisionDeny)
+	if err != nil || !matched {
+		t.Fatalf("Resolve by owner: matched=%v err=%v", matched, err)
+	}
+	if d, err := b.Wait(context.Background(), id, ch); err != nil || d != tools.DecisionDeny {
+		t.Fatalf("Wait = %q, %v", d, err)
+	}
+}
+
+// TestApprovalBrokerIncompleteScopeFailsClosed pins that a request registered
+// without a full identity can never be resolved by anyone.
+func TestApprovalBrokerIncompleteScopeFailsClosed(t *testing.T) {
+	b := NewApprovalBroker(50 * time.Millisecond)
+	for _, scope := range []ApprovalScope{
+		{Platform: "discord", ChatID: "chan-1"},              // no user
+		{Platform: "discord", UserID: "user-a"},              // no chat
+		{Platform: "", ChatID: "chan-1", UserID: "user-a"},   // no platform
+		{Platform: "discord", ChatID: " ", UserID: "user-a"}, // blank chat
+	} {
+		id, ch, cancel := b.Register(scope)
+		actor := testApprovalScope("chan-1", "user-a")
+		if handled, _ := b.TryParseTextReply("approve "+id, actor); handled {
+			t.Fatalf("scope %+v: an incomplete request was visible to %+v", scope, actor)
+		}
+		if matched, err := b.Resolve(id, actor, tools.DecisionAllowOnce); err == nil || matched {
+			t.Fatalf("scope %+v: Resolve matched=%v err=%v", scope, matched, err)
+		}
+		cancel()
+		if d, _ := b.Wait(context.Background(), id, ch); d != tools.DecisionDeny {
+			t.Fatalf("scope %+v: cancelled request resolved %q", scope, d)
+		}
 	}
 }
 
 func TestApprovalBrokerTimeoutDenies(t *testing.T) {
 	b := NewApprovalBroker(20 * time.Millisecond)
-	id, ch, cancel := b.Register("user-a")
+	id, ch, cancel := b.Register(testApprovalScope("chan-1", "user-a"))
 	defer cancel()
 
 	start := time.Now()
@@ -353,7 +424,7 @@ func TestApprovalBrokerTimeoutDenies(t *testing.T) {
 
 func TestApprovalBrokerCancelDenies(t *testing.T) {
 	b := NewApprovalBroker(2 * time.Second)
-	id, ch, cancel := b.Register("user-a")
+	id, ch, cancel := b.Register(testApprovalScope("chan-1", "user-a"))
 	cancel()
 
 	d, err := b.Wait(context.Background(), id, ch)
@@ -367,7 +438,7 @@ func TestApprovalBrokerCancelDenies(t *testing.T) {
 
 func TestApprovalBrokerContextCancel(t *testing.T) {
 	b := NewApprovalBroker(2 * time.Second)
-	id, ch, cancel := b.Register("user-a")
+	id, ch, cancel := b.Register(testApprovalScope("chan-1", "user-a"))
 	defer cancel()
 
 	ctx, stop := context.WithCancel(context.Background())
@@ -400,6 +471,45 @@ func whatsAppFixture(cfg config.WhatsAppConfig) (*WhatsAppAdapter, types.JID) {
 	return a, own
 }
 
+// fakeLIDStore maps LID↔PN both ways for tests.
+type fakeLIDStore struct {
+	pnForLID map[string]types.JID
+	lidForPN map[string]types.JID
+}
+
+func (f fakeLIDStore) GetPNForLID(_ context.Context, lid types.JID) (types.JID, error) {
+	if pn, ok := f.pnForLID[lid.ToNonAD().String()]; ok {
+		return pn, nil
+	}
+	return types.JID{}, errNoLIDMapping
+}
+
+func (f fakeLIDStore) GetLIDForPN(_ context.Context, pn types.JID) (types.JID, error) {
+	if lid, ok := f.lidForPN[pn.ToNonAD().String()]; ok {
+		return lid, nil
+	}
+	return types.JID{}, errNoLIDMapping
+}
+
+var errNoLIDMapping = fmt.Errorf("no LID mapping")
+
+// lidPair is one test person addressed both ways: phone number and LID.
+var lidPair = struct {
+	pn  types.JID
+	lid types.JID
+}{
+	pn:  types.NewJID("886912345678", types.DefaultUserServer),
+	lid: types.NewJID("229123456789012", types.HiddenUserServer),
+}
+
+// lidStoreForPair returns a store that maps lidPair both ways.
+func lidStoreForPair() fakeLIDStore {
+	return fakeLIDStore{
+		pnForLID: map[string]types.JID{lidPair.lid.String(): lidPair.pn},
+		lidForPN: map[string]types.JID{lidPair.pn.String(): lidPair.lid},
+	}
+}
+
 func TestWhatsAppIsAllowedPhones(t *testing.T) {
 	a, own := whatsAppFixture(config.WhatsAppConfig{
 		AllowedPhones: []string{"+886-912-345-678"},
@@ -407,7 +517,7 @@ func TestWhatsAppIsAllowedPhones(t *testing.T) {
 	sender := types.NewJID("886912345678", types.DefaultUserServer)
 	chat := sender
 
-	if !a.IsAllowed(sender, chat, own, false) {
+	if !a.IsAllowed(context.Background(), sender, types.JID{}, chat, own, types.JID{}, false) {
 		t.Fatal("allowed phone should pass despite formatting differences")
 	}
 
@@ -419,12 +529,12 @@ func TestWhatsAppIsAllowedPhones(t *testing.T) {
 	if withDevice.Device == 0 {
 		t.Fatal("fixture did not produce a device suffix")
 	}
-	if !a.IsAllowed(withDevice, chat, own, false) {
+	if !a.IsAllowed(context.Background(), withDevice, types.JID{}, chat, own, types.JID{}, false) {
 		t.Fatal("JID with device suffix should be allowed")
 	}
 
 	stranger := types.NewJID("15550001111", types.DefaultUserServer)
-	if a.IsAllowed(stranger, stranger, own, false) {
+	if a.IsAllowed(context.Background(), stranger, types.JID{}, stranger, own, types.JID{}, false) {
 		t.Fatal("unauthorized sender must be blocked")
 	}
 }
@@ -432,17 +542,115 @@ func TestWhatsAppIsAllowedPhones(t *testing.T) {
 func TestWhatsAppIsAllowedDenyByDefault(t *testing.T) {
 	a, own := whatsAppFixture(config.WhatsAppConfig{})
 	sender := types.NewJID("886912345678", types.DefaultUserServer)
-	if a.IsAllowed(sender, sender, own, false) {
+	if a.IsAllowed(context.Background(), sender, types.JID{}, sender, own, types.JID{}, false) {
 		t.Fatal("empty allowlist must deny everyone")
 	}
 	// Broadcasts and newsletters are never allowed.
 	status := types.NewJID("status", types.BroadcastServer)
-	if a.IsAllowed(status, status, own, false) {
+	if a.IsAllowed(context.Background(), status, types.JID{}, status, own, types.JID{}, false) {
 		t.Fatal("status broadcast must be blocked")
 	}
 	news := types.NewJID("123", types.NewsletterServer)
-	if a.IsAllowed(news, news, own, false) {
+	if a.IsAllowed(context.Background(), news, types.JID{}, news, own, types.JID{}, false) {
 		t.Fatal("newsletter must be blocked")
+	}
+}
+
+// TestWhatsAppIsAllowedBlockedServersWithAllowedSender pins §12.1 item 2: a
+// broadcast/newsletter chat is rejected even when the sender is an allowlisted
+// contact (status updates arrive from real contacts).
+func TestWhatsAppIsAllowedBlockedServersWithAllowedSender(t *testing.T) {
+	a, own := whatsAppFixture(config.WhatsAppConfig{AllowedPhones: []string{"886912345678"}})
+	sender := types.NewJID("886912345678", types.DefaultUserServer)
+	status := types.NewJID("status", types.BroadcastServer)
+	if a.IsAllowed(context.Background(), sender, types.JID{}, status, own, types.JID{}, false) {
+		t.Fatal("status@broadcast from an allowlisted sender must be blocked")
+	}
+	news := types.NewJID("123", types.NewsletterServer)
+	if a.IsAllowed(context.Background(), sender, types.JID{}, news, own, types.JID{}, false) {
+		t.Fatal("newsletter chat from an allowlisted sender must be blocked")
+	}
+}
+
+// TestWhatsAppRequestApprovalRefusesWithoutRequester pins §9.2 fail closed:
+// an approval with no requester identity is denied with a warning instead of
+// falling back to the account itself.
+func TestWhatsAppRequestApprovalRefusesWithoutRequester(t *testing.T) {
+	a := NewWhatsAppAdapter(config.WhatsAppConfig{}, "")
+	a.SetApprovalBroker(NewApprovalBroker(2 * time.Second))
+	decision, err := a.RequestApproval(context.Background(),
+		Target{Platform: "whatsapp", ChatID: "886912345678@s.whatsapp.net"},
+		tools.ApprovalRequest{Command: "rm -rf /tmp/x"})
+	if decision != tools.DecisionDeny {
+		t.Fatalf("decision = %q, want deny", decision)
+	}
+	if err == nil || !strings.Contains(err.Error(), "requester identity") {
+		t.Fatalf("err = %v, want requester-identity refusal", err)
+	}
+}
+
+// TestDiscordRequestApprovalRefusesWithoutRequester pins the Discord half of
+// §9.2: the identity check happens before any client or channel work, so an
+// approval nobody can answer never registers.
+func TestDiscordRequestApprovalRefusesWithoutRequester(t *testing.T) {
+	a := NewDiscordAdapter(config.DiscordConfig{AllowedUserIDs: []string{"42"}}, "token")
+	a.SetApprovalBroker(NewApprovalBroker(2 * time.Second))
+	decision, err := a.RequestApproval(context.Background(),
+		Target{Platform: "discord", ChatID: "858610110002888724"},
+		tools.ApprovalRequest{Command: "rm -rf /tmp/x"})
+	if decision != tools.DecisionDeny {
+		t.Fatalf("decision = %q, want deny", decision)
+	}
+	if err == nil || !strings.Contains(err.Error(), "requester identity") {
+		t.Fatalf("err = %v, want requester-identity refusal", err)
+	}
+}
+
+// TestDiscordInteractionApprovalScope pins the component-interaction scope
+// shape: platform, the interaction's own channel ID and the clicking actor,
+// resolving only the matching registration.
+func TestDiscordInteractionApprovalScope(t *testing.T) {
+	a := NewDiscordAdapter(config.DiscordConfig{}, "token")
+	scope := a.interactionApprovalScope("858610110002888724", "42")
+	if scope.Platform != a.Name() || scope.ChatID != "858610110002888724" || scope.UserID != "42" {
+		t.Fatalf("scope = %+v", scope)
+	}
+	b := NewApprovalBroker(2 * time.Second)
+	id, _, cancel := b.Register(scope)
+	defer cancel()
+	if matched, err := b.Resolve(id, a.interactionApprovalScope("999", "42"), tools.DecisionAllowOnce); err == nil || matched {
+		t.Fatalf("Resolve from another channel: matched=%v err=%v", matched, err)
+	}
+	matched, err := b.Resolve(id, scope, tools.DecisionDeny)
+	if err != nil || !matched {
+		t.Fatalf("Resolve with the interaction scope: matched=%v err=%v", matched, err)
+	}
+}
+
+// TestWhatsAppRefreshOwnIdentityPicksUpConnectLID pins the post-connect LID
+// refresh: whatsmeow learns (or replaces) the account LID during the handshake,
+// so the adapter must re-read it instead of keeping the pre-connect snapshot.
+func TestWhatsAppRefreshOwnIdentityPicksUpConnectLID(t *testing.T) {
+	pn := types.NewJID("886912345678", types.DefaultUserServer)
+	lid := types.NewJID("229123456789012", types.HiddenUserServer)
+	device := &store.Device{ID: &pn}
+	a := NewWhatsAppAdapter(config.WhatsAppConfig{}, "")
+	a.client = whatsmeow.NewClient(device, nil)
+
+	a.refreshOwnIdentity()
+	if !sameJID(a.ownJID, pn) {
+		t.Fatalf("ownJID = %s", a.ownJID)
+	}
+	if !a.ownLID.IsEmpty() {
+		t.Fatalf("ownLID = %s, want empty before the server supplies one", a.ownLID)
+	}
+
+	// A session paired by an older build learns its LID at connect time; the
+	// Connected event must refresh the snapshot.
+	device.LID = lid
+	a.handleEvent(context.Background(), &events.Connected{})
+	if !sameJID(a.ownLID, lid) {
+		t.Fatalf("ownLID = %s after Connected, want %s", a.ownLID, lid)
 	}
 }
 
@@ -451,24 +659,22 @@ func TestWhatsAppIsAllowedJIDsList(t *testing.T) {
 		AllowedJIDs: []string{"886912345678@s.whatsapp.net", "bogus-entry", "120363000000000000@g.us"},
 	})
 	sender := types.NewJID("886912345678", types.DefaultUserServer)
-	if !a.IsAllowed(sender, sender, own, false) {
+	if !a.IsAllowed(context.Background(), sender, types.JID{}, sender, own, types.JID{}, false) {
 		t.Fatal("JID listed in AllowedJIDs should pass")
 	}
 	group := types.NewJID("120363000000000000", types.GroupServer)
-	if !a.IsAllowed(group, group, own, false) {
+	if !a.IsAllowed(context.Background(), group, types.JID{}, group, own, types.JID{}, false) {
 		t.Fatal("group JID listed in AllowedJIDs should pass")
 	}
 	// Same user on a different server is not the listed JID.
-	if a.IsAllowed(types.NewJID("886912345678", types.HiddenUserServer), group, own, false) {
+	if a.IsAllowed(context.Background(), types.NewJID("886912345678", types.HiddenUserServer), types.JID{}, group, own, types.JID{}, false) {
 		t.Fatal("server mismatch must be blocked")
 	}
 }
 
 func TestWhatsAppIsAllowedSelfChat(t *testing.T) {
-	sender := types.NewJID("886912345678", types.DefaultUserServer)
-
 	off, ownOff := whatsAppFixture(config.WhatsAppConfig{AllowedPhones: []string{"886912345678"}})
-	if off.IsAllowed(ownOff, ownOff, ownOff, true) {
+	if off.IsAllowed(context.Background(), ownOff, types.JID{}, ownOff, ownOff, types.JID{}, true) {
 		t.Fatal("self-chat must be blocked when AllowSelfChat is off")
 	}
 
@@ -476,20 +682,189 @@ func TestWhatsAppIsAllowedSelfChat(t *testing.T) {
 		AllowedPhones: []string{"886912345678"},
 		AllowSelfChat: true,
 	})
-	if !on.IsAllowed(ownOn, ownOn, ownOn, true) {
+	if !on.IsAllowed(context.Background(), ownOn, types.JID{}, ownOn, ownOn, types.JID{}, true) {
 		t.Fatal("self-chat must be allowed when AllowSelfChat is on")
 	}
 	// Messages the account sends to someone else must never trigger the bot,
 	// even when AllowSelfChat is on.
 	other := types.NewJID("15550001111", types.DefaultUserServer)
-	if on.IsAllowed(ownOn, other, ownOn, true) {
+	if on.IsAllowed(context.Background(), ownOn, types.JID{}, other, ownOn, types.JID{}, true) {
 		t.Fatal("outbound message to another user must be blocked")
 	}
 	// And a stranger messaging us is still subject to the allowlist.
-	if on.IsAllowed(other, other, ownOn, false) {
+	if on.IsAllowed(context.Background(), other, types.JID{}, other, ownOn, types.JID{}, false) {
 		t.Fatal("stranger must remain blocked")
 	}
-	_ = sender
+}
+
+// TestWhatsAppIsAllowedSelfChatViaOwnLID pins §12.1 item 5: the self-chat
+// check accepts the account's LID as well as its phone number.
+func TestWhatsAppIsAllowedSelfChatViaOwnLID(t *testing.T) {
+	ownPN := lidPair.pn
+	ownLID := lidPair.lid
+	a, _ := whatsAppFixture(config.WhatsAppConfig{AllowSelfChat: true})
+	a.ownLID = ownLID
+	if !a.IsAllowed(context.Background(), ownLID, types.JID{}, ownLID, ownPN, ownLID, true) {
+		t.Fatal("self-chat addressed to the account's LID must be allowed")
+	}
+	// Another LID is not the account.
+	otherLID := types.NewJID("229999999999999", types.HiddenUserServer)
+	if a.IsAllowed(context.Background(), otherLID, types.JID{}, otherLID, ownPN, ownLID, true) {
+		t.Fatal("self-chat must not accept a different LID")
+	}
+}
+
+// TestWhatsAppIsAllowedVerifiedLIDAlt pins §12.1 items 2–3: a LID-addressed
+// sender is let in through a SenderAlt PN only when the LID store confirms the
+// mapping; a forged alt grants nothing.
+func TestWhatsAppIsAllowedVerifiedLIDAlt(t *testing.T) {
+	cfg := config.WhatsAppConfig{AllowedPhones: []string{"+886-912-345-678"}}
+	a, own := whatsAppFixture(cfg)
+	a.lidAliases = lidStoreForPair()
+
+	// LID sender + store-verified PN alt + allowed_phones hit.
+	if !a.IsAllowed(context.Background(), lidPair.lid, lidPair.pn, lidPair.lid, own, types.JID{}, false) {
+		t.Fatal("verified PN alt should match the phone allowlist")
+	}
+
+	// Without the store the alt cannot be verified: default deny.
+	bare, _ := whatsAppFixture(cfg)
+	if bare.IsAllowed(context.Background(), lidPair.lid, lidPair.pn, lidPair.lid, own, types.JID{}, false) {
+		t.Fatal("an unverified alt must not grant access")
+	}
+
+	// A forged alt — a PN that the store maps to a different LID — is ignored.
+	impostorPN := types.NewJID("15550001111", types.DefaultUserServer)
+	if a.IsAllowed(context.Background(), lidPair.lid, impostorPN, lidPair.lid, own, types.JID{}, false) {
+		t.Fatal("a forged alt must not grant access")
+	}
+
+	// The allowed PN itself must not appear on the LID digit namespace:
+	// phone allowlists never compare against LID numbers.
+	sameDigitsLID := types.NewJID(lidPair.pn.User, types.HiddenUserServer)
+	if a.IsAllowed(context.Background(), sameDigitsLID, types.JID{}, sameDigitsLID, own, types.JID{}, false) {
+		t.Fatal("a phone number must not match a LID with the same digits")
+	}
+
+	// allowed_jids with an @lid entry matches the LID address directly.
+	lidCfg := config.WhatsAppConfig{AllowedJIDs: []string{lidPair.lid.String()}}
+	direct, own2 := whatsAppFixture(lidCfg)
+	if !direct.IsAllowed(context.Background(), lidPair.lid, types.JID{}, lidPair.lid, own2, types.JID{}, false) {
+		t.Fatal("@lid allowed_jids entry should match a LID sender")
+	}
+}
+
+// TestWhatsAppIsAllowedGroupLIDParticipant pins §9.4: a group participant
+// addressed by LID passes through a verified PN alt.
+func TestWhatsAppIsAllowedGroupLIDParticipant(t *testing.T) {
+	a, own := whatsAppFixture(config.WhatsAppConfig{AllowedPhones: []string{"886912345678"}})
+	a.lidAliases = lidStoreForPair()
+	group := types.NewJID("120363000000000000", types.GroupServer)
+
+	if !a.IsAllowed(context.Background(), lidPair.lid, lidPair.pn, group, own, types.JID{}, false) {
+		t.Fatal("group participant with a verified PN alt should be allowed")
+	}
+	if a.IsAllowed(context.Background(), types.NewJID("229999999999999", types.HiddenUserServer), types.JID{}, group, own, types.JID{}, false) {
+		t.Fatal("an unlisted participant must stay blocked")
+	}
+}
+
+// TestWhatsAppTargetUserIDCanonical pins §12.1 item 4: the approval identity is
+// the full PN JID string no matter which namespace addressed the message.
+func TestWhatsAppTargetUserIDCanonical(t *testing.T) {
+	a, _ := whatsAppFixture(config.WhatsAppConfig{})
+	a.lidAliases = lidStoreForPair()
+	ownPN := lidPair.pn
+
+	viaPN := a.targetUserID(lidPair.pn, types.JID{}, ownPN, false)
+	viaLID := a.targetUserID(lidPair.lid, lidPair.pn, ownPN, false)
+	if viaPN != lidPair.pn.String() || viaLID != lidPair.pn.String() || viaPN != viaLID {
+		t.Fatalf("targetUserID via PN = %q, via LID = %q, want both %q", viaPN, viaLID, lidPair.pn.String())
+	}
+
+	// Without a verifiable mapping the LID namespace is kept as-is.
+	unmapped, _ := whatsAppFixture(config.WhatsAppConfig{})
+	orphan := types.NewJID("229999999999999", types.HiddenUserServer)
+	if got := unmapped.targetUserID(orphan, types.JID{}, ownPN, false); got != orphan.String() {
+		t.Fatalf("unmapped LID identity = %q, want %q", got, orphan.String())
+	}
+
+	// Self-chat is always attributed to the account's own PN.
+	if got := unmapped.targetUserID(orphan, types.JID{}, ownPN, true); got != ownPN.String() {
+		t.Fatalf("self-chat identity = %q, want %q", got, ownPN.String())
+	}
+}
+
+// TestWhatsAppHandleMessageLIDRoutes pins §3.1 at the adapter: a LID-addressed
+// group message dispatches RouteChatIDs/RouteUserIDs containing both namespaces
+// and the canonical PN approval identity.
+func TestWhatsAppHandleMessageLIDRoutes(t *testing.T) {
+	a, _ := whatsAppFixture(config.WhatsAppConfig{AllowedPhones: []string{"886912345678"}})
+	a.lidAliases = lidStoreForPair()
+	var got []IncomingMessage
+	a.onMessage = func(_ context.Context, m IncomingMessage) { got = append(got, m) }
+
+	group := types.NewJID("120363000000000000", types.GroupServer)
+	msg := &events.Message{}
+	msg.Info.ID = "LID1"
+	msg.Info.Chat = group
+	msg.Info.Sender = lidPair.lid
+	msg.Info.SenderAlt = lidPair.pn
+	msg.Info.IsGroup = true
+	msg.Info.Timestamp = time.Now()
+	msg.Message = conversationMessage("hello group")
+
+	a.handleMessage(context.Background(), msg)
+	if len(got) != 1 {
+		t.Fatalf("dispatched %d messages, want 1", len(got))
+	}
+	m := got[0]
+	if m.Target.UserID != lidPair.pn.String() {
+		t.Fatalf("Target.UserID = %q, want canonical %q", m.Target.UserID, lidPair.pn.String())
+	}
+	if len(m.RouteChatIDs) != 1 || m.RouteChatIDs[0] != group.String() {
+		t.Fatalf("RouteChatIDs = %v, want just the group JID", m.RouteChatIDs)
+	}
+	want := map[string]bool{lidPair.lid.String(): false, lidPair.pn.String(): false}
+	for _, id := range m.RouteUserIDs {
+		if _, ok := want[id]; ok {
+			want[id] = true
+		}
+	}
+	for id, seen := range want {
+		if !seen {
+			t.Fatalf("RouteUserIDs = %v, missing %q", m.RouteUserIDs, id)
+		}
+	}
+}
+
+// TestWhatsAppHandleMessageSelfChatViaOwnLID pins §9.4 end to end: a message
+// addressed to the account's LID in the self-chat is dispatched with
+// IsSelfChat=true and the own-PN identity.
+func TestWhatsAppHandleMessageSelfChatViaOwnLID(t *testing.T) {
+	a, _ := whatsAppFixture(config.WhatsAppConfig{AllowSelfChat: true})
+	a.ownLID = lidPair.lid
+	var got []IncomingMessage
+	a.onMessage = func(_ context.Context, m IncomingMessage) { got = append(got, m) }
+
+	msg := &events.Message{}
+	msg.Info.ID = "SELF-LID-1"
+	msg.Info.IsFromMe = true
+	msg.Info.Chat = lidPair.lid
+	msg.Info.Sender = lidPair.lid
+	msg.Info.Timestamp = time.Now()
+	msg.Message = conversationMessage("note to self")
+
+	a.handleMessage(context.Background(), msg)
+	if len(got) != 1 {
+		t.Fatalf("dispatched %d messages, want 1", len(got))
+	}
+	if !got[0].IsSelfChat {
+		t.Fatal("LID-addressed self-chat message not marked IsSelfChat")
+	}
+	if got[0].Target.UserID != lidPair.pn.String() {
+		t.Fatalf("self-chat identity = %q, want own PN %q", got[0].Target.UserID, lidPair.pn.String())
+	}
 }
 
 func TestWhatsAppSentIDDedup(t *testing.T) {
@@ -566,22 +941,32 @@ func conversationMessage(text string) *waE2E.Message {
 
 func TestWhatsAppMentionDetection(t *testing.T) {
 	own := types.NewJID("886912345678", types.DefaultUserServer)
+	ownLID := types.NewJID("229123456789012", types.HiddenUserServer)
 
 	withMeta := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
 		Text:        proto.String("hi @886912345678"),
 		ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{"886912345678@s.whatsapp.net"}},
 	}}
-	if !whatsAppMentioned(withMeta, "hi @886912345678", own) {
+	if !whatsAppMentioned(withMeta, "hi @886912345678", own, ownLID) {
 		t.Fatal("mention metadata was not detected")
 	}
 
+	// A mention of the account's LID counts too.
+	lidMeta := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text:        proto.String("hi"),
+		ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{ownLID.String()}},
+	}}
+	if !whatsAppMentioned(lidMeta, "hi", own, ownLID) {
+		t.Fatal("own-LID mention metadata was not detected")
+	}
+
 	textOnly := conversationMessage("@886912345678 can you help?")
-	if !whatsAppMentioned(textOnly, "@886912345678 can you help?", own) {
+	if !whatsAppMentioned(textOnly, "@886912345678 can you help?", own, ownLID) {
 		t.Fatal("textual @number was not detected")
 	}
 
 	plain := conversationMessage("no mention here")
-	if whatsAppMentioned(plain, "no mention here", own) {
+	if whatsAppMentioned(plain, "no mention here", own, ownLID) {
 		t.Fatal("plain message reported as a mention")
 	}
 }
