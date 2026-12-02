@@ -128,6 +128,16 @@ func (s *Store) UnarchiveSession(ctx context.Context, id string) (bool, error) {
 	return false, nil
 }
 
+// SessionExists reports whether the sessions row exists. A live runner uses it
+// to notice that another process deleted its session, so the chat can start a
+// fresh one before the next write fails on the foreign key.
+func (s *Store) SessionExists(ctx context.Context, id string) (bool, error) {
+	if strings.TrimSpace(id) == "" {
+		return false, nil
+	}
+	return s.sessionExists(ctx, id)
+}
+
 func (s *Store) sessionExists(ctx context.Context, id string) (bool, error) {
 	var one int
 	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?`, id).Scan(&one)

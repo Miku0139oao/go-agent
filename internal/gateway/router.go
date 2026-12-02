@@ -188,6 +188,10 @@ type chatState struct {
 	retiredRunners []*agent.SessionRunner
 	guard          *tools.CommandGuard
 	procMgr        *tools.ProcessManager
+	// sessionNotice is a one-shot note prepended to the next turn's reply
+	// after the cached runner's stored session was found deleted between
+	// turns. Guarded by mu.
+	sessionNotice string
 
 	// targetMu guards the target of the in-flight request so approvals reach
 	// the user who asked.
@@ -861,6 +865,10 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		return
 	}
 	ch.setTarget(msg.Target)
+	// A pre-turn reset leaves a one-shot note (the stored session was deleted
+	// between turns); the reply below carries it.
+	notice := ch.sessionNotice
+	ch.sessionNotice = ""
 
 	turnCtx, cancel := context.WithCancel(ctx)
 	ch.beginTurn(runner, cancel)
@@ -904,7 +912,17 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 
 	replyText := turnReply(result, runErr)
 	failure := failureHead(runErr)
-	if errors.Is(runErr, store.ErrSessionMissing) {
+	// A session deleted mid-turn can surface as ErrSessionMissing (message
+	// writes) or ErrNotFound (usage recording also requires the parent row).
+	// Verify the row itself so both shapes reset the chat instead of leaving a
+	// runner that can never persist again.
+	goneSession := errors.Is(runErr, store.ErrSessionMissing)
+	if !goneSession && runErr != nil {
+		if missing, err := r.runnerSessionGone(ctx, runner); err == nil && missing {
+			goneSession = true
+		}
+	}
+	if goneSession {
 		// The chat's stored session was deleted while this process still held
 		// it (typically `go-agent sessions delete` against the same database).
 		// The cached runner can never persist again — messages.session_id
@@ -913,6 +931,8 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		r.resetDeletedSession(ch, runner)
 		replyText = deletedSessionReply(runner.SessionID())
 		failure = "stored session deleted; chat reset"
+	} else {
+		replyText = notice + replyText
 	}
 	if live != nil {
 		liveFinished = true
@@ -1012,6 +1032,37 @@ func (r *Router) resetDeletedSession(ch *chatState, runner *agent.SessionRunner)
 	ch.retiredRunners = append(ch.retiredRunners, runner)
 	ch.runner = nil
 	ch.setDelegate(nil)
+}
+
+// runnerSessionGone reports whether the runner's stored session row has been
+// deleted by another process. A nil store or runner counts as alive.
+func (r *Router) runnerSessionGone(ctx context.Context, runner *agent.SessionRunner) (bool, error) {
+	if r.cfg.Store == nil || runner == nil {
+		return false, nil
+	}
+	exists, err := r.cfg.Store.SessionExists(ctx, runner.SessionID())
+	if err != nil {
+		return false, err
+	}
+	return !exists, nil
+}
+
+// noteDeletedSession retires a cached runner whose stored session was found
+// deleted between turns and records a one-shot notice for the next reply, so
+// the turn runs in a fresh session without wasting a message on the foreign
+// key. ch.mu must be held.
+func (r *Router) noteDeletedSession(ch *chatState, runner *agent.SessionRunner) {
+	if runner == nil || ch.runner != runner {
+		return
+	}
+	r.logf("gateway: chat %s: stored session %s is gone; starting a fresh session",
+		ch.key, shortSessionID(runner.SessionID()))
+	ch.retiredRunners = append(ch.retiredRunners, runner)
+	ch.runner = nil
+	ch.setDelegate(nil)
+	ch.sessionNotice = fmt.Sprintf(
+		"(This chat's previous stored session (%s) was deleted; this reply runs in a fresh session.)\n\n",
+		shortSessionID(runner.SessionID()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1629,7 +1680,16 @@ func (l *liveTurn) sendFinal(ctx context.Context, text, replyTo string) {
 // session for the chat on first use. ch.mu must be held.
 func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target) (*agent.SessionRunner, error) {
 	if ch.runner != nil {
-		return ch.runner, nil
+		gone, err := r.runnerSessionGone(ctx, ch.runner)
+		if err != nil {
+			return nil, fmt.Errorf("check session: %w", err)
+		}
+		if !gone {
+			return ch.runner, nil
+		}
+		// The stored session was deleted while the chat was idle: reset before
+		// the turn so the user does not lose a message to the foreign key.
+		r.noteDeletedSession(ch, ch.runner)
 	}
 	if r.cfg.Store == nil {
 		return nil, errors.New("router has no store")
@@ -1663,7 +1723,16 @@ func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target)
 // if one exists, or (nil, nil) if the chat has never had a session. ch.mu must be held.
 func (r *Router) ensureExistingRunner(ctx context.Context, ch *chatState) (*agent.SessionRunner, error) {
 	if ch.runner != nil {
-		return ch.runner, nil
+		gone, err := r.runnerSessionGone(ctx, ch.runner)
+		if err != nil {
+			return nil, fmt.Errorf("check session: %w", err)
+		}
+		if !gone {
+			return ch.runner, nil
+		}
+		r.noteDeletedSession(ch, ch.runner)
+		// Fall through: another process may have created a newer session for
+		// this chat after deleting ours.
 	}
 	if r.cfg.Store == nil {
 		return nil, nil
