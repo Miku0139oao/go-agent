@@ -673,9 +673,9 @@ func (p *AnthropicProvider) parseStream(ctx context.Context, r io.Reader, ch cha
 			// Keep-alive.
 		case "error":
 			if se.Error != nil {
-				return fmt.Errorf("llm: anthropic: stream error: %s: %s", se.Error.Type, se.Error.Message)
+				return &StreamAPIError{Provider: "anthropic", Type: se.Error.Type, Message: se.Error.Message}
 			}
-			return fmt.Errorf("llm: anthropic: stream error")
+			return &StreamAPIError{Provider: "anthropic"}
 		}
 		return nil
 	})

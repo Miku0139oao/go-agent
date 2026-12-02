@@ -174,6 +174,39 @@ func newHTTPStatusError(statusCode int, status string, body []byte) *HTTPStatusE
 // utf8RuneStart reports whether b begins a UTF-8 encoding sequence.
 func utf8RuneStart(b byte) bool { return b&0xC0 != 0x80 }
 
+// StreamAPIError is an error a provider delivered in-band on its event stream
+// (an SSE "error" event) rather than as an HTTP status. Providers fill in the
+// error class; some also carry a status code, which classifies it like a
+// transport HTTP error. Without this type an in-band "overloaded" event looked
+// like an unclassifiable error, so it was never retried.
+type StreamAPIError struct {
+	Provider   string
+	Type       string // provider error class, e.g. "overloaded_error"
+	Message    string
+	StatusCode int // 0 when the payload carried no code
+	// RetryAfter, when the in-band error asked for a delay, paces the retry.
+	RetryAfter time.Duration
+}
+
+func (e *StreamAPIError) Error() string {
+	label := strings.TrimSpace(e.Provider)
+	if label == "" {
+		label = "provider"
+	}
+	detail := strings.TrimSpace(e.Message)
+	if kind := strings.TrimSpace(e.Type); kind != "" {
+		if detail == "" {
+			detail = kind
+		} else {
+			detail = kind + ": " + detail
+		}
+	}
+	if detail == "" {
+		return fmt.Sprintf("llm: %s stream error", label)
+	}
+	return fmt.Sprintf("llm: %s stream error: %s", label, detail)
+}
+
 // parseRetryAfter extracts a positive delay from a Retry-After response
 // header, accepting both the delay-seconds ("2") and HTTP-date
 // ("Wed, 21 Oct 2015 07:28:00 GMT") forms. Missing, malformed, zero,

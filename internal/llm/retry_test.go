@@ -224,8 +224,12 @@ func TestRetryDelayCapping(t *testing.T) {
 		// A Retry-After larger than the computed backoff wins while it fits
 		// within MaxBackoff.
 		{1, &HTTPStatusError{StatusCode: 429, RetryAfter: 240 * time.Millisecond}, 240 * time.Millisecond},
-		// Beyond MaxBackoff it is clamped to MaxBackoff rather than dropped.
-		{1, &HTTPStatusError{StatusCode: 429, RetryAfter: time.Second}, 250 * time.Millisecond},
+		// Beyond MaxBackoff the server's own pacing still wins: re-hammering
+		// an overloaded endpoint because of a client-side cap is worse than
+		// waiting.
+		{1, &HTTPStatusError{StatusCode: 429, RetryAfter: time.Second}, time.Second},
+		// But a runaway Retry-After is capped at 600s.
+		{1, &HTTPStatusError{StatusCode: 429, RetryAfter: time.Hour}, maxRetryAfter},
 	}
 	for _, tc := range cases {
 		if got := p.retryDelay(tc.retry, tc.err); got != tc.want {
@@ -506,41 +510,190 @@ func TestResilientFallsBackAfterExhaustedRetries(t *testing.T) {
 	}
 }
 
-func TestResilientFallsBackOnClientError(t *testing.T) {
+// A deterministic client rejection must surface as-is: routing it to the
+// backup provider hides the real error (audit #19).
+func TestResilientDoesNotFallBackOnClientError(t *testing.T) {
+	for _, code := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusNotFound} {
+		primary := newFakeProvider("primary", func(context.Context, ChatRequest) (<-chan StreamEvent, error) {
+			return nil, statusErr(code)
+		})
+		fallback := newFakeProvider("fallback", func(context.Context, ChatRequest) (<-chan StreamEvent, error) {
+			return textStream("fb"), nil
+		})
+		onFallback := 0
+		p := NewResilientProvider(ResilientConfig{
+			Primary:  primary,
+			Fallback: fallback,
+			Policy: RetryPolicy{
+				MaxRetries:     3,
+				InitialBackoff: time.Millisecond,
+				Sleep:          noSleep,
+				Jitter:         noJitter,
+			},
+			OnFallback: func(error, string, string) { onFallback++ },
+		})
+
+		_, err := Collect(context.Background(), p, ChatRequest{Model: "m"}, nil)
+		var hs *HTTPStatusError
+		if !errors.As(err, &hs) || hs.StatusCode != code {
+			t.Fatalf("http %d: error = %v, want the primary rejection surfaced", code, err)
+		}
+		if got := primary.calls.Load(); got != 1 {
+			t.Errorf("http %d: primary calls = %d, want 1 (not retried)", code, got)
+		}
+		if got := fallback.calls.Load(); got != 0 {
+			t.Errorf("http %d: fallback calls = %d, want 0", code, got)
+		}
+		if onFallback != 0 {
+			t.Errorf("http %d: OnFallback fired %d times, want 0", code, onFallback)
+		}
+	}
+}
+
+// 529 is the non-standard overload status: retried like 503, and eligible for
+// the fallback provider.
+func TestResilientRetriesAndFallsBackOn529(t *testing.T) {
 	primary := newFakeProvider("primary", func(context.Context, ChatRequest) (<-chan StreamEvent, error) {
-		return nil, statusErr(http.StatusUnauthorized)
+		return nil, statusErr(StatusOverloaded)
 	})
 	fallback := newFakeProvider("fallback", func(context.Context, ChatRequest) (<-chan StreamEvent, error) {
-		return textStream("fb"), nil
+		return textStream("from fallback"), nil
 	})
-
+	var retries int
 	p := NewResilientProvider(ResilientConfig{
 		Primary:  primary,
 		Fallback: fallback,
 		Policy: RetryPolicy{
-			MaxRetries:     3,
+			MaxRetries:     1,
 			InitialBackoff: time.Millisecond,
 			Sleep:          noSleep,
 			Jitter:         noJitter,
 		},
+		OnRetry: func(int, error, time.Duration) { retries++ },
 	})
 
 	resp, err := Collect(context.Background(), p, ChatRequest{Model: "m"}, nil)
 	if err != nil {
 		t.Fatalf("Collect: %v", err)
 	}
-	if resp.Content != "fb" {
-		t.Errorf("Content = %q, want fb", resp.Content)
+	if resp.Content != "from fallback" {
+		t.Fatalf("Content = %q", resp.Content)
 	}
-	if got := primary.calls.Load(); got != 1 {
-		t.Errorf("primary calls = %d, want 1 (401 is not retried)", got)
+	if retries != 1 {
+		t.Errorf("retries = %d, want 1", retries)
 	}
 	if got := fallback.calls.Load(); got != 1 {
 		t.Errorf("fallback calls = %d, want 1", got)
 	}
-	// No FallbackModel override configured: the original model is kept.
-	if got := fallback.lastModel(); got != "m" {
-		t.Errorf("fallback model = %q, want m", got)
+}
+
+// In-band stream errors are classified: an overloaded event is retried,
+// while invalid-request events surface immediately.
+func TestResilientClassifiesInBandStreamErrors(t *testing.T) {
+	overloaded := &StreamAPIError{Provider: "anthropic", Type: "overloaded_error", Message: "Overloaded"}
+	if !IsRetryable(overloaded) {
+		t.Fatal("overloaded stream error not retryable")
+	}
+	if IsRetryable(&StreamAPIError{Provider: "anthropic", Type: "invalid_request_error", Message: "bad"}) {
+		t.Fatal("invalid_request stream error treated as retryable")
+	}
+	if IsRetryable(&StreamAPIError{Provider: "gemini", Type: "INVALID_ARGUMENT", Message: "bad"}) {
+		t.Fatal("INVALID_ARGUMENT stream error treated as retryable")
+	}
+
+	var primary *fakeProvider
+	primary = newFakeProvider("primary", func(context.Context, ChatRequest) (<-chan StreamEvent, error) {
+		if primary.calls.Load() == 1 {
+			return eventStream(StreamEvent{Type: EventError, Err: overloaded}), nil
+		}
+		return textStream("recovered"), nil
+	})
+	p := NewResilientProvider(ResilientConfig{
+		Primary: primary,
+		Policy: RetryPolicy{
+			MaxRetries:     2,
+			InitialBackoff: time.Millisecond,
+			Sleep:          noSleep,
+			Jitter:         noJitter,
+		},
+	})
+	resp, err := Collect(context.Background(), p, ChatRequest{Model: "m"}, nil)
+	if err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if resp.Content != "recovered" {
+		t.Fatalf("Content = %q", resp.Content)
+	}
+}
+
+// A failing backup endpoint enters a cooldown instead of being paid on every
+// primary failure.
+func TestResilientFallbackCooldown(t *testing.T) {
+	primary := newFakeProvider("primary", func(context.Context, ChatRequest) (<-chan StreamEvent, error) {
+		return nil, statusErr(http.StatusServiceUnavailable)
+	})
+	fallback := newFakeProvider("fallback", func(context.Context, ChatRequest) (<-chan StreamEvent, error) {
+		return nil, statusErr(http.StatusInternalServerError)
+	})
+	p := NewResilientProvider(ResilientConfig{
+		Primary:  primary,
+		Fallback: fallback,
+		Policy: RetryPolicy{
+			MaxRetries:     0, // one primary attempt per call keeps the counts clear
+			InitialBackoff: time.Millisecond,
+			Sleep:          noSleep,
+			Jitter:         noJitter,
+		},
+	})
+
+	if _, err := Collect(context.Background(), p, ChatRequest{Model: "m"}, nil); err == nil {
+		t.Fatal("first Collect succeeded despite failing primary and fallback")
+	}
+	if got := fallback.calls.Load(); got != 1 {
+		t.Fatalf("fallback calls = %d, want 1", got)
+	}
+	// The second call must skip the cooling-down fallback and surface the
+	// primary error alone.
+	_, err := Collect(context.Background(), p, ChatRequest{Model: "m"}, nil)
+	if err == nil {
+		t.Fatal("second Collect succeeded")
+	}
+	if got := fallback.calls.Load(); got != 1 {
+		t.Fatalf("fallback calls during cooldown = %d, want 1", got)
+	}
+	var hs *HTTPStatusError
+	if !errors.As(err, &hs) || hs.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("error = %v, want the primary 503 surfaced", err)
+	}
+}
+
+// A successful fallback clears the cooldown and resets the failure count.
+func TestResilientFallbackCooldownResetOnSuccess(t *testing.T) {
+	primary := newFakeProvider("primary", func(context.Context, ChatRequest) (<-chan StreamEvent, error) {
+		return nil, statusErr(http.StatusServiceUnavailable)
+	})
+	fallback := newFakeProvider("fallback", func(context.Context, ChatRequest) (<-chan StreamEvent, error) {
+		return textStream("fb"), nil
+	})
+	p := NewResilientProvider(ResilientConfig{
+		Primary:  primary,
+		Fallback: fallback,
+		Policy: RetryPolicy{
+			MaxRetries:     0,
+			InitialBackoff: time.Millisecond,
+			Sleep:          noSleep,
+			Jitter:         noJitter,
+		},
+	})
+	if _, err := Collect(context.Background(), p, ChatRequest{Model: "m"}, nil); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	p.fallbackMu.Lock()
+	fails := p.fallbackFails
+	blocked := p.fallbackBlocked
+	p.fallbackMu.Unlock()
+	if fails != 0 || !blocked.IsZero() {
+		t.Fatalf("success left fallback cooldown state: fails=%d blocked=%v", fails, blocked)
 	}
 }
 

@@ -28,6 +28,9 @@ const (
 	defaultCompressAt    = 0.65
 	// maxTitleRunes bounds the auto-generated session title.
 	maxTitleRunes = 60
+	// maxIdleReconnects bounds silent reconnects after a stream idle timeout
+	// that produced no visible output.
+	maxIdleReconnects = 2
 	// defaultStallRepeats is how many consecutive identical tool-call batches
 	// count as a stall. A model that repeats the exact same calls with the same
 	// arguments is looping, not making progress; aborting is cheaper than
@@ -1216,25 +1219,49 @@ func (r *SessionRunner) callModelTools(ctx context.Context, msgs []llm.Message, 
 		ReasoningEffort: r.reasoningEffort,
 		PromptCacheKey:  r.promptCacheKey(),
 	}
-	streamCtx := ctx
-	var watchdog *llm.IdleWatchdog
-	if r.idleTimeout > 0 {
+	var resp *llm.CompletionResponse
+	var err error
+	var idleTimedOut bool
+	for reconnects := 0; ; reconnects++ {
+		// A wedged stream that never produced a delta is safe to reconnect:
+		// nothing visible reached the user, so the retry cannot duplicate
+		// output. Once any delta was forwarded, a reconnect would replay text
+		// the user already saw, so the idle error stands. Each attempt owns its
+		// watchdog and cancel func: the timeout cancels that attempt only.
+		attemptCtx := ctx
+		var watchdog *llm.IdleWatchdog
 		var cancel context.CancelFunc
-		streamCtx, cancel = context.WithCancel(ctx)
-		watchdog = llm.NewIdleWatchdog(r.idleTimeout, cancel)
-		defer watchdog.Stop()
-	}
-	resp, err := llm.Collect(streamCtx, r.provider, req, func(ev llm.StreamEvent) {
-		watchdog.Kick()
-		switch ev.Type {
-		case llm.EventTextDelta:
-			emit(sink, Event{Type: EventTextDelta, Text: ev.Text})
-		case llm.EventThinkingDelta:
-			emit(sink, Event{Type: EventThinkingDelta, Text: ev.Text})
+		if r.idleTimeout > 0 {
+			attemptCtx, cancel = context.WithCancel(ctx)
+			watchdog = llm.NewIdleWatchdog(r.idleTimeout, cancel)
 		}
-	})
+		var sawVisible atomic.Bool
+		resp, err = llm.Collect(attemptCtx, r.provider, req, func(ev llm.StreamEvent) {
+			watchdog.Kick()
+			switch ev.Type {
+			case llm.EventTextDelta:
+				sawVisible.Store(true)
+				emit(sink, Event{Type: EventTextDelta, Text: ev.Text})
+			case llm.EventThinkingDelta:
+				sawVisible.Store(true)
+				emit(sink, Event{Type: EventThinkingDelta, Text: ev.Text})
+			}
+		})
+		idleTimedOut = watchdog.TimedOut()
+		watchdog.Stop()
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil || !idleTimedOut || sawVisible.Load() || reconnects >= maxIdleReconnects || ctx.Err() != nil {
+			break
+		}
+		emit(sink, Event{
+			Type: EventNotice,
+			Text: fmt.Sprintf("model stream idle for %s with no output; reconnecting (%d/%d)", r.idleTimeout, reconnects+1, maxIdleReconnects),
+		})
+	}
 	if err != nil {
-		if watchdog != nil && watchdog.TimedOut() {
+		if idleTimedOut {
 			return nil, fmt.Errorf("agent: model stream idle for %s (no output); aborted", r.idleTimeout)
 		}
 		return nil, err

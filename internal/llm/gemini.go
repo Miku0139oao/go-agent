@@ -571,7 +571,12 @@ func (p *GeminiProvider) parseStream(ctx context.Context, r io.Reader, ch chan<-
 			return err
 		}
 		if chunk.Error != nil {
-			return fmt.Errorf("llm: gemini: %s", chunk.Error.Error())
+			return &StreamAPIError{
+				Provider:   "gemini",
+				Type:       chunk.Error.Status,
+				Message:    chunk.Error.Error(),
+				StatusCode: chunk.Error.Code,
+			}
 		}
 		if chunk.PromptFeedback != nil && strings.TrimSpace(chunk.PromptFeedback.BlockReason) != "" {
 			return fmt.Errorf("llm: gemini: prompt blocked upstream (%s)", chunk.PromptFeedback.BlockReason)

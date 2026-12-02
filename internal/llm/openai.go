@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -342,6 +343,21 @@ func (e *openAIErrorPayload) Error() string {
 	return e.Message
 }
 
+// openAIErrorStatus extracts a numeric status from the loosely typed error
+// code field (some servers send a number, others a code string); zero means
+// the type/message classification applies instead.
+func openAIErrorStatus(code any) int {
+	switch v := code.(type) {
+	case float64:
+		return int(v)
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
 type openAIChunk struct {
 	Choices []struct {
 		Index int `json:"index"`
@@ -393,7 +409,12 @@ func (p *OpenAIProvider) parseStream(ctx context.Context, r io.Reader, ch chan<-
 			return fmt.Errorf("llm: openai: decode stream chunk: %w", err)
 		}
 		if chunk.Error != nil {
-			return fmt.Errorf("llm: openai: stream error: %s", chunk.Error.Error())
+			return &StreamAPIError{
+				Provider:   "openai",
+				Type:       chunk.Error.Type,
+				Message:    chunk.Error.Message,
+				StatusCode: openAIErrorStatus(chunk.Error.Code),
+			}
 		}
 
 		for _, choice := range chunk.Choices {

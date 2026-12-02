@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,6 +39,10 @@ const (
 	defaultMaxRetries     = 3
 	defaultInitialBackoff = 500 * time.Millisecond
 	defaultMaxBackoff     = 15 * time.Second
+	// maxRetryAfter caps a server-requested Retry-After delay. It is far above
+	// MaxBackoff because honoring the server's own pacing beats re-hammering an
+	// overloaded endpoint; Hermes uses the same 600s ceiling.
+	maxRetryAfter = 600 * time.Second
 )
 
 // withDefaults returns p with unset fields filled in.
@@ -103,12 +108,23 @@ func IsRetryable(err error) bool {
 	if errors.As(err, &hs) {
 		return retryableStatus(hs.StatusCode)
 	}
+	var se *StreamAPIError
+	if errors.As(err, &se) {
+		if se.StatusCode != 0 {
+			return retryableStatus(se.StatusCode)
+		}
+		return retryableStreamType(se.Type, se.Message)
+	}
 	var ne net.Error
 	if errors.As(err, &ne) {
 		return true
 	}
 	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
 }
+
+// StatusOverloaded is the non-standard status several providers and proxies
+// (Cloudflare included) use for a capacity overload. It is transient.
+const StatusOverloaded = 529
 
 // retryableStatus reports whether an HTTP status code is transient.
 func retryableStatus(code int) bool {
@@ -118,11 +134,32 @@ func retryableStatus(code int) bool {
 		http.StatusInternalServerError,
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
+		http.StatusGatewayTimeout,
+		StatusOverloaded:
 		return true
 	default:
 		return false
 	}
+}
+
+// retryableStreamType classifies an in-band stream error class. Providers
+// deliver overloads and rate limits as ordinary stream errors; without this
+// classification they were treated as permanent failures.
+func retryableStreamType(kind, message string) bool {
+	text := strings.ToLower(strings.TrimSpace(kind + " " + message))
+	if text == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"overloaded", "rate_limit", "rate limit", "too many requests",
+		"server_error", "api_error", "internal", "timeout", "temporarily",
+		"unavailable",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // contextOverflowMarkers are the provider error-body phrases that mean the
@@ -186,6 +223,63 @@ type ResilientConfig struct {
 type ResilientProvider struct {
 	cfg    ResilientConfig
 	policy RetryPolicy
+
+	// fallbackMu guards the fallback cooldown. A backup endpoint that keeps
+	// failing is given a rest instead of being paid on every primary failure.
+	fallbackMu      sync.Mutex
+	fallbackFails   int
+	fallbackBlocked time.Time
+}
+
+// fallbackFailureBackoff paces fallback attempts after backup failures.
+var fallbackFailureBackoff = []time.Duration{30 * time.Second, 2 * time.Minute, 10 * time.Minute}
+
+// fallbackAvailable reports whether the fallback cooldown has expired.
+func (p *ResilientProvider) fallbackAvailable() bool {
+	p.fallbackMu.Lock()
+	defer p.fallbackMu.Unlock()
+	return !time.Now().Before(p.fallbackBlocked)
+}
+
+// recordFallbackFailure arms the fallback cooldown.
+func (p *ResilientProvider) recordFallbackFailure() {
+	p.fallbackMu.Lock()
+	defer p.fallbackMu.Unlock()
+	p.fallbackFails++
+	idx := min(p.fallbackFails-1, len(fallbackFailureBackoff)-1)
+	p.fallbackBlocked = time.Now().Add(fallbackFailureBackoff[idx])
+}
+
+// recordFallbackSuccess clears the fallback cooldown.
+func (p *ResilientProvider) recordFallbackSuccess() {
+	p.fallbackMu.Lock()
+	defer p.fallbackMu.Unlock()
+	p.fallbackFails = 0
+	p.fallbackBlocked = time.Time{}
+}
+
+// shouldFallback reports whether a failed primary attempt is worth repeating
+// on the backup provider. Retryable errors (overloads, rate limits, 5xx,
+// transport failures) qualify; so do non-HTTP setup failures such as missing
+// credentials, because the backup has its own. A deterministic HTTP rejection
+// (bad request, auth, missing model) does not: routing it to the backup hides
+// the real error behind a provider mismatch.
+func shouldFallback(err error) bool {
+	if err == nil {
+		return false
+	}
+	var hs *HTTPStatusError
+	if errors.As(err, &hs) {
+		return retryableStatus(hs.StatusCode) || hs.StatusCode >= 500
+	}
+	var se *StreamAPIError
+	if errors.As(err, &se) {
+		if se.StatusCode != 0 {
+			return retryableStatus(se.StatusCode) || se.StatusCode >= 500
+		}
+		return retryableStreamType(se.Type, se.Message)
+	}
+	return true
 }
 
 // NewResilientProvider constructs a ResilientProvider, filling in any unset
@@ -245,7 +339,7 @@ func (p *ResilientProvider) run(ctx context.Context, req ChatRequest, out chan<-
 		return
 	}
 
-	if p.cfg.Fallback != nil && !committed {
+	if p.cfg.Fallback != nil && !committed && shouldFallback(err) && p.fallbackAvailable() {
 		primaryErr := err
 		fbModel := p.cfg.FallbackModel
 		if p.cfg.OnFallback != nil {
@@ -257,14 +351,19 @@ func (p *ResilientProvider) run(ctx context.Context, req ChatRequest, out chan<-
 		}
 		fbCommitted, fbErr := streamAttempt(ctx, p.cfg.Fallback, fbReq, out)
 		switch {
-		case fbErr == nil, ctx.Err() != nil:
+		case fbErr == nil:
+			p.recordFallbackSuccess()
+			return
+		case ctx.Err() != nil:
 			return
 		case fbCommitted:
 			// Part of the fallback stream was already shown; surface the
 			// failure rather than starting yet another stream.
+			p.recordFallbackFailure()
 			sendError(ctx, out, fbErr)
 			return
 		}
+		p.recordFallbackFailure()
 		err = fmt.Errorf("llm: fallback provider %q failed: %w (primary: %v)", p.cfg.Fallback.Name(), fbErr, primaryErr)
 	}
 
@@ -303,6 +402,20 @@ func streamAttempt(ctx context.Context, provider Provider, req ChatRequest, out 
 	return committed, ctx.Err()
 }
 
+// retryAfterHint returns the delay the failing side asked for, from either an
+// HTTP response or an in-band stream error.
+func retryAfterHint(err error) time.Duration {
+	var hs *HTTPStatusError
+	if errors.As(err, &hs) && hs.RetryAfter > 0 {
+		return hs.RetryAfter
+	}
+	var se *StreamAPIError
+	if errors.As(err, &se) && se.RetryAfter > 0 {
+		return se.RetryAfter
+	}
+	return 0
+}
+
 // retryDelay computes the backoff before retry n (1-based): exponential from
 // InitialBackoff, capped at MaxBackoff, raised to a server-requested
 // Retry-After when that is larger and still within MaxBackoff, then jittered.
@@ -323,11 +436,9 @@ func (p *ResilientProvider) retryDelay(retry int, err error) time.Duration {
 	}
 
 	var minDelay time.Duration
-	var hs *HTTPStatusError
-	if errors.As(err, &hs) && hs.RetryAfter > 0 {
-		ra := hs.RetryAfter
-		if ra > p.policy.MaxBackoff {
-			ra = p.policy.MaxBackoff
+	if ra := retryAfterHint(err); ra > 0 {
+		if ra > maxRetryAfter {
+			ra = maxRetryAfter
 		}
 		if ra > delay {
 			delay = ra
@@ -343,8 +454,14 @@ func (p *ResilientProvider) retryDelay(retry int, err error) time.Duration {
 	if delay < minDelay {
 		delay = minDelay
 	}
-	if delay > p.policy.MaxBackoff {
-		delay = p.policy.MaxBackoff
+	// A server-requested delay may exceed the exponential cap; the cap only
+	// bounds the backoff the client computes itself.
+	capDelay := p.policy.MaxBackoff
+	if minDelay > capDelay {
+		capDelay = minDelay
+	}
+	if delay > capDelay {
+		delay = capDelay
 	}
 	return delay
 }
