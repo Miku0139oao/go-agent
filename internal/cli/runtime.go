@@ -77,6 +77,8 @@ type Runtime struct {
 	TitleModel          string
 	ReviewProvider      llm.Provider
 	ReviewModel         string
+	BTWProvider         llm.Provider
+	BTWModel            string
 
 	// ExecBackend routes terminal/run_go execution. It is nil in local mode and
 	// a Docker backend when sandbox.backend is "docker".
@@ -297,6 +299,7 @@ func (rt *Runtime) resolveAuxiliary() {
 	rt.CompressionModel = strings.TrimSpace(aux.Compression.Model)
 	rt.TitleModel = strings.TrimSpace(aux.Title.Model)
 	rt.ReviewModel = strings.TrimSpace(aux.Review.Model)
+	rt.BTWModel = strings.TrimSpace(aux.BTW.Model)
 
 	// On failure both the provider and the model role fall back to the main
 	// provider; keeping the aux model would send it to a different wire format.
@@ -317,6 +320,12 @@ func (rt *Runtime) resolveAuxiliary() {
 		rt.ReviewModel = ""
 	} else {
 		rt.ReviewProvider = p
+	}
+	if p, err := rt.auxProviderFor("btw", aux.BTW); err != nil {
+		rt.addWarning(err.Error())
+		rt.BTWModel = ""
+	} else {
+		rt.BTWProvider = p
 	}
 }
 

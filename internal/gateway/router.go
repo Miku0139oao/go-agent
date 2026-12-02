@@ -81,6 +81,7 @@ const helpText = `Available commands:
 /memory — show MEMORY.md and USER.md snapshots with usage
 /yolo [on|off|ask|ask-all|deny] — set the approval mode for this chat
 /clear [confirm] — delete recent chat messages and this chat's stored history
+/btw <question> — ask a read-only side question about this conversation
 /help — this message`
 
 // RouterConfig configures a Router. Config, Store and ProviderFactory are the
@@ -113,6 +114,12 @@ type RouterConfig struct {
 	// lets the router switch models via /model and lets tests inject mocks.
 	// When nil, the router builds providers from Config.
 	ProviderFactory func(providerKind, model string) (llm.Provider, error)
+	// BTWProvider, when non-nil, backs the /btw side-question command with a
+	// dedicated provider (auxiliary.btw.provider). Nil reuses the session's
+	// or the main provider through ProviderFactory.
+	BTWProvider llm.Provider
+	// BTWModel overrides the /btw model; empty uses the session/main model.
+	BTWModel string
 	// TypingInterval is how often SendTyping is called during a turn. A
 	// non-positive value selects DefaultTypingInterval.
 	TypingInterval time.Duration
@@ -742,6 +749,8 @@ func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingM
 		r.reply(ctx, adapter, msg.Target, r.commandYolo(ch, args))
 	case "/clear":
 		r.commandClear(ctx, adapter, msg, ch, args)
+	case "/btw":
+		r.commandBTW(ctx, adapter, msg, ch, args)
 	case "/help", "/?":
 		r.reply(ctx, adapter, msg.Target, helpText)
 	default:

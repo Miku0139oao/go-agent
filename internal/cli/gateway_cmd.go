@@ -119,6 +119,8 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		SessionSearcher: rt.SessionSearcher(),
 		ProviderFactory: rt.ProviderFor,
 		Backend:         rt.ExecBackend,
+		BTWProvider:     rt.BTWProvider,
+		BTWModel:        rt.BTWModel,
 	})
 
 	if waEnabled {

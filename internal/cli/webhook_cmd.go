@@ -174,6 +174,8 @@ func runWebhookServe(cmd *cobra.Command, _ []string) error {
 		Hooks:           rt.Hooks,
 		ProviderFactory: rt.ProviderFor,
 		Backend:         rt.ExecBackend,
+		BTWProvider:     rt.BTWProvider,
+		BTWModel:        rt.BTWModel,
 	})
 
 	server, handler, hooks, err := newWebhookServer(rt, router.Deliver, nil)
