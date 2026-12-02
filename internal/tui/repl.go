@@ -1172,6 +1172,9 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 
 	printer := newStreamPrinter(out, errOut)
 	skipExpand := false
+	// @url: uses its own cached WebExtractTool instance; nil when the web is
+	// disabled, which turns @url into a notice.
+	urlFetch := newURLExtract(opts.Config)
 
 	// Idle curator: one pass per idle window, off the read loop. It never runs
 	// while a turn is in flight, and it stops with the REPL context.
@@ -1274,7 +1277,9 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 		}
 
 		if !skipExpand {
-			expanded := newRefExpander(replWorkDir(opts)).expand(ctx, line)
+			expanded := newRefExpander(replWorkDir(opts)).withURLFetch(urlFetch, func(raw string) {
+				fmt.Fprintf(errOut, "  ⌛ fetching %s…\n", raw)
+			}).expand(ctx, line)
 			for _, notice := range expanded.Notices {
 				fmt.Fprintf(errOut, "  %s\n", notice)
 			}

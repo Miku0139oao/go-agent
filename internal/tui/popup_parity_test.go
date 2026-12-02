@@ -144,8 +144,8 @@ func TestAtMenuExtendedKeys(t *testing.T) {
 	}
 
 	// Right accepts without a trailing space and dismisses. Row 0 is the fixed
-	// @diff candidate, so row 1 is a.txt.
-	m.menu.selected = 1
+	// @diff candidate, row 1 is @url:, so row 2 is a.txt.
+	m.menu.selected = 2
 	_, _ = m.Update(keyPress("right"))
 	if got := m.input.Value(); got != "@a.txt" {
 		t.Fatalf("right accept = %q, want @a.txt without a space", got)
@@ -157,7 +157,7 @@ func TestAtMenuExtendedKeys(t *testing.T) {
 	// ':' accepts like Tab (path plus space).
 	m.input.SetValue("@")
 	m.refreshMenu()
-	m.menu.selected = 1
+	m.menu.selected = 2
 	_, _ = m.Update(keyPress(":"))
 	if got := m.input.Value(); got != "@a.txt " {
 		t.Fatalf("':' accept = %q, want @a.txt with a space", got)
@@ -189,7 +189,7 @@ func TestAtMenuClickAcceptsRow(t *testing.T) {
 	m := newBlockModel(t)
 	openRefMenu(t, m, testRefCandidates())
 	rows := m.menuRows()
-	y := m.layout.jumpY - rows + 2 // the third item row (row 0 is @diff, row 1 a.txt, row 2 b.txt)
+	y := m.layout.jumpY - rows + 3 // rows: @diff, @url:, a.txt, b.txt
 	_, _ = m.Update(tea.MouseClickMsg{X: 5, Y: y, Button: tea.MouseLeft})
 	if got := m.input.Value(); got != "@b.txt " {
 		t.Fatalf("click on row 1 = %q, want @b.txt ", got)

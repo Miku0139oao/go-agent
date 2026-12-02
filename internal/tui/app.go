@@ -60,6 +60,13 @@ type curatorDoneMsg struct {
 	err    error
 }
 
+// steerExpandedMsg reports the outcome of an async @url steering expansion.
+type steerExpandedMsg struct {
+	notices  []string
+	ok       bool
+	guidance string
+}
+
 // slashResultMsg carries the outcome of an asynchronous slash command.
 type slashResultMsg struct {
 	output string
@@ -272,6 +279,9 @@ type Model struct {
 	refHints    []refCandidate
 	refActive   bool
 	refIndexing bool
+	// urlFetch fetches @url: pages through the TUI-owned web_extract
+	// instance; nil disables @url (web access off).
+	urlFetch func(context.Context, string) (string, error)
 	// suppressRefAt holds the composer value for which Esc dismissed the @
 	// popup; Tab must not complete until the text changes.
 	suppressRefAt string
@@ -390,6 +400,7 @@ func NewModel(ctx context.Context, opts Options) *Model {
 		m.lastActivity = now
 		m.lastCuratorAt = now
 	}
+	m.urlFetch = newURLExtract(opts.Config)
 
 	m.refreshStats()
 	m.rerender()
@@ -602,6 +613,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				msg.result.Archived, msg.result.MarkedStale))
 			m.rerender()
 		}
+		return m, nil
+
+	case steerExpandedMsg:
+		for _, notice := range msg.notices {
+			m.appendNotice(notice)
+		}
+		if !msg.ok {
+			m.appendNotice("could not steer — the turn already finished or is shutting down")
+		} else {
+			m.appendNotice("↳ steering the active turn: " + clipLine(msg.guidance, 100))
+		}
+		m.follow = true
+		m.rerender()
 		return m, nil
 
 	case sessionsMsg:
@@ -1278,6 +1302,27 @@ func (m *Model) submitWhileBusy(value string) tea.Cmd {
 			return nil
 		}
 	}
+	// @url: fetches can take up to the fetch timeout, so expansion and the
+	// Steer call run in a tea.Cmd instead of blocking the UI thread. The
+	// composer resets immediately; notices and the steering line land in
+	// steerExpandedMsg.
+	if containsURLRef(value) {
+		expander := m.newRefExpander(nil)
+		runner := m.sess.Runner
+		baseCtx := m.baseCtx
+		m.input.Reset()
+		m.resetRefCompletion()
+		m.history = append(m.history, value)
+		m.histIndex = len(m.history)
+		m.appendNotice("⌛ fetching @url…")
+		m.follow = true
+		m.rerender()
+		return func() tea.Msg {
+			expanded := expander.expand(baseCtx, value)
+			ok := runner != nil && runner.Steer(expanded.Prompt)
+			return steerExpandedMsg{notices: expanded.Notices, ok: ok, guidance: value}
+		}
+	}
 	// Steering guidance reaches the model as a user message, so @ references
 	// expand here too. This path is synchronous, so @diff may block the UI for
 	// up to the diff timeout.
@@ -1319,26 +1364,28 @@ func (m *Model) startTurn(prompt string, expand bool, images []llm.ImagePart) te
 	m.turnTokens = 0
 	events := m.events
 	done := m.baseCtx.Done()
-	workDir := ""
+	emit := func(ev agent.Event) {
+		select {
+		case events <- agentEventMsg{ev: ev}:
+		case <-done:
+		case <-ctx.Done():
+			// The turn is winding down; intermediate events may be
+			// dropped, but turnDoneMsg below still lands.
+		}
+	}
+	var expander *refExpander
 	if expand {
-		workDir = m.workDir()
+		expander = m.newRefExpander(func(raw string) {
+			emit(agent.Event{Type: agent.EventNotice, Text: "⌛ fetching " + raw + "…"})
+		})
 	}
 
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		defer cancel()
-		emit := func(ev agent.Event) {
-			select {
-			case events <- agentEventMsg{ev: ev}:
-			case <-done:
-			case <-ctx.Done():
-				// The turn is winding down; intermediate events may be
-				// dropped, but turnDoneMsg below still lands.
-			}
-		}
 		if expand {
-			expanded := newRefExpander(workDir).expand(ctx, prompt)
+			expanded := expander.expand(ctx, prompt)
 			for _, notice := range expanded.Notices {
 				emit(agent.Event{Type: agent.EventNotice, Text: notice})
 			}
