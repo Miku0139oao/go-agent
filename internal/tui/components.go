@@ -966,7 +966,7 @@ func (m *Model) footerHints() []keyHint {
 		return hints
 	case m.busy:
 		return []keyHint{
-			{"Enter", "steer"}, {"Esc", "interrupt"}, {"Tab", "scrollback"},
+			{"Enter", "redirect"}, {"Esc", "interrupt"}, {"Tab", "scrollback"},
 			{"Shift+Tab", "mode"}, {"Ctrl+.", "shortcuts"}, {"Ctrl+O", "tools"},
 		}
 	case strings.TrimSpace(m.input.Value()) == "" && len(m.pendingImages) == 0:

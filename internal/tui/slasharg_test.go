@@ -477,12 +477,12 @@ func TestComposerFocusFollowsModals(t *testing.T) {
 
 	m.busy = true
 	m.syncComposerPlaceholder()
-	if !strings.Contains(m.input.Placeholder, "steer") {
+	if !strings.Contains(m.input.Placeholder, "redirect") {
 		t.Fatalf("busy placeholder = %q", m.input.Placeholder)
 	}
 	m.busy = false
 	m.syncComposerPlaceholder()
-	if strings.Contains(m.input.Placeholder, "steer") {
+	if strings.Contains(m.input.Placeholder, "redirect") {
 		t.Fatalf("idle placeholder = %q", m.input.Placeholder)
 	}
 }

@@ -367,16 +367,16 @@ func TestExpandURLThroughWebExtractTool(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// TUI async steering
+// TUI async redirection
 // ---------------------------------------------------------------------------
 
-func TestModelSteerURLRefAsync(t *testing.T) {
+func TestModelRedirectURLRefAsync(t *testing.T) {
 	provider := newSlowProvider()
 	env := newTestEnv(t, provider)
 
 	m := NewModel(context.Background(), env.opts)
 	m.urlFetch = func(context.Context, string) (string, error) {
-		return "steer page body", nil
+		return "redirect page body", nil
 	}
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	m.input.SetValue("first turn")
@@ -390,7 +390,7 @@ func TestModelSteerURLRefAsync(t *testing.T) {
 	m.input.SetValue("check @url:https://example.com/x")
 	cmd := m.submit()
 	if cmd == nil {
-		t.Fatal("@url steering must return an async command")
+		t.Fatal("@url redirect must return an async command")
 	}
 	if got := m.input.Value(); got != "" {
 		t.Fatalf("composer not reset immediately: %q", got)
@@ -398,22 +398,22 @@ func TestModelSteerURLRefAsync(t *testing.T) {
 
 	msg, ok := cmd().(steerExpandedMsg)
 	if !ok {
-		t.Fatalf("steer command returned %T", msg)
+		t.Fatalf("redirect command returned %T", msg)
 	}
 	if !msg.ok {
-		t.Fatal("runner refused the steer while the turn was running")
+		t.Fatal("runner refused the redirect while the turn was running")
 	}
 	m.Update(msg)
 
-	if got := m.sess.Runner.PendingSteer(); got != 1 {
-		t.Fatalf("PendingSteer = %d", got)
-	}
+	// The redirect cancels the in-flight request; the turn consumes the
+	// guidance immediately, so the queue drains.
+	waitPendingSteer(t, m.sess.Runner, 0)
 	content := stripANSI(m.viewport.GetContent())
 	if !strings.Contains(content, "⊕ @url:https://example.com/x") {
 		t.Fatalf("url notice missing:\n%s", content)
 	}
-	if !strings.Contains(content, "↳ steering the active turn") {
-		t.Fatalf("steering line missing:\n%s", content)
+	if !strings.Contains(content, "↳ redirecting the active turn") {
+		t.Fatalf("redirecting line missing:\n%s", content)
 	}
 
 	m.interrupt()
@@ -429,7 +429,7 @@ func TestSteerExpandedMsgFailureNotice(t *testing.T) {
 	if !strings.Contains(content, "⊘ @url:https://example.com/x — boom") {
 		t.Fatalf("notice missing:\n%s", content)
 	}
-	if !strings.Contains(content, "could not steer") {
+	if !strings.Contains(content, "could not redirect") {
 		t.Fatalf("failure line missing:\n%s", content)
 	}
 }

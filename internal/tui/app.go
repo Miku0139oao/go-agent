@@ -60,7 +60,7 @@ type curatorDoneMsg struct {
 	err    error
 }
 
-// steerExpandedMsg reports the outcome of an async @url steering expansion.
+// steerExpandedMsg reports the outcome of an async @url redirect expansion.
 type steerExpandedMsg struct {
 	notices  []string
 	ok       bool
@@ -620,9 +620,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendNotice(notice)
 		}
 		if !msg.ok {
-			m.appendNotice("could not steer — the turn already finished or is shutting down")
+			m.appendNotice("could not redirect — the turn already finished or is shutting down")
 		} else {
-			m.appendNotice("↳ steering the active turn: " + clipLine(msg.guidance, 100))
+			m.appendNotice("↳ redirecting the active turn: " + clipLine(msg.guidance, 100))
 		}
 		m.follow = true
 		m.rerender()
@@ -1174,7 +1174,7 @@ func (m *Model) syncComposerFocus() {
 // syncComposerPlaceholder tells the composer what Enter will do right now.
 func (m *Model) syncComposerPlaceholder() {
 	if m.busy {
-		m.input.Placeholder = "Type to steer the running turn — Esc stops it"
+		m.input.Placeholder = "Type to redirect the running turn — Esc stops it"
 		return
 	}
 	m.input.Placeholder = "Ask anything — Enter sends, Shift+Enter adds a line"
@@ -1285,9 +1285,10 @@ func (m *Model) submit() tea.Cmd {
 	return m.startTurn(value, true, images)
 }
 
-// submitWhileBusy turns composer input into steering for the running turn
-// instead of rejecting it. A plain message steers; /steer works too; other
-// slash commands need the turn to finish first.
+// submitWhileBusy turns composer input into redirection for the running turn
+// instead of rejecting it: a plain message redirects the turn (cancelling only
+// the in-flight model request so the new guidance is applied immediately);
+// /steer works too; other slash commands need the turn to finish first.
 func (m *Model) submitWhileBusy(value string) tea.Cmd {
 	if strings.HasPrefix(value, "/") {
 		if slashName(value) != "steer" {
@@ -1303,8 +1304,8 @@ func (m *Model) submitWhileBusy(value string) tea.Cmd {
 		}
 	}
 	// @url: fetches can take up to the fetch timeout, so expansion and the
-	// Steer call run in a tea.Cmd instead of blocking the UI thread. The
-	// composer resets immediately; notices and the steering line land in
+	// Redirect call run in a tea.Cmd instead of blocking the UI thread. The
+	// composer resets immediately; notices and the redirecting line land in
 	// steerExpandedMsg.
 	if containsURLRef(value) {
 		expander := m.newRefExpander(nil)
@@ -1319,19 +1320,19 @@ func (m *Model) submitWhileBusy(value string) tea.Cmd {
 		m.rerender()
 		return func() tea.Msg {
 			expanded := expander.expand(baseCtx, value)
-			ok := runner != nil && runner.Steer(expanded.Prompt)
+			ok := runner != nil && runner.Redirect(expanded.Prompt)
 			return steerExpandedMsg{notices: expanded.Notices, ok: ok, guidance: value}
 		}
 	}
-	// Steering guidance reaches the model as a user message, so @ references
+	// Redirect guidance reaches the model as a user message, so @ references
 	// expand here too. This path is synchronous, so @diff may block the UI for
 	// up to the diff timeout.
 	expanded := newRefExpander(m.workDir()).expand(m.baseCtx, value)
 	for _, notice := range expanded.Notices {
 		m.appendNotice(notice)
 	}
-	if m.sess.Runner == nil || !m.sess.Runner.Steer(expanded.Prompt) {
-		m.appendNotice("could not steer — the turn already finished or is shutting down")
+	if m.sess.Runner == nil || !m.sess.Runner.Redirect(expanded.Prompt) {
+		m.appendNotice("could not redirect — the turn already finished or is shutting down")
 		m.rerender()
 		return nil
 	}
@@ -1339,7 +1340,7 @@ func (m *Model) submitWhileBusy(value string) tea.Cmd {
 	m.resetRefCompletion()
 	m.history = append(m.history, value)
 	m.histIndex = len(m.history)
-	m.appendNotice("↳ steering the active turn: " + clipLine(value, 100))
+	m.appendNotice("↳ redirecting the active turn: " + clipLine(value, 100))
 	m.follow = true
 	m.rerender()
 	return nil

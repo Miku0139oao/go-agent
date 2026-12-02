@@ -289,6 +289,20 @@ func drainTurn(t *testing.T, m *Model) {
 	}
 }
 
+// waitPendingSteer polls the runner's steer queue until it reaches want. A
+// redirect is consumed by the running turn asynchronously, so tests must wait
+// for delivery instead of asserting an immediate count.
+func waitPendingSteer(t *testing.T, runner *agent.SessionRunner, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for runner.PendingSteer() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("PendingSteer = %d, want %d", runner.PendingSteer(), want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func viewContent(m *Model) string {
 	return stripANSI(m.View().Content)
 }

@@ -792,16 +792,16 @@ func TestModelSteerExpandsContextRefs(t *testing.T) {
 
 	m.input.SetValue("@notes.txt focus on the budget")
 	if cmd := m.submit(); cmd != nil {
-		// Steering returns nil by contract; a command would mean the message
+		// Redirect returns nil by contract; a command would mean the message
 		// was treated as a new turn.
-		t.Fatal("steer path returned a command")
+		t.Fatal("redirect path returned a command")
 	}
-	if got := m.sess.Runner.PendingSteer(); got != 1 {
-		t.Fatalf("PendingSteer = %d, want 1", got)
-	}
+	// The redirect cancels the in-flight model request and the running turn
+	// delivers the guidance immediately, so the queue drains.
+	waitPendingSteer(t, m.sess.Runner, 0)
 	content := stripANSI(m.viewport.GetContent())
 	if !strings.Contains(content, "⊕ @notes.txt") {
-		t.Fatalf("steer expansion notice absent:\n%s", content)
+		t.Fatalf("redirect expansion notice absent:\n%s", content)
 	}
 
 	m.interrupt()
