@@ -227,3 +227,40 @@ func TestOpenAIResponsesProviderFailedEvent(t *testing.T) {
 		t.Fatalf("error = %v, want the failed-event message", streamErr)
 	}
 }
+
+// TestOpenAIResponsesPromptCacheKeyAndSessionHeader pins audit #27: the
+// Responses wire carries prompt_cache_key and the sticky X-Session-Id header
+// exactly like the Chat Completions adapter.
+func TestOpenAIResponsesPromptCacheKeyAndSessionHeader(t *testing.T) {
+	var (
+		gotBody    map[string]any
+		gotSession string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody = decodeJSONMap(t, r.Body)
+		gotSession = r.Header.Get("X-Session-Id")
+		sse := newSSEWriter(w)
+		sse.event("response.output_text.delta", `{"type":"response.output_text.delta","delta":"ok"}`)
+		sse.event("response.completed", `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":3,"output_tokens":1}}}`)
+	}))
+	defer srv.Close()
+
+	provider := NewOpenAIResponsesProvider(ProviderConfig{
+		Kind:    KindOpenAIResponses,
+		BaseURL: srv.URL,
+		APIKey:  "sk-test",
+	})
+	if _, err := Collect(context.Background(), provider, ChatRequest{
+		Model:          "gpt-5",
+		Messages:       []Message{{Role: RoleUser, Content: "hi"}},
+		PromptCacheKey: "session-resp-1",
+	}, nil); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if got := gotBody["prompt_cache_key"]; got != "session-resp-1" {
+		t.Fatalf("prompt_cache_key = %v, want session-resp-1", got)
+	}
+	if gotSession != "session-resp-1" {
+		t.Fatalf("X-Session-Id = %q, want session-resp-1", gotSession)
+	}
+}

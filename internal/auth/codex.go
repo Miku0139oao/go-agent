@@ -172,6 +172,11 @@ func codexOAuthHeaders(cred *Credential) map[string]string {
 		if session := cred.Extra["session_id"]; session != "" {
 			headers["session_id"] = session
 		}
+		// Residency-enforced workspaces reject inference requests that omit
+		// the residency claim carried by the ID token (audit #27).
+		if residency := cred.Extra["residency"]; residency != "" {
+			headers["x-openai-internal-codex-residency"] = residency
+		}
 	}
 	return headers
 }
@@ -183,6 +188,9 @@ type codexIdentity struct {
 	AccountID string
 	PlanType  string
 	OrgID     string
+	// Residency is the compute-residency region the workspace enforces; it
+	// must be replayed as a header on inference requests (audit #27).
+	Residency string
 }
 
 // applyCodexIDToken updates the credential's account fields from a JWT
@@ -204,6 +212,12 @@ func applyCodexIDToken(cred *Credential, idToken string) {
 	}
 	if identity.OrgID != "" {
 		cred.OrgID = identity.OrgID
+	}
+	if identity.Residency != "" {
+		if cred.Extra == nil {
+			cred.Extra = make(map[string]string)
+		}
+		cred.Extra["residency"] = identity.Residency
 	}
 }
 
@@ -228,10 +242,15 @@ func decodeCodexIDToken(idToken string) (*codexIdentity, error) {
 	}
 	var claims struct {
 		Email string `json:"email"`
-		Auth  struct {
+		// Residency appears at the top level on some issuers and inside the
+		// OpenAI auth claim on others; accept both spellings.
+		Residency string `json:"residency"`
+		Auth      struct {
 			ChatGPTAccountID string `json:"chatgpt_account_id"`
 			ChatGPTPlanType  string `json:"chatgpt_plan_type"`
 			OrganizationID   string `json:"organization_id"`
+			Residency        string `json:"residency"`
+			CodexResidency   string `json:"codex_residency"`
 		} `json:"https://api.openai.com/auth"`
 		Organizations []struct {
 			ID        string `json:"id"`
@@ -241,11 +260,19 @@ func decodeCodexIDToken(idToken string) (*codexIdentity, error) {
 	if err := json.Unmarshal(payload, &claims); err != nil {
 		return nil, fmt.Errorf("auth: parse id_token: %w", err)
 	}
+	residency := claims.Auth.CodexResidency
+	if residency == "" {
+		residency = claims.Auth.Residency
+	}
+	if residency == "" {
+		residency = claims.Residency
+	}
 	identity := &codexIdentity{
 		Email:     claims.Email,
 		AccountID: claims.Auth.ChatGPTAccountID,
 		PlanType:  claims.Auth.ChatGPTPlanType,
 		OrgID:     claims.Auth.OrganizationID,
+		Residency: strings.TrimSpace(residency),
 	}
 	if identity.OrgID == "" {
 		for _, org := range claims.Organizations {

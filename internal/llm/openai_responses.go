@@ -116,6 +116,9 @@ type responsesRequestBody struct {
 	Input        []responsesInputItem `json:"input"`
 	Tools        []responsesTool      `json:"tools,omitempty"`
 	Reasoning    *responsesReasoning  `json:"reasoning,omitempty"`
+	// PromptCacheKey opts into provider-side cache routing/correlation,
+	// mirroring the Chat Completions adapter (audit #27).
+	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
 	// Include asks for reasoning.encrypted_content so reasoning items can be
 	// replayed despite store=false.
 	Include []string `json:"include,omitempty"`
@@ -222,12 +225,13 @@ func buildResponsesRequest(req ChatRequest) responsesRequestBody {
 	}
 
 	body := responsesRequestBody{
-		Model:        req.Model,
-		Instructions: instructions,
-		Input:        input,
-		Include:      []string{"reasoning.encrypted_content"},
-		Stream:       true,
-		Store:        false,
+		Model:          req.Model,
+		Instructions:   instructions,
+		Input:          input,
+		PromptCacheKey: req.PromptCacheKey,
+		Include:        []string{"reasoning.encrypted_content"},
+		Stream:         true,
+		Store:          false,
 	}
 	for _, t := range req.Tools {
 		params := t.Parameters
@@ -290,6 +294,11 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req ChatRequest) (
 	}
 	for k, v := range p.extraHeaders {
 		httpReq.Header.Set(k, v)
+	}
+	if req.PromptCacheKey != "" {
+		// Same sticky-routing contract as the Chat Completions adapter: both
+		// wires carry X-Session-Id when cache routing is enabled.
+		httpReq.Header.Set("X-Session-Id", req.PromptCacheKey)
 	}
 
 	return streamHTTP(ctx, p.client, httpReq, func(r io.Reader, ch chan<- StreamEvent) error {
@@ -548,21 +557,18 @@ func (p *OpenAIResponsesProvider) parseStream(ctx context.Context, r io.Reader, 
 			return errStreamDone
 		case "response.failed":
 			if event.Response != nil && event.Response.Error != nil {
-				return fmt.Errorf("llm: responses: %s", event.Response.Error.Error())
+				return &StreamAPIError{Provider: "responses", Type: event.Response.Error.Code, Message: event.Response.Error.Message}
 			}
-			return errors.New("llm: responses: response failed")
+			return &StreamAPIError{Provider: "responses", Message: "response failed"}
 		case "error":
 			if event.Error != nil {
-				return fmt.Errorf("llm: responses: %s", event.Error.Error())
+				return &StreamAPIError{Provider: "responses", Type: event.Error.Code, Message: event.Error.Message}
 			}
 			msg := strings.TrimSpace(event.Message)
 			if msg == "" {
-				msg = strings.TrimSpace(event.Code)
-			}
-			if msg == "" {
 				msg = "upstream error event"
 			}
-			return fmt.Errorf("llm: responses: %s", msg)
+			return &StreamAPIError{Provider: "responses", Type: event.Code, Message: msg}
 		}
 		return nil
 	})

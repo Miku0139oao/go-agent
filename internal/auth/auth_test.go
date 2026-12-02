@@ -652,6 +652,59 @@ func TestDecodeCodexIDTokenRejectsMalformed(t *testing.T) {
 	}
 }
 
+// TestCodexResidencyClaimAndHeader pins audit #27: the residency claim from
+// the ID token is stored on the credential and replayed as the header that
+// residency-enforced workspaces require.
+func TestCodexResidencyClaimAndHeader(t *testing.T) {
+	token := testIDToken(t, map[string]any{
+		"email":     "user@example.com",
+		"residency": "us",
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-1",
+		},
+	})
+	identity, err := decodeCodexIDToken(token)
+	if err != nil {
+		t.Fatalf("decodeCodexIDToken: %v", err)
+	}
+	if identity.Residency != "us" {
+		t.Fatalf("residency = %q, want us", identity.Residency)
+	}
+
+	cred := &Credential{}
+	applyCodexIDToken(cred, token)
+	if cred.Extra["residency"] != "us" {
+		t.Fatalf("credential residency = %q, want us", cred.Extra["residency"])
+	}
+	headers := codexOAuthHeaders(cred)
+	if got := headers["x-openai-internal-codex-residency"]; got != "us" {
+		t.Fatalf("residency header = %q, want us", got)
+	}
+
+	// The auth-claim spelling is accepted too.
+	nested := testIDToken(t, map[string]any{
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_account_id": "acct-1",
+			"codex_residency":    "eu",
+		},
+	})
+	identity, err = decodeCodexIDToken(nested)
+	if err != nil {
+		t.Fatalf("decodeCodexIDToken(nested): %v", err)
+	}
+	if identity.Residency != "eu" {
+		t.Fatalf("nested residency = %q, want eu", identity.Residency)
+	}
+
+	// No claim: no header (unchanged behavior for unrestricted workspaces).
+	bare := testIDToken(t, map[string]any{"email": "x@y.z"})
+	cred = &Credential{}
+	applyCodexIDToken(cred, bare)
+	if _, ok := codexOAuthHeaders(cred)["x-openai-internal-codex-residency"]; ok {
+		t.Fatal("residency header sent without a claim")
+	}
+}
+
 func testIDToken(t *testing.T, claims map[string]any) string {
 	t.Helper()
 	payload, err := json.Marshal(claims)
