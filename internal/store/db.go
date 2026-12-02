@@ -19,6 +19,13 @@ import (
 // ErrNotFound is returned when a requested row does not exist.
 var ErrNotFound = errors.New("store: not found")
 
+// ErrSessionMissing marks a message write whose parent sessions row no longer
+// exists: the session was deleted by another process (for example
+// `go-agent sessions delete` or a retention prune) while a live runner still
+// held it. Callers can errors.Is on it to reset instead of failing every later
+// turn on the raw foreign-key error (SQLITE_CONSTRAINT_FOREIGNKEY, 787).
+var ErrSessionMissing = errors.New("store: session missing")
+
 const (
 	driverName = "sqlite"
 	// dsnPragmas are applied to every new connection. busy_timeout lets a

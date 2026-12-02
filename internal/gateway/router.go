@@ -903,9 +903,20 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 	}
 
 	replyText := turnReply(result, runErr)
+	failure := failureHead(runErr)
+	if errors.Is(runErr, store.ErrSessionMissing) {
+		// The chat's stored session was deleted while this process still held
+		// it (typically `go-agent sessions delete` against the same database).
+		// The cached runner can never persist again — messages.session_id
+		// references sessions(id) — so reset the chat now and say so, instead
+		// of failing every later message with FK 787.
+		r.resetDeletedSession(ch, runner)
+		replyText = deletedSessionReply(runner.SessionID())
+		failure = "stored session deleted; chat reset"
+	}
 	if live != nil {
 		liveFinished = true
-		live.finish(ctx, replyText, msg.ID, runErr != nil, failureHead(runErr))
+		live.finish(ctx, replyText, msg.ID, runErr != nil, failure)
 		return
 	}
 	r.replyFinal(ctx, adapter, msg.Target, replyText, msg.ID)
@@ -978,6 +989,29 @@ func failureHead(err error) string {
 		return "stopped"
 	}
 	return toolfmt.Fit(toolfmt.Sanitize(err.Error()), liveSummaryCells, toolfmt.Text)
+}
+
+// deletedSessionReply explains the reset after the chat's stored session was
+// deleted underneath the running gateway process.
+func deletedSessionReply(sessionID string) string {
+	return fmt.Sprintf("This chat's stored session (%s) was deleted while the chat was active "+
+		"(for example by `go-agent sessions delete`), so this turn could not be saved. "+
+		"The chat has been reset — your next message starts a fresh session.",
+		shortSessionID(sessionID))
+}
+
+// resetDeletedSession retires a chat's cached runner after its stored session
+// row vanished. The runner cannot persist messages any more, so keeping it
+// would fail every later turn on the foreign key. ch.mu must be held.
+func (r *Router) resetDeletedSession(ch *chatState, runner *agent.SessionRunner) {
+	if runner == nil || ch.runner != runner {
+		return
+	}
+	r.logf("gateway: chat %s: stored session %s was deleted; resetting the chat",
+		ch.key, shortSessionID(runner.SessionID()))
+	ch.retiredRunners = append(ch.retiredRunners, runner)
+	ch.runner = nil
+	ch.setDelegate(nil)
 }
 
 // ---------------------------------------------------------------------------
@@ -1617,6 +1651,11 @@ func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target)
 	}
 
 	runner, err := r.createRunner(ctx, ch, resumeID)
+	if err != nil && resumeID != "" && errors.Is(err, store.ErrNotFound) {
+		// The session was deleted between the lookup and the load: start a
+		// fresh one instead of failing the message.
+		runner, err = r.createRunner(ctx, ch, "")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1642,6 +1681,10 @@ func (r *Router) ensureExistingRunner(ctx context.Context, ch *chatState) (*agen
 	}
 	runner, err := r.createRunner(ctx, ch, sess.ID)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// Deleted between the lookup and the load.
+			return nil, nil
+		}
 		return nil, err
 	}
 	ch.runner = runner

@@ -401,6 +401,18 @@ func (s *Store) AppendMessage(ctx context.Context, msg *Message) error {
 		msg.CreatedAt = now
 	}
 	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		// Check the parent row first so a session deleted under a live runner
+		// surfaces as ErrSessionMissing instead of the opaque FK 787. The FK
+		// still backstops a delete racing between this check and the insert.
+		var one int
+		err := tx.QueryRowContext(ctx,
+			`SELECT 1 FROM sessions WHERE id = ?`, msg.SessionID).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", ErrSessionMissing, msg.SessionID)
+		}
+		if err != nil {
+			return err
+		}
 		if msg.Seq <= 0 {
 			var maxSeq sql.NullInt64
 			if err := tx.QueryRowContext(ctx,
