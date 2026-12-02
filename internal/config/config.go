@@ -214,6 +214,10 @@ type Config struct {
 	// Fallback selects an alternate provider/model when the primary fails.
 	// It is disabled (and ignored) while Model is empty.
 	Fallback FallbackConfig `yaml:"fallback"`
+	// Guardrails tunes the tool-loop guardrail controller (repeat/stall
+	// detection and per-turn tool caps). Zero fields keep the built-in
+	// defaults, so an absent section is exactly the historical behavior.
+	Guardrails GuardrailsConfig `yaml:"guardrails"`
 	// Hooks run external commands or webhooks on lifecycle events: before and
 	// after tool calls, cron failures and budget breaches.
 	Hooks hooks.Config `yaml:"hooks"`
@@ -532,6 +536,65 @@ func (f FallbackConfig) ResolveAPIKey(defaultProvider string) string {
 	return resolveAPIKeyFromEnv(f.APIKeyEnv, provider)
 }
 
+// GuardrailsConfig tunes the tool-loop guardrail controller. Every zero field
+// keeps the built-in default (the historical constants), so omitting the
+// section reproduces the previous behavior exactly.
+type GuardrailsConfig struct {
+	// ExactWarn/ExactBlock bound identical calls that keep failing the same
+	// way; the warn threshold injects guidance, the block threshold skips the
+	// call with an explanatory tool result.
+	ExactWarn  int `yaml:"exact_warn"`
+	ExactBlock int `yaml:"exact_block"`
+	// SameToolWarn/SameToolHalt bound consecutive failures of one tool; the
+	// halt threshold aborts the turn.
+	SameToolWarn int `yaml:"same_tool_warn"`
+	SameToolHalt int `yaml:"same_tool_halt"`
+	// NoProgressWarn/NoProgressBlock bound idempotent read-only calls that
+	// keep returning the same unchanged result.
+	NoProgressWarn  int `yaml:"no_progress_warn"`
+	NoProgressBlock int `yaml:"no_progress_block"`
+	// MaxWebSearchPerTurn and MaxDelegateTaskPerTurn cap executed calls of
+	// that tool per user turn; zero means the default of 50.
+	MaxWebSearchPerTurn    int `yaml:"max_web_search_per_turn"`
+	MaxDelegateTaskPerTurn int `yaml:"max_delegate_task_per_turn"`
+}
+
+// validate rejects negative guardrail values and inverted warn/block pairs.
+// Zero means "use the built-in default" and is always accepted.
+func (g GuardrailsConfig) validate() error {
+	for _, field := range []struct {
+		key   string
+		value int
+	}{
+		{"guardrails.exact_warn", g.ExactWarn},
+		{"guardrails.exact_block", g.ExactBlock},
+		{"guardrails.same_tool_warn", g.SameToolWarn},
+		{"guardrails.same_tool_halt", g.SameToolHalt},
+		{"guardrails.no_progress_warn", g.NoProgressWarn},
+		{"guardrails.no_progress_block", g.NoProgressBlock},
+		{"guardrails.max_web_search_per_turn", g.MaxWebSearchPerTurn},
+		{"guardrails.max_delegate_task_per_turn", g.MaxDelegateTaskPerTurn},
+	} {
+		if field.value < 0 {
+			return fmt.Errorf("config: %s must not be negative, got %d", field.key, field.value)
+		}
+	}
+	for _, pair := range []struct {
+		warnKey, blockKey string
+		warn, block       int
+	}{
+		{"guardrails.exact_warn", "guardrails.exact_block", g.ExactWarn, g.ExactBlock},
+		{"guardrails.same_tool_warn", "guardrails.same_tool_halt", g.SameToolWarn, g.SameToolHalt},
+		{"guardrails.no_progress_warn", "guardrails.no_progress_block", g.NoProgressWarn, g.NoProgressBlock},
+	} {
+		if pair.warn > 0 && pair.block > 0 && pair.block < pair.warn {
+			return fmt.Errorf("config: %s (%d) must not be smaller than %s (%d)",
+				pair.blockKey, pair.block, pair.warnKey, pair.warn)
+		}
+	}
+	return nil
+}
+
 // MCPServerConfig describes one Model Context Protocol server.
 type MCPServerConfig struct {
 	// Transport is "stdio", "sse" or "http" (empty means "stdio").
@@ -823,6 +886,16 @@ func DefaultConfig() *Config {
 			MaxRetries:       DefaultRetryMaxRetries,
 			InitialBackoffMs: DefaultRetryInitialBackoffMs,
 			MaxBackoffMs:     DefaultRetryMaxBackoffMs,
+		},
+		Guardrails: GuardrailsConfig{
+			ExactWarn:              2,
+			ExactBlock:             5,
+			SameToolWarn:           3,
+			SameToolHalt:           8,
+			NoProgressWarn:         2,
+			NoProgressBlock:        5,
+			MaxWebSearchPerTurn:    50,
+			MaxDelegateTaskPerTurn: 50,
 		},
 	}
 }
@@ -1183,6 +1256,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: invalid fallback.provider %q", c.Fallback.Provider)
 		}
 	}
+	if err := c.Guardrails.validate(); err != nil {
+		return err
+	}
 	for role, aux := range map[string]AuxModelConfig{
 		"compression": c.Auxiliary.Compression,
 		"title":       c.Auxiliary.Title,
@@ -1454,6 +1530,12 @@ func DefaultYAML() string {
 	b.WriteString("# Set fallback.model to enable it; leave it empty to disable fallback.\n")
 	b.WriteString("# fallback.api_key_env names the environment variable holding its key;\n")
 	b.WriteString("# when empty, the fallback provider's conventional variable is used.\n\n")
+	b.WriteString("# guardrails tune the tool-loop guardrail controller. Zero keeps the\n")
+	b.WriteString("# built-in default; the numbers below are those defaults.\n")
+	b.WriteString("#   exact_warn/exact_block          identical calls that keep failing the same way\n")
+	b.WriteString("#   same_tool_warn/same_tool_halt   consecutive failures of one tool (halt aborts the turn)\n")
+	b.WriteString("#   no_progress_warn/no_progress_block  read-only calls returning the same result\n")
+	b.WriteString("#   max_web_search_per_turn/max_delegate_task_per_turn  executed-call caps per turn\n\n")
 	b.WriteString("# server configures the optional read-only dashboard (`go-agent serve`).\n")
 	b.WriteString("# listen defaults to loopback; a non-loopback address requires\n")
 	b.WriteString("# bearer_token_env, naming the environment variable that holds the token.\n\n")

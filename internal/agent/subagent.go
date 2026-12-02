@@ -76,6 +76,9 @@ type SubagentConfig struct {
 	// children may use (on top of the fixed exclusions). It comes from
 	// subagent.allowed_tools so an operator can keep delegation read-only.
 	AllowedTools []string
+	// Guardrails mirrors the parent's tool-loop guardrail thresholds and
+	// per-turn caps so delegated children enforce the same controller.
+	Guardrails config.GuardrailsConfig
 }
 
 // withDefaults fills unset fields.
@@ -368,7 +371,7 @@ func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInp
 
 	var finalText strings.Builder
 	iterations := 0
-	guard := newTurnGuardrails()
+	guard := newTurnGuardrails(guardrailLimitsFrom(r.cfg.Guardrails))
 	var guardrailNotes []string
 	windDownSent := false
 	for iterations < r.cfg.MaxIterations {
@@ -444,10 +447,11 @@ func (r *SubagentRunner) runLoop(ctx context.Context, task tools.DelegateTaskInp
 		}
 
 		guardCalls := guardrailCallsFor(registry, resp.ToolCalls)
+		blockedIdx := guard.blockedCalls(guardCalls)
 		blocked := make([]bool, len(resp.ToolCalls))
 		outs := make([]toolOutcome, len(resp.ToolCalls))
 		for i, call := range resp.ToolCalls {
-			if reason := guard.blockReason(guardCalls[i]); reason != "" {
+			if reason, ok := blockedIdx[i]; ok {
 				blocked[i] = true
 				outs[i] = toolOutcome{text: "blocked by guardrail: " + reason, err: errors.New(reason)}
 			} else {

@@ -1680,6 +1680,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		SessionID:        sessionID,
 		Budget:           cfg.Budget,
 		Hooks:            r.cfg.Hooks,
+		Guardrails:       cfg.Guardrails,
 		OnUsage: func(sessionID, providerName, usedModel string, usage llm.Usage) {
 			r.recordUsage("subagent", sessionID, providerName, usedModel, usage)
 		},

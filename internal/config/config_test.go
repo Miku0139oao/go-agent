@@ -1378,3 +1378,60 @@ func TestSetFieldNetworkLeafSpellings(t *testing.T) {
 		t.Fatalf("security.network mutated to %q", cfg.Security.Network)
 	}
 }
+
+func TestGuardrailsConfig(t *testing.T) {
+	want := GuardrailsConfig{
+		ExactWarn: 2, ExactBlock: 5,
+		SameToolWarn: 3, SameToolHalt: 8,
+		NoProgressWarn: 2, NoProgressBlock: 5,
+		MaxWebSearchPerTurn: 50, MaxDelegateTaskPerTurn: 50,
+	}
+	if got := DefaultConfig().Guardrails; got != want {
+		t.Fatalf("DefaultConfig().Guardrails = %+v, want %+v", got, want)
+	}
+
+	// The documented keys decode under the strict decoder, and a partial
+	// section keeps the defaults for the fields it omits.
+	cfg := DefaultConfig()
+	if err := decodeConfigYAML([]byte("guardrails:\n  exact_warn: 4\n  exact_block: 9\n  max_web_search_per_turn: 10\n"), cfg); err != nil {
+		t.Fatalf("decode guardrails: %v", err)
+	}
+	if cfg.Guardrails.ExactWarn != 4 || cfg.Guardrails.ExactBlock != 9 || cfg.Guardrails.MaxWebSearchPerTurn != 10 {
+		t.Fatalf("decoded guardrails = %+v", cfg.Guardrails)
+	}
+	if cfg.Guardrails.SameToolWarn != 3 || cfg.Guardrails.MaxDelegateTaskPerTurn != 50 {
+		t.Fatalf("omitted fields lost their defaults: %+v", cfg.Guardrails)
+	}
+
+	// A misspelled key still fails closed.
+	if err := decodeConfigYAML([]byte("guardrails:\n  exact_warns: 4\n"), DefaultConfig()); err == nil {
+		t.Fatal("misspelled guardrails key was accepted")
+	}
+
+	// Validation rejects negatives and inverted warn/block pairs.
+	for name, mutate := range map[string]func(*Config){
+		"negative warn":        func(c *Config) { c.Guardrails.ExactWarn = -1 },
+		"block below warn":     func(c *Config) { c.Guardrails.ExactBlock = 1 },
+		"halt below warn":      func(c *Config) { c.Guardrails.SameToolHalt = 2 },
+		"no-progress inverted": func(c *Config) { c.Guardrails.NoProgressBlock = 1 },
+		"negative cap":         func(c *Config) { c.Guardrails.MaxWebSearchPerTurn = -1 },
+	} {
+		bad := DefaultConfig()
+		mutate(bad)
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("%s: Validate accepted an invalid guardrails section", name)
+		}
+	}
+
+	// config set/get work through the reflection path.
+	cfg = DefaultConfig()
+	if err := SetField(cfg, "guardrails.exact_warn", "4"); err != nil {
+		t.Fatalf("SetField: %v", err)
+	}
+	if got, err := GetField(cfg, "guardrails.exact_warn"); err != nil || got != "4" {
+		t.Fatalf("GetField = %q, %v", got, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate after SetField: %v", err)
+	}
+}

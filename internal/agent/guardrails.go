@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Miku0139oao/go-agent/internal/config"
 	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/tools"
 )
@@ -20,7 +21,8 @@ import (
 // same result warns at 2 and is blocked at 5; a period-2..4 batch cycle (A,B,
 // A,B, ...) injects guidance once. Warnings reach the model as one guidance
 // message attached to the next request; blocks replace the call with an
-// explanatory tool result instead of executing it.
+// explanatory tool result instead of executing it. Operators can override the
+// thresholds through config.guardrails; these constants are the defaults.
 const (
 	guardrailExactWarn       = 2
 	guardrailExactBlock      = 5
@@ -31,7 +33,83 @@ const (
 	guardrailCycleMinPeriod  = 2
 	guardrailCycleMaxPeriod  = 4
 	guardrailBatchHistory    = 16
+
+	// Per-turn executed-call caps for tools that can burn money or spawn
+	// unbounded work (Hermes 50/50).
+	defaultMaxWebSearchPerTurn    = 50
+	defaultMaxDelegateTaskPerTurn = 50
 )
+
+// guardrailLimits are the effective thresholds for one turn. Zero values are
+// replaced by the built-in defaults in withDefaults, so the zero value of this
+// struct is the historical behavior.
+type guardrailLimits struct {
+	exactWarn, exactBlock           int
+	sameToolWarn, sameToolHalt      int
+	noProgressWarn, noProgressBlock int
+	maxWebSearchPerTurn             int
+	maxDelegateTaskPerTurn          int
+}
+
+// defaultGuardrailLimits returns the historical thresholds.
+func defaultGuardrailLimits() guardrailLimits {
+	return guardrailLimits{
+		exactWarn:              guardrailExactWarn,
+		exactBlock:             guardrailExactBlock,
+		sameToolWarn:           guardrailSameToolWarn,
+		sameToolHalt:           guardrailSameToolHalt,
+		noProgressWarn:         guardrailNoProgressWarn,
+		noProgressBlock:        guardrailNoProgressBlock,
+		maxWebSearchPerTurn:    defaultMaxWebSearchPerTurn,
+		maxDelegateTaskPerTurn: defaultMaxDelegateTaskPerTurn,
+	}
+}
+
+// withDefaults replaces every zero field with its built-in default.
+func (l guardrailLimits) withDefaults() guardrailLimits {
+	d := defaultGuardrailLimits()
+	if l.exactWarn > 0 {
+		d.exactWarn = l.exactWarn
+	}
+	if l.exactBlock > 0 {
+		d.exactBlock = l.exactBlock
+	}
+	if l.sameToolWarn > 0 {
+		d.sameToolWarn = l.sameToolWarn
+	}
+	if l.sameToolHalt > 0 {
+		d.sameToolHalt = l.sameToolHalt
+	}
+	if l.noProgressWarn > 0 {
+		d.noProgressWarn = l.noProgressWarn
+	}
+	if l.noProgressBlock > 0 {
+		d.noProgressBlock = l.noProgressBlock
+	}
+	if l.maxWebSearchPerTurn > 0 {
+		d.maxWebSearchPerTurn = l.maxWebSearchPerTurn
+	}
+	if l.maxDelegateTaskPerTurn > 0 {
+		d.maxDelegateTaskPerTurn = l.maxDelegateTaskPerTurn
+	}
+	return d
+}
+
+// guardrailLimitsFrom maps config values to effective limits. Zero fields keep
+// the built-in default, so an absent guardrails section is exactly the
+// historical behavior.
+func guardrailLimitsFrom(cfg config.GuardrailsConfig) guardrailLimits {
+	return guardrailLimits{
+		exactWarn:              cfg.ExactWarn,
+		exactBlock:             cfg.ExactBlock,
+		sameToolWarn:           cfg.SameToolWarn,
+		sameToolHalt:           cfg.SameToolHalt,
+		noProgressWarn:         cfg.NoProgressWarn,
+		noProgressBlock:        cfg.NoProgressBlock,
+		maxWebSearchPerTurn:    cfg.MaxWebSearchPerTurn,
+		maxDelegateTaskPerTurn: cfg.MaxDelegateTaskPerTurn,
+	}.withDefaults()
+}
 
 // guardrailRepeatExempt are tools whose identical *successful* repeats are a
 // legitimate pattern, not a no-progress loop: process state changes between
@@ -73,20 +151,31 @@ type guardrailRecord struct {
 
 // turnGuardrails is the per-turn controller state.
 type turnGuardrails struct {
+	limits      guardrailLimits
 	records     map[string]*guardrailRecord
 	warned      map[string]bool
 	toolFails   map[string]int
 	warnedTool  map[string]bool
 	batches     []string
 	cycleWarned bool
+	// calls counts executed (non-blocked) calls per tool this turn; the
+	// per-turn caps are checked against it.
+	calls map[string]int
+	// capNoticed dedupes the human-facing notice when a tool first hits its
+	// per-turn cap; capNotices carries that batch's notices to the caller.
+	capNoticed map[string]bool
+	capNotices []string
 }
 
-func newTurnGuardrails() *turnGuardrails {
+func newTurnGuardrails(limits guardrailLimits) *turnGuardrails {
 	return &turnGuardrails{
+		limits:     limits.withDefaults(),
 		records:    make(map[string]*guardrailRecord),
 		warned:     make(map[string]bool),
 		toolFails:  make(map[string]int),
 		warnedTool: make(map[string]bool),
+		calls:      make(map[string]int),
+		capNoticed: make(map[string]bool),
 	}
 }
 
@@ -157,12 +246,59 @@ func (g *turnGuardrails) blockReason(call guardrailCall) string {
 		return ""
 	}
 	switch {
-	case rec.failed && rec.count >= guardrailExactBlock:
+	case rec.failed && rec.count >= g.limits.exactBlock:
 		return fmt.Sprintf("identical %s call already failed %d times with the same result; repeating it will not start working — change the command or arguments", call.Name, rec.count)
-	case !rec.failed && !guardrailRepeatExempt[call.Name] && call.ReadOnly && rec.count >= guardrailNoProgressBlock:
+	case !rec.failed && !guardrailRepeatExempt[call.Name] && call.ReadOnly && rec.count >= g.limits.noProgressBlock:
 		return fmt.Sprintf("identical %s call already returned the same unchanged result %d times; repeating it will not produce new information", call.Name, rec.count)
 	}
 	return ""
+}
+
+// perTurnCap returns the executed-call cap for a tool, or 0 when uncapped.
+func (g *turnGuardrails) perTurnCap(tool string) int {
+	switch tool {
+	case "web_search":
+		return g.limits.maxWebSearchPerTurn
+	case "delegate_task":
+		return g.limits.maxDelegateTaskPerTurn
+	}
+	return 0
+}
+
+// blockedCalls plans one batch: it applies the per-call block rules first and
+// then the per-turn caps, with a batch-local planned count so a batch that
+// straddles a cap blocks only the overflow. The first cap block per tool per
+// turn is recorded for a human-facing notice (takeCapNotices).
+func (g *turnGuardrails) blockedCalls(calls []guardrailCall) map[int]string {
+	g.capNotices = g.capNotices[:0]
+	blocked := make(map[int]string)
+	planned := make(map[string]int)
+	for i, call := range calls {
+		if reason := g.blockReason(call); reason != "" {
+			blocked[i] = reason
+			continue
+		}
+		limit := g.perTurnCap(call.Name)
+		if limit > 0 && g.calls[call.Name]+planned[call.Name] >= limit {
+			reason := fmt.Sprintf("per-turn limit of %d %s calls reached; do not call it again this turn — work with the results you have", limit, call.Name)
+			blocked[i] = reason
+			if !g.capNoticed[call.Name] {
+				g.capNoticed[call.Name] = true
+				g.capNotices = append(g.capNotices, reason)
+			}
+			continue
+		}
+		planned[call.Name]++
+	}
+	return blocked
+}
+
+// takeCapNotices returns and clears the first-time cap-block notices produced
+// by the most recent blockedCalls call.
+func (g *turnGuardrails) takeCapNotices() []string {
+	notes := g.capNotices
+	g.capNotices = nil
+	return notes
 }
 
 // observe records one executed batch. blocked marks calls replaced by the
@@ -184,6 +320,7 @@ func (g *turnGuardrails) observe(calls []guardrailCall, outs []toolOutcome, bloc
 				rec.count++
 			}
 		} else {
+			g.calls[call.Name]++
 			h := resultHash(out.text)
 			rec := g.records[key]
 			if rec != nil && rec.resultHash == h && rec.failed == failed {
@@ -194,10 +331,10 @@ func (g *turnGuardrails) observe(calls []guardrailCall, outs []toolOutcome, bloc
 			}
 			if !guardrailRepeatExempt[call.Name] && !g.warned[key] {
 				switch {
-				case failed && rec.count >= guardrailExactWarn:
+				case failed && rec.count >= g.limits.exactWarn:
 					g.warned[key] = true
 					notes = append(notes, fmt.Sprintf("%s failed again with the same result; the identical call will not start working — change the command or arguments", call.Name))
-				case !failed && call.ReadOnly && rec.count >= guardrailNoProgressWarn:
+				case !failed && call.ReadOnly && rec.count >= g.limits.noProgressWarn:
 					g.warned[key] = true
 					notes = append(notes, fmt.Sprintf("%s returned the identical result again; nothing changed between calls", call.Name))
 				}
@@ -206,11 +343,11 @@ func (g *turnGuardrails) observe(calls []guardrailCall, outs []toolOutcome, bloc
 
 		if failed {
 			g.toolFails[call.Name]++
-			if g.toolFails[call.Name] >= guardrailSameToolWarn && !g.warnedTool[call.Name] {
+			if g.toolFails[call.Name] >= g.limits.sameToolWarn && !g.warnedTool[call.Name] {
 				g.warnedTool[call.Name] = true
 				notes = append(notes, fmt.Sprintf("%s has failed %d times in a row; stop and reconsider the approach before calling it again", call.Name, g.toolFails[call.Name]))
 			}
-			if g.toolFails[call.Name] >= guardrailSameToolHalt && halt == "" {
+			if g.toolFails[call.Name] >= g.limits.sameToolHalt && halt == "" {
 				halt = fmt.Sprintf("%s failed %d times in a row; aborting the turn instead of repeating a failing tool", call.Name, g.toolFails[call.Name])
 			}
 		} else {

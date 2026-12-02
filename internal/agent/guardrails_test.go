@@ -48,7 +48,7 @@ func TestToolOutcomeFailedReadsExitStatus(t *testing.T) {
 }
 
 func TestGuardrailsBlockRepeatedIdenticalFailure(t *testing.T) {
-	g := newTurnGuardrails()
+	g := newTurnGuardrails(defaultGuardrailLimits())
 	call := guardrailCall{Name: "terminal", Args: `{"command":"false"}`}
 	out := toolOutcome{text: "status: exited with code 1"}
 
@@ -80,7 +80,7 @@ func TestGuardrailsBlockRepeatedIdenticalFailure(t *testing.T) {
 }
 
 func TestGuardrailsSameToolFailureWarnsThenHalts(t *testing.T) {
-	g := newTurnGuardrails()
+	g := newTurnGuardrails(defaultGuardrailLimits())
 	var notes []string
 	halt := ""
 	for i := 0; i < guardrailSameToolHalt; i++ {
@@ -105,7 +105,7 @@ func TestGuardrailsSameToolFailureWarnsThenHalts(t *testing.T) {
 }
 
 func TestGuardrailsIdempotentNoProgressAndExemptions(t *testing.T) {
-	g := newTurnGuardrails()
+	g := newTurnGuardrails(defaultGuardrailLimits())
 	call := guardrailCall{Name: "search_files", Args: `{"pattern":"x"}`, ReadOnly: true}
 	out := toolOutcome{text: "no matches"}
 	notes, _ := g.observe([]guardrailCall{call}, []toolOutcome{out}, nil)
@@ -134,7 +134,7 @@ func TestGuardrailsIdempotentNoProgressAndExemptions(t *testing.T) {
 }
 
 func TestGuardrailsBlockCountsStaySticky(t *testing.T) {
-	g := newTurnGuardrails()
+	g := newTurnGuardrails(defaultGuardrailLimits())
 	call := guardrailCall{Name: "terminal", Args: `{"command":"false"}`}
 	out := toolOutcome{text: "status: exited with code 1"}
 	for i := 0; i < guardrailExactBlock; i++ {
@@ -151,7 +151,7 @@ func TestGuardrailsBlockCountsStaySticky(t *testing.T) {
 }
 
 func TestGuardrailsBatchCycleDetected(t *testing.T) {
-	g := newTurnGuardrails()
+	g := newTurnGuardrails(defaultGuardrailLimits())
 	a := []guardrailCall{{Name: "terminal", Args: `{"command":"go test ./..."}`}}
 	b := []guardrailCall{{Name: "search_files", Args: `{"pattern":"FAIL"}`}}
 	oa := []toolOutcome{{text: "test output 1"}}

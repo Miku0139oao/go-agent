@@ -344,6 +344,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 				SessionID:        func() string { return r.session.ID },
 				Hooks:            cfg.Hooks,
 				Budget:           cfg.Config.Budget,
+				Guardrails:       cfg.Config.Guardrails,
 			}, 0)
 			registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Config.Subagent.MaxConcurrent))
 			if r.agentJobs == nil {
@@ -612,7 +613,7 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	// Per-turn tool-loop guardrails and the guidance they inject into the next
 	// request (P2-22). Wind-down notes start a few calls before the iteration
 	// cap so the model converges instead of slamming into it (P2-23).
-	guard := newTurnGuardrails()
+	guard := newTurnGuardrails(guardrailLimitsFrom(r.cfg.Config.Guardrails))
 	var guardrailNotes []string
 	windDownSent := false
 	for iter := 0; iter < r.maxIterations; iter++ {
@@ -786,11 +787,9 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 		}
 
 		guardCalls := guardrailCallsFor(r.registry, resp.ToolCalls)
-		blockedIdx := make(map[int]string)
-		for i, gc := range guardCalls {
-			if reason := guard.blockReason(gc); reason != "" {
-				blockedIdx[i] = reason
-			}
+		blockedIdx := guard.blockedCalls(guardCalls)
+		for _, notice := range guard.takeCapNotices() {
+			emit(sink, Event{Type: EventNotice, Text: "guardrail: " + notice})
 		}
 		outs := r.executeToolCallsSkipping(ctx, resp.ToolCalls, blockedIdx, sink)
 		result.ToolCallsExecuted += len(outs) - len(blockedIdx)
