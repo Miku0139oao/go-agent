@@ -15,7 +15,9 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/gateway"
 	"github.com/Miku0139oao/go-agent/internal/retention"
 	"github.com/Miku0139oao/go-agent/internal/skills"
+	"github.com/Miku0139oao/go-agent/internal/store"
 	"github.com/Miku0139oao/go-agent/internal/stt"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 	"github.com/Miku0139oao/go-agent/internal/webhook"
 )
 
@@ -162,6 +164,19 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	}
 
 	scheduler := cron.NewScheduler(rt.Store, MakeCronJobExecutor(rt), router.Deliver, 0)
+	// MEDIA: attachments: the same loader interactive send_media uses,
+	// rooted at the workspace cron agent sessions run in.
+	scheduler.DeliverFiles = router.DeliverFiles
+	scheduler.ResolveMediaPath = func(_ context.Context, _ *store.CronJob, path string) (string, error) {
+		resolved, _, err := tools.ResolveWithinWorkspace(rt.WorkDir, path)
+		if err != nil {
+			return "", err
+		}
+		if reason := tools.CredentialDenyReason(resolved); reason != "" {
+			return "", errors.New(reason)
+		}
+		return resolved, nil
+	}
 	scheduler.CheckCommand = rt.CronCommandGate()
 	scheduler.OnFailure = rt.CronFailureHook()
 	scheduler.Env = rt.Env

@@ -101,77 +101,11 @@ func (t *sendMediaTool) Execute(ctx context.Context, args json.RawMessage) (stri
 		ctx = context.Background()
 	}
 
-	resolved, rel, err := tools.ResolveWithinWorkspace(t.workDir, in.Path)
+	media, err := loadOutboundMedia(t.workDir, in.Path, in.As, t.limitFor)
 	if err != nil {
 		return "", fmt.Errorf("send_media: %w", err)
 	}
-	if err := deniedMediaPath(rel); err != nil {
-		return "", fmt.Errorf("send_media: %w", err)
-	}
-	name := filepath.Base(resolved)
-
-	f, err := os.Open(resolved)
-	if err != nil {
-		return "", fmt.Errorf("send_media: open %s: %w", name, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	st, err := f.Stat()
-	if err != nil {
-		return "", fmt.Errorf("send_media: stat %s: %w", name, err)
-	}
-	if !st.Mode().IsRegular() {
-		return "", fmt.Errorf("send_media: %s is not a regular file", name)
-	}
-	if st.Size() == 0 {
-		return "", fmt.Errorf("send_media: %s is empty", name)
-	}
-	// Reject oversized files at stat time so they are never read into memory.
-	if st.Size() > MaxOutboundMediaBytes {
-		return "", fmt.Errorf("send_media: %s is %s, over the %s limit",
-			name, humanBytes(st.Size()), humanBytes(MaxOutboundMediaBytes))
-	}
-
-	head := make([]byte, 512)
-	n, err := io.ReadFull(f, head)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return "", fmt.Errorf("send_media: read %s: %w", name, err)
-	}
-	kind, mimeType, err := classifyOutboundMedia(head[:n], in.As)
-	if err != nil {
-		return "", fmt.Errorf("send_media: %s: %w", name, err)
-	}
-
-	limit := t.limitFor(kind)
-	if st.Size() > limit {
-		return "", fmt.Errorf("send_media: %s is %s, over the %s %s limit; %s",
-			name, humanBytes(st.Size()), humanBytes(limit), kind, sizeHint(kind, t.limitFor(MediaKindFile), limit))
-	}
-
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return "", fmt.Errorf("send_media: rewind %s: %w", name, err)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, limit+1))
-	if err != nil {
-		return "", fmt.Errorf("send_media: read %s: %w", name, err)
-	}
-	// A length mismatch means the file changed between stat and read; sending
-	// a partial or grown payload would misrepresent it.
-	if int64(len(data)) != st.Size() {
-		return "", fmt.Errorf("send_media: %s changed while reading; not sent", name)
-	}
-
-	filename, err := sanitizeMediaFilename(resolved)
-	if err != nil {
-		return "", fmt.Errorf("send_media: %w", err)
-	}
-	media := OutboundMedia{
-		Filename: filename,
-		MIMEType: mimeType,
-		Caption:  redact.Redact(clipMediaCaption(in.Caption, maxMediaCaptionRunes)),
-		Data:     data,
-		Kind:     kind,
-	}
+	media.Caption = redact.Redact(clipMediaCaption(in.Caption, maxMediaCaptionRunes))
 
 	sendCtx := ctx
 	if _, ok := ctx.Deadline(); !ok {
@@ -182,7 +116,99 @@ func (t *sendMediaTool) Execute(ctx context.Context, args json.RawMessage) (stri
 	if err := t.send(sendCtx, media); err != nil {
 		return "", fmt.Errorf("send_media: %w", err)
 	}
-	return fmt.Sprintf("Sent %s (%s, %s) to this chat.", filename, mimeType, humanBytes(int64(len(data)))), nil
+	return fmt.Sprintf("Sent %s (%s, %s) to this chat.", media.Filename, media.MIMEType, humanBytes(int64(len(media.Data)))), nil
+}
+
+// loadOutboundMedia validates and reads one outbound file under workDir: the
+// path must resolve inside the workspace, pass the sensitive-name denylist and
+// the credential deny list, be a non-empty regular file within the platform's
+// size limit for its kind, and carry a recognizable MIME type. It is shared
+// by the interactive send_media tool and cron MEDIA: delivery so both paths
+// enforce exactly the same policy. as ("", "image" or "file") forces the
+// media kind; limit reports per-kind byte caps (nil means
+// MaxOutboundMediaBytes). The returned media has no caption.
+func loadOutboundMedia(workDir, path, as string, limit func(kind MediaKind) int64) (OutboundMedia, error) {
+	resolved, rel, err := tools.ResolveWithinWorkspace(workDir, path)
+	if err != nil {
+		return OutboundMedia{}, err
+	}
+	if err := deniedMediaPath(rel); err != nil {
+		return OutboundMedia{}, err
+	}
+	if reason := tools.CredentialDenyReason(resolved); reason != "" {
+		return OutboundMedia{}, errors.New(reason)
+	}
+	name := filepath.Base(resolved)
+
+	f, err := os.Open(resolved)
+	if err != nil {
+		return OutboundMedia{}, fmt.Errorf("open %s: %w", name, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	st, err := f.Stat()
+	if err != nil {
+		return OutboundMedia{}, fmt.Errorf("stat %s: %w", name, err)
+	}
+	if !st.Mode().IsRegular() {
+		return OutboundMedia{}, fmt.Errorf("%s is not a regular file", name)
+	}
+	if st.Size() == 0 {
+		return OutboundMedia{}, fmt.Errorf("%s is empty", name)
+	}
+	// Reject oversized files at stat time so they are never read into memory.
+	if st.Size() > MaxOutboundMediaBytes {
+		return OutboundMedia{}, fmt.Errorf("%s is %s, over the %s limit",
+			name, humanBytes(st.Size()), humanBytes(MaxOutboundMediaBytes))
+	}
+
+	head := make([]byte, 512)
+	n, err := io.ReadFull(f, head)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return OutboundMedia{}, fmt.Errorf("read %s: %w", name, err)
+	}
+	kind, mimeType, err := classifyOutboundMedia(head[:n], as)
+	if err != nil {
+		return OutboundMedia{}, fmt.Errorf("%s: %w", name, err)
+	}
+
+	limitFor := func(k MediaKind) int64 {
+		if limit != nil {
+			if n := limit(k); n > 0 {
+				return n
+			}
+		}
+		return MaxOutboundMediaBytes
+	}
+	cap := limitFor(kind)
+	if st.Size() > cap {
+		return OutboundMedia{}, fmt.Errorf("%s is %s, over the %s %s limit; %s",
+			name, humanBytes(st.Size()), humanBytes(cap), kind, sizeHint(kind, limitFor(MediaKindFile), cap))
+	}
+
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return OutboundMedia{}, fmt.Errorf("rewind %s: %w", name, err)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, cap+1))
+	if err != nil {
+		return OutboundMedia{}, fmt.Errorf("read %s: %w", name, err)
+	}
+	// A length mismatch means the file changed between stat and read; sending
+	// a partial or grown payload would misrepresent it.
+	if int64(len(data)) != st.Size() {
+		return OutboundMedia{}, fmt.Errorf("%s changed while reading; not sent", name)
+	}
+
+	filename, err := sanitizeMediaFilename(resolved)
+	if err != nil {
+		return OutboundMedia{}, err
+	}
+	return OutboundMedia{
+		Filename: filename,
+		MIMEType: mimeType,
+		Data:     data,
+		Kind:     kind,
+	}, nil
 }
 
 // limitFor returns the byte cap for kind.

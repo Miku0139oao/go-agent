@@ -669,6 +669,81 @@ func (r *Router) Deliver(ctx context.Context, platform, targetChatID, message st
 	return r.deliverNow(ctx, id)
 }
 
+// DeliverFiles is the cron scheduler's DeliverFilesFunc: it sends a job's
+// MEDIA: attachments to a chat after the job's text delivery succeeded. The
+// text message stays the scheduler's business (it was already delivered, with
+// outbox retries); files are sent directly, never persisted: an outbox row
+// cannot hold bytes, replaying an absolute path after a restart is unsafe, and
+// the spill/media retention sweeps delete old files anyway. Every validation
+// failure skips one file and logs; the caller treats the whole call as
+// best-effort.
+func (r *Router) DeliverFiles(ctx context.Context, platform, targetChatID, message string, files []string) error {
+	platform = strings.TrimSpace(platform)
+	if platform == "" {
+		return errors.New("gateway: deliver files: platform is required")
+	}
+	targetChatID = strings.TrimSpace(targetChatID)
+	if targetChatID == "" {
+		return fmt.Errorf("gateway: deliver files: target chat id is required for platform %q", platform)
+	}
+	adapter, ok := r.Adapter(platform)
+	if !ok {
+		return fmt.Errorf("gateway: no adapter registered for platform %q", platform)
+	}
+	media, ok := adapter.(MediaAdapter)
+	if !ok {
+		return fmt.Errorf("gateway: adapter %q cannot send files", platform)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	limit := func(kind MediaKind) int64 {
+		if lim, ok := adapter.(MediaLimitAdapter); ok {
+			if n := lim.MaxMediaBytes(kind); n > 0 {
+				return n
+			}
+		}
+		return MaxOutboundMediaBytes
+	}
+	caption := redact.Redact(clipMediaCaption(message, maxMediaCaptionRunes))
+	target := Target{Platform: platform, ChatID: targetChatID}
+	var errs []error
+	sent := 0
+	var total int64
+	for _, path := range files {
+		m, err := loadOutboundMedia(r.cfg.WorkingDir, path, "", limit)
+		if err != nil {
+			r.logf("gateway: deliver files: %s skipped: %v", filepath.Base(path), err)
+			continue
+		}
+		if sent >= maxCronDeliverFiles || total+int64(len(m.Data)) > maxCronDeliverBytes {
+			r.logf("gateway: deliver files: %s skipped: per-run attachment budget", m.Filename)
+			continue
+		}
+		m.Caption = caption
+		sendCtx, cancel := context.WithTimeout(ctx, DefaultMediaSendTimeout)
+		err = media.SendMedia(sendCtx, target, m)
+		cancel()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", m.Filename, err))
+			continue
+		}
+		sent++
+		total += int64(len(m.Data))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("gateway: deliver files: %w", errors.Join(errs...))
+	}
+	return nil
+}
+
+// Cron delivery attachment budget: one run may attach at most four files
+// totalling 32 MiB.
+const (
+	maxCronDeliverFiles = 4
+	maxCronDeliverBytes = 32 * 1024 * 1024
+)
+
 // HandleMessage processes one authorized incoming message. It is exported so
 // adapters and tests can drive the router directly. Slash commands are handled
 // here; everything else becomes an agent turn.

@@ -35,14 +35,19 @@ type CronJob struct {
 	NoAgent bool `json:"no_agent,omitempty"`
 	// Timezone is an IANA time zone name (e.g. "Asia/Taipei") used to evaluate
 	// the schedule; empty means UTC.
-	Timezone         string     `json:"timezone,omitempty"`
-	DeliveryPlatform string     `json:"delivery_platform,omitempty"`
-	DeliveryTarget   string     `json:"delivery_target,omitempty"`
-	AllowDangerous   bool       `json:"allow_dangerous"`
-	Enabled          bool       `json:"enabled"`
-	NextRunAt        *time.Time `json:"next_run_at,omitempty"`
-	LastRunAt        *time.Time `json:"last_run_at,omitempty"`
-	LastStatus       string     `json:"last_status,omitempty"`
+	Timezone         string `json:"timezone,omitempty"`
+	DeliveryPlatform string `json:"delivery_platform,omitempty"`
+	DeliveryTarget   string `json:"delivery_target,omitempty"`
+	// DeliverAttachments opts an agent job into MEDIA: directives: lines of
+	// the form MEDIA:<absolute path> in the agent's output become attachments
+	// delivered after the text. Only the CLI (`cron add --deliver-attachments`)
+	// sets it; agent-created jobs always keep it false.
+	DeliverAttachments bool       `json:"deliver_attachments,omitempty"`
+	AllowDangerous     bool       `json:"allow_dangerous"`
+	Enabled            bool       `json:"enabled"`
+	NextRunAt          *time.Time `json:"next_run_at,omitempty"`
+	LastRunAt          *time.Time `json:"last_run_at,omitempty"`
+	LastStatus         string     `json:"last_status,omitempty"`
 	// RetryCount counts the retries already spent on the current streak of
 	// transient failures (0 when no retry is pending).
 	RetryCount int `json:"retry_count,omitempty"`
@@ -79,7 +84,8 @@ const cronJobColumns = `id, name, schedule_type, schedule_expr, prompt,
 	COALESCE(last_status, ''), created_at,
 	COALESCE(timezone, ''), COALESCE(pre_check_trigger, ''),
 	COALESCE(no_agent, 0), COALESCE(retry_count, 0),
-	COALESCE(last_error_notified, ''), COALESCE(context_from, '')`
+	COALESCE(last_error_notified, ''), COALESCE(context_from, ''),
+	COALESCE(deliver_attachments, 0)`
 
 const cronRunColumns = `id, job_id, started_at, finished_at,
 	COALESCE(status, ''), COALESCE(output_summary, ''), COALESCE(error, ''),
@@ -101,7 +107,7 @@ func scanCronJob(sc rowScanner) (*CronJob, error) {
 		&job.LastStatus, &job.CreatedAt,
 		&job.Timezone, &job.PreCheckTrigger,
 		&job.NoAgent, &job.RetryCount,
-		&job.LastErrorNotified, &contextFrom,
+		&job.LastErrorNotified, &contextFrom, &job.DeliverAttachments,
 	); err != nil {
 		return nil, err
 	}
@@ -219,8 +225,8 @@ func (s *Store) CreateCronJob(ctx context.Context, job *CronJob) error {
 			delivery_platform, delivery_target, allow_dangerous, enabled,
 			next_run_at, last_run_at, last_status, created_at,
 			timezone, pre_check_trigger, no_agent, retry_count, last_error_notified,
-			context_from
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			context_from, deliver_attachments
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.ID, job.Name, job.ScheduleType, job.ScheduleExpr, job.Prompt,
 		job.PreCheck, job.Script,
 		job.DeliveryPlatform, job.DeliveryTarget,
@@ -228,7 +234,8 @@ func (s *Store) CreateCronJob(ctx context.Context, job *CronJob) error {
 		formatDBTimePtr(job.NextRunAt), formatDBTimePtr(job.LastRunAt),
 		job.LastStatus, formatDBTime(job.CreatedAt),
 		job.Timezone, job.PreCheckTrigger, boolToInt(job.NoAgent),
-		job.RetryCount, job.LastErrorNotified, contextFrom)
+		job.RetryCount, job.LastErrorNotified, contextFrom,
+		boolToInt(job.DeliverAttachments))
 	if err != nil {
 		return fmt.Errorf("store: create cron job: %w", err)
 	}

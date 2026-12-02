@@ -242,6 +242,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"sessions", "archived_at", `ALTER TABLE sessions ADD COLUMN archived_at DATETIME DEFAULT NULL`},
 		{"usage_ledger", "credential", `ALTER TABLE usage_ledger ADD COLUMN credential TEXT DEFAULT ''`},
 		{"cron_jobs", "context_from", `ALTER TABLE cron_jobs ADD COLUMN context_from TEXT DEFAULT ''`},
+		{"cron_jobs", "deliver_attachments", `ALTER TABLE cron_jobs ADD COLUMN deliver_attachments INTEGER DEFAULT 0`},
 		{"cron_runs", "context_run_ids", `ALTER TABLE cron_runs ADD COLUMN context_run_ids TEXT DEFAULT ''`},
 		{"skill_meta", "pinned", `ALTER TABLE skill_meta ADD COLUMN pinned INTEGER DEFAULT 0`},
 		{"skill_meta", "locked", `ALTER TABLE skill_meta ADD COLUMN locked INTEGER DEFAULT 0`},
@@ -379,7 +380,8 @@ var schemaStatements = []string{
 		no_agent          INTEGER DEFAULT 0,
 		retry_count       INTEGER DEFAULT 0,
 		last_error_notified TEXT DEFAULT '',
-		context_from      TEXT DEFAULT ''
+		context_from      TEXT DEFAULT '',
+		deliver_attachments INTEGER DEFAULT 0
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_cron_jobs_due
 		ON cron_jobs(enabled, next_run_at)`,

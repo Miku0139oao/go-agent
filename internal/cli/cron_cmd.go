@@ -16,19 +16,20 @@ import (
 
 // cronAddOptions collects the flags of `cron add`.
 type cronAddOptions struct {
-	name            string
-	schedule        string
-	once            bool
-	timezone        string
-	prompt          string
-	preCheck        string
-	preCheckTrigger string
-	script          string
-	noAgent         bool
-	deliverPlatform string
-	deliverTarget   string
-	contextFrom     []string
-	allowDangerous  bool
+	name               string
+	schedule           string
+	once               bool
+	timezone           string
+	prompt             string
+	preCheck           string
+	preCheckTrigger    string
+	script             string
+	noAgent            bool
+	deliverPlatform    string
+	deliverTarget      string
+	contextFrom        []string
+	allowDangerous     bool
+	deliverAttachments bool
 }
 
 func newCronCmd() *cobra.Command {
@@ -76,6 +77,8 @@ func newCronCmd() *cobra.Command {
 		"comma-separated IDs of other agent jobs whose most recent successful output is injected into this prompt")
 	addCmd.Flags().BoolVar(&addOpts.allowDangerous, "allow-dangerous", false,
 		"allow dangerous commands while this job runs")
+	addCmd.Flags().BoolVar(&addOpts.deliverAttachments, "deliver-attachments", false,
+		"deliver files the agent declares with MEDIA:<absolute path> lines as attachments (agent jobs only)")
 
 	pauseCmd := &cobra.Command{
 		Use:   "pause <id>",
@@ -202,6 +205,9 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	if len(contextFrom) > 0 && (opts.noAgent || script != "") {
 		return errors.New("cron add: --context-from requires an agent job")
 	}
+	if opts.deliverAttachments && (opts.noAgent || script != "") {
+		return errors.New("cron add: --deliver-attachments requires an agent job")
+	}
 
 	scheduleType := cron.ScheduleTypeCron
 	if opts.once {
@@ -227,21 +233,22 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	}
 
 	job := &store.CronJob{
-		Name:             name,
-		ScheduleType:     scheduleType,
-		ScheduleExpr:     schedule,
-		Timezone:         timezone,
-		Prompt:           prompt,
-		PreCheck:         preCheck,
-		PreCheckTrigger:  trigger,
-		Script:           script,
-		NoAgent:          opts.noAgent,
-		DeliveryPlatform: platform,
-		DeliveryTarget:   target,
-		ContextFrom:      contextFrom,
-		AllowDangerous:   opts.allowDangerous,
-		Enabled:          true,
-		NextRunAt:        &nextRunAt,
+		Name:               name,
+		ScheduleType:       scheduleType,
+		ScheduleExpr:       schedule,
+		Timezone:           timezone,
+		Prompt:             prompt,
+		PreCheck:           preCheck,
+		PreCheckTrigger:    trigger,
+		Script:             script,
+		NoAgent:            opts.noAgent,
+		DeliveryPlatform:   platform,
+		DeliveryTarget:     target,
+		ContextFrom:        contextFrom,
+		DeliverAttachments: opts.deliverAttachments,
+		AllowDangerous:     opts.allowDangerous,
+		Enabled:            true,
+		NextRunAt:          &nextRunAt,
 	}
 	if err := st.CreateCronJob(context.Background(), job); err != nil {
 		return err

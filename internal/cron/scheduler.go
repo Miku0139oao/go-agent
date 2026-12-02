@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,11 @@ type JobExecutor func(ctx context.Context, job *store.CronJob) (outputSummary st
 
 // DeliveryFunc sends a job's formatted result to a chat platform target.
 type DeliveryFunc func(ctx context.Context, platform, target, message string) error
+
+// DeliverFilesFunc sends a job's attachment files after its text delivery
+// succeeded. message is the delivered text, so a platform caption can mirror
+// it. Files were already validated against the job's runtime workspace.
+type DeliverFilesFunc func(ctx context.Context, platform, target, message string, files []string) error
 
 // normalizeScheduleType canonicalizes a schedule type. It is strict: the empty
 // string is an error (callers that accept a default must apply it first).
@@ -257,6 +263,17 @@ type Scheduler struct {
 	// Deliver sends results to chat platforms. Optional; delivery only
 	// happens for jobs that set both DeliveryPlatform and DeliveryTarget.
 	Deliver DeliveryFunc
+	// DeliverFiles sends a job's MEDIA: attachments after its text delivery
+	// succeeded. Optional; nil means attachments are skipped (and logged) even
+	// for jobs that opted in with DeliverAttachments.
+	DeliverFiles DeliverFilesFunc
+	// ResolveMediaPath validates one MEDIA: path against the job's runtime
+	// workspace and returns its resolved absolute path (or an error explaining
+	// why the file must not be sent). The runtime injects the same loader
+	// interactive send_media uses, rooted at the workspace cron sessions run
+	// in. Nil means attachments are validated with the tools package's
+	// workspace containment alone.
+	ResolveMediaPath func(ctx context.Context, job *store.CronJob, path string) (string, error)
 	// OnFailure, when set, runs after a terminal failed run (status "error")
 	// has been persisted. The scheduler calls it synchronously, so it must
 	// return promptly; lifecycle hook timeouts apply.
@@ -513,6 +530,14 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		// retrying attempts record none, so a retry re-injects its context.
 		run.ContextRunIDs = contextRuns
 	}
+	// MEDIA: directives are parsed from the raw agent output, before
+	// truncation (a directive must not be cut away, and directive lines must
+	// not consume the summary budget). Only agent jobs that explicitly opted
+	// in are scanned; script/no_agent stdout is never interpreted.
+	var mediaFiles []string
+	if job.DeliverAttachments && !job.NoAgent && strings.TrimSpace(job.Script) == "" && execErr == nil && !skipped {
+		mediaFiles, output = ExtractMediaDirectives(output)
+	}
 	if summary := truncateSummary(output, s.outputLimit()); summary != "" {
 		run.OutputSummary = summary
 	}
@@ -596,10 +621,59 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		if derr := s.Deliver(ctx, job.DeliveryPlatform, job.DeliveryTarget, message); derr != nil {
 			// Delivery problems are reported but never fail the run.
 			s.logf("cron: deliver job %s to %s/%s: %v", job.ID, job.DeliveryPlatform, job.DeliveryTarget, derr)
+		} else if len(mediaFiles) > 0 {
+			s.deliverJobFiles(ctx, job, message, mediaFiles)
 		}
 	}
 
 	return run, nil
+}
+
+// deliverJobFiles sends one job's validated MEDIA: attachments. Every
+// failure is logged and skipped; attachments never fail (or retry) the run.
+func (s *Scheduler) deliverJobFiles(ctx context.Context, job *store.CronJob, message string, files []string) {
+	if len(files) == 0 {
+		return
+	}
+	if s.DeliverFiles == nil {
+		s.logf("cron: job %s declared %d attachment(s) but no file deliverer is configured; attachments skipped",
+			job.ID, len(files))
+		return
+	}
+	valid := make([]string, 0, len(files))
+	for _, path := range files {
+		resolved, err := s.resolveMediaPath(ctx, job, path)
+		if err != nil {
+			s.logf("cron: job %s: attachment %s skipped: %v", job.ID, path, err)
+			continue
+		}
+		valid = append(valid, resolved)
+	}
+	if len(valid) == 0 {
+		return
+	}
+	// Attachments follow the text delivery; a failed text delivery (still
+	// retrying through the outbox) must not be followed by orphan files.
+	deliverCtx := context.WithoutCancel(ctx)
+	if err := s.DeliverFiles(deliverCtx, job.DeliveryPlatform, job.DeliveryTarget, message, valid); err != nil {
+		s.logf("cron: deliver attachments for job %s to %s/%s: %v", job.ID, job.DeliveryPlatform, job.DeliveryTarget, err)
+	}
+}
+
+// resolveMediaPath validates one declared file. The injected resolver runs
+// the gateway's full outbound-media policy; without one, plain workspace
+// containment applies and nothing else.
+func (s *Scheduler) resolveMediaPath(ctx context.Context, job *store.CronJob, path string) (string, error) {
+	if s.ResolveMediaPath != nil {
+		return s.ResolveMediaPath(ctx, job, path)
+	}
+	if filepath.IsAbs(path) {
+		if _, err := os.Stat(path); err != nil {
+			return "", err
+		}
+		return path, nil
+	}
+	return "", fmt.Errorf("%s is not an absolute path", path)
 }
 
 // isRetryableError reports whether err looks like a transient network or
@@ -734,6 +808,9 @@ func (s *Scheduler) executeJob(ctx context.Context, job *store.CronJob) (output 
 	nextLedger := mergeContextLedgers(carried, injected)
 
 	parts := []string{strings.TrimSpace(job.Prompt)}
+	if job.DeliverAttachments && strings.TrimSpace(job.DeliveryPlatform) != "" {
+		parts = append(parts, "To attach files to the delivered result, print one line per file: MEDIA:<absolute path>")
+	}
 	if block != "" {
 		parts = append(parts, block)
 	}

@@ -70,6 +70,11 @@ func isBlockedProjectCredential(name string) bool {
 	return false
 }
 
+// CredentialDenyReason exposes credentialDenyReason to other packages (the
+// gateway's outbound media loader) so "is this a credential store" has one
+// implementation.
+func CredentialDenyReason(path string) string { return credentialDenyReason(path) }
+
 // credentialDenyReason reports whether path resolves into a credential store
 // that reads and writes must refuse. Both the cleaned path and the symlink
 // target are checked, so `~/.ssh -> ~/keys` cannot launder the name.
