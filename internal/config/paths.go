@@ -51,6 +51,9 @@ type Paths struct {
 	// AuthDir holds subscription OAuth credentials (0700, one file per
 	// provider at 0600).
 	AuthDir string
+	// MCPCacheDir caches discovered MCP tool schemas (one validated JSON file
+	// per server, 0700).
+	MCPCacheDir string
 }
 
 // NewPaths derives the standard layout rooted at homeDir.
@@ -70,6 +73,7 @@ func NewPaths(homeDir string) Paths {
 		SkillsDir:   filepath.Join(home, "skills"),
 		TmpDir:      filepath.Join(home, "tmp"),
 		AuthDir:     filepath.Join(home, "auth"),
+		MCPCacheDir: filepath.Join(home, "mcp_cache"),
 	}
 }
 
@@ -106,6 +110,14 @@ func (p Paths) EnsureDirs() error {
 			return fmt.Errorf("config: create %s: %w", p.AuthDir, err)
 		}
 		_ = os.Chmod(p.AuthDir, 0o700) // best-effort on Windows
+	}
+	// The MCP schema cache contains no credentials, but the agent can read it,
+	// so keep the tight permissions that make tampering less likely.
+	if p.MCPCacheDir != "" && p.MCPCacheDir != "." {
+		if err := os.MkdirAll(p.MCPCacheDir, 0o700); err != nil {
+			return fmt.Errorf("config: create %s: %w", p.MCPCacheDir, err)
+		}
+		_ = os.Chmod(p.MCPCacheDir, 0o700) // best-effort on Windows
 	}
 	return nil
 }

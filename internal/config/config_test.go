@@ -1464,3 +1464,47 @@ func TestSyntaxCheckConfig(t *testing.T) {
 		t.Fatalf("DefaultYAML does not round-trip: %v", err)
 	}
 }
+
+func TestMCPServerLazyConfig(t *testing.T) {
+	cfg := DefaultConfig()
+	data := []byte("mcp_servers:\n  fs:\n    command: x\n    lazy: true\n  eager:\n    command: y\n")
+	if err := decodeConfigYAML(data, cfg); err != nil {
+		t.Fatalf("decode mcp_servers: %v", err)
+	}
+	if !cfg.MCPServers["fs"].Lazy {
+		t.Fatal("lazy: true did not parse")
+	}
+	if cfg.MCPServers["eager"].Lazy {
+		t.Fatal("omitted lazy field is not false")
+	}
+	// The strict decoder still rejects a typo instead of silently ignoring it.
+	if err := decodeConfigYAML([]byte("mcp_servers:\n  fs:\n    command: x\n    lazyy: true\n"), DefaultConfig()); err == nil {
+		t.Fatal("misspelled lazy key was accepted")
+	}
+
+	set := DefaultConfig()
+	if err := SetField(set, "mcp_servers.fs.lazy", "true"); err != nil {
+		t.Fatalf("SetField: %v", err)
+	}
+	if !set.MCPServers["fs"].Lazy {
+		t.Fatal("SetField did not set mcp_servers.fs.lazy")
+	}
+	if got, err := GetField(set, "mcp_servers.fs.lazy"); err != nil || got != "true" {
+		t.Fatalf("GetField = %q, %v", got, err)
+	}
+}
+
+func TestPathsMCPCacheDir(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+	if want := filepath.Join(home, "mcp_cache"); paths.MCPCacheDir != want {
+		t.Fatalf("MCPCacheDir = %q, want %q", paths.MCPCacheDir, want)
+	}
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	info, err := os.Stat(paths.MCPCacheDir)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("MCPCacheDir not created: %v", err)
+	}
+}

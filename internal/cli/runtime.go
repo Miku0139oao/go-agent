@@ -227,6 +227,11 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		AuthStore:    auth.NewStore(paths.AuthDir),
 		Hooks:        hooks.New(cfg.Hooks),
 	}
+	// MCP policy: the network gate applies to every dial path (including
+	// on-demand lazy starts), and lazy servers keep a validated schema cache
+	// under the home directory. Both must be set before connectMCP.
+	rt.MCP.SetDenyNetwork(cfg.Security.NetworkOff())
+	rt.MCP.SetSchemaCacheDir(paths.MCPCacheDir)
 	for _, warning := range st.Warnings() {
 		rt.addWarning(warning)
 	}
@@ -503,12 +508,14 @@ func (rt *Runtime) ProviderFor(providerKind, _ string) (llm.Provider, error) {
 	return rt.newProvider(providerKind)
 }
 
-// connectMCP starts every enabled MCP server in the background, at the same
-// time, so startup and time-to-first-token never wait on an MCP handshake.
-// Failures are recorded as warnings; the mcp_search/mcp_describe/mcp_call meta
-// tools see a server as soon as it connects.
+// connectMCP starts every enabled eager MCP server in the background, at the
+// same time, so startup and time-to-first-token never wait on an MCP
+// handshake. Lazy servers are registered synchronously (no dial, no disk I/O)
+// and connect on first use. Failures are recorded as warnings; the
+// mcp_search/mcp_describe/mcp_call meta tools see a server as soon as it
+// connects.
 func (rt *Runtime) connectMCP(ctx context.Context) {
-	servers := make([]mcp.ServerConfig, 0, len(rt.Cfg.MCPServers))
+	var eager, lazyServers []mcp.ServerConfig
 	names := make([]string, 0, len(rt.Cfg.MCPServers))
 	for name := range rt.Cfg.MCPServers {
 		names = append(names, name)
@@ -545,9 +552,16 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 				RedirectURL:  config.ExpandEnvString(cfg.OAuth.RedirectURL),
 			}
 		}
-		servers = append(servers, serverCfg)
+		if cfg.Lazy {
+			lazyServers = append(lazyServers, serverCfg)
+		} else {
+			eager = append(eager, serverCfg)
+		}
 	}
-	if len(servers) == 0 {
+	// Register lazy servers before any session can be built, so ExtraTools
+	// exposes the meta tools even when mcp.lazy_tools is false.
+	rt.MCP.AddLazy(lazyServers)
+	if len(eager) == 0 {
 		return
 	}
 	// Detach from the caller's cancellation: the CLI context may be replaced
@@ -556,7 +570,7 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 	go func() {
 		connectCtx, cancel := context.WithTimeout(base, mcpConnectTimeout)
 		defer cancel()
-		for _, err := range rt.MCP.ConnectAll(connectCtx, servers) {
+		for _, err := range rt.MCP.ConnectAll(connectCtx, eager) {
 			rt.addWarning(err.Error())
 		}
 	}()
@@ -658,12 +672,18 @@ func toolsApprovalMode(mode string) tools.ApprovalMode {
 // offers allow_dangerous at all; it defaults to off so a model cannot
 // schedule unattended YOLO runs by itself.
 func (rt *Runtime) ExtraTools(allowDangerous bool) []tools.Tool {
-	lazyMCP := rt.Cfg == nil || rt.Cfg.MCP.Lazy()
+	eagerDirect := rt.Cfg != nil && !rt.Cfg.MCP.Lazy()
 	var extras []tools.Tool
-	if lazyMCP {
-		extras = append(extras, mcp.NewLazyTools(rt.MCP)...)
-	} else {
-		extras = append(extras, rt.MCP.Tools()...)
+	if rt.MCP != nil {
+		// Meta tools are required whenever any lazy server exists, even when
+		// mcp.lazy_tools is false: lazy servers' tools can only be reached
+		// through them. The nil-Cfg fail-safe (meta only) is preserved.
+		if !eagerDirect || rt.MCP.HasLazyServers() {
+			extras = append(extras, mcp.NewLazyTools(rt.MCP)...)
+		}
+		if eagerDirect {
+			extras = append(extras, rt.MCP.Tools()...)
+		}
 	}
 	if rt.Store != nil {
 		mt := cron.NewManageTool(rt.Store)

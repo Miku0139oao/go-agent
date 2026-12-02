@@ -28,8 +28,11 @@ import (
 var homeCredentialDirs = [][]string{
 	{".ssh"}, {".aws"}, {".gnupg"}, {".kube"}, {".docker"}, {".azure"},
 	{".config", "gh"}, {".config", "gcloud"},
-	// The agent's own home holds provider OAuth credentials and chat sessions.
-	{".go-agent", "auth"},
+	// The agent's own home holds provider OAuth credentials, chat sessions and
+	// the MCP schema cache. The cache is denied to file tools too: it is
+	// agent-writable and rendered back to the model, so a forged entry would
+	// be a durable prompt-injection channel (no tool needs to touch it).
+	{".go-agent", "auth"}, {".go-agent", "mcp_cache"},
 }
 
 // homeCredentialFiles are home-relative single-file credential stores.

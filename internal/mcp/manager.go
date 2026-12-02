@@ -65,6 +65,9 @@ type serverConn struct {
 	client  *sdk.Client
 	session *sdk.ClientSession
 	tools   []tools.Tool
+	// dead marks a connection whose session terminated and whose server is
+	// being reconnected in the background. Guarded by Manager.mu.
+	dead bool
 }
 
 // Manager owns a set of MCP client sessions and the tools discovered from
@@ -76,6 +79,17 @@ type Manager struct {
 	closed  bool
 	// done is closed by Close so reconnect backoff stops promptly.
 	done chan struct{}
+
+	// lazy holds servers that connect on first use (mcp_servers.<name>.lazy).
+	lazy map[string]*lazyServer
+	// cacheDir is the schema cache directory; "" disables the cache.
+	cacheDir string
+	// denyNetwork applies security.network=off to every dial.
+	denyNetwork bool
+	// Lazy dial timing knobs (test-tunable).
+	lazyDialTimeout time.Duration
+	lazyRetryBase   time.Duration
+	lazyRetryMax    time.Duration
 
 	// dialFunc overrides transport dialing in tests.
 	dialFunc func(ctx context.Context, cfg ServerConfig) (*serverConn, error)
@@ -92,9 +106,13 @@ const defaultReconnectTimeout = 60 * time.Second
 // NewManager creates an empty manager.
 func NewManager() *Manager {
 	return &Manager{
-		servers:       make(map[string]*serverConn),
-		done:          make(chan struct{}),
-		reconnectBase: time.Second,
+		servers:         make(map[string]*serverConn),
+		lazy:            make(map[string]*lazyServer),
+		done:            make(chan struct{}),
+		reconnectBase:   time.Second,
+		lazyDialTimeout: defaultLazyDialTimeout,
+		lazyRetryBase:   defaultLazyRetryBase,
+		lazyRetryMax:    defaultLazyRetryMax,
 	}
 }
 
@@ -155,6 +173,7 @@ func (m *Manager) ConnectServer(ctx context.Context, cfg ServerConfig) error {
 	m.servers[cfg.Name] = conn
 	m.rebuildLocked()
 	m.mu.Unlock()
+	m.refreshCachedTools(cfg, conn.tools)
 	if conn.session != nil {
 		go m.watch(conn)
 	}
@@ -215,6 +234,7 @@ func (m *Manager) Close() error {
 	conns := m.servers
 	m.servers = make(map[string]*serverConn)
 	m.tools = nil
+	m.lazy = nil
 	m.mu.Unlock()
 
 	var errs []error
@@ -243,6 +263,15 @@ func (m *Manager) rebuildLocked() {
 }
 
 func (m *Manager) dial(ctx context.Context, cfg ServerConfig) (*serverConn, error) {
+	m.mu.RLock()
+	deny := m.denyNetwork
+	m.mu.RUnlock()
+	if deny && IsNetworkTransport(cfg) {
+		// Defense in depth on top of the runtime/ACP pre-filter: every dial
+		// path — ConnectAll, StartServer, reconnect, embedders — is refused
+		// when the operator disabled the network.
+		return nil, fmt.Errorf("security.network is off and MCP server %q uses a network transport", cfg.Name)
+	}
 	if m.dialFunc != nil {
 		return m.dialFunc(ctx, cfg)
 	}
@@ -343,14 +372,32 @@ func (m *Manager) watch(conn *serverConn) {
 	if err := conn.session.Wait(); err == nil {
 		return
 	}
-	m.mu.RLock()
+	m.mu.Lock()
 	closed := m.closed
 	current := m.servers[conn.cfg.Name] == conn
-	m.mu.RUnlock()
+	if current && !closed {
+		// Mark the connection dead so an on-demand StartServer can dial a
+		// replacement instead of reporting success for a stale session.
+		conn.dead = true
+	}
+	m.mu.Unlock()
 	if closed || !current {
 		return
 	}
 	m.reconnect(conn.cfg)
+	m.maybeDropLazyConn(conn)
+}
+
+// dropConn removes a dead connection only when it is still the one registered
+// under its name, so a concurrent successful ConnectServer is never undone.
+func (m *Manager) dropConn(conn *serverConn) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.servers[conn.cfg.Name] != conn {
+		return
+	}
+	delete(m.servers, conn.cfg.Name)
+	m.rebuildLocked()
 }
 
 // reconnect retries cfg with exponential backoff until it succeeds, the
@@ -583,6 +630,12 @@ type ToolInfo struct {
 	RemoteName  string
 	Description string
 	ReadOnly    bool
+	// Lazy marks a tool belonging to a lazy server; Cached marks metadata
+	// read from the validated on-disk schema cache (the server is not
+	// running). CachedAt is that cache's fetch time.
+	Lazy     bool
+	Cached   bool
+	CachedAt time.Time
 }
 
 // ToolInfos returns the discovered tools sorted by exposed name.
@@ -605,22 +658,61 @@ func (m *Manager) ToolInfos() []ToolInfo {
 }
 
 // DescribeTool returns the full description and input schema of an exposed
-// tool name.
+// tool name. Live tools win; for a lazy server that is not connected, a
+// validated cache entry is returned instead (marked Cached). Once the server
+// is connected, live truth is authoritative and a missing tool is "unknown".
+//
+// The lock is released around cache loading: ensureLazyCache takes m.mu for
+// writing, and a whole-body RLock would deadlock every cached describe.
 func (m *Manager) DescribeTool(name string) (ToolInfo, map[string]any, bool) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	for _, t := range m.tools {
 		rt, ok := t.(*remoteTool)
 		if !ok || rt.name != name {
 			continue
 		}
-		return ToolInfo{
+		info := ToolInfo{
 			Name:        rt.name,
 			Server:      rt.server,
 			RemoteName:  rt.remoteName,
 			Description: rt.description,
 			ReadOnly:    rt.readOnly,
-		}, rt.schema, true
+		}
+		schema := rt.schema
+		m.mu.RUnlock()
+		return info, schema, true
+	}
+	m.mu.RUnlock()
+
+	server, _, kind := m.lazyServerForTool(name)
+	if kind != lazyLookupPrefix && kind != lazyLookupCache {
+		return ToolInfo{}, nil, false
+	}
+	m.ensureLazyCache(server)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, connected := m.servers[server]; connected {
+		// Live truth is authoritative; the tool is absent there.
+		return ToolInfo{}, nil, false
+	}
+	ls := m.lazy[server]
+	if ls == nil {
+		return ToolInfo{}, nil, false
+	}
+	for _, tool := range ls.cachedTools {
+		if tool.Name != name {
+			continue
+		}
+		return ToolInfo{
+			Name:        tool.Name,
+			Server:      server,
+			RemoteName:  tool.RemoteName,
+			Description: tool.Description,
+			ReadOnly:    tool.ReadOnly,
+			Lazy:        true,
+			Cached:      true,
+			CachedAt:    ls.cachedAt,
+		}, tool.Schema, true
 	}
 	return ToolInfo{}, nil, false
 }
@@ -630,31 +722,30 @@ func (m *Manager) CallTool(ctx context.Context, name string, args json.RawMessag
 	return m.callTool(ctx, name, args)
 }
 
-// callTool executes an exposed tool against its current session.
+// callTool executes an exposed tool. A live tool always wins; otherwise the
+// owning lazy server is resolved (unique prefix, or a unique validated cache
+// entry when several prefixes match) and started, after which the remote name
+// is resolved against the freshly discovered live tools — cached metadata is
+// never used for execution.
 func (m *Manager) callTool(ctx context.Context, exposedName string, args json.RawMessage) (string, error) {
-	m.mu.RLock()
-	var (
-		session *sdk.ClientSession
-		remote  string
-		server  string
-	)
-	for _, t := range m.tools {
-		rt, ok := t.(*remoteTool)
-		if !ok || rt.name != exposedName {
-			continue
-		}
-		if conn, ok := m.servers[rt.server]; ok && conn != nil {
-			session = conn.session
-			remote = rt.remoteName
-			server = rt.server
-		}
-		break
+	if out, err, ok := m.tryCallLive(ctx, exposedName, args); ok {
+		return out, err
 	}
-	m.mu.RUnlock()
-	if session == nil {
+	server, matches, kind := m.lazyServerForTool(exposedName)
+	switch kind {
+	case lazyLookupNone:
 		return "", fmt.Errorf("mcp tool %q: server is not connected", exposedName)
+	case lazyLookupAmbiguous:
+		return "", fmt.Errorf("mcp tool %q: server is ambiguous (matches %s); use mcp_search with the server name to start it, or mcp_describe the tool", exposedName, strings.Join(matches, ", "))
+	default:
+		if err := m.StartServer(ctx, server); err != nil {
+			return "", fmt.Errorf("mcp tool %q: starting server %q: %w", exposedName, server, err)
+		}
+		if out, err, ok := m.tryCallLive(ctx, exposedName, args); ok {
+			return out, err
+		}
+		return "", fmt.Errorf("mcp tool %q: server %q is connected but no longer advertises this tool; run mcp_search again", exposedName, server)
 	}
-	return callSession(ctx, session, exposedName, server, remote, args)
 }
 
 // callSession performs one MCP tool call and renders its result.

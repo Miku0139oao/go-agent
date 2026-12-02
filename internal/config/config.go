@@ -622,6 +622,12 @@ type MCPServerConfig struct {
 	Exclude []string `yaml:"exclude"`
 	// Enabled defaults to true when omitted.
 	Enabled *bool `yaml:"enabled"`
+	// Lazy defers connecting this server until a session first uses one of
+	// its tools (mcp_call, or an exact-name mcp_search). Default false: every
+	// enabled server connects in the background at startup, as before. A lazy
+	// server's tools are always surfaced through the mcp_search/mcp_describe/
+	// mcp_call meta tools, even when mcp.lazy_tools is false.
+	Lazy bool `yaml:"lazy"`
 	// OAuth enables the OAuth 2.1 authorization-code (PKCE) flow for a remote
 	// streamable HTTP server. Tokens are cached in <home>/mcp_tokens.json.
 	OAuth *MCPOAuthConfig `yaml:"oauth,omitempty"`
