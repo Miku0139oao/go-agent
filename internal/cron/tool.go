@@ -50,6 +50,8 @@ func (t *ManageTool) Description() string {
 		"run costs zero tokens. Set no_agent to true to run the prompt itself as a shell command with " +
 		"no LLM, or script to run a separate command. Set timezone to an IANA name such as " +
 		"\"Asia/Taipei\" to evaluate the schedule in that zone (default UTC). " +
+		"Set context_from to ids of other agent jobs whose latest successful output is " +
+		"injected into this job's prompt. " +
 		"A job result of [SILENT] suppresses delivery."
 }
 
@@ -114,6 +116,11 @@ func (t *ManageTool) ParametersSchema() map[string]any {
 				"type":        "string",
 				"description": "Optional chat/channel ID for delivery.",
 			},
+			"context_from": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "IDs of other agent jobs whose most recent successful output is injected into this prompt (max 8). Agent jobs only.",
+			},
 			"allow_dangerous": map[string]any{
 				"type":        "boolean",
 				"description": "Allow dangerous tools while running this job (default false).",
@@ -135,21 +142,22 @@ func (t *ManageTool) ParametersSchema() map[string]any {
 }
 
 type manageArgs struct {
-	Action           string `json:"action"`
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	ScheduleType     string `json:"schedule_type"`
-	ScheduleExpr     string `json:"schedule_expr"`
-	Timezone         string `json:"timezone"`
-	Prompt           string `json:"prompt"`
-	PreCheck         string `json:"pre_check"`
-	PreCheckTrigger  string `json:"pre_check_trigger"`
-	Script           string `json:"script"`
-	NoAgent          bool   `json:"no_agent"`
-	DeliveryPlatform string `json:"delivery_platform"`
-	DeliveryTarget   string `json:"delivery_target"`
-	AllowDangerous   bool   `json:"allow_dangerous"`
-	Limit            int    `json:"limit"`
+	Action           string   `json:"action"`
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	ScheduleType     string   `json:"schedule_type"`
+	ScheduleExpr     string   `json:"schedule_expr"`
+	Timezone         string   `json:"timezone"`
+	Prompt           string   `json:"prompt"`
+	PreCheck         string   `json:"pre_check"`
+	PreCheckTrigger  string   `json:"pre_check_trigger"`
+	Script           string   `json:"script"`
+	NoAgent          bool     `json:"no_agent"`
+	DeliveryPlatform string   `json:"delivery_platform"`
+	DeliveryTarget   string   `json:"delivery_target"`
+	ContextFrom      []string `json:"context_from"`
+	AllowDangerous   bool     `json:"allow_dangerous"`
+	Limit            int      `json:"limit"`
 }
 
 // Execute implements tools.Tool.
@@ -264,6 +272,18 @@ func (t *ManageTool) create(ctx context.Context, args *manageArgs) (string, erro
 		return "", errors.New("cronjob_manage: delivery_platform and delivery_target must be provided together")
 	}
 
+	contextFrom := NormalizeContextFrom(args.ContextFrom)
+	if len(contextFrom) > 0 && (args.NoAgent || script != "") {
+		return "", errors.New("cronjob_manage: context_from requires an agent job")
+	}
+	if len(contextFrom) > 0 {
+		validated, err := ValidateContextFrom(ctx, t.store, "", contextFrom)
+		if err != nil {
+			return "", fmt.Errorf("cronjob_manage: %w", err)
+		}
+		contextFrom = validated
+	}
+
 	if args.AllowDangerous && t.DenyDangerous {
 		return "", errors.New("cronjob_manage: allow_dangerous is prohibited under deny-dangerous approval mode")
 	}
@@ -289,6 +309,7 @@ func (t *ManageTool) create(ctx context.Context, args *manageArgs) (string, erro
 		NoAgent:          args.NoAgent,
 		DeliveryPlatform: platform,
 		DeliveryTarget:   target,
+		ContextFrom:      contextFrom,
 		AllowDangerous:   args.AllowDangerous,
 		Enabled:          true,
 		NextRunAt:        &nextRunAt,

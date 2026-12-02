@@ -502,7 +502,12 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		Status:    "ok",
 	}
 
-	output, skipped, silent, execErr := s.executeJob(ctx, job)
+	output, skipped, silent, contextRuns, execErr := s.executeJob(ctx, job)
+	if len(contextRuns) > 0 {
+		// The cumulative dedupe ledger is persisted with this run. Failed and
+		// retrying attempts record none, so a retry re-injects its context.
+		run.ContextRunIDs = contextRuns
+	}
 	if summary := truncateSummary(output, s.outputLimit()); summary != "" {
 		run.OutputSummary = summary
 	}
@@ -644,43 +649,60 @@ var retryableErrorPatterns = []string{
 // command's stdout into the prompt. silent reports that delivery should be
 // suppressed ([SILENT] or an empty script result); skipped reports that the
 // pre-check decided there is nothing to do.
-func (s *Scheduler) executeJob(ctx context.Context, job *store.CronJob) (output string, skipped, silent bool, err error) {
+//
+// Agent jobs also inject the summaries of other jobs named in ContextFrom.
+// contextRuns is the cumulative dedupe ledger to persist with the run: carried
+// forward for sources that remain referenced, extended only with the runs
+// injected now. Skipped runs carry the previous ledger forward (so a skip does
+// not defeat dedupe); failed runs record none, so a retry re-injects. Script
+// and no_agent jobs cannot have ContextFrom and record none.
+func (s *Scheduler) executeJob(ctx context.Context, job *store.CronJob) (output string, skipped, silent bool, contextRuns map[string]int64, err error) {
 	if job.NoAgent || strings.TrimSpace(job.Script) != "" {
 		command := strings.TrimSpace(job.Script)
 		if command == "" {
 			command = strings.TrimSpace(job.Prompt)
 		}
 		if command == "" {
-			return "", false, false, errors.New("no_agent job has no command")
+			return "", false, false, nil, errors.New("no_agent job has no command")
 		}
 		if err := s.checkCommand(ctx, job, command); err != nil {
-			return "", false, false, fmt.Errorf("script refused: %w", err)
+			return "", false, false, nil, fmt.Errorf("script refused: %w", err)
 		}
 		out, code, runErr := s.runCommand(ctx, job, command, s.scriptTimeout())
 		if runErr != nil {
-			return out, false, false, fmt.Errorf("script: %w", runErr)
+			return out, false, false, nil, fmt.Errorf("script: %w", runErr)
 		}
 		if code != 0 {
-			return out, false, false, fmt.Errorf("script exited with code %d", code)
+			return out, false, false, nil, fmt.Errorf("script exited with code %d", code)
 		}
 		if strings.TrimSpace(out) == "" || IsSilentResponse(out) {
-			return out, false, true, nil
+			return out, false, true, nil, nil
 		}
-		return out, false, false, nil
+		return out, false, false, nil, nil
+	}
+
+	prevIDs, err := s.previousContextLedger(ctx, job.ID)
+	if err != nil {
+		return "", false, false, nil, err
+	}
+	sources, carried, err := s.resolveContextSources(ctx, job, prevIDs)
+	if err != nil {
+		return "", false, false, nil, err
 	}
 
 	wokenJob := job
+	preCheckStdout := ""
 	if command := strings.TrimSpace(job.PreCheck); command != "" {
 		if err := s.checkCommand(ctx, job, command); err != nil {
-			return "", false, false, fmt.Errorf("pre_check refused: %w", err)
+			return "", false, false, nil, fmt.Errorf("pre_check refused: %w", err)
 		}
 		out, code, runErr := s.runCommand(ctx, job, command, s.preCheckTimeout())
 		if runErr != nil {
-			return out, false, false, fmt.Errorf("pre_check: %w", runErr)
+			return out, false, false, nil, fmt.Errorf("pre_check: %w", runErr)
 		}
 		trigger, terr := NormalizePreCheckTrigger(job.PreCheckTrigger)
 		if terr != nil {
-			return out, false, false, fmt.Errorf("pre_check: %w", terr)
+			return out, false, false, nil, fmt.Errorf("pre_check: %w", terr)
 		}
 		wake := code == 0
 		if trigger == PreCheckOnNonzero {
@@ -693,21 +715,40 @@ func (s *Scheduler) executeJob(ctx context.Context, job *store.CronJob) (output 
 			if trimmed := strings.TrimSpace(out); trimmed != "" {
 				summary += "\n\n" + trimmed
 			}
-			return summary, true, false, nil
+			// Persist the carried ledger so the next waking run still dedupes.
+			return summary, true, false, carried, nil
 		}
 		s.logf("cron: job %s pre_check exit %d matched trigger %s; waking agent", job.ID, code, trigger)
-		if trimmed := strings.TrimSpace(out); trimmed != "" {
-			clone := *job
-			clone.Prompt = strings.TrimSpace(job.Prompt) + "\n\n[pre-check output]\n" + trimmed
-			wokenJob = &clone
-		}
+		preCheckStdout = strings.TrimSpace(out)
+	}
+
+	block, injected, err := s.buildContextBlock(ctx, job.ID, sources, prevIDs)
+	if err != nil {
+		return "", false, false, nil, err
+	}
+	nextLedger := mergeContextLedgers(carried, injected)
+
+	parts := []string{strings.TrimSpace(job.Prompt)}
+	if block != "" {
+		parts = append(parts, block)
+	}
+	if preCheckStdout != "" {
+		parts = append(parts, "[pre-check output]\n"+preCheckStdout)
+	}
+	if len(parts) > 1 {
+		clone := *job
+		clone.Prompt = strings.Join(parts, "\n\n")
+		wokenJob = &clone
 	}
 
 	out, execErr := s.Exec(ctx, wokenJob)
-	if execErr == nil && IsSilentResponse(out) {
-		return out, false, true, nil
+	if execErr != nil {
+		return out, false, false, nil, execErr
 	}
-	return out, false, false, execErr
+	if IsSilentResponse(out) {
+		return out, false, true, nextLedger, nil
+	}
+	return out, false, false, nextLedger, nil
 }
 
 // scriptTimeout bounds script/no_agent commands.

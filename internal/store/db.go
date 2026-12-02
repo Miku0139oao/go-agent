@@ -234,6 +234,8 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"sessions", "parent_session_id", `ALTER TABLE sessions ADD COLUMN parent_session_id TEXT DEFAULT ''`},
 		{"sessions", "archived_at", `ALTER TABLE sessions ADD COLUMN archived_at DATETIME DEFAULT NULL`},
 		{"usage_ledger", "credential", `ALTER TABLE usage_ledger ADD COLUMN credential TEXT DEFAULT ''`},
+		{"cron_jobs", "context_from", `ALTER TABLE cron_jobs ADD COLUMN context_from TEXT DEFAULT ''`},
+		{"cron_runs", "context_run_ids", `ALTER TABLE cron_runs ADD COLUMN context_run_ids TEXT DEFAULT ''`},
 	} {
 		exists, err := columnExists(ctx, tx, col.table, col.name)
 		if err != nil {
@@ -367,7 +369,8 @@ var schemaStatements = []string{
 		pre_check_trigger TEXT DEFAULT '',
 		no_agent          INTEGER DEFAULT 0,
 		retry_count       INTEGER DEFAULT 0,
-		last_error_notified TEXT DEFAULT ''
+		last_error_notified TEXT DEFAULT '',
+		context_from      TEXT DEFAULT ''
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_cron_jobs_due
 		ON cron_jobs(enabled, next_run_at)`,
@@ -378,8 +381,11 @@ var schemaStatements = []string{
 		finished_at    DATETIME,
 		status         TEXT NOT NULL,
 		output_summary TEXT DEFAULT '',
-		error          TEXT DEFAULT ''
+		error          TEXT DEFAULT '',
+		context_run_ids TEXT DEFAULT ''
 	)`,
+	`CREATE INDEX IF NOT EXISTS idx_cron_runs_job_status
+		ON cron_runs(job_id, status, id DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_cron_runs_job
 		ON cron_runs(job_id, started_at DESC)`,
 	`CREATE TABLE IF NOT EXISTS usage_ledger (

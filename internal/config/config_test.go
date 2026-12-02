@@ -1156,8 +1156,15 @@ func TestValidateHooks(t *testing.T) {
 		t.Fatalf("plain-http webhook error = %v", err)
 	}
 
-	cfg.Hooks.OnToolBefore = hooks.HookConfig{Command: "check", TimeoutSeconds: 5}
+	cfg.Hooks.OnToolBefore = hooks.HookConfig{}
 	cfg.Hooks.OnCronFail = hooks.HookConfig{Webhook: "https://hooks.example.com/cron"}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "secret_env") {
+		t.Fatalf("unsigned webhook error = %v", err)
+	}
+
+	cfg.Hooks.OnToolBefore = hooks.HookConfig{Command: "check", TimeoutSeconds: 5}
+	cfg.Hooks.OnCronFail = hooks.HookConfig{Webhook: "https://hooks.example.com/cron", SecretEnv: "CRON_HOOK_SECRET"}
+	cfg.Hooks.OnSessionCompress = hooks.HookConfig{Command: "notify-compress"}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid hooks: %v", err)
 	}
@@ -1171,7 +1178,11 @@ func TestHooksYAMLRoundTrip(t *testing.T) {
 		"    args: [\"--json\"]\n" +
 		"    timeout_seconds: 30\n" +
 		"  on_budget_exceed:\n" +
-		"    webhook: https://hooks.example.com/budget\n"
+		"    webhook: https://hooks.example.com/budget\n" +
+		"    secret_env: BUDGET_HOOK_SECRET\n" +
+		"  on_session_compress:\n" +
+		"    webhook: https://hooks.example.com/compress\n" +
+		"    secret_env: COMPRESS_HOOK_SECRET\n"
 	if err := yaml.Unmarshal([]byte(raw), cfg); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
@@ -1179,8 +1190,13 @@ func TestHooksYAMLRoundTrip(t *testing.T) {
 	if after.Command != "notify" || len(after.Args) != 1 || after.Args[0] != "--json" || after.TimeoutSeconds != 30 {
 		t.Fatalf("on_tool_after = %+v", after)
 	}
-	if cfg.Hooks.OnBudgetExceed.Webhook != "https://hooks.example.com/budget" {
+	if cfg.Hooks.OnBudgetExceed.Webhook != "https://hooks.example.com/budget" ||
+		cfg.Hooks.OnBudgetExceed.SecretEnv != "BUDGET_HOOK_SECRET" {
 		t.Fatalf("on_budget_exceed = %+v", cfg.Hooks.OnBudgetExceed)
+	}
+	if cfg.Hooks.OnSessionCompress.Webhook != "https://hooks.example.com/compress" ||
+		cfg.Hooks.OnSessionCompress.SecretEnv != "COMPRESS_HOOK_SECRET" {
+		t.Fatalf("on_session_compress = %+v", cfg.Hooks.OnSessionCompress)
 	}
 }
 

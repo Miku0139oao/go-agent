@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ type cronAddOptions struct {
 	noAgent         bool
 	deliverPlatform string
 	deliverTarget   string
+	contextFrom     []string
 	allowDangerous  bool
 }
 
@@ -70,6 +72,8 @@ func newCronCmd() *cobra.Command {
 		"shell command run instead of the agent (script-only job)")
 	addCmd.Flags().StringVar(&addOpts.deliverPlatform, "deliver-platform", "", "deliver results to whatsapp or discord")
 	addCmd.Flags().StringVar(&addOpts.deliverTarget, "deliver-target", "", "chat/channel ID for delivery")
+	addCmd.Flags().StringSliceVar(&addOpts.contextFrom, "context-from", nil,
+		"comma-separated IDs of other agent jobs whose most recent successful output is injected into this prompt")
 	addCmd.Flags().BoolVar(&addOpts.allowDangerous, "allow-dangerous", false,
 		"allow dangerous commands while this job runs")
 
@@ -194,6 +198,10 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	if (platform == "") != (target == "") {
 		return errors.New("cron add: --deliver-platform and --deliver-target must be provided together")
 	}
+	contextFrom := cron.NormalizeContextFrom(opts.contextFrom)
+	if len(contextFrom) > 0 && (opts.noAgent || script != "") {
+		return errors.New("cron add: --context-from requires an agent job")
+	}
 
 	scheduleType := cron.ScheduleTypeCron
 	if opts.once {
@@ -210,6 +218,14 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	}
 	defer func() { _ = st.Close() }()
 
+	if len(contextFrom) > 0 {
+		validated, err := cron.ValidateContextFrom(context.Background(), st, "", contextFrom)
+		if err != nil {
+			return fmt.Errorf("cron add: %w", err)
+		}
+		contextFrom = validated
+	}
+
 	job := &store.CronJob{
 		Name:             name,
 		ScheduleType:     scheduleType,
@@ -222,6 +238,7 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 		NoAgent:          opts.noAgent,
 		DeliveryPlatform: platform,
 		DeliveryTarget:   target,
+		ContextFrom:      contextFrom,
 		AllowDangerous:   opts.allowDangerous,
 		Enabled:          true,
 		NextRunAt:        &nextRunAt,
@@ -240,6 +257,9 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	fmt.Fprintf(out, "  next run: %s\n", nextRunAt.Local().Format(time.RFC3339))
 	if platform != "" {
 		fmt.Fprintf(out, "  delivery: %s/%s\n", platform, target)
+	}
+	if len(contextFrom) > 0 {
+		fmt.Fprintf(out, "  context from: %s\n", strings.Join(contextFrom, ", "))
 	}
 	if opts.noAgent {
 		fmt.Fprintf(out, "  mode:     no-agent (%s)\n", prompt)
@@ -392,6 +412,18 @@ func printCronRun(cmd *cobra.Command, run *store.CronRun) {
 	}
 	if strings.TrimSpace(run.Error) != "" {
 		fmt.Fprintf(out, "error:   %s\n", run.Error)
+	}
+	if len(run.ContextRunIDs) > 0 {
+		refs := make([]string, 0, len(run.ContextRunIDs))
+		for ref := range run.ContextRunIDs {
+			refs = append(refs, ref)
+		}
+		sort.Strings(refs)
+		parts := make([]string, 0, len(refs))
+		for _, ref := range refs {
+			parts = append(parts, fmt.Sprintf("%s=%d", ref, run.ContextRunIDs[ref]))
+		}
+		fmt.Fprintf(out, "context: %s\n", strings.Join(parts, ","))
 	}
 	if summary := strings.TrimSpace(run.OutputSummary); summary != "" {
 		fmt.Fprintln(out, "output:")

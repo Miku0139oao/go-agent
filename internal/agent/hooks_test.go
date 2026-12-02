@@ -180,3 +180,90 @@ func TestSubagentHooksVetoChildTool(t *testing.T) {
 		t.Fatal("child tool ran despite the on_tool_before veto")
 	}
 }
+
+// TestCompressionHookFiresWithTokenEstimates pins the single
+// on_session_compress emit point: a successful compression asynchronously
+// delivers the summarizer attribution and heuristic token estimates.
+func TestCompressionHookFiresWithTokenEstimates(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	out := filepath.Join(t.TempDir(), "compress.json")
+	t.Setenv("GO_AGENT_HOOK_HELPER", "1")
+	t.Setenv("GO_AGENT_HOOK_OUT", out)
+
+	cfg := h.cfg(&mockProvider{}, nil)
+	cfg.Config.SummaryModel = "summary-model"
+	cfg.Hooks = hooks.New(hooks.Config{
+		OnSessionCompress: hooks.HookConfig{Command: os.Args[0]},
+	})
+	runner, err := NewSessionRunner(ctx, cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+	seedCompressibleHistory(t, h, runner)
+	runner.cfg.SummaryProvider = &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{summaryOK}}
+
+	if _, err := runner.Compress(ctx, func(Event) {}); err != nil {
+		t.Fatalf("Compress: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(out); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("on_session_compress hook never fired")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("read event: %v", err)
+	}
+	var ev hooks.Event
+	if err := json.Unmarshal(data, &ev); err != nil {
+		t.Fatalf("decode event: %v", err)
+	}
+	if ev.Event != hooks.EventSessionCompress || ev.SessionID != runner.SessionID() {
+		t.Fatalf("event = %+v", ev)
+	}
+	if ev.Provider != "mock" || ev.Model != "summary-model" {
+		t.Fatalf("summarizer attribution = %q/%q, want mock/summary-model", ev.Provider, ev.Model)
+	}
+	if ev.CompressedCount == 0 || ev.KeptCount == 0 {
+		t.Fatalf("counts = %d compressed, %d kept", ev.CompressedCount, ev.KeptCount)
+	}
+	if ev.BeforeTokens <= 0 || ev.AfterTokens <= 0 || ev.AfterTokens >= ev.BeforeTokens {
+		t.Fatalf("token estimates = before %d, after %d; want 0 < after < before", ev.BeforeTokens, ev.AfterTokens)
+	}
+}
+
+// TestCompressionHookSilentWhenNothingCompressed pins that the hook does not
+// fire for a no-op compression pass.
+func TestCompressionHookSilentWhenNothingCompressed(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	out := filepath.Join(t.TempDir(), "compress.json")
+	t.Setenv("GO_AGENT_HOOK_HELPER", "1")
+	t.Setenv("GO_AGENT_HOOK_OUT", out)
+
+	cfg := h.cfg(&mockProvider{}, nil)
+	cfg.Hooks = hooks.New(hooks.Config{
+		OnSessionCompress: hooks.HookConfig{Command: os.Args[0]},
+	})
+	runner, err := NewSessionRunner(ctx, cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+	res, err := runner.Compress(ctx, func(Event) {})
+	if err != nil {
+		t.Fatalf("Compress: %v", err)
+	}
+	if res.CompressedCount != 0 {
+		t.Fatalf("CompressedCount = %d", res.CompressedCount)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("hook fired for a no-op compression: %v", err)
+	}
+}

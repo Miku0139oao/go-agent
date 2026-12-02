@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -47,8 +48,11 @@ type CronJob struct {
 	RetryCount int `json:"retry_count,omitempty"`
 	// LastErrorNotified is the error text most recently delivered, used to
 	// dedupe notifications for consecutive identical failures.
-	LastErrorNotified string    `json:"last_error_notified,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
+	LastErrorNotified string `json:"last_error_notified,omitempty"`
+	// ContextFrom lists other jobs whose most recent successful run summary is
+	// injected into this job's prompt. Stored as a JSON array.
+	ContextFrom []string  `json:"context_from,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // CronRun is one execution of a cron job.
@@ -60,6 +64,11 @@ type CronRun struct {
 	Status        string     `json:"status"`
 	OutputSummary string     `json:"output_summary,omitempty"`
 	Error         string     `json:"error,omitempty"`
+	// ContextRunIDs is the dedupe ledger: for every ContextFrom source still
+	// referenced, the id of the source run whose summary has already been
+	// injected. A later run skips a source whose latest successful run id
+	// matches. Stored as a JSON object.
+	ContextRunIDs map[string]int64 `json:"context_run_ids,omitempty"`
 }
 
 const cronJobColumns = `id, name, schedule_type, schedule_expr, prompt,
@@ -70,16 +79,18 @@ const cronJobColumns = `id, name, schedule_type, schedule_expr, prompt,
 	COALESCE(last_status, ''), created_at,
 	COALESCE(timezone, ''), COALESCE(pre_check_trigger, ''),
 	COALESCE(no_agent, 0), COALESCE(retry_count, 0),
-	COALESCE(last_error_notified, '')`
+	COALESCE(last_error_notified, ''), COALESCE(context_from, '')`
 
 const cronRunColumns = `id, job_id, started_at, finished_at,
-	COALESCE(status, ''), COALESCE(output_summary, ''), COALESCE(error, '')`
+	COALESCE(status, ''), COALESCE(output_summary, ''), COALESCE(error, ''),
+	COALESCE(context_run_ids, '')`
 
 func scanCronJob(sc rowScanner) (*CronJob, error) {
 	var (
-		job       CronJob
-		nextRunAt sql.NullTime
-		lastRunAt sql.NullTime
+		job         CronJob
+		nextRunAt   sql.NullTime
+		lastRunAt   sql.NullTime
+		contextFrom string
 	)
 	if err := sc.Scan(
 		&job.ID, &job.Name, &job.ScheduleType, &job.ScheduleExpr, &job.Prompt,
@@ -90,28 +101,91 @@ func scanCronJob(sc rowScanner) (*CronJob, error) {
 		&job.LastStatus, &job.CreatedAt,
 		&job.Timezone, &job.PreCheckTrigger,
 		&job.NoAgent, &job.RetryCount,
-		&job.LastErrorNotified,
+		&job.LastErrorNotified, &contextFrom,
 	); err != nil {
 		return nil, err
 	}
 	job.NextRunAt = nullTimePtr(nextRunAt)
 	job.LastRunAt = nullTimePtr(lastRunAt)
+	refs, err := decodeContextFrom(contextFrom)
+	if err != nil {
+		return nil, err
+	}
+	job.ContextFrom = refs
 	return &job, nil
 }
 
 func scanCronRun(sc rowScanner) (*CronRun, error) {
 	var (
-		run        CronRun
-		finishedAt sql.NullTime
+		run           CronRun
+		finishedAt    sql.NullTime
+		contextRunIDs string
 	)
 	if err := sc.Scan(
 		&run.ID, &run.JobID, &run.StartedAt, &finishedAt,
 		&run.Status, &run.OutputSummary, &run.Error,
+		&contextRunIDs,
 	); err != nil {
 		return nil, err
 	}
 	run.FinishedAt = nullTimePtr(finishedAt)
+	ledger, err := decodeContextRunIDs(contextRunIDs)
+	if err != nil {
+		return nil, err
+	}
+	run.ContextRunIDs = ledger
 	return &run, nil
+}
+
+// decodeContextFrom parses the stored JSON array. Empty means nil; malformed
+// JSON is an error so a corrupt row fails closed instead of silently losing
+// its context references.
+func decodeContextFrom(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var refs []string
+	if err := json.Unmarshal([]byte(raw), &refs); err != nil {
+		return nil, fmt.Errorf("store: invalid context_from JSON: %w", err)
+	}
+	return refs, nil
+}
+
+// encodeContextFrom renders the deduplicated reference list for storage.
+func encodeContextFrom(refs []string) (string, error) {
+	if len(refs) == 0 {
+		return "", nil
+	}
+	data, err := json.Marshal(refs)
+	if err != nil {
+		return "", fmt.Errorf("store: encode context_from: %w", err)
+	}
+	return string(data), nil
+}
+
+// decodeContextRunIDs parses the stored JSON object. Empty means nil;
+// malformed JSON is an error (fail closed).
+func decodeContextRunIDs(raw string) (map[string]int64, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var ledger map[string]int64
+	if err := json.Unmarshal([]byte(raw), &ledger); err != nil {
+		return nil, fmt.Errorf("store: invalid context_run_ids JSON: %w", err)
+	}
+	return ledger, nil
+}
+
+// encodeContextRunIDs renders the dedupe ledger for storage.
+func encodeContextRunIDs(ledger map[string]int64) (string, error) {
+	if len(ledger) == 0 {
+		return "", nil
+	}
+	data, err := json.Marshal(ledger)
+	if err != nil {
+		return "", fmt.Errorf("store: encode context_run_ids: %w", err)
+	}
+	return string(data), nil
 }
 
 func nullTimePtr(nt sql.NullTime) *time.Time {
@@ -135,13 +209,18 @@ func (s *Store) CreateCronJob(ctx context.Context, job *CronJob) error {
 	if job.CreatedAt.IsZero() {
 		job.CreatedAt = nowUTC()
 	}
-	_, err := s.db.ExecContext(ctx,
+	contextFrom, err := encodeContextFrom(job.ContextFrom)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO cron_jobs (
 			id, name, schedule_type, schedule_expr, prompt, pre_check, script,
 			delivery_platform, delivery_target, allow_dangerous, enabled,
 			next_run_at, last_run_at, last_status, created_at,
-			timezone, pre_check_trigger, no_agent, retry_count, last_error_notified
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			timezone, pre_check_trigger, no_agent, retry_count, last_error_notified,
+			context_from
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.ID, job.Name, job.ScheduleType, job.ScheduleExpr, job.Prompt,
 		job.PreCheck, job.Script,
 		job.DeliveryPlatform, job.DeliveryTarget,
@@ -149,7 +228,7 @@ func (s *Store) CreateCronJob(ctx context.Context, job *CronJob) error {
 		formatDBTimePtr(job.NextRunAt), formatDBTimePtr(job.LastRunAt),
 		job.LastStatus, formatDBTime(job.CreatedAt),
 		job.Timezone, job.PreCheckTrigger, boolToInt(job.NoAgent),
-		job.RetryCount, job.LastErrorNotified)
+		job.RetryCount, job.LastErrorNotified, contextFrom)
 	if err != nil {
 		return fmt.Errorf("store: create cron job: %w", err)
 	}
@@ -337,12 +416,17 @@ func (s *Store) RecordCronRun(ctx context.Context, run *CronRun) error {
 	if run.StartedAt.IsZero() {
 		run.StartedAt = nowUTC()
 	}
+	contextRunIDs, err := encodeContextRunIDs(run.ContextRunIDs)
+	if err != nil {
+		return err
+	}
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO cron_runs (
-			job_id, started_at, finished_at, status, output_summary, error
-		) VALUES (?, ?, ?, ?, ?, ?)`,
+			job_id, started_at, finished_at, status, output_summary, error,
+			context_run_ids
+		) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		run.JobID, formatDBTime(run.StartedAt), formatDBTimePtr(run.FinishedAt),
-		run.Status, run.OutputSummary, run.Error)
+		run.Status, run.OutputSummary, run.Error, contextRunIDs)
 	if err != nil {
 		return fmt.Errorf("store: record cron run: %w", err)
 	}
@@ -386,4 +470,26 @@ func (s *Store) ListCronRuns(ctx context.Context, jobID string, limit int) ([]*C
 		return nil, fmt.Errorf("store: list cron runs: %w", err)
 	}
 	return runs, nil
+}
+
+// LatestSuccessfulCronRun returns the newest run of jobID whose status is
+// "ok". It returns ErrNotFound when the job has never succeeded.
+func (s *Store) LatestSuccessfulCronRun(ctx context.Context, jobID string) (*CronRun, error) {
+	if strings.TrimSpace(jobID) == "" {
+		return nil, ErrNotFound
+	}
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+cronRunColumns+`
+		 FROM cron_runs
+		 WHERE job_id = ? AND status = 'ok'
+		 ORDER BY id DESC
+		 LIMIT 1`, jobID)
+	run, err := scanCronRun(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("store: latest successful cron run: %w", err)
+	}
+	return run, nil
 }

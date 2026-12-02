@@ -11,14 +11,20 @@ package hooks
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,10 +34,11 @@ import (
 
 // Event names, matching the config keys.
 const (
-	EventToolBefore   = "on_tool_before"
-	EventToolAfter    = "on_tool_after"
-	EventCronFail     = "on_cron_fail"
-	EventBudgetExceed = "on_budget_exceed"
+	EventToolBefore      = "on_tool_before"
+	EventToolAfter       = "on_tool_after"
+	EventCronFail        = "on_cron_fail"
+	EventBudgetExceed    = "on_budget_exceed"
+	EventSessionCompress = "on_session_compress"
 )
 
 // DefaultTimeout bounds one hook run when timeout_seconds is unset.
@@ -63,15 +70,26 @@ type Event struct {
 	JobName   string `json:"job_name,omitempty"`
 	RunID     int64  `json:"run_id,omitempty"`
 	RunStatus string `json:"run_status,omitempty"`
+	// Compression context (on_session_compress). Provider and Model describe
+	// the summarizer that actually ran, which may be an auxiliary override.
+	Provider        string `json:"provider,omitempty"`
+	Model           string `json:"model,omitempty"`
+	CompressedCount int    `json:"compressed_count,omitempty"`
+	KeptCount       int    `json:"kept_count,omitempty"`
+	BeforeTokens    int    `json:"before_tokens,omitempty"`
+	AfterTokens     int    `json:"after_tokens,omitempty"`
 }
 
 // HookConfig describes one event's hooks. A command and a webhook may both be
 // configured; the command runs first, and for on_tool_before only the command
-// exit status can veto the action.
+// exit status can veto the action. Outbound webhooks are always HMAC-signed:
+// SecretEnv names the environment variable holding the shared secret, read
+// again at every send so it can rotate without a restart.
 type HookConfig struct {
 	Command        string   `yaml:"command,omitempty"`
 	Args           []string `yaml:"args,omitempty"`
 	Webhook        string   `yaml:"webhook,omitempty"`
+	SecretEnv      string   `yaml:"secret_env,omitempty"`
 	TimeoutSeconds int      `yaml:"timeout_seconds,omitempty"`
 }
 
@@ -107,16 +125,23 @@ func (c HookConfig) Validate(name string) error {
 		if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
 			return fmt.Errorf("hooks: %s.webhook must use https (plain http is only allowed for loopback)", name)
 		}
+		if strings.TrimSpace(c.SecretEnv) == "" {
+			return fmt.Errorf("hooks: %s.webhook requires %s.secret_env (outbound webhooks are always HMAC-signed; set the shared secret in the named environment variable)", name, name)
+		}
+	}
+	if strings.TrimSpace(c.SecretEnv) != "" && strings.TrimSpace(c.Webhook) == "" {
+		return fmt.Errorf("hooks: %s.secret_env requires %s.webhook", name, name)
 	}
 	return nil
 }
 
-// Config maps the four lifecycle events to hooks.
+// Config maps the lifecycle events to hooks.
 type Config struct {
-	OnToolBefore   HookConfig `yaml:"on_tool_before"`
-	OnToolAfter    HookConfig `yaml:"on_tool_after"`
-	OnCronFail     HookConfig `yaml:"on_cron_fail"`
-	OnBudgetExceed HookConfig `yaml:"on_budget_exceed"`
+	OnToolBefore      HookConfig `yaml:"on_tool_before"`
+	OnToolAfter       HookConfig `yaml:"on_tool_after"`
+	OnCronFail        HookConfig `yaml:"on_cron_fail"`
+	OnBudgetExceed    HookConfig `yaml:"on_budget_exceed"`
+	OnSessionCompress HookConfig `yaml:"on_session_compress"`
 }
 
 // Validate checks every configured hook.
@@ -129,6 +154,7 @@ func (c Config) Validate() error {
 		{EventToolAfter, c.OnToolAfter},
 		{EventCronFail, c.OnCronFail},
 		{EventBudgetExceed, c.OnBudgetExceed},
+		{EventSessionCompress, c.OnSessionCompress},
 	} {
 		if err := entry.hook.Validate(entry.name); err != nil {
 			return err
@@ -154,12 +180,16 @@ func Truncate(s string) string {
 type Runner struct {
 	cfg    Config
 	client *http.Client
+	// Logger receives asynchronous hook failures. Nil means log.Default().
+	// Failures never reach the turn.
+	Logger *log.Logger
 }
 
 // New returns a runner for cfg, or nil when no hook is configured.
 func New(cfg Config) *Runner {
 	if !cfg.OnToolBefore.Configured() && !cfg.OnToolAfter.Configured() &&
-		!cfg.OnCronFail.Configured() && !cfg.OnBudgetExceed.Configured() {
+		!cfg.OnCronFail.Configured() && !cfg.OnBudgetExceed.Configured() &&
+		!cfg.OnSessionCompress.Configured() {
 		return nil
 	}
 	return &Runner{cfg: cfg, client: &http.Client{
@@ -204,6 +234,48 @@ func (r *Runner) BudgetExceed(ctx context.Context, ev Event) error {
 		return nil
 	}
 	return r.fire(ctx, r.cfg.OnBudgetExceed, EventBudgetExceed, ev, false)
+}
+
+// SessionCompress fires on_session_compress synchronously. It is meant for
+// tests and tools; the agent loop uses SessionCompressAsync.
+func (r *Runner) SessionCompress(ctx context.Context, ev Event) error {
+	if r == nil {
+		return nil
+	}
+	return r.fire(ctx, r.cfg.OnSessionCompress, EventSessionCompress, ev, false)
+}
+
+// SessionCompressAsync fires on_session_compress without blocking the turn.
+// The hook runs detached from ctx cancellation (bounded by twice its own
+// timeout plus one second), recovers panics, and reports failures only to
+// Runner.Logger. It never affects the turn or the model transcript.
+func (r *Runner) SessionCompressAsync(ctx context.Context, ev Event) {
+	if r == nil || !r.cfg.OnSessionCompress.Configured() {
+		return
+	}
+	hook := r.cfg.OnSessionCompress
+	budget := 2*hook.timeout() + time.Second
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				r.logf("hooks: on_session_compress panic: %v", rec)
+			}
+		}()
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+		defer cancel()
+		if err := r.SessionCompress(cctx, ev); err != nil {
+			r.logf("hooks: on_session_compress: %v", err)
+		}
+	}()
+}
+
+// logf reports an asynchronous hook failure to the configured logger.
+func (r *Runner) logf(format string, args ...any) {
+	logger := r.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+	logger.Printf(format, args...)
 }
 
 // fire runs one event's command and webhook. When veto is true, a command
@@ -289,8 +361,22 @@ func (r *Runner) runCommand(ctx context.Context, hook HookConfig, payload []byte
 	return nil
 }
 
-// postWebhook posts the event document.
+// postWebhook posts the event document, HMAC-signed. Signing is mandatory and
+// fail-closed: a missing secret_env or an empty value refuses to send rather
+// than emitting an unsigned (or empty-key-signed) request. The wire format
+// matches the inbound verifier in internal/webhook: X-Webhook-Timestamp plus
+// X-Webhook-Signature "sha256=<hex HMAC-SHA256(secret, timestamp + "." + body)>"
+// over the already-redacted JSON body. The secret is resolved per send so a
+// rotated environment variable takes effect without a restart.
 func (r *Runner) postWebhook(ctx context.Context, hook HookConfig, payload []byte) error {
+	secretEnv := strings.TrimSpace(hook.SecretEnv)
+	if secretEnv == "" {
+		return errors.New("outbound webhooks are always HMAC-signed; secret_env is required")
+	}
+	secret := os.Getenv(secretEnv)
+	if strings.TrimSpace(secret) == "" {
+		return fmt.Errorf("secret_env %s is empty; refusing to send an unsigned webhook", secretEnv)
+	}
 	cctx, cancel := context.WithTimeout(ctx, hook.timeout())
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, http.MethodPost, strings.TrimSpace(hook.Webhook), bytes.NewReader(payload))
@@ -299,6 +385,11 @@ func (r *Runner) postWebhook(ctx context.Context, hook HookConfig, payload []byt
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "go-agent-hooks/1.0")
+	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestamp + "." + string(payload)))
+	req.Header.Set("X-Webhook-Timestamp", timestamp)
+	req.Header.Set("X-Webhook-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	client := r.client
 	if client == nil {
 		client = http.DefaultClient

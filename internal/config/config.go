@@ -1203,6 +1203,17 @@ func (c *Config) registerActiveSecrets() {
 	for _, hook := range c.Webhook.Hooks {
 		redact.RegisterSecret(strings.TrimSpace(os.Getenv(hook.SecretEnv)))
 	}
+	// Outbound hook webhooks are HMAC-signed; their shared secrets must be
+	// redacted from logs and tool output like every other credential.
+	for _, hook := range []hooks.HookConfig{
+		c.Hooks.OnToolBefore,
+		c.Hooks.OnToolAfter,
+		c.Hooks.OnCronFail,
+		c.Hooks.OnBudgetExceed,
+		c.Hooks.OnSessionCompress,
+	} {
+		redact.RegisterSecret(strings.TrimSpace(os.Getenv(hook.SecretEnv)))
+	}
 	for _, entries := range c.Credentials.Providers {
 		for _, entry := range entries {
 			redact.RegisterSecret(strings.TrimSpace(os.Getenv(entry.Env)))

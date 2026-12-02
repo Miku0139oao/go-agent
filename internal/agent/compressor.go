@@ -66,6 +66,11 @@ type CompressionResult struct {
 	Summary string
 	// Usage is the token usage of the summarization completion.
 	Usage llm.Usage
+	// BeforeTokens and AfterTokens are heuristic estimates (EstimateTokens
+	// heuristics, not provider-reported): the transcript that was summarized
+	// and the replacement summary. They are for observability only.
+	BeforeTokens int
+	AfterTokens  int
 }
 
 // imageTokenCost is the fixed context cost attributed to one inline image.
@@ -332,6 +337,7 @@ func CompressSession(ctx context.Context, st *store.Store, provider llm.Provider
 	}
 
 	transcript := renderCompressionTranscript(middle)
+	beforeTokens := estimateTextTokens(transcript)
 	summary, usage, err := summarizeSpan(ctx, provider, model, cfg, transcript)
 	if err != nil {
 		return nil, fmt.Errorf("agent: compress: %w", err)
@@ -349,6 +355,8 @@ func CompressSession(ctx context.Context, st *store.Store, provider llm.Provider
 		KeptCount:       len(msgs) - len(middle) + 1,
 		Summary:         summary,
 		Usage:           usage,
+		BeforeTokens:    beforeTokens,
+		AfterTokens:     estimateTextTokens(summary),
 	}, nil
 }
 

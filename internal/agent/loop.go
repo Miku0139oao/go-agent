@@ -2116,6 +2116,19 @@ func (r *SessionRunner) compress(ctx context.Context, sink EventSink) (*Compress
 		})
 		usage := res.Usage
 		emit(sink, Event{Type: EventUsage, Usage: &usage})
+		// Fire-and-forget observability: a hook failure is logged, never
+		// surfaced into the turn.
+		if r.cfg.Hooks != nil {
+			r.cfg.Hooks.SessionCompressAsync(ctx, hooks.Event{
+				SessionID:       r.session.ID,
+				Provider:        provider.Name(),
+				Model:           model,
+				CompressedCount: res.CompressedCount,
+				KeptCount:       res.KeptCount,
+				BeforeTokens:    res.BeforeTokens,
+				AfterTokens:     res.AfterTokens,
+			})
+		}
 	}
 	return res, nil
 }
