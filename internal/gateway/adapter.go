@@ -72,6 +72,14 @@ type IncomingMessage struct {
 	// MaxImagesPerMessage, each at most MaxImageBytesPerFile.
 	Images []ImageAttachment
 
+	// RouteChatIDs and RouteUserIDs are the normalized profile-route
+	// candidates the adapter collected at event time: the actual chat and
+	// sender first, followed by aliases the adapter could verify (WhatsApp
+	// LID↔PN mappings; Discord carries no aliases). The router falls back to
+	// Target.ChatID/Target.UserID when a list is empty.
+	RouteChatIDs []string
+	RouteUserIDs []string
+
 	// arrival is the message's position in its chat's arrival order, stamped
 	// synchronously by the router's adapter callback before the per-message
 	// goroutine starts; hasArrival reports whether it is set. Without it,
@@ -223,16 +231,44 @@ type Adapter interface {
 // is treated as denied.
 const DefaultApprovalTimeout = 60 * time.Second
 
+// ApprovalScope identifies the one conversation a pending approval belongs to.
+// A reply only resolves a request registered for the same platform, chat and
+// user; every field is required, so a request without a full identity fails
+// closed (nothing can resolve it and it times out as a denial).
+type ApprovalScope struct {
+	Platform string
+	ChatID   string
+	UserID   string
+}
+
+// normalized trims the scope's fields and lowercases the platform.
+func (s ApprovalScope) normalized() ApprovalScope {
+	s.Platform = strings.ToLower(strings.TrimSpace(s.Platform))
+	s.ChatID = strings.TrimSpace(s.ChatID)
+	s.UserID = strings.TrimSpace(s.UserID)
+	return s
+}
+
 // approvalEntry is one pending approval.
 type approvalEntry struct {
-	expectedUserID string
-	ch             chan tools.ApprovalDecision
-	createdAt      time.Time
+	scope     ApprovalScope
+	ch        chan tools.ApprovalDecision
+	createdAt time.Time
+}
+
+// matches reports whether actor may answer this request. Entries registered
+// without a complete scope match nobody (fail closed).
+func (e *approvalEntry) matches(actor ApprovalScope) bool {
+	if e.scope.Platform == "" || e.scope.ChatID == "" || e.scope.UserID == "" {
+		return false
+	}
+	return e.scope == actor
 }
 
 // ApprovalBroker coordinates pending approvals between the command guard and
 // an adapter. It is safe for concurrent use. A short, human-typable ID maps
-// every request to the one person who is allowed to answer it.
+// every request to the one person — in the one chat and on the one platform —
+// who is allowed to answer it.
 type ApprovalBroker struct {
 	mu      sync.Mutex
 	timeout time.Duration
@@ -263,17 +299,19 @@ func (b *ApprovalBroker) Timeout() time.Duration {
 }
 
 // Register adds a pending approval and returns its short ID, a channel that
-// receives the decision, and a cancel func. expectedUserID scopes the request:
-// when non-empty, only that user may resolve it. cancel is idempotent and
-// resolves any waiter with DecisionDeny.
-func (b *ApprovalBroker) Register(expectedUserID string) (string, <-chan tools.ApprovalDecision, func()) {
+// receives the decision, and a cancel func. scope pins the request to one
+// platform, chat and user: only that exact scope may resolve it. A scope with
+// an empty field registers a request nobody can answer. cancel is idempotent
+// and resolves any waiter with DecisionDeny.
+func (b *ApprovalBroker) Register(scope ApprovalScope) (string, <-chan tools.ApprovalDecision, func()) {
+	scope = scope.normalized()
 	b.mu.Lock()
 	id := b.generateID()
 	ch := make(chan tools.ApprovalDecision, 1)
 	b.pending[id] = &approvalEntry{
-		expectedUserID: strings.TrimSpace(expectedUserID),
-		ch:             ch,
-		createdAt:      time.Now(),
+		scope:     scope,
+		ch:        ch,
+		createdAt: time.Now(),
 	}
 	b.mu.Unlock()
 
@@ -308,19 +346,20 @@ func (b *ApprovalBroker) Wait(ctx context.Context, shortID string, ch <-chan too
 	}
 }
 
-// Resolve answers the pending approval shortID on behalf of actorUserID.
-// matched reports whether a request was actually resolved; err is set when the
-// actor is not the requester or the decision is invalid.
-func (b *ApprovalBroker) Resolve(shortID, actorUserID string, decision tools.ApprovalDecision) (matched bool, err error) {
+// Resolve answers the pending approval shortID on behalf of the actor
+// identified by scope (platform, chat and user). matched reports whether a
+// request was actually resolved; err is set when the actor is not the
+// requester or the decision is invalid.
+func (b *ApprovalBroker) Resolve(shortID string, actor ApprovalScope, decision tools.ApprovalDecision) (matched bool, err error) {
 	if !validDecision(decision) {
 		return false, fmt.Errorf("approval: invalid decision %q", decision)
 	}
 	shortID = strings.TrimSpace(shortID)
-	actorUserID = strings.TrimSpace(actorUserID)
+	actor = actor.normalized()
 
 	b.mu.Lock()
 	entry, ok := b.pending[shortID]
-	if ok && entry.expectedUserID != "" && entry.expectedUserID != actorUserID {
+	if ok && !entry.matches(actor) {
 		b.mu.Unlock()
 		return false, fmt.Errorf("approval %s: only the requester may respond", shortID)
 	}
@@ -343,9 +382,10 @@ func (b *ApprovalBroker) Resolve(shortID, actorUserID string, decision tools.App
 // not be forwarded to the agent); replyMsg is a short confirmation to send
 // back, possibly empty.
 //
-// Bare answers ("approve", "yes", "deny", ...) are recognized only when
-// exactly one request is pending for actorUserID.
-func (b *ApprovalBroker) TryParseTextReply(text, actorUserID string) (handled bool, replyMsg string) {
+// Only requests registered for the actor's exact platform, chat and user are
+// visible here; bare answers ("approve", "yes", "deny", ...) are recognized
+// only when exactly one such request is pending.
+func (b *ApprovalBroker) TryParseTextReply(text string, actor ApprovalScope) (handled bool, replyMsg string) {
 	fields := strings.Fields(strings.TrimSpace(text))
 	if len(fields) == 0 || len(fields) > 2 {
 		return false, ""
@@ -354,20 +394,20 @@ func (b *ApprovalBroker) TryParseTextReply(text, actorUserID string) (handled bo
 	if !ok {
 		return false, ""
 	}
-	actorUserID = strings.TrimSpace(actorUserID)
+	actor = actor.normalized()
 
 	// With nothing awaiting approval, "yes" or "no thanks" is ordinary chat
 	// for the agent; parsing it as an approval answer would swallow it.
-	if len(b.pendingIDsFor(actorUserID)) == 0 {
+	if len(b.pendingIDsFor(actor)) == 0 {
 		return false, ""
 	}
 
 	if len(fields) == 1 {
-		ids := b.pendingIDsFor(actorUserID)
+		ids := b.pendingIDsFor(actor)
 		if len(ids) != 1 {
 			return false, ""
 		}
-		matched, err := b.Resolve(ids[0], actorUserID, decision)
+		matched, err := b.Resolve(ids[0], actor, decision)
 		if err != nil {
 			return true, err.Error()
 		}
@@ -378,7 +418,7 @@ func (b *ApprovalBroker) TryParseTextReply(text, actorUserID string) (handled bo
 	}
 
 	id := strings.ToLower(trimReplyToken(fields[1]))
-	matched, err := b.Resolve(id, actorUserID, decision)
+	matched, err := b.Resolve(id, actor, decision)
 	if err != nil {
 		return true, err.Error()
 	}
@@ -388,13 +428,14 @@ func (b *ApprovalBroker) TryParseTextReply(text, actorUserID string) (handled bo
 	return true, approvalDecisionReply(decision)
 }
 
-// pendingIDsFor lists the pending approval IDs actorUserID may answer.
-func (b *ApprovalBroker) pendingIDsFor(actorUserID string) []string {
+// pendingIDsFor lists the pending approval IDs actor may answer.
+func (b *ApprovalBroker) pendingIDsFor(actor ApprovalScope) []string {
+	actor = actor.normalized()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	ids := make([]string, 0, len(b.pending))
 	for id, entry := range b.pending {
-		if entry.expectedUserID == "" || entry.expectedUserID == actorUserID {
+		if entry.matches(actor) {
 			ids = append(ids, id)
 		}
 	}

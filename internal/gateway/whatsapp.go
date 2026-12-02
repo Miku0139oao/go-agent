@@ -189,6 +189,7 @@ type WhatsAppAdapter struct {
 	mu          sync.Mutex
 	client      *whatsmeow.Client
 	ownJID      types.JID
+	ownLID      types.JID
 	onMessage   func(context.Context, IncomingMessage)
 	stop        *stopSignal
 	stopRun     context.CancelFunc
@@ -198,6 +199,8 @@ type WhatsAppAdapter struct {
 	versionRecovery atomic.Bool
 	// audioDownload overrides client.Download for tests.
 	audioDownload func(ctx context.Context, msg *waE2E.AudioMessage) ([]byte, error)
+	// lidAliases overrides client.Store.LIDs for tests.
+	lidAliases lidAliasStore
 
 	sentMu  sync.Mutex
 	sentIDs map[string]struct{}
@@ -294,6 +297,7 @@ func (a *WhatsAppAdapter) Start(ctx context.Context, onMessage func(context.Cont
 	a.versionRecovery.Store(false)
 	a.client = client
 	a.ownJID = *device.ID
+	a.ownLID = device.GetLID()
 	a.stop = stop
 	a.stopRun = cancelRun
 	a.started = true
@@ -322,6 +326,10 @@ func (a *WhatsAppAdapter) Start(ctx context.Context, onMessage func(context.Cont
 			return fmt.Errorf("whatsapp: connect: %w", err)
 		}
 	}
+	// whatsmeow may only learn (or replace) the account LID during connect;
+	// refresh the pre-connect snapshot so LID self-chat works on sessions
+	// paired by older builds.
+	a.refreshOwnIdentity()
 	// Announce availability so contacts see the configured pushname.
 	_ = client.SendPresence(runCtx, types.PresenceAvailable)
 
@@ -358,6 +366,10 @@ func (a *WhatsAppAdapter) handleEvent(ctx context.Context, evt any) {
 	switch v := evt.(type) {
 	case *events.Message:
 		a.handleMessage(ctx, v)
+	case *events.Connected:
+		// Connectivity (re)established: pick up the account identity
+		// whatsmeow updated during the handshake.
+		a.refreshOwnIdentity()
 	case *events.ClientOutdated:
 		// The server rejected this client version (405). whatsmeow disables
 		// its own reconnect for this case, so recover explicitly.
@@ -369,6 +381,25 @@ func (a *WhatsAppAdapter) handleEvent(ctx context.Context, evt any) {
 		a.mu.Unlock()
 		stop.close()
 	}
+}
+
+// refreshOwnIdentity re-reads the account identity whatsmeow maintains on the
+// device store. The account LID is only known after a successful connect: a
+// session paired by an older build starts without one, and the server can
+// invalidate a stored LID that does not match (whatsmeow then clears it). The
+// pre-connect snapshot in Start would otherwise stay empty or stale for the
+// whole run, silently rejecting self-chat messages addressed to the account's
+// own LID.
+func (a *WhatsAppAdapter) refreshOwnIdentity() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.client == nil || a.client.Store == nil {
+		return
+	}
+	if jid := a.client.Store.GetJID(); !jid.IsEmpty() {
+		a.ownJID = jid
+	}
+	a.ownLID = a.client.Store.GetLID()
 }
 
 // handleMessage applies the echo filter and allowlist, then dispatches.
@@ -384,14 +415,20 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 
 	a.mu.Lock()
 	ownJID := a.ownJID
+	ownLID := a.ownLID
 	cb := a.onMessage
 	a.mu.Unlock()
 
-	isSelfChat := info.IsFromMe && ownJID.User != "" &&
-		info.Chat.User == ownJID.User && info.Chat.Server == ownJID.Server
-	if !a.IsAllowed(info.Sender, info.Chat, ownJID, info.IsFromMe) {
+	if !a.IsAllowed(ctx, info.Sender, info.SenderAlt, info.Chat, ownJID, ownLID, info.IsFromMe) {
 		return
 	}
+	// SenderAlt is a stanza claim; it only stands in for the sender's
+	// phone-number identity when the LID store records the same pair. (The
+	// store is whatsmeow's, which also persists the stanza's own claim before
+	// dispatch — see verifiedAlt for the trust model.)
+	alt := a.verifiedAlt(ctx, info.Sender, info.SenderAlt)
+	isSelfChat := info.IsFromMe && (sameJID(info.Chat, ownJID) || sameJID(info.Chat, ownLID))
+
 	text := extractWhatsAppText(evt.Message)
 	caption, mimeType, imageEligible := eligibleWhatsAppImage(evt.Message)
 	if strings.TrimSpace(text) == "" {
@@ -420,11 +457,19 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 		return
 	}
 
-	userID := a.targetUserID(info.Sender, ownJID, info.IsFromMe)
+	userID := a.targetUserID(info.Sender, alt, ownJID, info.IsFromMe)
 	target := Target{Platform: "whatsapp", ChatID: info.Chat.String(), UserID: userID, DisplayName: info.PushName}
 
+	// For messages the account sent itself the recipient is the chat, so a
+	// verified RecipientAlt is one more alias of the chat identity.
+	var chatAlias types.JID
+	if info.IsFromMe {
+		chatAlias = a.verifiedAlt(ctx, info.Chat, info.RecipientAlt)
+	}
+
 	if broker := a.broker; broker != nil {
-		if handled, reply := broker.TryParseTextReply(text, userID); handled {
+		scope := ApprovalScope{Platform: a.Name(), ChatID: target.ChatID, UserID: userID}
+		if handled, reply := broker.TryParseTextReply(text, scope); handled {
 			if strings.TrimSpace(reply) != "" {
 				_ = a.SendText(ctx, target, reply)
 			}
@@ -437,85 +482,124 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 		timestamp = time.Now()
 	}
 	cb(ctx, IncomingMessage{
-		ID:          msgID,
-		Target:      target,
-		Text:        text,
-		IsDM:        !info.IsGroup,
-		IsSelfChat:  isSelfChat,
-		IsMentioned: whatsAppMentioned(evt.Message, text, ownJID),
-		Timestamp:   timestamp,
-		Images:      images,
+		ID:           msgID,
+		Target:       target,
+		Text:         text,
+		IsDM:         !info.IsGroup,
+		IsSelfChat:   isSelfChat,
+		IsMentioned:  whatsAppMentioned(evt.Message, text, ownJID, ownLID),
+		Timestamp:    timestamp,
+		Images:       images,
+		RouteChatIDs: a.routeCandidates(ctx, info.Chat, chatAlias),
+		RouteUserIDs: a.routeCandidates(ctx, info.Sender, alt),
 	})
 }
 
-// whatsAppMentioned reports whether the message @mentions own, either through
-// the message's mention metadata or directly in its text.
-func whatsAppMentioned(msg *waE2E.Message, text string, own types.JID) bool {
-	if own.User == "" {
+// whatsAppMentioned reports whether the message @mentions the account, either
+// through the message's mention metadata or directly in its text. Both the
+// account's phone-number and LID identities count.
+func whatsAppMentioned(msg *waE2E.Message, text string, ownPN, ownLID types.JID) bool {
+	users := make([]string, 0, 2)
+	if ownPN.User != "" {
+		users = append(users, ownPN.User)
+	}
+	if ownLID.User != "" && ownLID.User != ownPN.User {
+		users = append(users, ownLID.User)
+	}
+	if len(users) == 0 {
 		return false
 	}
 	if ext := msg.GetExtendedTextMessage(); ext != nil {
 		if ci := ext.GetContextInfo(); ci != nil {
 			for _, raw := range ci.GetMentionedJID() {
-				if jid, err := types.ParseJID(raw); err == nil && jid.User == own.User {
-					return true
+				jid, ok := normalizeWhatsAppJID(raw)
+				if !ok {
+					continue
+				}
+				for _, user := range users {
+					if jid.User == user {
+						return true
+					}
 				}
 			}
 		}
 	}
-	return strings.Contains(text, "@"+own.User)
+	for _, user := range users {
+		if strings.Contains(text, "@"+user) {
+			return true
+		}
+	}
+	return false
 }
 
-// targetUserID is the stable identity approvals are scoped to. Self-chat
-// messages are attributed to the account itself.
-func (a *WhatsAppAdapter) targetUserID(sender, ownJID types.JID, isFromMe bool) string {
-	if isFromMe && ownJID.User != "" {
-		return ownJID.ToNonAD().String()
+// targetUserID is the stable identity approvals and routes are scoped to. It
+// is always a full JID string, canonicalized to the phone-number (PN)
+// namespace when the store can prove the mapping, so the same person keeps
+// one identity whichever addressing mode their message used. Self-chat
+// messages are attributed to the account's own PN.
+func (a *WhatsAppAdapter) targetUserID(sender, verifiedAlt, ownPN types.JID, isFromMe bool) string {
+	if isFromMe && ownPN.User != "" {
+		return ownPN.ToNonAD().String()
 	}
-	return sender.ToNonAD().String()
+	sender = sender.ToNonAD()
+	if isPhoneJID(sender) {
+		return sender.String()
+	}
+	if alt := verifiedAlt.ToNonAD(); isPhoneJID(alt) {
+		return alt.String()
+	}
+	if sender.User == "" {
+		return ""
+	}
+	return sender.String()
 }
 
 // IsAllowed applies the deny-by-default allowlist:
 //
 //   - messages from other people require a matching AllowedPhones entry
-//     (digits only, punctuation-insensitive) or AllowedJIDs entry;
+//     (digits only, punctuation-insensitive, phone-number JIDs only — LID
+//     numbers are never compared with phone numbers) or an AllowedJIDs entry
+//     matching the user and server of any candidate address;
+//   - the sender's alternate address (SenderAlt) is a candidate only when the
+//     LID store confirms the LID↔PN mapping; an unverified claim never grants
+//     access;
 //   - messages the account sent itself are allowed only when AllowSelfChat is
-//     on and the chat is the account's own self-chat, so the bot never reacts
-//     to messages it sends to other people.
+//     on and the chat is one of the account's own JIDs (PN or LID), so the
+//     bot never reacts to messages it sends to other people;
+//   - status broadcasts and newsletters are always refused, by sender or chat.
 //
 // Device suffixes (:N) never affect the comparison.
-func (a *WhatsAppAdapter) IsAllowed(senderJID, chatJID, ownJID types.JID, isFromMe bool) bool {
+func (a *WhatsAppAdapter) IsAllowed(ctx context.Context, sender, senderAlt, chat, ownPN, ownLID types.JID, isFromMe bool) bool {
 	if a == nil {
 		return false
 	}
 	if isFromMe {
-		if !a.cfg.AllowSelfChat || ownJID.User == "" {
+		if !a.cfg.AllowSelfChat {
 			return false
 		}
-		return chatJID.User == ownJID.User && chatJID.Server == ownJID.Server
+		return sameJID(chat, ownPN) || sameJID(chat, ownLID)
 	}
-	sender := senderJID.ToNonAD()
-	if sender.User == "" {
+	if isBlockedServer(sender.Server) || isBlockedServer(chat.Server) {
 		return false
 	}
-	// Never react to status broadcasts or newsletters (either by sender or chat).
-	switch sender.Server {
-	case types.BroadcastServer, types.NewsletterServer:
-		return false
+	candidates := []types.JID{sender.ToNonAD()}
+	if alt := a.verifiedAlt(ctx, sender, senderAlt); alt.User != "" {
+		candidates = append(candidates, alt)
 	}
-	switch chatJID.Server {
-	case types.BroadcastServer, types.NewsletterServer:
-		return false
-	}
-	if containsNormalizedPhone(a.cfg.AllowedPhones, sender.User) {
-		return true
-	}
-	for _, j := range a.allowed {
-		if !strings.EqualFold(j.user, sender.User) {
+	for _, cand := range candidates {
+		if cand.User == "" || isBlockedServer(cand.Server) {
 			continue
 		}
-		if j.server == "" || strings.EqualFold(j.server, sender.Server) {
+		if isPhoneJID(cand) && containsNormalizedPhone(a.cfg.AllowedPhones, cand.User) {
 			return true
+		}
+		for _, j := range a.allowed {
+			if !strings.EqualFold(j.user, cand.User) {
+				continue
+			}
+			if j.server == "" || strings.EqualFold(j.server, cand.Server) {
+				return true
+			}
 		}
 	}
 	return false
@@ -693,16 +777,17 @@ func buildWhatsAppMediaMessage(media OutboundMedia, up whatsmeow.UploadResponse)
 // RequestApproval sends an approval prompt and waits for a typed reply.
 func (a *WhatsAppAdapter) RequestApproval(ctx context.Context, target Target, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
 	broker := a.broker
-	actor := target.UserID
-	if actor == "" {
-		a.mu.Lock()
-		actor = a.ownJID.ToNonAD().String()
-		a.mu.Unlock()
-	}
 	if broker == nil {
 		return tools.DecisionDeny, errors.New("whatsapp: no approval broker")
 	}
-	shortID, ch, cancel := broker.Register(actor)
+	scope := ApprovalScope{Platform: a.Name(), ChatID: target.ChatID, UserID: target.UserID}
+	if scope.UserID == "" || scope.ChatID == "" {
+		// Fail closed: an approval nobody can be verified to answer must not
+		// fall back to "anyone in the chat" or to the account itself.
+		a.warnf("whatsapp: refusing approval for chat %q: the request has no requester identity", target.ChatID)
+		return tools.DecisionDeny, errors.New("whatsapp: approval target has no requester identity")
+	}
+	shortID, ch, cancel := broker.Register(scope)
 	defer cancel()
 
 	if err := a.SendText(ctx, target, formatApprovalPrompt(req, shortID)); err != nil {
