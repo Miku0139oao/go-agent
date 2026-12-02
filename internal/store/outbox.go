@@ -527,6 +527,34 @@ func (s *Store) ExpireOutbox(ctx context.Context, now time.Time, maxAge time.Dur
 	return expired, pruned, nil
 }
 
+// OutboxEntriesForChat lists the chat's outbox rows in insertion order. It
+// backs diagnostics and the gateway tests' status assertions.
+func (s *Store) OutboxEntriesForChat(ctx context.Context, platform, chatID string) ([]OutboxEntry, error) {
+	if err := s.ensureOutbox(ctx); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+outboxColumns+` FROM gateway_outbox
+		 WHERE platform = ? AND chat_id = ? ORDER BY id`,
+		platform, chatID)
+	if err != nil {
+		return nil, fmt.Errorf("store: outbox entries for chat: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []OutboxEntry
+	for rows.Next() {
+		entry, err := scanOutboxEntry(rows.Scan)
+		if err != nil {
+			return nil, fmt.Errorf("store: outbox entries for chat: %w", err)
+		}
+		out = append(out, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: outbox entries for chat: %w", err)
+	}
+	return out, nil
+}
+
 // ChatOutboxProgressIDs lists the live progress message ids for one chat, so
 // /clear can delete the platform messages before CancelChatOutbox scrubs the
 // rows.

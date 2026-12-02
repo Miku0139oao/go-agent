@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Miku0139oao/go-agent/internal/agent"
@@ -154,6 +155,16 @@ type Router struct {
 	// msgMu guards msgClosed, which refuses new messages once shutdown began.
 	msgMu     sync.Mutex
 	msgClosed bool
+
+	// instanceID identifies this process on outbox rows so a restart can tell
+	// its own claims and live progress rows from a dead process's.
+	instanceID string
+	// now is the outbox clock; tests replace it to control retry scheduling.
+	now func() time.Time
+	// outboxRunning serializes the outbox worker (Start and StartOutbox may
+	// both try to launch it); outboxWG lets Stop wait for it, bounded.
+	outboxRunning atomic.Bool
+	outboxWG      sync.WaitGroup
 }
 
 // chatState is one platform chat's conversation state.
@@ -308,10 +319,12 @@ func NewRouter(cfg RouterConfig) *Router {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	r := &Router{
-		cfg:      cfg,
-		logger:   logger,
-		adapters: make(map[string]Adapter),
-		chats:    make(map[string]*chatState),
+		cfg:        cfg,
+		logger:     logger,
+		adapters:   make(map[string]Adapter),
+		chats:      make(map[string]*chatState),
+		instanceID: newInstanceID(),
+		now:        time.Now,
 	}
 	r.factory = cfg.ProviderFactory
 	if r.factory == nil {
@@ -427,6 +440,10 @@ func (r *Router) Start(ctx context.Context) error {
 	r.msgMu.Lock()
 	r.msgClosed = false
 	r.msgMu.Unlock()
+	// The delivery outbox worker retries failed final/deliver rows and sweeps
+	// progress rows left behind by a previous process. It lives on workCtx so
+	// the drain can still retry while adapters are stopping.
+	r.startOutboxLoop(workCtx)
 	defer func() {
 		r.runMu.Lock()
 		r.runCancel = nil
@@ -563,6 +580,15 @@ func (r *Router) Stop(ctx context.Context) error {
 	case <-waitDone:
 	case <-ctx.Done():
 	}
+	outboxDone := make(chan struct{})
+	go func() {
+		r.outboxWG.Wait()
+		close(outboxDone)
+	}()
+	select {
+	case <-outboxDone:
+	case <-ctx.Done():
+	}
 	return errors.Join(errs...)
 }
 
@@ -576,14 +602,13 @@ func (r *Router) stopWithin(timeout time.Duration) {
 
 // Deliver sends message to targetChatID on platform. Its signature matches
 // cron.DeliveryFunc, so a Router can be handed straight to the cron Scheduler.
+// With gateway.outbox enabled the message is persisted first and retried
+// across restarts; without it (or when the store rejects the enqueue) this is
+// the original fire-and-forget send.
 func (r *Router) Deliver(ctx context.Context, platform, targetChatID, message string) error {
 	platform = strings.TrimSpace(platform)
 	if platform == "" {
 		return errors.New("gateway: deliver: platform is required")
-	}
-	adapter, ok := r.Adapter(platform)
-	if !ok {
-		return fmt.Errorf("gateway: no adapter registered for platform %q", platform)
 	}
 	targetChatID = strings.TrimSpace(targetChatID)
 	if targetChatID == "" {
@@ -592,7 +617,30 @@ func (r *Router) Deliver(ctx context.Context, platform, targetChatID, message st
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return adapter.SendText(ctx, Target{Platform: platform, ChatID: targetChatID}, redact.Redact(message))
+	direct := func() error {
+		adapter, ok := r.Adapter(platform)
+		if !ok {
+			return fmt.Errorf("gateway: no adapter registered for platform %q", platform)
+		}
+		return adapter.SendText(ctx, Target{Platform: platform, ChatID: targetChatID}, redact.Redact(message))
+	}
+	if !r.outboxEnabled() {
+		return direct()
+	}
+	id, err := r.enqueueOutbox(ctx, store.OutboxEntry{
+		IdemKey:  newOutboxKey(store.OutboxKindDeliver),
+		Platform: platform,
+		ChatID:   targetChatID,
+		Kind:     store.OutboxKindDeliver,
+		Body:     message,
+	})
+	if err != nil {
+		// Durability unavailable: behave exactly as before rather than lose
+		// the delivery.
+		r.logf("gateway: outbox: enqueue deliver: %v", err)
+		return direct()
+	}
+	return r.deliverNow(ctx, id)
 }
 
 // HandleMessage processes one authorized incoming message. It is exported so
@@ -817,6 +865,9 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 	)
 	if editable, ok := adapter.(EditableAdapter); ok {
 		live = newLiveTurn(adapter, editable, msg.Target, runner.ModelName(), r.streamEditInterval())
+		// The ledger persists the progress message id and (when enabled)
+		// routes the final answer through the outbox.
+		live.ledger = r
 		ch.setLive(live)
 		live.begin(turnCtx)
 		defer func() {
@@ -841,7 +892,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		live.finish(ctx, replyText, msg.ID, runErr != nil, failureHead(runErr))
 		return
 	}
-	r.reply(ctx, adapter, msg.Target, replyText)
+	r.replyFinal(ctx, adapter, msg.Target, replyText, msg.ID)
 }
 
 // imageParts converts adapter attachments into provider-neutral image parts.
@@ -930,6 +981,15 @@ type liveToolStatus struct {
 	note string
 }
 
+// liveLedger persists a live turn's progress message id and delivers its
+// final answer. *Router implements it; a nil ledger (direct liveTurn
+// constructions in tests) keeps the pre-outbox behavior exactly.
+type liveLedger interface {
+	recordLive(ctx context.Context, target Target, messageID string) int64
+	closeLive(ctx context.Context, rowID int64, cleaned bool)
+	deliverFinal(ctx context.Context, adapter Adapter, target Target, text, replyTo string) bool
+}
+
 // liveTurn keeps one editable "working" message up to date while a turn runs.
 // Updates are coalesced and throttled to at most one edit per interval so a
 // fast token stream cannot exhaust a platform's message-edit rate limit.
@@ -968,6 +1028,12 @@ type liveTurn struct {
 	stopOnce sync.Once
 	wg       sync.WaitGroup
 	now      func() time.Time
+
+	// ledger, when non-nil, persists the live progress row and routes the
+	// final answer through the outbox. liveRowID is 0 when persistence
+	// failed; the turn then behaves as before.
+	ledger    liveLedger
+	liveRowID int64
 }
 
 // newLiveTurn prepares a live view. begin must be called before the turn runs.
@@ -1009,6 +1075,11 @@ func (l *liveTurn) begin(ctx context.Context) {
 		l.lastEdit = l.now()
 	}
 	l.mu.Unlock()
+	if l.ledger != nil && err == nil && id != "" {
+		// Persist the progress message so a restart can remove a message this
+		// process never finished. Detached from turn cancellation (M3).
+		l.liveRowID = l.ledger.recordLive(ctx, l.target, id)
+	}
 	l.wg.Add(1)
 	go l.run()
 }
@@ -1413,10 +1484,26 @@ func (l *liveTurn) finish(ctx context.Context, finalText, replyTo string, failed
 
 	if createErr == nil && messageID != "" {
 		if err := l.editable.EditText(ctx, l.target, messageID, record); err != nil {
-			l.cleanupProgress(ctx, messageID)
+			// The in-place edit failed. Only a successful cleanup closes the
+			// ledger row; when both delete and the warning edit fail, the row
+			// stays live so the restart sweep retries it.
+			if l.cleanupProgress(ctx, messageID) {
+				l.closeLive(ctx, true)
+			}
+		} else {
+			l.closeLive(ctx, false)
 		}
 	}
 	l.sendFinal(ctx, finalText, replyTo)
+}
+
+// closeLive marks the ledger's progress row done (cleaned=false) or cleaned
+// (cleaned=true). Row id 0 (persistence failed) is a no-op.
+func (l *liveTurn) closeLive(ctx context.Context, cleaned bool) {
+	if l.ledger == nil || l.liveRowID == 0 {
+		return
+	}
+	l.ledger.closeLive(ctx, l.liveRowID, cleaned)
 }
 
 // processRecordLocked builds the finished process record. l.mu must be held.
@@ -1451,22 +1538,25 @@ func (l *liveTurn) processRecordLocked(failed bool, reason string) string {
 }
 
 // cleanupProgress removes or neutralizes a progress message whose final edit
-// failed.
-func (l *liveTurn) cleanupProgress(ctx context.Context, messageID string) {
+// failed. It reports whether the message is now gone or neutralized.
+func (l *liveTurn) cleanupProgress(ctx context.Context, messageID string) bool {
 	if deleter, ok := l.adapter.(DeleteAdapter); ok {
 		if err := deleter.DeleteText(ctx, l.target, messageID); err == nil {
-			return
+			return true
 		}
 	}
-	const warning = "⚠️ 本輪已結束，答案見下"
-	_ = l.editable.EditText(ctx, l.target, messageID, warning)
+	return l.editable.EditText(ctx, l.target, messageID, liveRestartNotice) == nil
 }
 
 // sendFinal delivers the answer as a new message. The first chunk carries the
 // reply reference; the rest are plain follow-ups. Adapters without reply
 // support (or messages without an ID, such as cron pushes) fall back to a
-// normal SendText.
+// normal SendText. With a ledger the answer goes through the outbox, which
+// retries when the platform send fails and never sends twice from here.
 func (l *liveTurn) sendFinal(ctx context.Context, text, replyTo string) {
+	if l.ledger != nil && l.ledger.deliverFinal(ctx, l.adapter, l.target, text, replyTo) {
+		return
+	}
 	chunks := ChunkText(text, liveEditMaxRunes)
 	if len(chunks) == 0 {
 		chunks = []string{text}

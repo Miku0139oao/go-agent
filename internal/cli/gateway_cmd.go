@@ -196,6 +196,11 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	if waEnabled || discordEnabled {
 		runErr = router.Start(ctx)
 	} else {
+		// Cron-only mode has no adapters, so Router.Start cannot run; the
+		// outbox worker still needs to expire and prune old rows so the
+		// table stays bounded, and any delivery queued here is retried by a
+		// later process that has the adapter.
+		router.StartOutbox(schedCtx)
 		<-ctx.Done()
 	}
 	cancelSched()

@@ -180,6 +180,10 @@ func runWebhookServe(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	// No adapters are registered here, so the outbox worker runs in
+	// maintenance mode only (expire/prune); deliveries queued by
+	// deliver_to wait for a gateway process that has the adapter.
+	router.StartOutbox(ctx)
 
 	out := cmd.OutOrStdout()
 	fmt.Fprintln(out, "go-agent webhook")

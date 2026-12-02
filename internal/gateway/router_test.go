@@ -64,6 +64,10 @@ type mockAdapter struct {
 	stopped   bool
 	stopCh    chan struct{}
 	stopOnce  sync.Once
+	// failSends makes the next N SendText calls fail after recording them
+	// (outbox retry tests); sendErr, when set, is the error they return.
+	failSends int
+	sendErr   error
 }
 
 func newMockAdapter(name string) *mockAdapter {
@@ -97,7 +101,28 @@ func (a *mockAdapter) SendText(_ context.Context, target Target, text string) er
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.sent = append(a.sent, sentMessage{Target: target, Text: text})
+	if a.failSends > 0 {
+		a.failSends--
+		if a.sendErr != nil {
+			return a.sendErr
+		}
+		return errors.New("mock adapter: send failed")
+	}
 	return nil
+}
+
+// setFailSends makes the next n SendText calls fail.
+func (a *mockAdapter) setFailSends(n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.failSends = n
+}
+
+// setSendErr sets the error a failing SendText returns.
+func (a *mockAdapter) setSendErr(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sendErr = err
 }
 
 func (a *mockAdapter) SendTyping(_ context.Context, target Target) error {
