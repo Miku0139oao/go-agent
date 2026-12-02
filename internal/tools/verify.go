@@ -16,8 +16,16 @@ const shellOutputLimit = 1 << 20 // 1 MiB
 // RunShellCommand executes command through the platform shell (PowerShell on
 // Windows, bash/sh elsewhere) in dir and returns its exit code and combined
 // stdout/stderr. A non-zero exit code is not an error: err is reserved for a
-// command that could not be started or for context cancellation.
+// command that could not be started or for context cancellation. The child
+// inherits the process environment; use RunShellCommandEnv to pass the
+// runtime's own environment (the home's .env plus the process environment).
 func RunShellCommand(ctx context.Context, dir, command string) (int, string, error) {
+	return RunShellCommandEnv(ctx, dir, command, nil)
+}
+
+// RunShellCommandEnv is RunShellCommand with an explicit child environment. A
+// nil env inherits the process environment.
+func RunShellCommandEnv(ctx context.Context, dir, command string, env []string) (int, string, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
 		return -1, "", errors.New("empty command")
@@ -27,6 +35,7 @@ func RunShellCommand(ctx context.Context, dir, command string) (int, string, err
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	cmd.Env = env
 	setProcAttr(cmd)
 	cmd.Cancel = func() error {
 		killProcessTree(cmd)

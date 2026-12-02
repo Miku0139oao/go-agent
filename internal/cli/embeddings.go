@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -29,7 +28,7 @@ func (rt *Runtime) initEmbeddings() error {
 		return errors.New("embeddings: store is not initialized")
 	}
 	keyEnv := strings.TrimSpace(ec.APIKeyEnv)
-	apiKey := strings.TrimSpace(os.Getenv(keyEnv))
+	apiKey := strings.TrimSpace(rt.Env.Get(keyEnv))
 	if apiKey == "" {
 		return fmt.Errorf("embeddings: %s is not set; add it to %s or disable embeddings",
 			keyEnv, rt.Paths.EnvFile)

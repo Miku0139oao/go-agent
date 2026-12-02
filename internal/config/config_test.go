@@ -13,7 +13,8 @@ import (
 )
 
 // preserveEnv snapshots keys and restores them when the test ends, so tests
-// that let LoadEnvFile mutate the process environment stay isolated.
+// that touch the process environment stay isolated. (Loading a home never
+// mutates the process environment; only explicit t.Setenv calls do.)
 func preserveEnv(t *testing.T, keys ...string) {
 	t.Helper()
 	for _, key := range keys {
@@ -103,7 +104,7 @@ func TestNewPathsAndEnsureDirs(t *testing.T) {
 	}
 }
 
-func TestLoadEnvFile(t *testing.T) {
+func TestLoadEnvFileMap(t *testing.T) {
 	const (
 		keyA = "GO_AGENT_TEST_ENV_A"
 		keyB = "GO_AGENT_TEST_ENV_B"
@@ -117,8 +118,7 @@ func TestLoadEnvFile(t *testing.T) {
 		keyJ = "GO_AGENT_TEST_ENV_J"
 		keyK = "GO_AGENT_TEST_ENV_K"
 	)
-	preserveEnv(t, keyB, keyC, keyD, keyE, keyF, keyG, keyH, keyI, keyJ, keyK)
-	t.Setenv(keyA, "already-set")
+	preserveEnv(t, keyA, keyB, keyC, keyD, keyE, keyF, keyG, keyH, keyI, keyJ, keyK)
 	t.Setenv(keyK, "process-wins")
 
 	dir := t.TempDir()
@@ -141,12 +141,13 @@ func TestLoadEnvFile(t *testing.T) {
 	}, "\n")
 	writeFile(t, path, content)
 
-	if err := LoadEnvFile(path); err != nil {
-		t.Fatalf("LoadEnvFile: %v", err)
+	values, err := LoadEnvFileMap(path)
+	if err != nil {
+		t.Fatalf("LoadEnvFileMap: %v", err)
 	}
 
-	want := map[string]string{
-		keyA: "already-set", // pre-set variables are never overwritten
+	wantFile := map[string]string{
+		keyA: "from-file",
 		keyB: "quoted value",
 		keyC: "single quoted",
 		keyD: "spaced value",
@@ -156,20 +157,42 @@ func TestLoadEnvFile(t *testing.T) {
 		keyH: "line1",
 		keyI: "line2",
 		keyJ: "tabbed",
-		keyK: "process-wins",
+		keyK: "from-file",
 	}
-	for key, wantValue := range want {
-		if got := os.Getenv(key); got != wantValue {
-			t.Errorf("%s = %q, want %q", key, got, wantValue)
+	for key, wantValue := range wantFile {
+		if got := values[key]; got != wantValue {
+			t.Errorf("file map %s = %q, want %q", key, got, wantValue)
 		}
+	}
+	// Loading is pure parsing: nothing enters the process environment.
+	for _, key := range []string{keyA, keyB, keyC, keyD, keyE, keyF, keyG, keyH, keyI, keyJ} {
+		if got, ok := os.LookupEnv(key); ok {
+			t.Errorf("%s leaked into the process environment as %q", key, got)
+		}
+	}
+
+	// The resolver prefers the process value but still exposes the file value.
+	resolver := NewEnvResolver(values)
+	if got := resolver.Get(keyK); got != "process-wins" {
+		t.Errorf("resolver %s = %q, want the process value", keyK, got)
+	}
+	if got := resolver.Get(keyA); got != "from-file" {
+		t.Errorf("resolver %s = %q, want the file value", keyA, got)
+	}
+	if _, ok := resolver.Lookup("GO_AGENT_TEST_ENV_ABSENT"); ok {
+		t.Error("resolver resolved an absent key")
 	}
 }
 
-func TestLoadEnvFileMissingAndEmpty(t *testing.T) {
-	if err := LoadEnvFile(filepath.Join(t.TempDir(), "does-not-exist")); err != nil {
+func TestLoadEnvFileMapMissingAndEmpty(t *testing.T) {
+	values, err := LoadEnvFileMap(filepath.Join(t.TempDir(), "does-not-exist"))
+	if err != nil {
 		t.Fatalf("missing file should be nil, got %v", err)
 	}
-	if err := LoadEnvFile(""); err != nil {
+	if len(values) != 0 {
+		t.Fatalf("missing file returned %d values", len(values))
+	}
+	if _, err := LoadEnvFileMap(""); err != nil {
 		t.Fatalf("empty path should be nil, got %v", err)
 	}
 }
@@ -1057,16 +1080,16 @@ func TestFallbackEnabledAndResolveAPIKey(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "openai-conventional")
 	t.Setenv("OPENROUTER_API_KEY", "")
 
-	if got := (FallbackConfig{APIKeyEnv: explicitKey, Provider: "anthropic"}).ResolveAPIKey("openai"); got != "explicit-fallback-key" {
+	if got := (FallbackConfig{APIKeyEnv: explicitKey, Provider: "anthropic"}).ResolveAPIKey(nil, "openai"); got != "explicit-fallback-key" {
 		t.Fatalf("explicit fallback key = %q", got)
 	}
-	if got := (FallbackConfig{Provider: "anthropic"}).ResolveAPIKey("openai"); got != "anthropic-conventional" {
+	if got := (FallbackConfig{Provider: "anthropic"}).ResolveAPIKey(nil, "openai"); got != "anthropic-conventional" {
 		t.Fatalf("anthropic conventional key = %q", got)
 	}
-	if got := (FallbackConfig{}).ResolveAPIKey("openai"); got != "openai-conventional" {
+	if got := (FallbackConfig{}).ResolveAPIKey(nil, "openai"); got != "openai-conventional" {
 		t.Fatalf("default provider key = %q", got)
 	}
-	if got := (FallbackConfig{}).ResolveAPIKey("openrouter"); got != "openai-conventional" {
+	if got := (FallbackConfig{}).ResolveAPIKey(nil, "openrouter"); got != "openai-conventional" {
 		t.Fatalf("openrouter fallback key = %q", got)
 	}
 }
@@ -1081,11 +1104,17 @@ func TestLoadEnvFileRegistersSecrets(t *testing.T) {
 
 	path := filepath.Join(t.TempDir(), ".env")
 	writeFile(t, path, key+"="+value+"\n")
-	if err := LoadEnvFile(path); err != nil {
-		t.Fatalf("LoadEnvFile: %v", err)
+	values, err := LoadEnvFileMap(path)
+	if err != nil {
+		t.Fatalf("LoadEnvFileMap: %v", err)
 	}
-	if got := os.Getenv(key); got != value {
-		t.Fatalf("%s = %q, want %q", key, got, value)
+	// Parsing never mutates the process environment...
+	if _, ok := os.LookupEnv(key); ok {
+		t.Fatalf("%s leaked into the process environment", key)
+	}
+	// ...but the file value is still registered with the redactor.
+	if got := values[key]; got != value {
+		t.Fatalf("parsed %s = %q, want %q", key, got, value)
 	}
 
 	logged := "connecting with " + value + " now"
@@ -1097,17 +1126,21 @@ func TestLoadEnvFileRegistersSecrets(t *testing.T) {
 		t.Fatalf("placeholder missing: %q", redacted)
 	}
 
-	// A value already present in the process environment is still protected:
-	// LoadEnvFile registers the parsed value even though it does not overwrite.
+	// A key already present in the process environment keeps its process value
+	// in the resolver, and the file value is still registered for redaction.
 	const presetKey = "GO_AGENT_TEST_REDACT_PRESET"
 	preserveEnv(t, presetKey)
 	t.Setenv(presetKey, "process-value-12345")
 	writeFile(t, path, presetKey+"=file-value-67890\n")
-	if err := LoadEnvFile(path); err != nil {
-		t.Fatalf("LoadEnvFile preset: %v", err)
+	values, err = LoadEnvFileMap(path)
+	if err != nil {
+		t.Fatalf("LoadEnvFileMap preset: %v", err)
 	}
 	if got := os.Getenv(presetKey); got != "process-value-12345" {
 		t.Fatalf("process env overwritten: %q", got)
+	}
+	if got := NewEnvResolver(values).Get(presetKey); got != "process-value-12345" {
+		t.Fatalf("resolver honored the file over the process value: %q", got)
 	}
 	if got := redact.Default().Redact("x file-value-67890 y"); strings.Contains(got, "file-value-67890") {
 		t.Fatalf("file value for existing key was not registered: %q", got)

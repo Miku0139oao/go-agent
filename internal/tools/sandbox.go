@@ -252,12 +252,18 @@ func ensureDirWithinWorkspace(base, target string) error {
 // DockerBackend runs commands inside a hardened, throwaway Docker container.
 type DockerBackend struct {
 	config DockerSandboxConfig
+	// env supplies the docker CLI's environment (DOCKER_HOST, DOCKER_CONFIG,
+	// the home's .env). Nil means the bare process environment.
+	env EnvResolver
 }
 
 // NewDockerBackend creates a Docker backend, applying safe defaults to cfg.
 func NewDockerBackend(cfg DockerSandboxConfig) *DockerBackend {
 	return &DockerBackend{config: cfg.WithDefaults()}
 }
+
+// SetEnv supplies the environment for the docker CLI subprocess.
+func (b *DockerBackend) SetEnv(env EnvResolver) { b.env = env }
 
 // Name implements ExecBackend.
 func (b *DockerBackend) Name() string { return BackendDocker }
@@ -351,6 +357,7 @@ func (b *DockerBackend) Execute(ctx context.Context, req ExecRequest) (ExecResul
 
 	cmd := exec.CommandContext(runCtx, cfg.DockerBinary, args...)
 	cmd.Stdin = nil
+	cmd.Env = envChild(b.env)
 	out := newBoundedBuffer(maxSandboxOutput)
 	cmd.Stdout = out
 	cmd.Stderr = out

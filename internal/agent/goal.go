@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -93,7 +94,7 @@ func runGoal(ctx context.Context, r *SessionRunner, opts GoalOptions, sink Event
 	}
 	if verify == nil {
 		verify = func(ctx context.Context, command string) (int, string, error) {
-			return runGoalVerify(ctx, r.cfg.WorkingDir, command, timeout)
+			return runGoalVerify(ctx, r.cfg.WorkingDir, command, timeout, r.cfg.Env)
 		}
 	}
 
@@ -171,11 +172,17 @@ func goalCycleLimit(maxCycles int) int {
 	return maxCycles
 }
 
-// runGoalVerify executes the verification command once with a timeout.
-func runGoalVerify(ctx context.Context, dir, command string, timeout time.Duration) (int, string, error) {
+// runGoalVerify executes the verification command once with a timeout. env
+// supplies the runtime environment (process env plus the home's .env); nil
+// inherits the process environment.
+func runGoalVerify(ctx context.Context, dir, command string, timeout time.Duration, env tools.EnvResolver) (int, string, error) {
 	vctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	exitCode, output, err := tools.RunShellCommand(vctx, dir, command)
+	var childEnv []string
+	if env != nil {
+		childEnv = env.ChildEnv(os.Environ())
+	}
+	exitCode, output, err := tools.RunShellCommandEnv(vctx, dir, command, childEnv)
 	if err != nil {
 		if ctx.Err() != nil {
 			return -1, output, ctx.Err()

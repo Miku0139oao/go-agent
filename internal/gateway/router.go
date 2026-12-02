@@ -130,6 +130,9 @@ type RouterConfig struct {
 	// Backend, when non-nil, routes terminal and run_go execution (for both the
 	// agent tools and subagents) through a sandbox such as Docker.
 	Backend tools.ExecBackend
+	// Env supplies the runtime environment to spawned tools (process env plus
+	// the home's .env). Nil means the bare process environment.
+	Env tools.EnvResolver
 	// StreamEditInterval throttles edits of the live progress message on
 	// adapters that implement EditableAdapter. A non-positive value selects
 	// DefaultStreamEditInterval.
@@ -1939,6 +1942,7 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 		Guard:               ch.guard,
 		ProcessManager:      ch.procMgr,
 		Backend:             r.cfg.Backend,
+		Env:                 r.cfg.Env,
 		WorkingDir:          r.cfg.WorkingDir,
 		Source:              ch.platform,
 		ExternalChatID:      ch.chatID,
@@ -2003,6 +2007,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		ScriptBridgeNetwork: cfg.Tools.ScriptBridge.Network,
 		DisableSyntaxCheck:  !cfg.Tools.SyntaxCheckEnabled(),
 		Backend:             r.cfg.Backend,
+		Env:                 r.cfg.Env,
 		// SSH does not see the host workspace; file tools stay only with the
 		// explicit local-tools opt-in (they are not the remote files).
 		AllowUnconfinedFileTools: cfg.Sandbox.SSH.AllowUnconfinedFileTools,

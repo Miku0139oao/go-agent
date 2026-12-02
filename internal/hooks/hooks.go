@@ -177,12 +177,41 @@ func Truncate(s string) string {
 
 // Runner executes configured hooks. The zero value and a nil *Runner are valid
 // and run nothing, so callers can treat the field as optional.
+// EnvResolver supplies the runtime environment to hooks: Get resolves secrets
+// (process first, then the home's .env) and ChildEnv builds the environment for
+// spawned hook commands. config.EnvResolver implements it; nil means the bare
+// process environment.
+type EnvResolver interface {
+	Get(key string) string
+	ChildEnv(base []string) []string
+}
+
 type Runner struct {
 	cfg    Config
 	client *http.Client
+	// env resolves hook secrets and child-process environments for this
+	// runtime. Nil means the bare process environment.
+	env EnvResolver
 	// Logger receives asynchronous hook failures. Nil means log.Default().
 	// Failures never reach the turn.
 	Logger *log.Logger
+}
+
+// SetEnv supplies the runtime environment used for hook secrets and spawned
+// hook commands.
+func (r *Runner) SetEnv(env EnvResolver) {
+	if r != nil {
+		r.env = env
+	}
+}
+
+// envGet resolves one variable through the runtime environment (or the bare
+// process environment when none is configured).
+func (r *Runner) envGet(key string) string {
+	if r != nil && r.env != nil {
+		return r.env.Get(key)
+	}
+	return os.Getenv(key)
 }
 
 // New returns a runner for cfg, or nil when no hook is configured.
@@ -330,6 +359,9 @@ func (r *Runner) runCommand(ctx context.Context, hook HookConfig, payload []byte
 	defer cancel()
 	cmd := procguard.CommandContext(cctx, strings.TrimSpace(hook.Command), hook.Args...)
 	cmd.Stdin = bytes.NewReader(payload)
+	if r.env != nil {
+		cmd.Env = r.env.ChildEnv(os.Environ())
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -373,7 +405,7 @@ func (r *Runner) postWebhook(ctx context.Context, hook HookConfig, payload []byt
 	if secretEnv == "" {
 		return errors.New("outbound webhooks are always HMAC-signed; secret_env is required")
 	}
-	secret := os.Getenv(secretEnv)
+	secret := r.envGet(secretEnv)
 	if strings.TrimSpace(secret) == "" {
 		return fmt.Errorf("secret_env %s is empty; refusing to send an unsigned webhook", secretEnv)
 	}

@@ -47,6 +47,11 @@ type Runtime struct {
 	Paths   config.Paths
 	// Profile is the active profile name recorded in the usage ledger.
 	Profile string
+	// Env resolves environment values for this home: the real process
+	// environment first, then this home's parsed .env (which is never exported
+	// into the process environment). All credential lookups and every spawned
+	// child process environment go through it.
+	Env *config.EnvResolver
 
 	Store         *store.Store
 	Memory        *memory.Store
@@ -224,6 +229,7 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		HomeDir:     home,
 		WorkDir:     workDir,
 		Cfg:         cfg,
+		Env:         cfg.Env,
 		Paths:       paths,
 		Profile:     config.ProfileNameFromHome(home),
 		Store:       st,
@@ -235,11 +241,16 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		AuthStore:    auth.NewStore(paths.AuthDir),
 		Hooks:        hooks.New(cfg.Hooks),
 	}
+	if rt.Hooks != nil {
+		rt.Hooks.SetEnv(rt.Env)
+	}
 	// MCP policy: the network gate applies to every dial path (including
-	// on-demand lazy starts), and lazy servers keep a validated schema cache
-	// under the home directory. Both must be set before connectMCP.
+	// on-demand lazy starts), lazy servers keep a validated schema cache under
+	// the home directory, and stdio servers spawn with this home's environment.
+	// All must be set before connectMCP.
 	rt.MCP.SetDenyNetwork(cfg.Security.NetworkOff())
 	rt.MCP.SetSchemaCacheDir(paths.MCPCacheDir)
+	rt.MCP.SetEnvResolver(rt.Env)
 	for _, warning := range st.Warnings() {
 		rt.addWarning(warning)
 	}
@@ -512,7 +523,7 @@ func (rt *Runtime) buildCredentialPool(kind string) []llm.Credential {
 	pool := make([]llm.Credential, 0, len(entries))
 	for i, entry := range entries {
 		env := strings.TrimSpace(entry.Env)
-		apiKey := strings.TrimSpace(os.Getenv(env))
+		apiKey := strings.TrimSpace(rt.Env.Get(env))
 		if apiKey == "" {
 			rt.addWarning(fmt.Sprintf("credentials.%s[%d]: env %s is unset; skipped", kind, i, env))
 			continue
@@ -590,7 +601,7 @@ func (rt *Runtime) buildFallbackProvider(index int, fb config.FallbackProviderCo
 			err = fmt.Errorf("auth: subscription provider %q is not supported", rt.Cfg.Auth.Provider)
 		}
 	} else {
-		apiKey := fb.ResolveAPIKey()
+		apiKey := fb.ResolveAPIKey(rt.Env)
 		if apiKey == "" && sameProvider && strings.TrimSpace(fb.APIKeyEnv) == "" {
 			apiKey = rt.Cfg.ResolveAPIKey()
 		}
@@ -641,7 +652,7 @@ func (rt *Runtime) buildLegacyFallback() llm.Provider {
 	if baseURL == "" && sameProvider {
 		baseURL = rt.Cfg.BaseURL
 	}
-	apiKey := rt.Cfg.Fallback.ResolveAPIKey(rt.Cfg.Provider)
+	apiKey := rt.Cfg.Fallback.ResolveAPIKey(rt.Env, rt.Cfg.Provider)
 	if apiKey == "" && sameProvider && strings.TrimSpace(rt.Cfg.Fallback.APIKeyEnv) == "" {
 		apiKey = rt.Cfg.ResolveAPIKey()
 	}
@@ -693,6 +704,10 @@ func buildExecBackend(cfg *config.Config) (tools.ExecBackend, error) {
 			ExtraArgs:    cfg.Sandbox.ExtraArgs,
 			DockerBinary: cfg.Sandbox.DockerBinary,
 		})
+		// The docker CLI needs the runtime environment (DOCKER_HOST,
+		// DOCKER_CONFIG, and this home's .env), not whichever home was loaded
+		// last.
+		backend.SetEnv(cfg.Env)
 		if err := backend.Config().Validate(); err != nil {
 			return nil, fmt.Errorf("sandbox: docker backend: %w", err)
 		}
@@ -757,9 +772,11 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 			Transport: cfg.Transport,
 			Command:   cfg.Command,
 			Args:      cfg.Args,
-			Env:       config.ExpandEnvMap(cfg.Env),
-			URL:       config.ExpandEnvString(cfg.URL),
-			Headers:   config.ExpandEnvMap(cfg.Headers),
+			// References resolve against this home's .env before the process
+			// environment, so a profile never inherits the primary's values.
+			Env:       rt.Env.ExpandMap(cfg.Env),
+			URL:       rt.Env.Expand(cfg.URL),
+			Headers:   rt.Env.ExpandMap(cfg.Headers),
 			Include:   cfg.Include,
 			Exclude:   cfg.Exclude,
 			TokenFile: filepath.Join(rt.Paths.Home, "mcp_tokens.json"),
@@ -773,9 +790,9 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 		if cfg.OAuth != nil {
 			serverCfg.OAuth = &mcp.OAuthConfig{
 				ClientID:     strings.TrimSpace(cfg.OAuth.ClientID),
-				ClientSecret: os.Getenv(strings.TrimSpace(cfg.OAuth.ClientSecretEnv)),
+				ClientSecret: rt.Env.Get(strings.TrimSpace(cfg.OAuth.ClientSecretEnv)),
 				Scopes:       cfg.OAuth.Scopes,
-				RedirectURL:  config.ExpandEnvString(cfg.OAuth.RedirectURL),
+				RedirectURL:  rt.Env.Expand(cfg.OAuth.RedirectURL),
 			}
 		}
 		if cfg.Lazy {
@@ -1080,6 +1097,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 	var pm *tools.ProcessManager
 	if rt.ExecBackend == nil {
 		pm = tools.NewProcessManager(workDir, guard)
+		pm.SetEnv(rt.Env)
 		rt.procMu.Lock()
 		rt.procManagers = append(rt.procManagers, pm)
 		rt.procMu.Unlock()
@@ -1110,6 +1128,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		ScriptBridgeNetwork: cfg.Tools.ScriptBridge.Network,
 		DisableSyntaxCheck:  !cfg.Tools.SyntaxCheckEnabled(),
 		Backend:             rt.ExecBackend,
+		Env:                 rt.Env,
 		// SSH cannot see the host workspace; keep the local file tools only
 		// when the operator explicitly opted in (they are not the remote files).
 		AllowUnconfinedFileTools: cfg.Sandbox.SSH.AllowUnconfinedFileTools,

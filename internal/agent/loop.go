@@ -126,6 +126,9 @@ type RunnerConfig struct {
 	ProcessManager *tools.ProcessManager
 	// Backend optionally routes terminal execution through a sandbox (Docker).
 	Backend tools.ExecBackend
+	// Env supplies the runtime environment to spawned tools (process env plus
+	// the home's .env). Nil means the bare process environment.
+	Env tools.EnvResolver
 
 	// NudgeTurns overrides config.Memory.NudgeTurns when > 0.
 	NudgeTurns int
@@ -343,6 +346,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 			ScriptBridgeNetwork: cfg.Config.Tools.ScriptBridge.Network,
 			DisableSyntaxCheck:  !cfg.Config.Tools.SyntaxCheckEnabled(),
 			Backend:             cfg.Backend,
+			Env:                 cfg.Env,
 			// SSH does not see the host workspace; file tools stay only with
 			// the explicit local-tools opt-in (they are not the remote files).
 			AllowUnconfinedFileTools: cfg.Config.Sandbox.SSH.AllowUnconfinedFileTools,

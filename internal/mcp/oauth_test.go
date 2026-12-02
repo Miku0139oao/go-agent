@@ -169,7 +169,7 @@ func TestTransportCarriesOAuthHandler(t *testing.T) {
 		OAuth:     &OAuthConfig{ClientID: "client-id"},
 		TokenFile: filepath.Join(t.TempDir(), "mcp_tokens.json"),
 	}
-	transport, err := transportFor(cfg)
+	transport, err := transportFor(cfg, nil)
 	if err != nil {
 		t.Fatalf("transportFor: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestTransportCarriesOAuthHandler(t *testing.T) {
 	}
 
 	cfg.OAuth = nil
-	plain, err := transportFor(cfg)
+	plain, err := transportFor(cfg, nil)
 	if err != nil {
 		t.Fatalf("plain transportFor: %v", err)
 	}

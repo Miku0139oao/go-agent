@@ -77,8 +77,9 @@ type Result struct {
 // ConfigFrom converts YAML configuration into runtime configuration. Disabled
 // hooks are skipped. Missing secrets, bad templates and bad deliver_to values
 // are reported here. Zero limits fall back to the global value or the built-in
-// default.
-func ConfigFrom(cfg config.WebhookConfig) (Config, error) {
+// default. env resolves secret_env values for this home's .env (nil means the
+// process environment only).
+func ConfigFrom(cfg config.WebhookConfig, env *config.EnvResolver) (Config, error) {
 	out := Config{
 		Listen:             strings.TrimSpace(cfg.Listen),
 		MaxBodyBytes:       cfg.MaxBodyBytes,
@@ -103,7 +104,7 @@ func ConfigFrom(cfg config.WebhookConfig) (Config, error) {
 		}
 	}
 	if envName := strings.TrimSpace(cfg.BearerTokenEnv); envName != "" {
-		token := strings.TrimSpace(os.Getenv(envName))
+		token := strings.TrimSpace(envGet(env, envName))
 		if token == "" {
 			return Config{}, fmt.Errorf("webhook: bearer token variable %s is not set", envName)
 		}
@@ -114,7 +115,7 @@ func ConfigFrom(cfg config.WebhookConfig) (Config, error) {
 		if hookCfg.Enabled != nil && !*hookCfg.Enabled {
 			continue
 		}
-		hook, err := hookFromConfig(hookCfg, out.MaxBodyBytes)
+		hook, err := hookFromConfig(hookCfg, out.MaxBodyBytes, env)
 		if err != nil {
 			return Config{}, err
 		}
@@ -123,8 +124,17 @@ func ConfigFrom(cfg config.WebhookConfig) (Config, error) {
 	return out, nil
 }
 
+// envGet resolves one variable through the home's resolver, falling back to
+// the process environment.
+func envGet(env *config.EnvResolver, key string) string {
+	if env != nil {
+		return env.Get(key)
+	}
+	return os.Getenv(key)
+}
+
 // hookFromConfig resolves one hook configuration.
-func hookFromConfig(cfg config.WebhookHookConfig, globalMaxBody int64) (Hook, error) {
+func hookFromConfig(cfg config.WebhookHookConfig, globalMaxBody int64, env *config.EnvResolver) (Hook, error) {
 	name := strings.TrimSpace(cfg.Name)
 	if name == "" {
 		return Hook{}, errors.New("webhook: hook has an empty name")
@@ -133,7 +143,7 @@ func hookFromConfig(cfg config.WebhookHookConfig, globalMaxBody int64) (Hook, er
 	if secretEnv == "" {
 		return Hook{}, fmt.Errorf("webhook: hook %q: secret_env is empty", name)
 	}
-	secret := strings.TrimSpace(os.Getenv(secretEnv))
+	secret := strings.TrimSpace(envGet(env, secretEnv))
 	if secret == "" {
 		return Hook{}, fmt.Errorf("webhook: hook %q: secret variable %s is not set", name, secretEnv)
 	}

@@ -209,17 +209,49 @@ func TestManagerConnectAllPartialFailure(t *testing.T) {
 }
 
 func TestTransportForValidation(t *testing.T) {
-	if _, err := transportFor(ServerConfig{Name: "x", Transport: "stdio"}); err == nil {
+	if _, err := transportFor(ServerConfig{Name: "x", Transport: "stdio"}, nil); err == nil {
 		t.Fatal("stdio without command was accepted")
 	}
-	if _, err := transportFor(ServerConfig{Name: "x", Transport: "http"}); err == nil {
+	if _, err := transportFor(ServerConfig{Name: "x", Transport: "http"}, nil); err == nil {
 		t.Fatal("http without url was accepted")
 	}
-	if _, err := transportFor(ServerConfig{Name: "x", Transport: "why"}); err == nil {
+	if _, err := transportFor(ServerConfig{Name: "x", Transport: "why"}, nil); err == nil {
 		t.Fatal("unknown transport was accepted")
 	}
-	if _, err := transportFor(ServerConfig{Name: "x", URL: "https://example.com/mcp"}); err != nil {
+	if _, err := transportFor(ServerConfig{Name: "x", URL: "https://example.com/mcp"}, nil); err != nil {
 		t.Fatalf("http transport inferred from URL failed: %v", err)
+	}
+}
+
+// staticMCPEnv is a test EnvResolver that appends one runtime-only value.
+type staticMCPEnv struct{ kv string }
+
+func (e staticMCPEnv) ChildEnv(base []string) []string {
+	return append(append([]string(nil), base...), e.kv)
+}
+
+// TestTransportForStdioUsesRuntimeEnv pins the MCP stdio spawn site: the child
+// environment is the runtime resolver's environment plus the server's own env,
+// with the server's entries winning.
+func TestTransportForStdioUsesRuntimeEnv(t *testing.T) {
+	transport, err := transportFor(ServerConfig{
+		Name:    "x",
+		Command: "some-mcp-server",
+		Env:     map[string]string{"FROM_SERVER": "server-value"},
+	}, staticMCPEnv{kv: "FROM_RUNTIME=runtime-value"})
+	if err != nil {
+		t.Fatalf("transportFor: %v", err)
+	}
+	cmdTransport, ok := transport.(*sdk.CommandTransport)
+	if !ok {
+		t.Fatalf("transport type = %T", transport)
+	}
+	joined := strings.Join(cmdTransport.Command.Env, "\n")
+	if !strings.Contains(joined, "FROM_RUNTIME=runtime-value") {
+		t.Fatalf("stdio env missing the runtime value: %v", cmdTransport.Command.Env)
+	}
+	if !strings.Contains(joined, "FROM_SERVER=server-value") {
+		t.Fatalf("stdio env missing the server value: %v", cmdTransport.Command.Env)
 	}
 }
 

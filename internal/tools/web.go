@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +51,9 @@ type SearchResult struct {
 type WebSearchTool struct {
 	// Backend is one of "auto", "tavily", "brave", "duckduckgo".
 	Backend string
+	// Env resolves TAVILY_API_KEY/BRAVE_API_KEY for this runtime (process
+	// first, then the home's .env). Nil means the process environment.
+	Env EnvResolver
 	// HTTPClient is used for all requests. Defaults to a 20s-timeout client.
 	HTTPClient *http.Client
 	// Endpoint overrides (mainly for tests).
@@ -166,7 +168,7 @@ func (t *WebSearchTool) search(ctx context.Context, query string, maxResults int
 	}
 	var errs []error
 	for _, name := range order {
-		if auto && !backendConfigured(name) {
+		if auto && !t.backendConfigured(name) {
 			continue
 		}
 		results, err := t.searchBackendWithRetry(ctx, name, query, maxResults)
@@ -184,14 +186,14 @@ func (t *WebSearchTool) search(ctx context.Context, query string, maxResults int
 	return nil, backend, errors.Join(errs...)
 }
 
-// backendConfigured reports whether a named backend can run with the current
+// backendConfigured reports whether a named backend can run with the runtime's
 // environment (keys present).
-func backendConfigured(name string) bool {
+func (t *WebSearchTool) backendConfigured(name string) bool {
 	switch name {
 	case SearchBackendTavily:
-		return os.Getenv("TAVILY_API_KEY") != ""
+		return envGet(t.Env, "TAVILY_API_KEY") != ""
 	case SearchBackendBrave:
-		return os.Getenv("BRAVE_API_KEY") != ""
+		return envGet(t.Env, "BRAVE_API_KEY") != ""
 	case SearchBackendDuckDuckGo:
 		return true
 	default:
@@ -289,10 +291,10 @@ func (t *WebSearchTool) resolveBackend() string {
 	backend := strings.ToLower(strings.TrimSpace(t.Backend))
 	switch backend {
 	case "", SearchBackendAuto:
-		if os.Getenv("TAVILY_API_KEY") != "" {
+		if envGet(t.Env, "TAVILY_API_KEY") != "" {
 			return SearchBackendTavily
 		}
-		if os.Getenv("BRAVE_API_KEY") != "" {
+		if envGet(t.Env, "BRAVE_API_KEY") != "" {
 			return SearchBackendBrave
 		}
 		return SearchBackendDuckDuckGo
@@ -318,7 +320,7 @@ func (t *WebSearchTool) endpoint(configured, fallback string) string {
 }
 
 func (t *WebSearchTool) searchTavily(ctx context.Context, query string, maxResults int) ([]SearchResult, error) {
-	apiKey := os.Getenv("TAVILY_API_KEY")
+	apiKey := envGet(t.Env, "TAVILY_API_KEY")
 	if apiKey == "" {
 		return nil, errors.New("web_search: TAVILY_API_KEY is not set")
 	}
@@ -363,7 +365,7 @@ func (t *WebSearchTool) searchTavily(ctx context.Context, query string, maxResul
 }
 
 func (t *WebSearchTool) searchBrave(ctx context.Context, query string, maxResults int) ([]SearchResult, error) {
-	apiKey := os.Getenv("BRAVE_API_KEY")
+	apiKey := envGet(t.Env, "BRAVE_API_KEY")
 	if apiKey == "" {
 		return nil, errors.New("web_search: BRAVE_API_KEY is not set")
 	}

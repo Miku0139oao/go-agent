@@ -22,11 +22,25 @@ const (
 	maxCommandOutput = 64 * 1024
 )
 
+// EnvResolver supplies one runtime's environment to spawned shell commands:
+// ChildEnv builds the child environment from a process snapshot plus the
+// home's .env. config.EnvResolver implements it.
+type EnvResolver interface {
+	ChildEnv(base []string) []string
+}
+
 // runShellCommand executes command through the platform shell with a timeout
 // and returns its combined output and exit code. A non-zero exit is reported
 // through exitCode with a nil error; only a failure to start or a timeout is an
-// error.
+// error. The child inherits the process environment; the scheduler uses
+// runShellCommandEnv to pass the runtime's own environment.
 func runShellCommand(ctx context.Context, command string, timeout time.Duration) (string, int, error) {
+	return runShellCommandEnv(ctx, command, timeout, nil)
+}
+
+// runShellCommandEnv is runShellCommand with an explicit child environment. A
+// nil env inherits the process environment.
+func runShellCommandEnv(ctx context.Context, command string, timeout time.Duration, env []string) (string, int, error) {
 	if strings.TrimSpace(command) == "" {
 		return "", 0, errors.New("cron: empty command")
 	}
@@ -38,6 +52,7 @@ func runShellCommand(ctx context.Context, command string, timeout time.Duration)
 
 	shell, args := cronShell(command)
 	cmd := procguard.CommandContext(runCtx, shell, args...)
+	cmd.Env = env
 	buf := &cappedBuffer{max: maxCommandOutput}
 	cmd.Stdout = buf
 	cmd.Stderr = buf

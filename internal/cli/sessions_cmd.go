@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 
@@ -450,7 +449,7 @@ func runSessionsReindex(cmd *cobra.Command, limit int, reset bool) error {
 		return errors.New("embeddings are disabled; enable them with `go-agent config set embeddings.enabled true`")
 	}
 	keyEnv := strings.TrimSpace(ec.APIKeyEnv)
-	apiKey := strings.TrimSpace(os.Getenv(keyEnv))
+	apiKey := strings.TrimSpace(cfg.Env.Get(keyEnv))
 	if apiKey == "" {
 		return fmt.Errorf("embeddings: %s is not set; add it to your .env file", keyEnv)
 	}

@@ -31,7 +31,13 @@ type TerminalTool struct {
 	shell          string
 	defaultTimeout time.Duration
 	backend        ExecBackend
+	env            EnvResolver
 }
+
+// SetEnv supplies the runtime environment for locally spawned commands (the
+// home's .env plus the process environment). Without it, children inherit the
+// bare process environment.
+func (t *TerminalTool) SetEnv(env EnvResolver) { t.env = env }
 
 // NewTerminalTool creates a terminal tool rooted at workDir. If guard is nil
 // it fails closed to ApprovalDenyDangerous.
@@ -195,6 +201,7 @@ func (t *TerminalTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	cmd := exec.Command(command, shellArgs...)
 	cmd.Dir = dir
 	cmd.Stdin = nil
+	cmd.Env = envChild(t.env)
 	out := newBoundedBuffer(maxTerminalOutput)
 	cmd.Stdout = out
 	cmd.Stderr = out

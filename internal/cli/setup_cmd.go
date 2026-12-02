@@ -234,7 +234,7 @@ func runSetup(cmd *cobra.Command) error {
 	if apiKey != "" {
 		envUpdates[keyEnv] = apiKey
 		fmt.Fprintf(out, "  queued %s for %s\n", keyEnv, paths.EnvFile)
-	} else if strings.TrimSpace(os.Getenv(keyEnv)) != "" {
+	} else if strings.TrimSpace(cfg.Env.Get(keyEnv)) != "" {
 		fmt.Fprintf(out, "  keeping the existing %s\n", keyEnv)
 	} else {
 		fmt.Fprintf(out, "  no key entered; add %s to %s before chatting\n", keyEnv, paths.EnvFile)
@@ -299,7 +299,7 @@ func runSetup(cmd *cobra.Command) error {
 		if enteredToken != "" {
 			envUpdates[envName] = enteredToken
 		} else {
-			probeToken = strings.TrimSpace(os.Getenv(envName))
+			probeToken = strings.TrimSpace(cfg.Env.Get(envName))
 		}
 		suggestedIDs := strings.Join(discord.AllowedUserIDs, ", ")
 		if probeToken != "" {

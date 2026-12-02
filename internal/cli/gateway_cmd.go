@@ -120,6 +120,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		SessionSearcher: rt.SessionSearcher(),
 		ProviderFactory: rt.ProviderFor,
 		Backend:         rt.ExecBackend,
+		Env:             rt.Env,
 		BTWProvider:     rt.BTWProvider,
 		BTWModel:        rt.BTWModel,
 		MCP:             rt.MCP,
@@ -135,7 +136,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		if envName == "" {
 			envName = config.DefaultDiscordTokenEnv
 		}
-		token := strings.TrimSpace(os.Getenv(envName))
+		token := strings.TrimSpace(rt.Env.Get(envName))
 		if token == "" {
 			return fmt.Errorf("gateway: discord is enabled but %s is empty; add it to %s",
 				envName, rt.Paths.EnvFile)
@@ -163,6 +164,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	scheduler := cron.NewScheduler(rt.Store, MakeCronJobExecutor(rt), router.Deliver, 0)
 	scheduler.CheckCommand = rt.CronCommandGate()
 	scheduler.OnFailure = rt.CronFailureHook()
+	scheduler.Env = rt.Env
 
 	enabledJobs, err := rt.Store.ListCronJobs(ctx, true)
 	if err != nil {
@@ -351,7 +353,7 @@ func runGatewayStatus(cmd *cobra.Command) error {
 		envName = config.DefaultDiscordTokenEnv
 	}
 	tokenState := "not set"
-	if strings.TrimSpace(os.Getenv(envName)) != "" {
+	if strings.TrimSpace(cfg.Env.Get(envName)) != "" {
 		tokenState = "set"
 	}
 
@@ -379,7 +381,7 @@ func buildTranscriber(cfg *config.Config, envFile string) (stt.Transcriber, erro
 	if envName == "" {
 		envName = config.DefaultSTTAPIKeyEnv
 	}
-	apiKey := strings.TrimSpace(os.Getenv(envName))
+	apiKey := strings.TrimSpace(cfg.Env.Get(envName))
 	if apiKey == "" {
 		return nil, fmt.Errorf("gateway: stt is enabled but %s is empty; add it to %s", envName, envFile)
 	}

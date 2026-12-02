@@ -73,7 +73,15 @@ type ProcessManager struct {
 	// refused. Values <= 0 fall back to DefaultMaxProcesses. Set it before
 	// starting processes.
 	MaxProcesses int
+
+	// env supplies the runtime environment for spawned processes. Nil means the
+	// bare process environment.
+	env EnvResolver
 }
+
+// SetEnv supplies the runtime environment for spawned processes (the home's
+// .env plus the process environment).
+func (pm *ProcessManager) SetEnv(env EnvResolver) { pm.env = env }
 
 // managedProcess is the mutable state of one background process. Its info
 // field is guarded by ProcessManager.mu.
@@ -140,6 +148,7 @@ func (pm *ProcessManager) Start(ctx context.Context, command, workingDir string)
 	cmd := exec.Command(shell, shellArgs...)
 	cmd.Dir = dir
 	cmd.Stdin = nil
+	cmd.Env = envChild(pm.env)
 	buf := newRingBuffer(logBytes)
 	cmd.Stdout = buf
 	cmd.Stderr = buf

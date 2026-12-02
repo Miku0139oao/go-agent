@@ -53,7 +53,7 @@ func newWebhookCmd() *cobra.Command {
 // newWebhookServer builds the handler and its listener, shared by
 // `gateway start` and `webhook serve`. It returns the number of enabled hooks.
 func newWebhookServer(rt *Runtime, deliver webhook.DeliveryFunc, logger *slog.Logger) (*webhook.Server, *webhook.Handler, int, error) {
-	cfg, err := webhook.ConfigFrom(rt.Cfg.Webhook)
+	cfg, err := webhook.ConfigFrom(rt.Cfg.Webhook, rt.Cfg.Env)
 	if err != nil {
 		return nil, nil, 0, err
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -188,11 +187,11 @@ under the skills directory. The curator also never touches a locked skill.`,
 // runSkillsInstall downloads and installs skills from a GitHub source into the
 // configured skills directory.
 func runSkillsInstall(cmd *cobra.Command, source string, opts skills.InstallOptions) error {
-	_, paths, err := loadConfigForHome(cmd)
+	cfg, paths, err := loadConfigForHome(cmd)
 	if err != nil {
 		return err
 	}
-	if base := strings.TrimSpace(os.Getenv(skillsArchiveBaseURLEnv)); base != "" {
+	if base := strings.TrimSpace(cfg.Env.Get(skillsArchiveBaseURLEnv)); base != "" {
 		opts.ArchiveBaseURL = base
 	}
 	ctx := cmd.Context()

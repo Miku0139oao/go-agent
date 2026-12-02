@@ -46,7 +46,15 @@ type RunGoTool struct {
 	// tools through the bridge; scripts that reference agentBridge are then
 	// dangerous and need approval.
 	bridgeNetwork bool
+	// env supplies the runtime environment for local `go run` processes. Nil
+	// means the bare process environment (still secret-scrubbed).
+	env EnvResolver
 }
+
+// SetEnv supplies the runtime environment for locally spawned scripts (the
+// home's .env plus the process environment). Secret-named variables are still
+// scrubbed from the child regardless.
+func (t *RunGoTool) SetEnv(env EnvResolver) { t.env = env }
 
 // HasGoToolchain reports whether a "go" binary is available on PATH.
 func HasGoToolchain() bool {
@@ -491,10 +499,14 @@ func runGoScratchBase() string {
 	return sub
 }
 
-func scrubbedHostEnv() []string {
-	env := os.Environ()
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
+// scrubbedEnv returns base (the process environment when nil) without
+// secret-named variables.
+func scrubbedEnv(base []string) []string {
+	if base == nil {
+		base = os.Environ()
+	}
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
 		key, _, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
@@ -524,7 +536,7 @@ func (t *RunGoTool) executeLocal(ctx context.Context, scriptFiles []string, scri
 	cmd := exec.Command("go", cmdArgs...)
 	cmd.Dir = dir
 	cmd.Stdin = nil
-	cmd.Env = append(scrubbedHostEnv(), extraEnv...)
+	cmd.Env = append(scrubbedEnv(envChild(t.env)), extraEnv...)
 	out := newBoundedBuffer(runGoMaxOutput)
 	cmd.Stdout = out
 	cmd.Stderr = out

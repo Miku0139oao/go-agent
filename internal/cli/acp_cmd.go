@@ -102,6 +102,7 @@ func (b *acpBackend) openSession(ctx context.Context, resumeID, cwd string, serv
 	if len(servers) > 0 {
 		mgr = mcp.NewManager()
 		mgr.SetDenyNetwork(b.rt.Cfg.Security.NetworkOff())
+		mgr.SetEnvResolver(b.rt.Env)
 		cfgs := make([]mcp.ServerConfig, 0, len(servers))
 		for _, spec := range servers {
 			cfg := mcpConfigFromACP(spec)

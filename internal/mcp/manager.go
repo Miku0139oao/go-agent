@@ -70,6 +70,14 @@ type serverConn struct {
 	dead bool
 }
 
+// EnvResolver supplies one runtime's environment to spawned stdio servers:
+// ChildEnv builds the subprocess environment (the process snapshot plus the
+// home's .env, process values winning). config.EnvResolver implements it; nil
+// means the bare process environment plus the server's own configured env.
+type EnvResolver interface {
+	ChildEnv(base []string) []string
+}
+
 // Manager owns a set of MCP client sessions and the tools discovered from
 // them. It is safe for concurrent use.
 type Manager struct {
@@ -79,6 +87,9 @@ type Manager struct {
 	closed  bool
 	// done is closed by Close so reconnect backoff stops promptly.
 	done chan struct{}
+	// env is the runtime environment for stdio servers; nil means the bare
+	// process environment. Guarded by mu.
+	env EnvResolver
 
 	// lazy holds servers that connect on first use (mcp_servers.<name>.lazy).
 	lazy map[string]*lazyServer
@@ -262,9 +273,18 @@ func (m *Manager) rebuildLocked() {
 	m.tools = all
 }
 
+// SetEnvResolver supplies the runtime environment used to spawn stdio
+// servers. It must be called before connecting.
+func (m *Manager) SetEnvResolver(env EnvResolver) {
+	m.mu.Lock()
+	m.env = env
+	m.mu.Unlock()
+}
+
 func (m *Manager) dial(ctx context.Context, cfg ServerConfig) (*serverConn, error) {
 	m.mu.RLock()
 	deny := m.denyNetwork
+	env := m.env
 	m.mu.RUnlock()
 	if deny && IsNetworkTransport(cfg) {
 		// Defense in depth on top of the runtime/ACP pre-filter: every dial
@@ -275,7 +295,7 @@ func (m *Manager) dial(ctx context.Context, cfg ServerConfig) (*serverConn, erro
 	if m.dialFunc != nil {
 		return m.dialFunc(ctx, cfg)
 	}
-	transport, err := transportFor(cfg)
+	transport, err := transportFor(cfg, env)
 	if err != nil {
 		return nil, err
 	}
@@ -459,7 +479,7 @@ func (m *Manager) sleepReconnect(d time.Duration) bool {
 	}
 }
 
-func transportFor(cfg ServerConfig) (sdk.Transport, error) {
+func transportFor(cfg ServerConfig, env EnvResolver) (sdk.Transport, error) {
 	transport := strings.ToLower(strings.TrimSpace(cfg.Transport))
 	if transport == "" {
 		switch {
@@ -475,7 +495,11 @@ func transportFor(cfg ServerConfig) (sdk.Transport, error) {
 			return nil, errors.New("stdio transport requires a command")
 		}
 		cmd := exec.Command(cfg.Command, cfg.Args...)
-		cmd.Env = mergedEnv(os.Environ(), cfg.Env)
+		base := os.Environ()
+		if env != nil {
+			base = env.ChildEnv(base)
+		}
+		cmd.Env = mergedEnv(base, cfg.Env)
 		return &sdk.CommandTransport{Command: cmd}, nil
 	case "http", "streamable-http", "streamable":
 		if strings.TrimSpace(cfg.URL) == "" {

@@ -25,7 +25,7 @@ func TestConfigFromResolvesDefaultsAndSecrets(t *testing.T) {
 			SecretEnv: "TEST_HOOK_SECRET",
 			Prompt:    "payload {{.Body}}",
 		}},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("ConfigFrom: %v", err)
 	}
@@ -54,7 +54,7 @@ func TestConfigFromResolvesDefaultsAndSecrets(t *testing.T) {
 }
 
 func TestConfigFromZeroValuesUseDefaults(t *testing.T) {
-	cfg, err := ConfigFrom(config.WebhookConfig{})
+	cfg, err := ConfigFrom(config.WebhookConfig{}, nil)
 	if err != nil {
 		t.Fatalf("ConfigFrom(zero): %v", err)
 	}
@@ -79,7 +79,7 @@ func TestConfigFromSkipsDisabledHooks(t *testing.T) {
 			Prompt:  "x",
 			Enabled: &disabled,
 		}},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("ConfigFrom: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestConfigFromErrors(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := ConfigFrom(tc.cfg)
+			_, err := ConfigFrom(tc.cfg, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("err = %v, want it to mention %q", err, tc.want)
 			}
@@ -127,7 +127,7 @@ func TestConfigFromParsesDeliverTo(t *testing.T) {
 		Hooks: []config.WebhookHookConfig{{
 			Name: "push", SecretEnv: "PATH", Prompt: "x", DeliverTo: "WhatsApp:123@s.whatsapp.net",
 		}},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("ConfigFrom: %v", err)
 	}

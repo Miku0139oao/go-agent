@@ -234,6 +234,11 @@ type Config struct {
 	// Hooks run external commands or webhooks on lifecycle events: before and
 	// after tool calls, cron failures and budget breaches.
 	Hooks hooks.Config `yaml:"hooks"`
+	// Env resolves $VAR references and credentials for this home: the parsed
+	// .env file plus the process environment. It is not serialized; config.Load
+	// always sets it, and a nil resolver behaves like the bare process
+	// environment (tests, zero-valued Configs).
+	Env *EnvResolver `yaml:"-"`
 }
 
 // CompressionConfig controls safe context compression.
@@ -611,13 +616,14 @@ func (f FallbackConfig) Enabled() bool {
 // An explicit APIKeyEnv wins when it names a non-empty environment variable.
 // Otherwise the fallback provider's conventional variables are consulted,
 // where an empty fallback Provider means defaultProvider — normally the
-// primary provider, whose key is already in the environment.
-func (f FallbackConfig) ResolveAPIKey(defaultProvider string) string {
+// primary provider, whose key is already in the environment. env carries the
+// home's .env resolver (nil means process environment only).
+func (f FallbackConfig) ResolveAPIKey(env *EnvResolver, defaultProvider string) string {
 	provider := strings.TrimSpace(f.Provider)
 	if provider == "" {
 		provider = strings.TrimSpace(defaultProvider)
 	}
-	return resolveAPIKeyFromEnv(f.APIKeyEnv, provider)
+	return resolveAPIKeyFromEnv(env, f.APIKeyEnv, provider)
 }
 
 // CredentialConfig is one API key slot in a provider's ordered pool. Only the
@@ -1284,17 +1290,23 @@ func DefaultConfig() *Config {
 	}
 }
 
-// Load reads homeDir/.env (into the process environment) and
-// homeDir/config.yaml, merging both over the defaults. A missing config file
-// yields the defaults. Load does not create directories; call
-// NewPaths(homeDir).EnsureDirs first when the home may not exist yet.
+// Load reads homeDir/.env and homeDir/config.yaml, merging both over the
+// defaults. A missing config file yields the defaults. Load does not create
+// directories; call NewPaths(homeDir).EnsureDirs first when the home may not
+// exist yet.
+//
+// Loading never mutates the process environment: the .env file is parsed into
+// an EnvResolver stored on the returned Config, so several homes can be loaded
+// in one process without leaking values between them.
 func Load(homeDir string) (*Config, Paths, error) {
 	paths := NewPaths(homeDir)
-	if err := LoadEnvFile(paths.EnvFile); err != nil {
+	fileEnv, err := LoadEnvFileMap(paths.EnvFile)
+	if err != nil {
 		return nil, paths, fmt.Errorf("config: load %s: %w", paths.EnvFile, err)
 	}
 
 	cfg := DefaultConfig()
+	cfg.Env = NewEnvResolver(fileEnv)
 	data, err := os.ReadFile(paths.ConfigFile)
 	switch {
 	case err == nil:
@@ -1321,12 +1333,12 @@ func Load(homeDir string) (*Config, Paths, error) {
 // GO_AGENT_CONFIG_LENIENT=1 to restore the old lenient behavior.
 func decodeConfigYAML(data []byte, cfg *Config) error {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(!lenientConfigEnv())
+	dec.KnownFields(!lenientConfigEnv(cfg.Env))
 	return dec.Decode(cfg)
 }
 
-func lenientConfigEnv() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("GO_AGENT_CONFIG_LENIENT"))) {
+func lenientConfigEnv(env *EnvResolver) bool {
+	switch strings.ToLower(strings.TrimSpace(env.Get("GO_AGENT_CONFIG_LENIENT"))) {
 	case "1", "true", "yes":
 		return true
 	default:
@@ -1334,25 +1346,39 @@ func lenientConfigEnv() bool {
 	}
 }
 
-// registerActiveSecrets ensures configured credentials coming from the process
-// environment (even when no .env file is present) are registered for redaction.
+// envGet resolves one environment variable for this config: the home's
+// resolver when present (process first, then .env), else the bare process
+// environment.
+func (c *Config) envGet(key string) string {
+	if c == nil || key == "" {
+		return ""
+	}
+	if c.Env != nil {
+		return c.Env.Get(key)
+	}
+	return os.Getenv(key)
+}
+
+// registerActiveSecrets ensures configured credentials are registered for
+// redaction, including .env-only values that never enter the process
+// environment: every lookup goes through the config's EnvResolver.
 func (c *Config) registerActiveSecrets() {
 	if c == nil {
 		return
 	}
 	for _, secret := range []string{
 		c.ResolveAPIKey(),
-		c.Fallback.ResolveAPIKey(c.Provider),
-		os.Getenv(c.Gateway.Discord.TokenEnv),
-		os.Getenv("TAVILY_API_KEY"),
-		os.Getenv("BRAVE_API_KEY"),
-		os.Getenv(c.Webhook.BearerTokenEnv),
-		os.Getenv(strings.TrimSpace(c.Embeddings.APIKeyEnv)),
+		c.Fallback.ResolveAPIKey(c.Env, c.Provider),
+		c.envGet(c.Gateway.Discord.TokenEnv),
+		c.envGet("TAVILY_API_KEY"),
+		c.envGet("BRAVE_API_KEY"),
+		c.envGet(c.Webhook.BearerTokenEnv),
+		c.envGet(strings.TrimSpace(c.Embeddings.APIKeyEnv)),
 	} {
 		redact.RegisterSecret(strings.TrimSpace(secret))
 	}
 	for _, hook := range c.Webhook.Hooks {
-		redact.RegisterSecret(strings.TrimSpace(os.Getenv(hook.SecretEnv)))
+		redact.RegisterSecret(strings.TrimSpace(c.envGet(hook.SecretEnv)))
 	}
 	// Outbound hook webhooks are HMAC-signed; their shared secrets must be
 	// redacted from logs and tool output like every other credential.
@@ -1363,15 +1389,15 @@ func (c *Config) registerActiveSecrets() {
 		c.Hooks.OnBudgetExceed,
 		c.Hooks.OnSessionCompress,
 	} {
-		redact.RegisterSecret(strings.TrimSpace(os.Getenv(hook.SecretEnv)))
+		redact.RegisterSecret(strings.TrimSpace(c.envGet(hook.SecretEnv)))
 	}
 	for _, entries := range c.Credentials.Providers {
 		for _, entry := range entries {
-			redact.RegisterSecret(strings.TrimSpace(os.Getenv(entry.Env)))
+			redact.RegisterSecret(strings.TrimSpace(c.envGet(entry.Env)))
 		}
 	}
 	for _, fb := range c.FallbackProviders {
-		redact.RegisterSecret(fb.ResolveAPIKey())
+		redact.RegisterSecret(fb.ResolveAPIKey(c.Env))
 	}
 	// The SSH private key never leaves the process; registering its path keeps
 	// the path itself out of logs and tool output too.
@@ -1380,8 +1406,9 @@ func (c *Config) registerActiveSecrets() {
 
 // ResolveAPIKey returns the API key for one ordered fallback entry, honoring
 // an explicit api_key_env and otherwise the provider's conventional variable.
-func (f FallbackProviderConfig) ResolveAPIKey() string {
-	return resolveAPIKeyFromEnv(f.APIKeyEnv, f.Provider)
+// env carries the home's .env resolver (nil means process environment only).
+func (f FallbackProviderConfig) ResolveAPIKey(env *EnvResolver) string {
+	return resolveAPIKeyFromEnv(env, f.APIKeyEnv, f.Provider)
 }
 
 // applyDefaults fills every zero/empty field with its default. Fields are
@@ -1953,19 +1980,27 @@ func (c *Config) ResolveAPIKey() string {
 	if c == nil {
 		return ""
 	}
-	return resolveAPIKeyFromEnv(c.APIKeyEnv, c.Provider)
+	return resolveAPIKeyFromEnv(c.Env, c.APIKeyEnv, c.Provider)
 }
 
 // resolveAPIKeyFromEnv returns the first non-empty value among the explicit
 // APIKeyEnv variable (when named) and the provider's conventional variables.
-func resolveAPIKeyFromEnv(apiKeyEnv, provider string) string {
+// env resolves each name (process first, then the home's .env); nil falls back
+// to the process environment.
+func resolveAPIKeyFromEnv(env *EnvResolver, apiKeyEnv, provider string) string {
+	get := func(name string) string {
+		if env != nil {
+			return env.Get(name)
+		}
+		return os.Getenv(name)
+	}
 	if name := strings.TrimSpace(apiKeyEnv); name != "" {
-		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		if v := strings.TrimSpace(get(name)); v != "" {
 			return v
 		}
 	}
 	for _, name := range providerAPIKeyEnvNames(provider) {
-		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		if v := strings.TrimSpace(get(name)); v != "" {
 			return v
 		}
 	}

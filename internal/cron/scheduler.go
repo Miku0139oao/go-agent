@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -288,6 +289,10 @@ type Scheduler struct {
 	// PreCheckTimeout bounds one pre_check command. Defaults to
 	// DefaultPreCheckTimeout when <= 0.
 	PreCheckTimeout time.Duration
+	// Env supplies the runtime environment for spawned script and pre_check
+	// commands (the process environment plus the home's .env). Nil means the
+	// bare process environment.
+	Env EnvResolver
 	// Logger receives non-fatal errors. Defaults to the standard logger.
 	Logger *log.Logger
 
@@ -771,7 +776,11 @@ func (s *Scheduler) runCommand(ctx context.Context, job *store.CronJob, command 
 	if s.RunCommand != nil {
 		return s.RunCommand(ctx, job, command)
 	}
-	return runShellCommand(ctx, command, timeout)
+	var childEnv []string
+	if s.Env != nil {
+		childEnv = s.Env.ChildEnv(os.Environ())
+	}
+	return runShellCommandEnv(ctx, command, timeout, childEnv)
 }
 
 // checkCommand applies the configured command gate; nil means no vetting.

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -38,7 +37,7 @@ environment variable holding a token; every request must then send
 			}
 			token := ""
 			if env := strings.TrimSpace(cfg.Server.BearerTokenEnv); env != "" {
-				token = strings.TrimSpace(os.Getenv(env))
+				token = strings.TrimSpace(cfg.Env.Get(env))
 				if token == "" {
 					return fmt.Errorf("serve: environment variable %s (server.bearer_token_env) is empty", env)
 				}

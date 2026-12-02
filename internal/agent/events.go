@@ -149,6 +149,10 @@ type StandardRegistryOpts struct {
 	// Backend, when non-nil, routes terminal (and run_go backend) execution
 	// through a sandbox such as Docker.
 	Backend tools.ExecBackend
+	// Env supplies the runtime environment (process env plus the home's .env)
+	// to tools that spawn child processes or read credential variables. Nil
+	// means the bare process environment.
+	Env tools.EnvResolver
 	// AllowUnconfinedFileTools keeps the host file tools registered when the
 	// backend does not see the host workspace (SSH). It is an explicit
 	// informed opt-in: the tools stay confined to the local workDir but they
@@ -211,6 +215,7 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 		guard.SetDenyNetwork(true)
 	}
 	terminal := tools.NewTerminalTool(opts.WorkDir, guard)
+	terminal.SetEnv(opts.Env)
 	if opts.Backend != nil {
 		terminal.SetBackend(opts.Backend)
 	}
@@ -218,6 +223,7 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 	// process_manage always executes directly on the host; omit it whenever a
 	// sandbox backend is configured so host execution cannot bypass the sandbox.
 	if opts.ProcessManager != nil && opts.Backend == nil {
+		opts.ProcessManager.SetEnv(opts.Env)
 		r.Register(tools.NewProcessManageTool(opts.ProcessManager))
 	}
 	// File tools read and write the local host directly: file I/O does not go
@@ -261,6 +267,7 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 	// override deliberately does not apply.
 	if opts.EnableRunGo && tools.HasGoToolchain() && tools.BackendSeesHostWorkspace(opts.Backend) {
 		runGo = tools.NewRunGoTool(opts.WorkDir, guard)
+		runGo.SetEnv(opts.Env)
 		if opts.Backend != nil {
 			runGo.SetBackend(opts.Backend)
 		}
@@ -269,6 +276,7 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 
 	if opts.EnableWeb {
 		search := tools.NewWebSearchTool()
+		search.Env = opts.Env
 		if backend := strings.TrimSpace(opts.WebSearchBackend); backend != "" {
 			search.Backend = backend
 		}

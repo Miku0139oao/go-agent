@@ -1,80 +1,9 @@
 package config
 
 import (
-	"errors"
-	"io/fs"
 	"os"
 	"strings"
-
-	"github.com/Miku0139oao/go-agent/internal/redact"
 )
-
-// LoadEnvFile loads KEY=VALUE pairs from path into the process environment.
-//
-// The format is the familiar .env dialect:
-//
-//   - blank lines and lines whose first non-space character is '#' are ignored
-//   - an optional leading "export " is stripped
-//   - a single surrounding pair of single or double quotes is removed
-//   - variables already present in the environment are NOT overwritten, so
-//     real process env always wins over the file
-//
-// A missing file is not an error. LoadEnvFile is intended to be called once at
-// startup, before providers read their API keys.
-func LoadEnvFile(path string) error {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	// Snapshot pre-existing process environment keys so real process env always
-	// wins over the file, while later lines in .env override earlier lines.
-	preExisting := make(map[string]struct{})
-	for _, kv := range os.Environ() {
-		if k, _, ok := strings.Cut(kv, "="); ok {
-			preExisting[k] = struct{}{}
-		}
-	}
-
-	raw := strings.TrimPrefix(string(data), string(rune(0xFEFF)))
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		line = trimExportPrefix(line)
-		key, value, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		key = strings.TrimSpace(key)
-		if key == "" {
-			continue
-		}
-		value = unquote(strings.TrimSpace(value))
-		if _, exists := preExisting[key]; !exists {
-			if err := os.Setenv(key, value); err != nil {
-				return err
-			}
-		}
-		// .env is reserved for secrets; register both the file value and any
-		// overriding process-env value unless the key is clearly a non-secret
-		// path/URL/host/proxy setting.
-		if !isNonSecretEnvKey(key) {
-			redact.RegisterSecret(value)
-			if active := strings.TrimSpace(os.Getenv(key)); active != "" {
-				redact.RegisterSecret(active)
-			}
-		}
-	}
-	return nil
-}
 
 func isNonSecretEnvKey(key string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(key))
