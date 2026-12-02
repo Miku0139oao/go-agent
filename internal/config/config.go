@@ -1052,6 +1052,17 @@ type DiscordConfig struct {
 	TokenEnv          string   `yaml:"token_env"`
 	AllowedUserIDs    []string `yaml:"allowed_user_ids"`
 	AllowedChannelIDs []string `yaml:"allowed_channel_ids"`
+	// CatchUp makes the adapter fetch and answer the newest messages of each
+	// chat it has already seen that arrived while the bot was offline, so a
+	// disconnected or restarted gateway does not silently ignore them. It is
+	// a pointer so an absent key means "on", matching gateway.outbox.
+	CatchUp *bool `yaml:"catch_up,omitempty"`
+}
+
+// CatchUpEnabled reports whether offline catch-up is on. A nil pointer means
+// "enabled by default".
+func (c DiscordConfig) CatchUpEnabled() bool {
+	return c.CatchUp == nil || *c.CatchUp
 }
 
 // STTConfig configures speech-to-text for voice messages received through

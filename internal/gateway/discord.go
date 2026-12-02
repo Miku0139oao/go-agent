@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
@@ -79,6 +80,19 @@ type DiscordAdapter struct {
 	// reorder same-channel messages.
 	orderMu sync.Mutex
 	orders  map[string]*chatFIFO
+
+	// cursorStore, when set, persists the newest inbound message the adapter
+	// examined per chat so a restarted process can fetch what it missed while
+	// it was offline. nil disables offline catch-up entirely.
+	cursorStore InboundCursorStore
+	// cursors is the in-memory copy of those per-chat cursors: chat ID ->
+	// newest examined message ID. It is seeded from cursorStore before the
+	// gateway opens and advanced as messages are dispatched. Guarded by
+	// cursorsMu.
+	cursorsMu sync.Mutex
+	cursors   map[string]uint64
+	// logger receives catch-up diagnostics. Optional; nil is silent.
+	logger *slog.Logger
 }
 
 // NewDiscordAdapter creates the adapter. It does not connect; Start does. The
@@ -177,6 +191,7 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 			}),
 		),
 		bot.WithEventListenerFunc(a.onReady),
+		bot.WithEventListenerFunc(a.onResumed),
 		bot.WithEventListenerFunc(a.onMessageCreate),
 		bot.WithEventListenerFunc(a.onComponentInteractionCreate),
 	)
@@ -226,7 +241,19 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 		a.orderMu.Lock()
 		a.orders = nil
 		a.orderMu.Unlock()
+		// Drop the in-memory cursor copy; a later Start seeds it again from
+		// the store, which another process may have advanced meanwhile.
+		a.cursorsMu.Lock()
+		a.cursors = nil
+		a.cursorsMu.Unlock()
 	}()
+
+	// Seed the catch-up cursors before the gateway opens: onReady reserves each
+	// tracked chat's arrival queue the moment Ready arrives, so it must already
+	// know which chats to catch up on.
+	if err := a.loadCursors(ctx); err != nil {
+		a.logf("discord: load inbound cursors: %v", err)
+	}
 
 	if err := client.OpenGateway(runCtx); err != nil {
 		if ctx.Err() != nil {
@@ -274,14 +301,37 @@ func (a *DiscordAdapter) Stop(ctx context.Context) error {
 	return nil
 }
 
-// onReady records the bot's own user ID once the gateway session is up.
+// onReady records the bot's own user ID once the gateway session is up and
+// starts the offline catch-up pass. It runs synchronously on disgo's gateway
+// read loop, before any later MESSAGE_CREATE of this session, so the catch-up
+// can reserve each chat's arrival queue ahead of live messages.
 func (a *DiscordAdapter) onReady(e *events.Ready) {
 	if e == nil {
 		return
 	}
 	a.mu.Lock()
 	a.botUserID = e.User.ID.String()
+	ctx := a.runCtx
+	started := a.started
 	a.mu.Unlock()
+	if started && ctx != nil {
+		a.beginCatchUp(ctx)
+	}
+}
+
+// onResumed runs the catch-up pass again after a gateway resume. Discord
+// usually replays the dispatches missed during a short disconnect itself; the
+// cursor makes anything the replay already delivered a no-op, and anything
+// Discord did not replay (a longer gap) is fetched the same way as after a
+// restart.
+func (a *DiscordAdapter) onResumed(_ *events.Resumed) {
+	a.mu.Lock()
+	ctx := a.runCtx
+	started := a.started
+	a.mu.Unlock()
+	if started && ctx != nil {
+		a.beginCatchUp(ctx)
+	}
 }
 
 // onMessageCreate dispatches one authorized Discord message without blocking
@@ -373,32 +423,45 @@ func (a *DiscordAdapter) handleMessageOrdered(ctx context.Context, e *events.Mes
 			order.skip(ticket)
 		}
 	}()
-	dispatch := func(cb func(context.Context, IncomingMessage), msg IncomingMessage) {
-		if order != nil {
-			order.wait(ticket)
-			released = true
-			defer order.done(ticket)
-		}
-		cb(ctx, msg)
-	}
 	if e == nil {
 		return
 	}
 	msg := e.Message
-	author := msg.Author
-	if author.ID == 0 && author.Username == "" {
-		return
-	}
-
 	channelID := e.ChannelID
 	if channelID == 0 {
 		channelID = msg.ChannelID
 	}
 	channel := channelID.String()
-
+	dispatch := func(cb func(context.Context, IncomingMessage), in IncomingMessage) {
+		if order != nil {
+			order.wait(ticket)
+			released = true
+			defer order.done(ticket)
+		}
+		// A message that a catch-up replay already delivered appears again as
+		// a live event only when it was sent before the replay's fetch; the
+		// cursor makes that duplicate a no-op. The reverse order cannot
+		// happen: catch-up reserves the chat's queue before any live message
+		// of this session can take a ticket.
+		if a.alreadyProcessed(channel, in.ID) {
+			return
+		}
+		cb(ctx, in)
+		a.advanceCursor(ctx, channel, in.ID)
+	}
 	// DMs and group DMs carry no guild ID; guild messages do.
-	isDM := e.GuildID == nil
-	isMentioned := a.isBotMentioned(msg.Content)
+	a.processMessage(ctx, msg, e.GuildID == nil, a.isBotMentioned(msg.Content), channel, dispatch)
+}
+
+// processMessage applies the allowlist to one message and, when it passes and
+// carries content, hands it to dispatch. The live gateway path and the offline
+// catch-up share it; they differ only in where the message came from and how
+// dispatch orders and deduplicates it.
+func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message, isDM, isMentioned bool, channel string, dispatch func(func(context.Context, IncomingMessage), IncomingMessage)) {
+	author := msg.Author
+	if author.ID == 0 && author.Username == "" {
+		return
+	}
 	if !a.IsAllowed(author, channel, isDM, isMentioned) {
 		return
 	}

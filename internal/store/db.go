@@ -479,6 +479,18 @@ var schemaStatements = []string{
 		detail TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_skill_audit_ts ON skill_audit(ts DESC)`,
+	// gateway_inbound_cursors records, per gateway chat, the newest inbound
+	// platform message the adapter has already examined. A restarted adapter
+	// fetches the messages after it so what a user sent while the bot was
+	// offline is answered in the same session instead of being ignored. The
+	// composite primary key also serves the per-platform lookup.
+	`CREATE TABLE IF NOT EXISTS gateway_inbound_cursors (
+		platform        TEXT NOT NULL,
+		chat_id         TEXT NOT NULL,
+		last_message_id TEXT NOT NULL,
+		updated_at      DATETIME NOT NULL,
+		PRIMARY KEY (platform, chat_id)
+	)`,
 }
 
 // postMigrationStatements create indexes over columns added by the additive

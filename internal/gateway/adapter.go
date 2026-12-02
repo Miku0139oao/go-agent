@@ -119,6 +119,23 @@ type HistoryPurger interface {
 	PurgeHistory(ctx context.Context, target Target, beforeID string, limit int) (deleted int, capped bool, err error)
 }
 
+// InboundCursorStore persists, per gateway chat, the newest inbound platform
+// message the adapter has examined. Adapters that can fetch message history
+// (Discord) use it to replay what a user sent while the bot was offline, so
+// the chat's session continues instead of silently ignoring those messages.
+// The store keeps writes monotonic; adapters may rely on that.
+type InboundCursorStore interface {
+	// InboundCursor returns the stored cursor for a chat, or "" when the chat
+	// has none yet.
+	InboundCursor(ctx context.Context, platform, chatID string) (string, error)
+	// SetInboundCursor records messageID as the chat's newest examined
+	// message.
+	SetInboundCursor(ctx context.Context, platform, chatID, messageID string) error
+	// ListInboundCursors returns every stored cursor for platform, keyed by
+	// chat ID.
+	ListInboundCursors(ctx context.Context, platform string) (map[string]string, error)
+}
+
 // NormalizeImageMIME lowercases a MIME type, strips parameters such as
 // "; charset=binary", and maps the legacy image/jpg spelling to image/jpeg.
 func NormalizeImageMIME(mime string) string {

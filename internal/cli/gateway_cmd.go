@@ -140,6 +140,9 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		}
 		adapter := gateway.NewDiscordAdapter(cfg.Gateway.Discord, token)
 		adapter.SetTranscriber(transcriber)
+		// Persist per-chat inbound cursors so a restart can replay messages
+		// users sent while the bot was offline, continuing the session.
+		adapter.SetInboundCursorStore(rt.Store)
 		router.RegisterAdapter(adapter)
 	}
 
