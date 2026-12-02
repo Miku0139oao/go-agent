@@ -85,6 +85,30 @@ func (s *Session) Active() (*agent.SessionRunner, error) {
 	return s.Runner, nil
 }
 
+// ResetDeleted replaces the active runner with a fresh session when the
+// runner's stored session row was deleted by another process (for example
+// `go-agent sessions delete`). Front ends call it after a turn error so the
+// next turn does not keep failing on the messages→sessions foreign key. A
+// live session is never replaced. It reports whether the swap happened.
+func (s *Session) ResetDeleted(ctx context.Context) (bool, error) {
+	if s == nil || s.Runner == nil || s.Opts.Store == nil || s.Opts.NewSessionFn == nil {
+		return false, nil
+	}
+	exists, err := s.Opts.Store.SessionExists(ctx, s.Runner.SessionID())
+	if err != nil {
+		return false, err
+	}
+	if exists {
+		return false, nil
+	}
+	runner, err := s.Opts.NewSessionFn(ctx, "")
+	if err != nil {
+		return false, err
+	}
+	s.Runner = runner
+	return true, nil
+}
+
 // ---------------------------------------------------------------------------
 // slash commands
 // ---------------------------------------------------------------------------
@@ -1289,13 +1313,20 @@ func RunPlainREPL(ctx context.Context, opts Options, in io.Reader, out, errOut i
 		if idleCurator != nil {
 			idleCurator.setBusy(true)
 		}
-		interrupted := runTurnWithInterrupt(ctx, runner, line, printer)
+		interrupted, turnErr := runTurnWithInterrupt(ctx, runner, line, printer)
 		if idleCurator != nil {
 			idleCurator.setBusy(false)
 			idleCurator.ping()
 		}
 		if interrupted {
 			fmt.Fprintln(errOut, "  ⎿ interrupted")
+		}
+		if turnErr != nil {
+			if reset, resetErr := session.ResetDeleted(ctx); reset {
+				fmt.Fprintln(errOut, "  (the stored session was deleted; started a new session — resend your message)")
+			} else if resetErr != nil {
+				fmt.Fprintf(errOut, "  ✗ starting a new session: %v\n", resetErr)
+			}
 		}
 	}
 }
@@ -1313,8 +1344,9 @@ func replWorkDir(opts Options) string {
 }
 
 // runTurnWithInterrupt runs one turn, cancelling it when the process receives
-// SIGINT. It reports whether the turn was interrupted by that signal.
-func runTurnWithInterrupt(ctx context.Context, runner *agent.SessionRunner, prompt string, printer *streamPrinter) bool {
+// SIGINT. It reports whether the turn was interrupted by that signal, plus the
+// turn error so the caller can recover from a deleted session.
+func runTurnWithInterrupt(ctx context.Context, runner *agent.SessionRunner, prompt string, printer *streamPrinter) (bool, error) {
 	turnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -1345,9 +1377,9 @@ func runTurnWithInterrupt(ctx context.Context, runner *agent.SessionRunner, prom
 	interruptedBySignal := wasInterrupted
 	mu.Unlock()
 	if interruptedBySignal && ctx.Err() == nil {
-		return true
+		return true, err
 	}
-	return errors.Is(err, context.Canceled) && ctx.Err() == nil
+	return errors.Is(err, context.Canceled) && ctx.Err() == nil, err
 }
 
 // ---------------------------------------------------------------------------

@@ -1419,6 +1419,17 @@ func (m *Model) finishTurn(msg turnDoneMsg) {
 	m.follow = true
 	m.resetRefCompletion()
 
+	// A stored session deleted by another process cannot persist again; swap
+	// in a fresh one so the next turn is not doomed to the foreign key.
+	reset := false
+	if msg.err != nil && m.sess != nil &&
+		!errors.Is(msg.err, context.Canceled) && !errors.Is(msg.err, context.DeadlineExceeded) {
+		reset, _ = m.sess.ResetDeleted(m.baseCtx)
+	}
+	if reset {
+		m.appendNotice("the stored session was deleted; started a new session — resend your message")
+	}
+
 	switch {
 	case msg.err == nil:
 	case errors.Is(msg.err, context.Canceled) || errors.Is(msg.err, context.DeadlineExceeded):
@@ -1426,7 +1437,7 @@ func (m *Model) finishTurn(msg turnDoneMsg) {
 			m.appendNotice("interrupted")
 		}
 	default:
-		if !m.sawError {
+		if !reset && !m.sawError {
 			m.appendNotice("✗ " + msg.err.Error())
 		}
 	}
