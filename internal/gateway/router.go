@@ -82,6 +82,7 @@ const helpText = `Available commands:
 /yolo [on|off|ask|ask-all|deny] — set the approval mode for this chat
 /clear [confirm] — delete recent chat messages and this chat's stored history
 /btw <question> — ask a read-only side question about this conversation
+/bg <task> — start a background subagent job
 /help — this message`
 
 // RouterConfig configures a Router. Config, Store and ProviderFactory are the
@@ -751,6 +752,8 @@ func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingM
 		r.commandClear(ctx, adapter, msg, ch, args)
 	case "/btw":
 		r.commandBTW(ctx, adapter, msg, ch, args)
+	case "/bg":
+		r.commandBG(ctx, adapter, msg, ch, args)
 	case "/help", "/?":
 		r.reply(ctx, adapter, msg.Target, helpText)
 	default:
@@ -1695,7 +1698,8 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 	}
 	var agentJobs *agent.AsyncAgentManager
 	if len(r.cfg.ExtraTools) > 0 || r.supportsMedia(ch.platform) {
-		runnerCfg.Registry, agentJobs, err = r.buildRegistry(ch, provider, model, func() string {
+		var delegate tools.DelegateFunc
+		runnerCfg.Registry, agentJobs, delegate, err = r.buildRegistry(ch, provider, model, func() string {
 			holderMu.Lock()
 			defer holderMu.Unlock()
 			if holder == nil {
@@ -1707,6 +1711,9 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 			return nil, err
 		}
 		runnerCfg.AgentJobs = agentJobs
+		ch.setDelegate(delegate)
+	} else {
+		ch.setDelegate(nil)
 	}
 
 	runner, err := agent.NewSessionRunner(ctx, runnerCfg, resumeID)
@@ -1721,8 +1728,10 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 
 // buildRegistry mirrors the runner's default tool set while adding ExtraTools.
 // It also wires delegate_task and agent_manage so gateway sessions keep
-// subagent support (including background jobs).
-func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model string, sessionID func() string) (*tools.Registry, *agent.AsyncAgentManager, error) {
+// subagent support (including background jobs), and returns the async job
+// manager plus the delegate entry point so /bg can start jobs without
+// touching the turn mutex.
+func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model string, sessionID func() string) (*tools.Registry, *agent.AsyncAgentManager, tools.DelegateFunc, error) {
 	cfg := r.config()
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
 		WorkDir:        r.cfg.WorkingDir,
@@ -1756,7 +1765,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		registry.Register(tool)
 	}
 	if cfg.Subagent.MaxDepth <= 0 {
-		return registry, nil, nil
+		return registry, nil, nil, nil
 	}
 
 	prompt, err := agent.BuildSystemPrompt(agent.PromptInputs{
@@ -1768,7 +1777,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		LoadCursorRules: cfg.Context.LoadCursorRules,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("build system prompt: %w", err)
+		return nil, nil, nil, fmt.Errorf("build system prompt: %w", err)
 	}
 	sub := agent.NewSubagentRunner(agent.SubagentConfig{
 		Provider:         provider,
@@ -1795,7 +1804,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 	if jobs != nil {
 		registry.Register(tools.NewAgentManageTool(jobs))
 	}
-	return registry, jobs, nil
+	return registry, jobs, tools.DelegateFunc(sub.RunTasks), nil
 }
 
 // recordUsage appends one auxiliary API call (delegated child work) to the
