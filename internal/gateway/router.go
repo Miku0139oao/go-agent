@@ -1601,6 +1601,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		MaxConcurrent:    cfg.Subagent.MaxConcurrent,
 		MaxDepth:         cfg.Subagent.MaxDepth,
 		MaxIterations:    cfg.Subagent.MaxIterations,
+		AllowedTools:     cfg.Subagent.AllowedTools,
 		BaseSystemPrompt: prompt,
 		BaseRegistry:     registry,
 		DefaultWorkDir:   r.cfg.WorkingDir,

@@ -72,6 +72,10 @@ type SubagentConfig struct {
 	// IdleTimeout, when positive, aborts a child completion that produces no
 	// stream event for that long.
 	IdleTimeout time.Duration
+	// AllowedTools, when non-empty, is the only tool surface delegated
+	// children may use (on top of the fixed exclusions). It comes from
+	// subagent.allowed_tools so an operator can keep delegation read-only.
+	AllowedTools []string
 }
 
 // withDefaults fills unset fields.
@@ -168,7 +172,14 @@ func (r *SubagentRunner) childRegistry() *tools.Registry {
 	base := r.cfg.BaseRegistry
 	var reg *tools.Registry
 	if base != nil {
-		reg = base.CloneFiltered(exclude...)
+		if len(r.cfg.AllowedTools) > 0 {
+			// The configured allowlist narrows the inherited session surface:
+			// a tool the parent session does not expose is never granted, even
+			// if it is named.
+			reg = base.CloneAllowed(r.cfg.AllowedTools...).CloneFiltered(exclude...)
+		} else {
+			reg = base.CloneFiltered(exclude...)
+		}
 	} else {
 		reg = tools.NewRegistry()
 	}

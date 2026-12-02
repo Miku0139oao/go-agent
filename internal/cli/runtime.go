@@ -917,6 +917,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		MaxConcurrent:    cfg.Subagent.MaxConcurrent,
 		MaxDepth:         cfg.Subagent.MaxDepth,
 		MaxIterations:    cfg.Subagent.MaxIterations,
+		AllowedTools:     cfg.Subagent.AllowedTools,
 		BaseSystemPrompt: prompt,
 		BaseRegistry:     registry,
 		DefaultWorkDir:   workDir,

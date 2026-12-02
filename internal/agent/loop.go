@@ -336,6 +336,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 				MaxConcurrent:    cfg.Config.Subagent.MaxConcurrent,
 				MaxDepth:         cfg.Config.Subagent.MaxDepth,
 				MaxIterations:    cfg.Config.Subagent.MaxIterations,
+				AllowedTools:     cfg.Config.Subagent.AllowedTools,
 				BaseSystemPrompt: prompt,
 				BaseRegistry:     registry,
 				DefaultWorkDir:   cfg.WorkingDir,

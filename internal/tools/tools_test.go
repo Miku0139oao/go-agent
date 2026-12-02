@@ -79,6 +79,17 @@ func TestRegistryOrderingAndClone(t *testing.T) {
 		t.Fatalf("original registry changed: Len() = %d", r.Len())
 	}
 
+	allowed := r.CloneAllowed("alpha", "missing")
+	if got, want := strings.Join(allowed.Names(), ","), "alpha"; got != want {
+		t.Fatalf("CloneAllowed Names() = %q, want %q", got, want)
+	}
+	if r.Len() != 3 {
+		t.Fatalf("CloneAllowed mutated the original: Len() = %d", r.Len())
+	}
+	if empty := r.CloneAllowed(); empty.Len() != 0 {
+		t.Fatalf("CloneAllowed() with no names returned %d tools", empty.Len())
+	}
+
 	r.Unregister("alpha")
 	if r.Len() != 2 {
 		t.Fatalf("Unregister left Len() = %d", r.Len())

@@ -45,3 +45,32 @@ func TestSubagentRegistryWithoutMediaTool(t *testing.T) {
 		t.Fatal("nil base registry produced no child registry")
 	}
 }
+
+// TestSubagentAllowedToolsNarrowsInheritedSurface pins audit #32: an
+// operator-configured allowlist restricts delegated children, and the fixed
+// exclusions still win over an allowlisted name.
+func TestSubagentAllowedToolsNarrowsInheritedSurface(t *testing.T) {
+	base := tools.NewRegistry()
+	base.Register(staticTool{name: "read_file"})
+	base.Register(staticTool{name: "terminal"})
+	base.Register(staticTool{name: "web_search"})
+	base.Register(staticTool{name: tools.SendMediaToolName})
+
+	child := NewSubagentRunner(SubagentConfig{
+		BaseRegistry: base,
+		MaxDepth:     1,
+		AllowedTools: []string{"read_file", "web_search", tools.SendMediaToolName},
+	}, 0).childRegistry()
+	if _, ok := child.Get("read_file"); !ok {
+		t.Fatal("allowlisted tool missing from the child registry")
+	}
+	if _, ok := child.Get("web_search"); !ok {
+		t.Fatal("allowlisted web tool missing from the child registry")
+	}
+	if _, ok := child.Get("terminal"); ok {
+		t.Fatal("non-allowlisted tool leaked into the child registry")
+	}
+	if _, ok := child.Get(tools.SendMediaToolName); ok {
+		t.Fatal("fixed exclusion did not beat the allowlist")
+	}
+}

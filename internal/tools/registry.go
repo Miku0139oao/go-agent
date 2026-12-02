@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -112,6 +113,26 @@ func (r *Registry) CloneFiltered(exclude ...string) *Registry {
 			continue
 		}
 		clone.tools[name] = t
+	}
+	return clone
+}
+
+// CloneAllowed returns a new registry containing only the named tools. An
+// empty allow list returns an empty registry (callers treat an unset list as
+// "everything", not this). It is used to give subagents the operator's
+// configured tool subset without mutating the parent registry.
+func (r *Registry) CloneAllowed(names ...string) *Registry {
+	allow := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		allow[strings.TrimSpace(n)] = struct{}{}
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	clone := NewRegistry()
+	for name, t := range r.tools {
+		if _, ok := allow[name]; ok {
+			clone.tools[name] = t
+		}
 	}
 	return clone
 }

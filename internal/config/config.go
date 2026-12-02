@@ -425,6 +425,10 @@ type SubagentConfig struct {
 	MaxConcurrent int `yaml:"max_concurrent"`
 	MaxDepth      int `yaml:"max_depth"`
 	MaxIterations int `yaml:"max_iterations"`
+	// AllowedTools, when non-empty, is the only tool surface delegated
+	// children may use. Empty keeps the inherited session surface minus the
+	// fixed exclusions (memory, cron, process, agent management, send_media).
+	AllowedTools []string `yaml:"allowed_tools,omitempty"`
 }
 
 // WebConfig controls web search and extraction.
