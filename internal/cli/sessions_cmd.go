@@ -49,14 +49,17 @@ func newSessionsCmd() *cobra.Command {
 	}
 	searchCmd.Flags().IntVar(&searchLimit, "limit", 10, "maximum number of matches to show")
 
+	var deleteForce bool
 	deleteCmd := &cobra.Command{
 		Use:   "delete <id>",
 		Short: "Delete a session and all of its messages",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runSessionsDelete(cmd, args[0])
+			return runSessionsDelete(cmd, args[0], deleteForce)
 		},
 	}
+	deleteCmd.Flags().BoolVar(&deleteForce, "force", false,
+		"delete even when a running gateway may still be using the session")
 
 	archiveCmd := &cobra.Command{
 		Use:   "archive <id>",
@@ -224,15 +227,38 @@ func runSessionsSearch(cmd *cobra.Command, query string, limit int) error {
 	return nil
 }
 
-// runSessionsDelete removes one session and its messages.
-func runSessionsDelete(cmd *cobra.Command, id string) error {
+// runSessionsDelete removes one session and its messages. The newest session
+// of a gateway chat is refused without --force: a running gateway process may
+// still hold it, and deleting it would fail that chat's later writes on the
+// messages→sessions foreign key (the 2026-12-03 FK 787 incident).
+func runSessionsDelete(cmd *cobra.Command, id string, force bool) error {
 	st, _, err := openStoreOnly(cmd)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = st.Close() }()
 
-	if err := st.DeleteSession(context.Background(), strings.TrimSpace(id)); err != nil {
+	ctx := context.Background()
+	trimmed := strings.TrimSpace(id)
+	sess, err := st.GetSession(ctx, trimmed)
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("session %q not found", id)
+	}
+	if err != nil {
+		return err
+	}
+	if !force && sess.Source != "cli" && strings.TrimSpace(sess.ExternalChatID) != "" {
+		latest, err := st.FindLatestSessionByExternalChat(ctx, sess.Source, sess.ExternalChatID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if err == nil && latest != nil && latest.ID == sess.ID {
+			return fmt.Errorf("refusing to delete session %s: it is the newest session of %s chat %s "+
+				"and a running gateway may still be using it; stop that chat (or the bot) first, "+
+				"or pass --force to delete anyway", trimmed, sess.Source, sess.ExternalChatID)
+		}
+	}
+	if err := st.DeleteSession(ctx, trimmed); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("session %q not found", id)
 		}
