@@ -1014,6 +1014,20 @@ type GatewayConfig struct {
 	// Outbox persists final answers and cron/webhook deliveries and retries
 	// them across restarts.
 	Outbox OutboxConfig `yaml:"outbox"`
+
+	// MultiplexProfiles enables profile routing: chats matched by
+	// profile_routes are served by that profile's own home. Unset means on;
+	// an explicit false is the operator's kill switch and ignores every route.
+	// With no routes it has no effect at all.
+	MultiplexProfiles *bool `yaml:"multiplex_profiles,omitempty"`
+	// ProfileRouting tunes how chats that match no route are treated and
+	// whether a routed profile may run unsandboxed.
+	ProfileRouting ProfileRoutingConfig `yaml:"profile_routing,omitempty"`
+	// ProfileRoutes maps chats or users on a platform to profile homes. The
+	// table is validated only at gateway startup (ValidateProfileRoutes).
+	ProfileRoutes []ProfileRoute `yaml:"profile_routes,omitempty"`
+	// ScaleToZero tunes lazy profile loading and idle unloading.
+	ScaleToZero ScaleToZeroConfig `yaml:"scale_to_zero,omitempty"`
 }
 
 // OutboxConfig controls the gateway delivery outbox. Zero values select the
