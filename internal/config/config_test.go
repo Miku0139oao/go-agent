@@ -1798,3 +1798,63 @@ func TestFallbackProvidersConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestCurateAndCursorRulesConfig(t *testing.T) {
+	def := DefaultConfig()
+	if def.Skills.Curate.OnStartup || def.Skills.Curate.IdleMinutes != 0 || def.Context.LoadCursorRules {
+		t.Fatalf("new keys not off by default: curate=%+v context=%+v", def.Skills.Curate, def.Context)
+	}
+
+	doc := "skills:\n" +
+		"  curate:\n" +
+		"    on_startup: true\n" +
+		"    idle_minutes: 15\n" +
+		"context:\n" +
+		"  load_cursorrules: true\n"
+	cfg := DefaultConfig()
+	if err := decodeConfigYAML([]byte(doc), cfg); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !cfg.Skills.Curate.OnStartup || cfg.Skills.Curate.IdleMinutes != 15 || !cfg.Context.LoadCursorRules {
+		t.Fatalf("decoded config = curate %+v context %+v", cfg.Skills.Curate, cfg.Context)
+	}
+	if err := decodeConfigYAML([]byte("skills:\n  curate:\n    idle_minute: 5\n"), DefaultConfig()); err == nil {
+		t.Fatal("misspelled skills.curate key was accepted")
+	}
+	if err := decodeConfigYAML([]byte("context:\n  load_cursorrule: true\n"), DefaultConfig()); err == nil {
+		t.Fatal("misspelled context key was accepted")
+	}
+
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	bad := DefaultConfig()
+	bad.Skills.Curate.IdleMinutes = -1
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "idle_minutes") {
+		t.Fatalf("negative idle_minutes err = %v", err)
+	}
+
+	if err := SetField(cfg, "skills.curate.idle_minutes", "30"); err != nil {
+		t.Fatalf("SetField idle_minutes: %v", err)
+	}
+	if err := SetField(cfg, "skills.curate.on_startup", "false"); err != nil {
+		t.Fatalf("SetField on_startup: %v", err)
+	}
+	if err := SetField(cfg, "context.load_cursorrules", "false"); err != nil {
+		t.Fatalf("SetField load_cursorrules: %v", err)
+	}
+	if cfg.Skills.Curate.IdleMinutes != 30 || cfg.Skills.Curate.OnStartup || cfg.Context.LoadCursorRules {
+		t.Fatalf("SetField did not apply: curate %+v context %+v", cfg.Skills.Curate, cfg.Context)
+	}
+	got, err := GetField(cfg, "skills.curate.idle_minutes")
+	if err != nil || got != "30" {
+		t.Fatalf("GetField idle_minutes = %q, %v", got, err)
+	}
+
+	yamlText := DefaultYAML()
+	for _, key := range []string{"skills.curate optionally runs", "context.load_cursorrules"} {
+		if !strings.Contains(yamlText, key) {
+			t.Fatalf("DefaultYAML missing %q", key)
+		}
+	}
+}

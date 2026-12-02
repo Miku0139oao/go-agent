@@ -1657,11 +1657,12 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 	}
 
 	prompt, err := agent.BuildSystemPrompt(agent.PromptInputs{
-		SoulPath:   r.cfg.Paths.SoulFile,
-		WorkingDir: r.cfg.WorkingDir,
-		Memory:     r.cfg.Memory,
-		Skills:     r.cfg.SkillsLoader,
-		NetworkOff: cfg.Security.NetworkOff(),
+		SoulPath:        r.cfg.Paths.SoulFile,
+		WorkingDir:      r.cfg.WorkingDir,
+		Memory:          r.cfg.Memory,
+		Skills:          r.cfg.SkillsLoader,
+		NetworkOff:      cfg.Security.NetworkOff(),
+		LoadCursorRules: cfg.Context.LoadCursorRules,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("build system prompt: %w", err)

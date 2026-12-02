@@ -294,12 +294,13 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 	r.checkpoints = tools.NewCheckpointRecorder(cfg.Paths.Home, r.session.ID)
 
 	prompt, err := BuildSystemPrompt(PromptInputs{
-		SoulPath:   cfg.Paths.SoulFile,
-		WorkingDir: cfg.WorkingDir,
-		Memory:     cfg.Memory,
-		Skills:     cfg.SkillsLoader,
-		Now:        cfg.Now,
-		NetworkOff: cfg.Config.Security.NetworkOff(),
+		SoulPath:        cfg.Paths.SoulFile,
+		WorkingDir:      cfg.WorkingDir,
+		Memory:          cfg.Memory,
+		Skills:          cfg.SkillsLoader,
+		Now:             cfg.Now,
+		NetworkOff:      cfg.Config.Security.NetworkOff(),
+		LoadCursorRules: cfg.Config.Context.LoadCursorRules,
 	})
 	if err != nil {
 		return nil, err

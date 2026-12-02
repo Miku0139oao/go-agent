@@ -177,6 +177,8 @@ type Config struct {
 	Skills   SkillsConfig   `yaml:"skills"`
 	Subagent SubagentConfig `yaml:"subagent"`
 	Web      WebConfig      `yaml:"web"`
+	// Context controls optional extra context sources for the system prompt.
+	Context ContextConfig `yaml:"context"`
 	// Security configures the network policy (policy, not a sandbox).
 	Security SecurityConfig `yaml:"security"`
 	// Tools selects which tools sessions expose. The zero value means the
@@ -443,6 +445,28 @@ type SkillsConfig struct {
 	// WriteApproval stages background-reviewer skill writes under
 	// <skills>/.pending/ for review instead of applying them immediately.
 	WriteApproval bool `yaml:"write_approval"`
+	// Curate configures optional background curation triggers. Both default
+	// off; the manual `go-agent skills curate` command always works.
+	Curate CurateConfig `yaml:"curate"`
+}
+
+// CurateConfig configures optional background curation passes. All triggers
+// default off and every pass is single-flight and deterministic.
+type CurateConfig struct {
+	// OnStartup runs one deterministic curation pass after a long-lived front
+	// end (TUI, gateway, ACP) starts.
+	OnStartup bool `yaml:"on_startup"`
+	// IdleMinutes runs one pass after this many minutes without user input
+	// (TUI and plain REPL only). 0 disables the idle trigger.
+	IdleMinutes int `yaml:"idle_minutes"`
+}
+
+// ContextConfig controls optional extra context sources for the system prompt.
+type ContextConfig struct {
+	// LoadCursorRules appends the nearest .cursorrules file (read-only,
+	// 16 KiB cap) after the project-instructions section. Off by default;
+	// enabling it changes the system prompt only for new sessions.
+	LoadCursorRules bool `yaml:"load_cursorrules"`
 }
 
 // SubagentConfig bounds delegation.
@@ -1518,6 +1542,9 @@ func (c *Config) Validate() error {
 	if c.Memory.NudgeTurns <= 0 {
 		return fmt.Errorf("config: memory.nudge_turns must be positive, got %d", c.Memory.NudgeTurns)
 	}
+	if c.Skills.Curate.IdleMinutes < 0 {
+		return fmt.Errorf("config: skills.curate.idle_minutes must not be negative, got %d", c.Skills.Curate.IdleMinutes)
+	}
 	if c.Subagent.MaxConcurrent <= 0 {
 		return fmt.Errorf("config: subagent.max_concurrent must be positive, got %d", c.Subagent.MaxConcurrent)
 	}
@@ -1905,6 +1932,15 @@ func DefaultYAML() string {
 	b.WriteString("# tools.syntax_check (default true) warns when write_file or patch leaves\n")
 	b.WriteString("# a .go file that does not parse. The check is in-process (go/parser), is\n")
 	b.WriteString("# syntax-only, and never reverts the write; set false to disable it.\n\n")
+	b.WriteString("# skills.curate optionally runs the deterministic skills curator in the\n")
+	b.WriteString("# background. Both triggers are off by default; `go-agent skills curate`\n")
+	b.WriteString("# always works manually, and pinned/locked skills are never touched.\n")
+	b.WriteString("#   on_startup    one pass after a long-lived front end starts\n")
+	b.WriteString("#   idle_minutes  one pass after this many minutes without user input\n")
+	b.WriteString("#                 (TUI/REPL only; 0 disables)\n\n")
+	b.WriteString("# context.load_cursorrules (default false) appends the nearest\n")
+	b.WriteString("# .cursorrules file after AGENTS.md/CLAUDE.md in the system prompt.\n")
+	b.WriteString("# It is read-only and capped at 16 KiB; it affects new sessions only.\n\n")
 	b.WriteString("# security.network is a network policy for the agent:\n")
 	b.WriteString("#   allowed  (default) no extra restriction\n")
 	b.WriteString("#   off      web tools are removed, the system prompt says there is no\n")

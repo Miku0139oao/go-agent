@@ -75,6 +75,9 @@ type PromptInputs struct {
 	Now func() time.Time
 	// NetworkOff injects the "no network" operating rule into the prompt.
 	NetworkOff bool
+	// LoadCursorRules appends the nearest .cursorrules after the project
+	// instructions (context.load_cursorrules; off by default).
+	LoadCursorRules bool
 }
 
 // BuildSystemPrompt assembles the session system prompt. It is called once per
@@ -127,6 +130,12 @@ func BuildSystemPrompt(in PromptInputs) (string, error) {
 
 	if name, agents := discoverContextFile(in.WorkingDir); agents != "" {
 		sections = append(sections, fmt.Sprintf("# Project instructions (%s)\n\n%s", name, agents))
+	}
+
+	if in.LoadCursorRules {
+		if name, rules := discoverNamedContextFile(in.WorkingDir, []string{".cursorrules"}); rules != "" {
+			sections = append(sections, fmt.Sprintf("# Cursor rules (%s)\n\n%s", name, rules))
+		}
 	}
 
 	nonEmpty := sections[:0]
@@ -186,6 +195,16 @@ func runtimeContext(workingDir string, now time.Time) string {
 // consulted. It returns the file's base name and content, both empty when
 // nothing applies.
 func discoverContextFile(workingDir string) (name, content string) {
+	return discoverNamedContextFile(workingDir, contextFileNames)
+}
+
+// discoverNamedContextFile finds the first readable, non-empty file among
+// names that applies to workingDir. Starting there, each directory is checked
+// against names in priority order and the walk continues upward until and
+// including the Git root. Outside a Git repository only workingDir itself is
+// consulted. It returns the file's base name and content, both empty when
+// nothing applies.
+func discoverNamedContextFile(workingDir string, names []string) (name, content string) {
 	dir := strings.TrimSpace(workingDir)
 	if dir == "" {
 		wd, err := os.Getwd()
@@ -205,7 +224,7 @@ func discoverContextFile(workingDir string) (name, content string) {
 		stop = root
 	}
 	for {
-		for _, candidate := range contextFileNames {
+		for _, candidate := range names {
 			if text := readContextFile(filepath.Join(abs, candidate)); text != "" {
 				return candidate, text
 			}

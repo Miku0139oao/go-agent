@@ -1085,11 +1085,12 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 	}
 
 	prompt, err := agent.BuildSystemPrompt(agent.PromptInputs{
-		SoulPath:   rt.Paths.SoulFile,
-		WorkingDir: workDir,
-		Memory:     rt.Memory,
-		Skills:     rt.SkillsLoader,
-		NetworkOff: cfg.Security.NetworkOff(),
+		SoulPath:        rt.Paths.SoulFile,
+		WorkingDir:      workDir,
+		Memory:          rt.Memory,
+		Skills:          rt.SkillsLoader,
+		NetworkOff:      cfg.Security.NetworkOff(),
+		LoadCursorRules: cfg.Context.LoadCursorRules,
 	})
 	if err != nil {
 		if pm != nil {
