@@ -351,6 +351,12 @@ func (t *RunGoTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 			return "", errors.New("run_go: args must not contain NUL bytes")
 		}
 	}
+	// Defense in depth: the registry already omits run_go when the backend does
+	// not see the host workspace, because the script is staged locally and the
+	// loopback bridge is unreachable from a remote host.
+	if t.backend != nil && !BackendSeesHostWorkspace(t.backend) {
+		return "", errors.New("run_go: unavailable under this execution backend (the script cannot be staged on the remote host)")
+	}
 
 	dir := args.WorkingDir
 	if dir == "" {

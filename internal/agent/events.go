@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"time"
@@ -147,6 +149,12 @@ type StandardRegistryOpts struct {
 	// Backend, when non-nil, routes terminal (and run_go backend) execution
 	// through a sandbox such as Docker.
 	Backend tools.ExecBackend
+	// AllowUnconfinedFileTools keeps the host file tools registered when the
+	// backend does not see the host workspace (SSH). It is an explicit
+	// informed opt-in: the tools stay confined to the local workDir but they
+	// operate on the local host, not the remote. run_go stays unavailable
+	// regardless (its bridge is local-only).
+	AllowUnconfinedFileTools bool
 	// MemoryWriter, when non-nil, backs the memory tool instead of Memory
 	// (e.g. a staged writer under memory.write_approval).
 	MemoryWriter tools.MemoryStore
@@ -177,6 +185,18 @@ type StandardRegistryOpts struct {
 	DisableSyntaxCheck bool
 }
 
+// warnf reports a non-fatal registry warning. A nil Warn (the NewSessionRunner
+// default registry and the gateway registry leave it nil) falls back to the
+// standard logger, so a capability gate can never panic session creation.
+func warnf(warn func(string), format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	if warn != nil {
+		warn(msg)
+		return
+	}
+	log.Printf("go-agent: %s", msg)
+}
+
 // BuildStandardRegistry wires the core tool set plus the learning tools and any
 // extras into a fresh registry. Tool order is deterministic (the registry sorts
 // by name), which keeps the frozen tool-definition list stable.
@@ -200,10 +220,19 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 	if opts.ProcessManager != nil && opts.Backend == nil {
 		r.Register(tools.NewProcessManageTool(opts.ProcessManager))
 	}
-	r.Register(tools.NewReadFileTool(opts.WorkDir))
-	r.Register(tools.NewWriteFileTool(opts.WorkDir))
-	r.Register(tools.NewPatchFileTool(opts.WorkDir))
-	r.Register(tools.NewSearchFilesTool(opts.WorkDir))
+	// File tools read and write the local host directly: file I/O does not go
+	// through the ExecBackend yet (audit #9). A backend that does not see the
+	// host workspace (SSH) therefore omits them unless the operator explicitly
+	// opted in to the local, non-confined tools.
+	hostFS := tools.BackendSeesHostWorkspace(opts.Backend) || opts.AllowUnconfinedFileTools
+	if hostFS {
+		r.Register(tools.NewReadFileTool(opts.WorkDir))
+		r.Register(tools.NewWriteFileTool(opts.WorkDir))
+		r.Register(tools.NewPatchFileTool(opts.WorkDir))
+		r.Register(tools.NewSearchFilesTool(opts.WorkDir))
+	} else {
+		warnf(opts.Warn, "file tools (read_file, write_file, patch, search_files) are disabled: the execution backend does not see the local workspace and file I/O does not run through it yet (audit #9); set sandbox.ssh.allow_unconfined_file_tools to keep the LOCAL tools, which are not the remote files and not a confinement boundary")
+	}
 	// The file tools share the session guard: credential paths are refused,
 	// and instruction-file writes require human approval in every mode. With
 	// a sandbox backend configured they are also confined to the mount root:
@@ -226,7 +255,11 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 		}
 	}
 	var runGo *tools.RunGoTool
-	if opts.EnableRunGo && tools.HasGoToolchain() {
+	// run_go stages the generated script on the local disk and, when a bridge
+	// is enabled, talks to a loopback listener: neither works on a backend that
+	// does not see the host workspace (SSH). The AllowUnconfinedFileTools
+	// override deliberately does not apply.
+	if opts.EnableRunGo && tools.HasGoToolchain() && tools.BackendSeesHostWorkspace(opts.Backend) {
 		runGo = tools.NewRunGoTool(opts.WorkDir, guard)
 		if opts.Backend != nil {
 			runGo.SetBackend(opts.Backend)

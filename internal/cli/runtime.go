@@ -80,8 +80,9 @@ type Runtime struct {
 	BTWProvider         llm.Provider
 	BTWModel            string
 
-	// ExecBackend routes terminal/run_go execution. It is nil in local mode and
-	// a Docker backend when sandbox.backend is "docker".
+	// ExecBackend routes terminal execution. It is nil in local mode, a Docker
+	// backend for sandbox.backend=docker, and an SSH backend (remote host,
+	// terminal-only) for sandbox.backend=ssh.
 	ExecBackend tools.ExecBackend
 
 	// Warnings holds non-fatal startup problems (MCP servers that failed,
@@ -244,6 +245,15 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	}
 	if cfg.Security.NetworkOff() {
 		rt.addWarning("security.network=off: terminal commands that reach the network count as dangerous, and web tools are disabled. This is a prompt + guardrail policy, not a sandbox — only sandbox.backend=docker with sandbox.network=none provides hard isolation.")
+	}
+	if execBackend != nil && execBackend.Name() == tools.BackendSSH {
+		// Honest capability reporting: SSH ships terminal-only until file I/O
+		// runs through the backend (audit #9).
+		if cfg.Sandbox.SSH.AllowUnconfinedFileTools {
+			rt.addWarning("sandbox.backend=ssh: terminal commands run on " + cfg.Sandbox.SSH.Host + "; the file tools and vision_analyze operate on THIS host's workspace (NOT the remote files) and are not a confinement boundary; run_go and process_manage are unavailable; cron scripts, hooks, send_media and MCP servers still execute on this host")
+		} else {
+			rt.addWarning("sandbox.backend=ssh: terminal commands run on " + cfg.Sandbox.SSH.Host + "; file tools and vision_analyze are disabled until file I/O runs through the backend (audit #9); run_go and process_manage are unavailable; cron scripts, hooks, send_media and MCP servers still execute on this host")
+		}
 	}
 	rt.SkillsManager = skills.NewManager(paths.SkillsDir, rt.SkillsLoader)
 	// Record curator metadata for skills the agent creates or deletes through
@@ -662,28 +672,60 @@ func (rt *Runtime) buildLegacyFallback() llm.Provider {
 	return fallback
 }
 
-// buildExecBackend returns a Docker backend when sandbox.backend is "docker"
-// and validates its configuration up front. Local mode returns nil.
+// buildExecBackend returns the configured sandbox backend and validates its
+// configuration up front (a bad key, known_hosts or Docker config fails startup
+// instead of the first command). Local mode returns nil.
 func buildExecBackend(cfg *config.Config) (tools.ExecBackend, error) {
-	if cfg == nil || !strings.EqualFold(strings.TrimSpace(cfg.Sandbox.Backend), tools.BackendDocker) {
+	if cfg == nil {
 		return nil, nil
 	}
-	backend := tools.NewDockerBackend(tools.DockerSandboxConfig{
-		Image:        cfg.Sandbox.Image,
-		Network:      cfg.Sandbox.Network,
-		MountWorkDir: cfg.Sandbox.MountWorkDir,
-		ReadOnlyRoot: cfg.Sandbox.ReadOnlyRoot,
-		MemoryLimit:  cfg.Sandbox.MemoryLimit,
-		CPULimit:     cfg.Sandbox.CPULimit,
-		PIDsLimit:    cfg.Sandbox.PIDsLimit,
-		Shell:        cfg.Sandbox.Shell,
-		ExtraArgs:    cfg.Sandbox.ExtraArgs,
-		DockerBinary: cfg.Sandbox.DockerBinary,
-	})
-	if err := backend.Config().Validate(); err != nil {
-		return nil, fmt.Errorf("sandbox: docker backend: %w", err)
+	switch strings.ToLower(strings.TrimSpace(cfg.Sandbox.Backend)) {
+	case tools.BackendDocker:
+		backend := tools.NewDockerBackend(tools.DockerSandboxConfig{
+			Image:        cfg.Sandbox.Image,
+			Network:      cfg.Sandbox.Network,
+			MountWorkDir: cfg.Sandbox.MountWorkDir,
+			ReadOnlyRoot: cfg.Sandbox.ReadOnlyRoot,
+			MemoryLimit:  cfg.Sandbox.MemoryLimit,
+			CPULimit:     cfg.Sandbox.CPULimit,
+			PIDsLimit:    cfg.Sandbox.PIDsLimit,
+			Shell:        cfg.Sandbox.Shell,
+			ExtraArgs:    cfg.Sandbox.ExtraArgs,
+			DockerBinary: cfg.Sandbox.DockerBinary,
+		})
+		if err := backend.Config().Validate(); err != nil {
+			return nil, fmt.Errorf("sandbox: docker backend: %w", err)
+		}
+		return backend, nil
+	case tools.BackendSSH:
+		backend, err := tools.NewSSHBackend(tools.SSHSandboxConfig{
+			Host:       cfg.Sandbox.SSH.Host,
+			Port:       cfg.Sandbox.SSH.Port,
+			User:       cfg.Sandbox.SSH.User,
+			KeyPath:    cfg.Sandbox.SSH.KeyPath,
+			KnownHosts: splitPathList(cfg.Sandbox.SSH.KnownHosts),
+			WorkDir:    cfg.Sandbox.SSH.WorkDir,
+			Shell:      cfg.Sandbox.Shell,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: ssh backend: %w", err)
+		}
+		return backend, nil
+	default:
+		return nil, nil
 	}
-	return backend, nil
+}
+
+// splitPathList splits an os.PathListSeparator-separated list, dropping empty
+// entries.
+func splitPathList(value string) []string {
+	var out []string
+	for _, part := range filepath.SplitList(strings.TrimSpace(value)) {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 // ProviderFor builds a provider suitable for model switching. This is the
@@ -1068,9 +1110,12 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		ScriptBridgeNetwork: cfg.Tools.ScriptBridge.Network,
 		DisableSyntaxCheck:  !cfg.Tools.SyntaxCheckEnabled(),
 		Backend:             rt.ExecBackend,
-		Extra:               extras,
-		MaxConcurrent:       cfg.Subagent.MaxConcurrent,
-		AllowedTools:        allowed,
+		// SSH cannot see the host workspace; keep the local file tools only
+		// when the operator explicitly opted in (they are not the remote files).
+		AllowUnconfinedFileTools: cfg.Sandbox.SSH.AllowUnconfinedFileTools,
+		Extra:                    extras,
+		MaxConcurrent:            cfg.Subagent.MaxConcurrent,
+		AllowedTools:             allowed,
 		FileSafety: tools.FileSafetyOptions{
 			DisableInstructionGate: !cfg.Security.ProtectInstructionFilesEnabled(),
 			InstructionPatterns:    cfg.Security.ProtectedInstructionExtraPatterns,
@@ -1092,7 +1137,12 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 			}
 		}
 	}
-	if provider != nil && visionAllowed {
+	// vision_analyze reads local image files, so it is part of the same
+	// file-surface gate as the file tools: a backend that does not see the
+	// host workspace (SSH) gets it only with the explicit local-tools opt-in,
+	// and then confined to the workspace like the confined file tools.
+	hostFS := tools.BackendSeesHostWorkspace(rt.ExecBackend)
+	if provider != nil && visionAllowed && (hostFS || cfg.Sandbox.SSH.AllowUnconfinedFileTools) {
 		vision := tools.NewVisionTool(workDir, func(ctx context.Context, req tools.VisionRequest) (string, error) {
 			// Vision is a model call outside the main loop; enforce the same
 			// budget gate so pause mode stops it too.
@@ -1124,6 +1174,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 			return resp.Content, nil
 		})
 		vision.DenyNetwork = cfg.Security.NetworkOff()
+		vision.SetConfined(!hostFS)
 		registry.Register(vision)
 	}
 

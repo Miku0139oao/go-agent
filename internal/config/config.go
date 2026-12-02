@@ -429,9 +429,10 @@ type MemoryConfig struct {
 	WriteApproval bool `yaml:"write_approval"`
 }
 
-// SandboxConfig configures the terminal execution backend ("local" or "docker").
+// SandboxConfig configures the terminal execution backend ("local", "docker"
+// or "ssh").
 type SandboxConfig struct {
-	Backend      string   `yaml:"backend"` // "local" (default) or "docker"
+	Backend      string   `yaml:"backend"` // "local" (default), "docker" or "ssh"
 	Image        string   `yaml:"image"`
 	Network      string   `yaml:"network"`
 	MountWorkDir *bool    `yaml:"mount_work_dir,omitempty"`
@@ -442,6 +443,37 @@ type SandboxConfig struct {
 	Shell        string   `yaml:"shell"`
 	DockerBinary string   `yaml:"docker_binary"`
 	ExtraArgs    []string `yaml:"extra_args,omitempty"`
+	// SSH configures sandbox.backend=ssh: terminal commands run on a remote
+	// host over SSH. File tools are not routed through this backend (audit
+	// #9), so they are disabled under SSH unless the explicit opt-in below is
+	// set.
+	SSH SSHConfig `yaml:"ssh"`
+}
+
+// SSHConfig configures the SSH execution backend. Host-key verification is
+// mandatory and the private key must be unencrypted; there is no password or
+// agent support in this cut.
+type SSHConfig struct {
+	Host string `yaml:"host"`
+	// Port defaults to 22.
+	Port int    `yaml:"port"`
+	User string `yaml:"user"`
+	// KeyPath names an unencrypted private key file. On POSIX systems it must
+	// not be accessible by group or others (chmod 600).
+	KeyPath string `yaml:"key_path"`
+	// KnownHosts lists os.PathListSeparator-separated known_hosts files. At
+	// least one is required: every host key is verified against them.
+	KnownHosts string `yaml:"known_hosts"`
+	// WorkDir is the remote working directory; empty means the login home.
+	// The terminal tool's working_dir argument stays local and is rejected
+	// under SSH.
+	WorkDir string `yaml:"workdir"`
+	// AllowUnconfinedFileTools keeps the local-host file tools (and
+	// vision_analyze) registered under SSH. They operate on THIS host, not the
+	// remote host, and are not a confinement boundary for the remote; defaults
+	// false, which disables them until file I/O runs through the backend
+	// (audit #9).
+	AllowUnconfinedFileTools bool `yaml:"allow_unconfined_file_tools"`
 }
 
 // SkillsConfig controls skill discovery.
@@ -1151,6 +1183,7 @@ func DefaultConfig() *Config {
 			PIDsLimit:    128,
 			Shell:        "sh",
 			DockerBinary: "docker",
+			SSH:          SSHConfig{Port: 22},
 		},
 		MCPServers: map[string]MCPServerConfig{},
 		Gateway: GatewayConfig{
@@ -1306,6 +1339,9 @@ func (c *Config) registerActiveSecrets() {
 	for _, fb := range c.FallbackProviders {
 		redact.RegisterSecret(fb.ResolveAPIKey())
 	}
+	// The SSH private key never leaves the process; registering its path keeps
+	// the path itself out of logs and tool output too.
+	redact.RegisterSecret(strings.TrimSpace(c.Sandbox.SSH.KeyPath))
 }
 
 // ResolveAPIKey returns the API key for one ordered fallback entry, honoring
@@ -1491,6 +1527,13 @@ func (c *Config) applyDefaults() {
 	}
 	if strings.TrimSpace(c.Sandbox.DockerBinary) == "" {
 		c.Sandbox.DockerBinary = d.Sandbox.DockerBinary
+	}
+	c.Sandbox.SSH.Host = strings.TrimSpace(c.Sandbox.SSH.Host)
+	c.Sandbox.SSH.User = strings.TrimSpace(c.Sandbox.SSH.User)
+	c.Sandbox.SSH.KeyPath = strings.TrimSpace(c.Sandbox.SSH.KeyPath)
+	c.Sandbox.SSH.KnownHosts = strings.TrimSpace(c.Sandbox.SSH.KnownHosts)
+	if c.Sandbox.SSH.Port == 0 {
+		c.Sandbox.SSH.Port = d.Sandbox.SSH.Port
 	}
 	// Retention: zero means "use the default"; negative day counts disable a
 	// sweep and are preserved. MaxSessions zero is a real value (no cap).
@@ -1712,7 +1755,8 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("config: invalid reasoning_effort %q (want off, low, medium, high or xhigh)", c.ReasoningEffort)
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Sandbox.Backend)) {
+	backend := strings.ToLower(strings.TrimSpace(c.Sandbox.Backend))
+	switch backend {
 	case "", "local":
 	case "docker":
 		img := strings.TrimSpace(c.Sandbox.Image)
@@ -1727,8 +1771,42 @@ func (c *Config) Validate() error {
 				return err
 			}
 		}
+	case "ssh":
+		ssh := c.Sandbox.SSH
+		if strings.TrimSpace(ssh.Host) == "" {
+			return errors.New("config: sandbox.ssh.host is required when sandbox.backend is ssh")
+		}
+		if strings.ContainsAny(ssh.Host, " \t\r\n") || strings.HasPrefix(ssh.Host, "-") || strings.Contains(ssh.Host, "@") {
+			return fmt.Errorf("config: invalid sandbox.ssh.host %q", ssh.Host)
+		}
+		if strings.TrimSpace(ssh.User) == "" {
+			return errors.New("config: sandbox.ssh.user is required when sandbox.backend is ssh")
+		}
+		if strings.ContainsAny(ssh.User, " \t\r\n") || strings.Contains(ssh.User, "@") {
+			return fmt.Errorf("config: invalid sandbox.ssh.user %q", ssh.User)
+		}
+		if strings.TrimSpace(ssh.KeyPath) == "" {
+			return errors.New("config: sandbox.ssh.key_path is required when sandbox.backend is ssh")
+		}
+		if strings.TrimSpace(ssh.KnownHosts) == "" {
+			return errors.New("config: sandbox.ssh.known_hosts is required when sandbox.backend is ssh")
+		}
+		if ssh.Port != 0 && (ssh.Port < 1 || ssh.Port > 65535) {
+			return fmt.Errorf("config: invalid sandbox.ssh.port %d", ssh.Port)
+		}
+		if strings.ContainsAny(ssh.WorkDir, "\x00\r\n") {
+			return errors.New("config: sandbox.ssh.workdir must not contain NUL, CR or LF")
+		}
+		if c.Security.NetworkOff() {
+			// Every SSH command dials the remote host, and the remote host's
+			// egress is outside the local network policy.
+			return errors.New("config: sandbox.backend=ssh cannot be combined with security.network=off")
+		}
 	default:
-		return fmt.Errorf("config: invalid sandbox.backend %q (want local or docker)", c.Sandbox.Backend)
+		return fmt.Errorf("config: invalid sandbox.backend %q (want local, docker or ssh)", c.Sandbox.Backend)
+	}
+	if c.Sandbox.SSH.AllowUnconfinedFileTools && backend != "ssh" {
+		return errors.New("config: sandbox.ssh.allow_unconfined_file_tools is only meaningful with sandbox.backend=ssh")
 	}
 	if c.Sandbox.PIDsLimit < 0 {
 		return fmt.Errorf("config: sandbox.pids_limit must not be negative, got %d", c.Sandbox.PIDsLimit)
@@ -2045,6 +2123,17 @@ func DefaultYAML() string {
 	b.WriteString("#            deny-dangerous refuses. This is a guardrail, not a sandbox;\n")
 	b.WriteString("#            only sandbox.backend=docker + sandbox.network=none is hard\n")
 	b.WriteString("#            isolation.\n\n")
+	b.WriteString("# sandbox.backend runs terminal commands on this host (local), inside a\n")
+	b.WriteString("# Docker container (docker), or on a remote host over SSH (ssh). SSH\n")
+	b.WriteString("# needs sandbox.ssh.{host,user,key_path,known_hosts}; host-key\n")
+	b.WriteString("# verification is mandatory, keys must be unencrypted (no passphrase or\n")
+	b.WriteString("# agent), and it cannot be combined with security.network=off. Under SSH\n")
+	b.WriteString("# the file tools are DISABLED by default (they would read this host, not\n")
+	b.WriteString("# the remote; file I/O does not go through the backend yet), and\n")
+	b.WriteString("# run_go/process_manage are unavailable; setting\n")
+	b.WriteString("# sandbox.ssh.allow_unconfined_file_tools keeps the LOCAL tools, which is\n")
+	b.WriteString("# an informed opt-in, not a confinement boundary. Cron scripts, hooks and\n")
+	b.WriteString("# MCP servers still execute on this host.\n\n")
 	b.WriteString("# embeddings enables semantic recall over session history (Hybrid search\n")
 	b.WriteString("# in session_search) through an OpenAI-compatible /embeddings endpoint.\n")
 	b.WriteString("# It is disabled by default: enabling it sends message text to that\n")

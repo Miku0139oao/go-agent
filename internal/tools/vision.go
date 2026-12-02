@@ -45,6 +45,17 @@ type VisionTool struct {
 	// refused. Local files still work (the analysis itself is a model call,
 	// which uses the session provider the operator configured).
 	DenyNetwork bool
+	// confineToWorkDir rejects local paths that resolve outside workDir. The
+	// runtime sets it when the execution backend does not see the host
+	// workspace (SSH): the file tools are path-confined there, so this reader
+	// is too, and absolute paths outside the workspace must not slip through.
+	confineToWorkDir bool
+}
+
+// SetConfined mirrors the file tools' sandbox confinement: local image paths
+// must resolve inside workDir.
+func (t *VisionTool) SetConfined(confined bool) {
+	t.confineToWorkDir = confined
 }
 
 // NewVisionTool creates a vision_analyze tool rooted at workDir.
@@ -131,6 +142,11 @@ func (t *VisionTool) loadImage(ctx context.Context, image string) (VisionRequest
 		return t.fetchImage(ctx, u)
 	}
 	path := resolvePath(image, t.workDir)
+	if t.confineToWorkDir {
+		if err := ensureDirWithinWorkspace(t.workDir, path); err != nil {
+			return VisionRequest{}, fmt.Errorf("vision_analyze: %w", err)
+		}
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return VisionRequest{}, fmt.Errorf("vision_analyze: %w", err)

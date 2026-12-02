@@ -26,7 +26,30 @@ const (
 	BackendLocal = "local"
 	// BackendDocker runs commands inside a hardened Docker container.
 	BackendDocker = "docker"
+	// BackendSSH runs commands on a remote host over SSH.
+	BackendSSH = "ssh"
 )
+
+// HostWorkspaceBackend is implemented by execution backends that see the same
+// workspace the local file tools read (Docker mounts the workdir). The local
+// mode has no backend at all and is always host-workspace.
+type HostWorkspaceBackend interface {
+	HostsWorkspace() bool
+}
+
+// BackendSeesHostWorkspace reports whether the backend executes against the
+// host workspace. A nil backend (local mode) and backends that do not
+// implement HostWorkspaceBackend (test fakes, third-party backends) are
+// treated as host-workspace backends, preserving their existing tool set.
+func BackendSeesHostWorkspace(b ExecBackend) bool {
+	if b == nil {
+		return true
+	}
+	if hw, ok := b.(HostWorkspaceBackend); ok {
+		return hw.HostsWorkspace()
+	}
+	return true
+}
 
 const (
 	defaultSandboxTimeout  = 60 * time.Second
@@ -238,6 +261,11 @@ func NewDockerBackend(cfg DockerSandboxConfig) *DockerBackend {
 
 // Name implements ExecBackend.
 func (b *DockerBackend) Name() string { return BackendDocker }
+
+// HostsWorkspace implements HostWorkspaceBackend. The container sees the host
+// workdir through its bind mount (unless mount_work_dir is disabled, where the
+// file tools remain confined to the local workdir anyway).
+func (b *DockerBackend) HostsWorkspace() bool { return true }
 
 // Config returns the effective (defaulted) configuration.
 func (b *DockerBackend) Config() DockerSandboxConfig { return b.config }

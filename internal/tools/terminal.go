@@ -49,15 +49,29 @@ func NewTerminalTool(workDir string, guard *CommandGuard) *TerminalTool {
 // Name implements Tool.
 func (t *TerminalTool) Name() string { return "terminal" }
 
-// Description implements Tool.
+// Description implements Tool. It is backend-aware: the model must not be
+// told commands run locally when a sandbox or SSH backend is configured.
 func (t *TerminalTool) Description() string {
-	return "Run a shell command on the local machine and return its combined stdout/stderr, exit code and duration. " +
-		"On Windows commands run through PowerShell; on other platforms through bash. " +
-		"Commands judged dangerous by the approval guard may be refused. Use working_dir to choose the directory."
+	if t.backend == nil {
+		return "Run a shell command on the local machine and return its combined stdout/stderr, exit code and duration. " +
+			"On Windows commands run through PowerShell; on other platforms through bash. " +
+			"Commands judged dangerous by the approval guard may be refused. Use working_dir to choose the directory."
+	}
+	if !BackendSeesHostWorkspace(t.backend) {
+		return "Run a shell command on the remote sandbox host over SSH and return its combined stdout/stderr, exit code and duration. " +
+			"Commands judged dangerous by the approval guard may be refused. Commands start in the configured remote working directory; " +
+			"working_dir is a local path and is refused on this backend."
+	}
+	return "Run a shell command in the configured sandbox backend and return its combined stdout/stderr, exit code and duration. " +
+		"Commands judged dangerous by the approval guard may be refused. Use working_dir to choose the directory inside the mounted workspace."
 }
 
 // ParametersSchema implements Tool.
 func (t *TerminalTool) ParametersSchema() map[string]any {
+	workingDirDescription := "Directory to run the command in. Defaults to the agent workspace directory."
+	if t.backend != nil && !BackendSeesHostWorkspace(t.backend) {
+		workingDirDescription = "Refused on a remote sandbox backend: working_dir is a local path. Set sandbox.ssh.workdir instead."
+	}
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -67,7 +81,7 @@ func (t *TerminalTool) ParametersSchema() map[string]any {
 			},
 			"working_dir": map[string]any{
 				"type":        "string",
-				"description": "Directory to run the command in. Defaults to the agent workspace directory.",
+				"description": workingDirDescription,
 			},
 			"timeout_seconds": map[string]any{
 				"type":        "integer",
@@ -133,6 +147,12 @@ func (t *TerminalTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	}
 
 	dir := args.WorkingDir
+	// A backend that does not see the host workspace (SSH) runs the command
+	// on another machine: a local working_dir would be silently meaningless
+	// there, so it is rejected in favor of the backend's own remote cwd.
+	if t.backend != nil && !BackendSeesHostWorkspace(t.backend) && strings.TrimSpace(args.WorkingDir) != "" {
+		return "", errors.New("terminal: working_dir is a local path and has no meaning on this execution backend; set the backend's remote working directory (sandbox.ssh.workdir) instead")
+	}
 	if dir == "" {
 		dir = t.workDir
 	} else if !filepath.IsAbs(dir) && t.workDir != "" {
@@ -141,7 +161,7 @@ func (t *TerminalTool) Execute(ctx context.Context, raw json.RawMessage) (string
 	if dir != "" {
 		dir = filepath.Clean(dir)
 	}
-	if t.backend != nil && t.workDir != "" && dir != "" {
+	if t.backend != nil && BackendSeesHostWorkspace(t.backend) && t.workDir != "" && dir != "" {
 		if err := ensureDirWithinWorkspace(t.workDir, dir); err != nil {
 			return "", fmt.Errorf("terminal: %w", err)
 		}

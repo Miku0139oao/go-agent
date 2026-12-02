@@ -1756,8 +1756,11 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		ScriptBridgeNetwork: cfg.Tools.ScriptBridge.Network,
 		DisableSyntaxCheck:  !cfg.Tools.SyntaxCheckEnabled(),
 		Backend:             r.cfg.Backend,
-		Extra:               r.cfg.ExtraTools,
-		MaxConcurrent:       cfg.Subagent.MaxConcurrent,
+		// SSH does not see the host workspace; file tools stay only with the
+		// explicit local-tools opt-in (they are not the remote files).
+		AllowUnconfinedFileTools: cfg.Sandbox.SSH.AllowUnconfinedFileTools,
+		Extra:                    r.cfg.ExtraTools,
+		MaxConcurrent:            cfg.Subagent.MaxConcurrent,
 	})
 	// The chat-bound media tool must be present even when subagents are
 	// disabled (MaxDepth <= 0 returns early below), so register it first.

@@ -343,7 +343,10 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 			ScriptBridgeNetwork: cfg.Config.Tools.ScriptBridge.Network,
 			DisableSyntaxCheck:  !cfg.Config.Tools.SyntaxCheckEnabled(),
 			Backend:             cfg.Backend,
-			MaxConcurrent:       cfg.Config.Subagent.MaxConcurrent,
+			// SSH does not see the host workspace; file tools stay only with
+			// the explicit local-tools opt-in (they are not the remote files).
+			AllowUnconfinedFileTools: cfg.Config.Sandbox.SSH.AllowUnconfinedFileTools,
+			MaxConcurrent:            cfg.Config.Subagent.MaxConcurrent,
 		})
 		r.registry = registry
 		if cfg.Config.Subagent.MaxDepth > 0 {
