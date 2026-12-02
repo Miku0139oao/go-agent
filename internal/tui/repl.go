@@ -394,7 +394,13 @@ func slashCompress(ctx context.Context, s *Session, args []string) (string, bool
 		if err := runner.SetCompressThreshold(ratio); err != nil {
 			return "", false, err
 		}
-		return fmt.Sprintf("compression threshold → %.0f%% of the context window", ratio*100), false, nil
+		// 0 clears the override; report the configured threshold that takes
+		// effect again rather than a 0% the runner will never use.
+		effective := runner.CompressThreshold()
+		if ratio == 0 {
+			return fmt.Sprintf("compression threshold → default (%d%% of the context window)", int(effective*100)), false, nil
+		}
+		return fmt.Sprintf("compression threshold → %d%% of the context window", int(effective*100)), false, nil
 	}
 	res, err := runner.Compress(ctx, nil)
 	if err != nil {

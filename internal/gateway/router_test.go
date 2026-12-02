@@ -2239,3 +2239,126 @@ func TestRouterStopRefusesNewMessages(t *testing.T) {
 		t.Fatalf("provider called %d times after Stop", n)
 	}
 }
+
+// TestRouterSteerCommandRefusesOtherUser pins the same-user guard on /steer:
+// in a multi-user chat, a second user must not be able to steer a turn that
+// someone else started, and the refusal must be a reply, not a silent drop.
+func TestRouterSteerCommandRefusesOtherUser(t *testing.T) {
+	f := newRouterFixture(t)
+	adapter := newMockAdapter("discord")
+	router := f.makeRouter(adapter)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	var calls atomic.Int32
+	f.provider.setFn(func(ctx context.Context, _ llm.ChatRequest) (*llm.CompletionResponse, error) {
+		if calls.Add(1) == 1 {
+			startOnce.Do(func() { close(started) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &llm.CompletionResponse{Content: "first answer"}, nil
+		}
+		return &llm.CompletionResponse{Content: "follow-up"}, nil
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendMessage(t, router, adapter, "chat-steer-x", "user-1", "start working")
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first model call never started")
+	}
+
+	// A different user's /steer must be refused with a notice.
+	router.HandleMessage(context.Background(), adapter, IncomingMessage{
+		ID:     "msg-steer-other",
+		Target: Target{Platform: "discord", ChatID: "chat-steer-x", UserID: "user-2"},
+		Text:   "/steer inject something",
+		IsDM:   true,
+	})
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn did not finish")
+	}
+
+	joined := strings.Join(adapter.sentTexts(), "\n")
+	if !strings.Contains(joined, "only the user who started the active turn can steer it") {
+		t.Fatalf("refusal notice missing: %q", joined)
+	}
+	if strings.Contains(joined, "Steering the active turn.") {
+		t.Fatalf("other user was acknowledged as a steerer: %q", joined)
+	}
+	// The steering text must never reach the model.
+	for _, req := range f.provider.snapshotRequests() {
+		for _, m := range req.Messages {
+			if strings.Contains(m.Content, "inject something") {
+				t.Fatalf("refused steer leaked into the model request: %+v", m)
+			}
+		}
+	}
+}
+
+// TestLiveTurnEvictedToolEndCountsOnce pins the double-count fix: a tool whose
+// start line fell out of the capped window must not be appended (or counted)
+// again when its end event arrives.
+func TestLiveTurnEvictedToolEndCountsOnce(t *testing.T) {
+	adapter := newEditableMockAdapter("discord")
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "deepseek-v4", time.Hour)
+	live.begin(context.Background())
+
+	// Start more calls than the window holds before any end arrives, so the
+	// earliest start lines are evicted while still running — the exact state
+	// a concurrent tool batch produces.
+	const n = liveToolLines + 2
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("call-%d", i)
+		live.handle(agent.Event{Type: agent.EventToolStart, ToolCallID: id, ToolName: "read_file", ToolArgs: `{"path":"a.txt"}`})
+	}
+	live.mu.Lock()
+	total := live.toolTotal
+	visible := len(live.tools)
+	live.mu.Unlock()
+	if total != n {
+		t.Fatalf("toolTotal after starts = %d, want %d", total, n)
+	}
+	if visible != liveToolLines {
+		t.Fatalf("visible tools after starts = %d, want the cap %d", visible, liveToolLines)
+	}
+
+	// Now deliver the ends, including for starts that were evicted: each must
+	// match the recorded key instead of appending and counting again.
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("call-%d", i)
+		live.handle(agent.Event{Type: agent.EventToolEnd, ToolCallID: id, ToolName: "read_file",
+			ToolArgs: `{"path":"a.txt"}`, ToolOutput: "ok"})
+	}
+	live.mu.Lock()
+	total = live.toolTotal
+	visible = len(live.tools)
+	live.mu.Unlock()
+	if total != n {
+		t.Fatalf("toolTotal = %d, want %d (evicted ends double-counted)", total, n)
+	}
+	if visible != liveToolLines {
+		t.Fatalf("visible tools = %d, want the cap %d", visible, liveToolLines)
+	}
+
+	// An end whose start was never observed still counts.
+	live.handle(agent.Event{Type: agent.EventToolEnd, ToolCallID: "orphan", ToolName: "read_file",
+		ToolArgs: `{"path":"b.txt"}`, ToolOutput: "ok"})
+	live.mu.Lock()
+	total = live.toolTotal
+	live.mu.Unlock()
+	if total != n+1 {
+		t.Fatalf("orphan end total = %d, want %d", total, n+1)
+	}
+}

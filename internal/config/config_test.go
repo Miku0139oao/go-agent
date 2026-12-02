@@ -1308,3 +1308,73 @@ func TestCacheTTLValidationAndSetField(t *testing.T) {
 		t.Fatal("SetField accepted an invalid cache_ttl")
 	}
 }
+
+// TestSetFieldScriptBridgeNetwork pins the leaf-name collision: "network" is
+// normally the security policy, but tools.script_bridge.network is a plain
+// bool and must reach its own field.
+func TestSetFieldScriptBridgeNetwork(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Security.Network = NetworkAllowed
+	if err := SetField(cfg, "tools.script_bridge.network", "true"); err != nil {
+		t.Fatalf("SetField: %v", err)
+	}
+	if !cfg.Tools.ScriptBridge.Network {
+		t.Fatal("script bridge network not set")
+	}
+	if cfg.Security.Network != NetworkAllowed {
+		t.Fatalf("security.network mutated to %q", cfg.Security.Network)
+	}
+	if got, err := GetField(cfg, "tools.script_bridge.network"); err != nil || got != "true" {
+		t.Fatalf("GetField = %q, %v", got, err)
+	}
+
+	// The security policy still validates its own vocabulary.
+	if err := SetField(cfg, "security.network", "off"); err != nil {
+		t.Fatalf("security.network: %v", err)
+	}
+	if cfg.Security.Network != NetworkOff {
+		t.Fatalf("security.network = %q", cfg.Security.Network)
+	}
+	if err := SetField(cfg, "security.network", "sometimes"); err == nil {
+		t.Fatal("invalid security.network accepted")
+	}
+	// And the bridge key still rejects non-bools.
+	if err := SetField(cfg, "tools.script_bridge.network", "allowed"); err == nil {
+		t.Fatal("non-bool script_bridge.network accepted")
+	}
+}
+
+// TestSetFieldNetworkLeafSpellings pins the full fix for the "network" leaf
+// collision: every accepted spelling of the bridge bool resolves, the same
+// spellings read back through GetField, and the sibling sandbox.network leaf
+// is not rewritten by the security vocabulary.
+func TestSetFieldNetworkLeafSpellings(t *testing.T) {
+	for _, path := range []string{
+		"tools.script_bridge.network",
+		"tools.script-bridge.network",
+		"tools.ScriptBridge.Network",
+	} {
+		cfg := DefaultConfig()
+		if err := SetField(cfg, path, "true"); err != nil {
+			t.Fatalf("SetField(%q): %v", path, err)
+		}
+		if !cfg.Tools.ScriptBridge.Network {
+			t.Fatalf("SetField(%q) did not set the bridge bool", path)
+		}
+		if got, err := GetField(cfg, path); err != nil || got != "true" {
+			t.Fatalf("GetField(%q) = %q, %v", path, got, err)
+		}
+	}
+
+	// sandbox.network takes docker --network names, not the security policy.
+	cfg := DefaultConfig()
+	if err := SetField(cfg, "sandbox.network", "none"); err != nil {
+		t.Fatalf("sandbox.network: %v", err)
+	}
+	if cfg.Sandbox.Network != "none" {
+		t.Fatalf("sandbox.network = %q, want none", cfg.Sandbox.Network)
+	}
+	if cfg.Security.Network != NetworkAllowed {
+		t.Fatalf("security.network mutated to %q", cfg.Security.Network)
+	}
+}

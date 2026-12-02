@@ -720,3 +720,70 @@ func TestRunGoBridgeConfinedClone(t *testing.T) {
 		t.Fatalf("re-rooted read = %q, %v", out, err)
 	}
 }
+
+// TestNarrowScriptBridgeIntersects pins the delegated-child contract: a
+// narrowed registry may only shrink the bridge, never grow it, and narrowing
+// returns a copy so the parent session's snapshot is untouched.
+func TestNarrowScriptBridgeIntersects(t *testing.T) {
+	dir := t.TempDir()
+	tool := NewRunGoTool(dir, nil)
+	tool.SetScriptBridge([]Tool{
+		NewReadFileTool(dir),
+		NewSearchFilesTool(dir),
+		&bridgeTestTool{name: "web_search", readOnly: true},
+	}, true)
+
+	narrowed := tool.NarrowScriptBridge(map[string]bool{"read_file": true})
+	names := sortedToolNames(narrowed.bridgeTools)
+	if len(names) != 1 || names[0] != "read_file" {
+		t.Fatalf("narrowed bridge = %v, want [read_file]", names)
+	}
+	if narrowed.bridgeNetwork {
+		t.Fatal("network flag survived after the web tools were removed")
+	}
+	if !tool.bridgeNetwork {
+		t.Fatal("parent network flag changed")
+	}
+	if got := len(tool.bridgeTools); got != 3 {
+		t.Fatalf("parent bridge mutated: %d tools", got)
+	}
+
+	// A disabled bridge must stay disabled.
+	disabled := NewRunGoTool(dir, nil)
+	if narrowed := disabled.NarrowScriptBridge(map[string]bool{"read_file": true}); narrowed.bridgeTools != nil {
+		t.Fatal("narrowing enabled a bridge that was disabled")
+	}
+}
+
+// TestNarrowedBridgeDescriptionMatchesSnapshot pins the description contract:
+// run_go must advertise only the helpers its bridge snapshot actually exposes,
+// so a delegated child allowlisted to one tool is never told the others exist.
+func TestNarrowedBridgeDescriptionMatchesSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	tool := NewRunGoTool(dir, nil)
+	tool.SetScriptBridge([]Tool{
+		NewReadFileTool(dir),
+		NewSearchFilesTool(dir),
+		&bridgeTestTool{name: "web_search", readOnly: true},
+		&bridgeTestTool{name: "web_extract", readOnly: true},
+	}, true)
+
+	narrowed := tool.NarrowScriptBridge(map[string]bool{"read_file": true})
+	desc := narrowed.Description()
+	if !strings.Contains(desc, "agentBridge.ReadFile") {
+		t.Fatalf("description lost the surviving helper: %q", desc)
+	}
+	for _, gone := range []string{"SearchFiles", "WebSearch", "WebExtract"} {
+		if strings.Contains(desc, gone) {
+			t.Fatalf("description advertises %s with no helper in the snapshot: %q", gone, desc)
+		}
+	}
+
+	// The parent still advertises everything.
+	parent := tool.Description()
+	for _, want := range []string{"ReadFile", "SearchFiles", "WebSearch", "WebExtract"} {
+		if !strings.Contains(parent, want) {
+			t.Fatalf("parent description missing %s: %q", want, parent)
+		}
+	}
+}

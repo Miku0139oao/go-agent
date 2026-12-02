@@ -82,6 +82,26 @@ func (t *RunGoTool) bridgeEnabled() bool {
 	return t.backend == nil && len(t.bridgeTools) > 0
 }
 
+// NarrowScriptBridge returns a copy of the tool whose bridge allow-list is
+// intersected with names. A delegated child whose allowlist drops read_file,
+// search_files or a web tool must not reach it through run_go either. A
+// disabled bridge stays disabled, and the receiver's snapshot is never
+// mutated (registries share tool values, so narrowing must copy).
+func (t *RunGoTool) NarrowScriptBridge(names map[string]bool) *RunGoTool {
+	if t.bridgeTools == nil {
+		return t
+	}
+	kept := make([]Tool, 0, len(t.bridgeTools))
+	for name, candidate := range t.bridgeTools {
+		if names[name] {
+			kept = append(kept, candidate)
+		}
+	}
+	clone := *t
+	clone.SetScriptBridge(kept, t.bridgeNetwork)
+	return &clone
+}
+
 // bridgePlan decides whether this script gets the generated stub and, if so,
 // which approval surface it belongs to. The surface marker is part of the
 // session-approval cache key so an approval granted for a script without the

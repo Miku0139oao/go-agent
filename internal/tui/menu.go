@@ -815,9 +815,22 @@ func (m *Model) windowArgItems(query string) []menuItem {
 }
 
 // effortArgItems lists the effort vocabulary with unsupported levels dimmed
-// and unselectable for the given provider/model.
+// and unselectable for the given provider/model. The leading "default" row
+// clears the override, matching what /effort and /model accept.
 func (m *Model) effortArgItems(provider, model, query string) []menuItem {
-	items := make([]menuItem, 0, len(llm.EffortLevels))
+	items := make([]menuItem, 0, len(llm.EffortLevels)+1)
+	defaultDesc := "provider default"
+	defaultCurrent := m.effortRaw == ""
+	if defaultCurrent {
+		defaultDesc = "current · " + defaultDesc
+	}
+	items = append(items, menuItem{
+		label:     "default",
+		desc:      defaultDesc,
+		value:     "default",
+		argChoice: true,
+		current:   defaultCurrent,
+	})
 	for _, level := range llm.EffortLevels {
 		desc := ""
 		if level == "off" {
@@ -827,7 +840,7 @@ func (m *Model) effortArgItems(provider, model, query string) []menuItem {
 		if !supported {
 			desc = "ignored by " + providerNameLabel(provider)
 		}
-		current := level == m.effortLevel || (level == "off" && m.effortLevel == "")
+		current := level == m.effortRaw
 		if current {
 			if desc != "" {
 				desc = "current · " + desc
@@ -909,7 +922,9 @@ func (m *Model) modelArgModel() (provider, model string) {
 	return provider, model
 }
 
-// modelArgItems completes the positional slots of /model.
+// modelArgItems completes the positional slots of /model: slot 0 is the model
+// itself, slot 1 the context window and slot 2 the effort. Later slots are
+// rejected by the command, so the menu offers nothing there.
 func (m *Model) modelArgItems(slot int, query string) []menuItem {
 	switch slot {
 	case 1:
@@ -917,7 +932,7 @@ func (m *Model) modelArgItems(slot int, query string) []menuItem {
 	case 2:
 		provider, model := m.modelArgModel()
 		return m.effortArgItems(provider, model, query)
-	default:
+	case 0:
 		items := filterMenuItems(m.modelMenuItems(), query)
 		for i := range items {
 			if items[i].header {
@@ -927,13 +942,17 @@ func (m *Model) modelArgItems(slot int, query string) []menuItem {
 		}
 		return items
 	}
+	return nil
 }
 
-// sessionsMsg delivers the asynchronously loaded /resume session list.
+// sessionsMsg delivers the asynchronously loaded /resume session list. gen
+// identifies the load; a message whose generation no longer matches was
+// started before a cache invalidation and must be dropped.
 type sessionsMsg struct {
 	sessions []*store.Session
 	err      error
 	at       time.Time
+	gen      int
 }
 
 // sessionCacheTTL bounds how often typing in the /resume argument re-reads the
@@ -975,16 +994,23 @@ func (m *Model) resumeArgItems(query string) []menuItem {
 		if _, match := fuzzyScore(strings.ToLower(sess.ID+" "+title), q); !match {
 			continue
 		}
-		desc := title
+		// Label the row by title so the picker reads like a transcript list;
+		// the short id, model, relative age and a current-session badge fill
+		// the description column.
+		parts := make([]string, 0, 4)
+		if sess.ID == m.curSessionID {
+			parts = append(parts, "current")
+		}
+		parts = append(parts, shortID(sess.ID))
 		if sess.Model != "" {
-			desc += " · " + sess.Model
+			parts = append(parts, sess.Model)
 		}
 		if !sess.UpdatedAt.IsZero() {
-			desc += " · " + sess.UpdatedAt.Local().Format("01-02 15:04")
+			parts = append(parts, relativeAge(sess.UpdatedAt, time.Now()))
 		}
 		items = append(items, menuItem{
-			label:     shortID(sess.ID),
-			desc:      desc,
+			label:     title,
+			desc:      strings.Join(parts, " · "),
 			value:     sess.ID,
 			argChoice: true,
 			current:   sess.ID == m.curSessionID,
@@ -997,6 +1023,32 @@ func (m *Model) resumeArgItems(query string) []menuItem {
 		}}
 	}
 	return items
+}
+
+// relativeAge renders how long ago t was, for compact list descriptions.
+func relativeAge(t, now time.Time) string {
+	d := now.Sub(t)
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d/time.Minute))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d/time.Hour))
+	case d < 7*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d/(24*time.Hour)))
+	default:
+		return t.Local().Format("2006-01-02")
+	}
+}
+
+// invalidateSessionCache marks the /resume list stale so the next completion
+// re-reads the session table. Cached rows stay rendered (stale-while-
+// revalidate) until the fresh read lands. The generation bump makes any load
+// already in flight discard its pre-change rows when it completes.
+func (m *Model) invalidateSessionCache() {
+	m.sessionCacheAt = time.Time{}
+	m.sessionCacheGen++
 }
 
 // maybeLoadSessions starts one background store read for /resume completion
@@ -1012,11 +1064,12 @@ func (m *Model) maybeLoadSessions() tea.Cmd {
 		return nil
 	}
 	m.sessionLoading = true
+	gen := m.sessionCacheGen
 	storeRef := m.sess.Opts.Store
 	ctx := m.baseCtx
 	return func() tea.Msg {
 		sessions, err := storeRef.ListSessions(ctx, 100, 0)
-		return sessionsMsg{sessions: sessions, err: err, at: time.Now()}
+		return sessionsMsg{sessions: sessions, err: err, at: time.Now(), gen: gen}
 	}
 }
 
@@ -1258,7 +1311,17 @@ func (m *Model) acceptSelected(run, suppressSpace, reopen bool) tea.Cmd {
 		}
 		m.refreshMenu() // Enter opens the argument phase when the command has choices
 		m.rerender()
-		return refCmd
+		// Enter on /resume must start the session-list read now; the panel
+		// otherwise sits on "loading sessions…" until the next keystroke.
+		loadCmd := m.maybeLoadSessions()
+		switch {
+		case refCmd == nil:
+			return loadCmd
+		case loadCmd == nil:
+			return refCmd
+		default:
+			return tea.Batch(refCmd, loadCmd)
+		}
 
 	case menuAt:
 		start, end := m.menu.tokenStart, m.menu.tokenEnd
@@ -1476,8 +1539,19 @@ func (m *Model) chooseModel(it menuItem) tea.Cmd {
 		m.rerender()
 		return m.setToast("✗ " + err.Error())
 	}
+	// A window override belongs to the model it was set for: picking a model
+	// from the list must clear it and refresh the cached provider/model/effort
+	// labels, exactly like the /model command handler does.
+	var clearErr error
+	if m.sess.Runner != nil {
+		clearErr = m.sess.Runner.SetContextWindowOverride(0)
+	}
 	m.rememberModel(provider, it.model)
+	m.refreshStats()
 	m.rerender()
+	if clearErr != nil {
+		return m.setToast("model → " + it.label + " (could not clear window override: " + clearErr.Error() + ")")
+	}
 	return m.setToast("model → " + it.label)
 }
 

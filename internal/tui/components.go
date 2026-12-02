@@ -531,7 +531,10 @@ func (m *Model) toolBodyLines(b *block) []string {
 		}
 		addRows(f.Label, f.Value, f.Kind)
 	}
-	if tc.err != nil {
+	// A cancelled call returns both an error and its own "status: canceled"
+	// line; the status is authoritative, so the redundant error row is
+	// suppressed and the cancelled grammar stays the same everywhere.
+	if tc.err != nil && tc.status != toolfmt.Cancelled {
 		msg := toolfmt.Fit(toolfmt.Sanitize(tc.err.Error()), max(8, inner-7), toolfmt.Text)
 		lines = append(lines, "    "+m.pal.errStyle.Render("error")+": "+m.pal.errStyle.Render(msg))
 	}
@@ -668,7 +671,7 @@ func (m *Model) toolFullLines(b *block) []string {
 			lines = append(lines, "    "+m.pal.muted.Render(toolfmt.Fit(ln, max(8, width-4), toolfmt.Text)))
 		}
 	}
-	if tc.err != nil {
+	if tc.err != nil && tc.status != toolfmt.Cancelled {
 		errText := toolfmt.Fit(toolfmt.Sanitize(tc.err.Error()), max(8, width-11), toolfmt.Text)
 		lines = append(lines, "    "+m.pal.errStyle.Render("error")+": "+m.pal.errStyle.Render(errText))
 	}

@@ -1748,11 +1748,12 @@ func (r *SessionRunner) contextWindowLocked() int {
 	return r.cfg.Config.ContextWindowFor(r.providerName, r.modelName)
 }
 
-// SetCompressThreshold sets this runner's compression trigger ratio in (0, 1].
-// It never writes the shared configuration.
+// SetCompressThreshold sets this runner's compression trigger ratio in (0, 1];
+// 0 clears the override and restores the configured threshold. It never writes
+// the shared configuration.
 func (r *SessionRunner) SetCompressThreshold(ratio float64) error {
-	if ratio <= 0 || ratio > 1 {
-		return fmt.Errorf("agent: compress threshold must be in (0, 1], got %v", ratio)
+	if ratio < 0 || ratio > 1 {
+		return fmt.Errorf("agent: compress threshold must be in [0, 1], got %v", ratio)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

@@ -1,6 +1,7 @@
 package toolfmt
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -193,10 +194,51 @@ func TestEndStatusWhitelist(t *testing.T) {
 		{"web_extract", "status: exited with code 1", nil, OK}, // content, not a status line
 		{"mcp_call", "status: failed", nil, OK},
 		{"terminal", "status: exited with code 0", errors.New("killed"), Failed},
+		// A cancelled call returns both an error and status: canceled; the
+		// status is authoritative so the card shows ⊘ rather than ✗.
+		{"terminal", "status: canceled (process tree killed)\n", context.Canceled, Cancelled},
+		{"run_go", "status: canceled (process tree killed)\noutput:\n", context.Canceled, Cancelled},
+		// delegate_task emits "Delegated N task(s)." then an aggregate status
+		// line before the per-task sections. The aggregate is authoritative:
+		// a batch whose first task completed but a later one failed must not
+		// read as OK just because the completed section comes first.
+		{"delegate_task", "Delegated 1 task(s).\nstatus: failed (1 of 1 task(s) failed)\n\n## Task 1: goal\nstatus: failed after 2s (1 iteration(s))\nerror: boom", nil, Failed},
+		{"delegate_task", "Delegated 1 task(s).\nstatus: canceled (1 of 1 task(s) canceled)\n\n## Task 1: goal\nstatus: canceled after 2s (1 iteration(s))", nil, Cancelled},
+		{"delegate_task", "Delegated 2 task(s).\nstatus: failed (1 of 2 task(s) failed)\n\n## Task 1: a\nstatus: completed in 1s (1 iteration(s))\n\n## Task 2: b\nstatus: failed after 2s (1 iteration(s))", nil, Failed},
+		{"delegate_task", "Delegated 2 task(s).\nstatus: completed (2 task(s))\n\n## Task 1: a\nstatus: completed in 1s (1 iteration(s))\n\n## Task 2: b\nstatus: completed in 1s (1 iteration(s))", nil, OK},
+		// agent_manage prints "job:" before "status:".
+		{"agent_manage", "job: j-1\nstatus: failed\ngoal: x", nil, Failed},
+		{"agent_manage", "job: j-1\nstatus: running\ngoal: x", nil, OK},
+		// A status line buried past the scan window is not interpreted.
+		{"terminal", strings.Repeat("noise\n", 10) + "status: failed", nil, OK},
 	}
 	for _, tc := range cases {
 		if got := EndStatus(tc.name, tc.output, tc.err); got != tc.want {
 			t.Errorf("EndStatus(%q, %q, %v) = %v, want %v", tc.name, tc.output, tc.err, got, tc.want)
+		}
+	}
+}
+
+// TestAnalyzeSanitizesSummary pins the one-line invariant at the toolfmt
+// boundary: model-controlled arguments must never carry ESC, BEL, newlines or
+// tabs into a card header.
+func TestAnalyzeSanitizesSummary(t *testing.T) {
+	cases := []struct{ name, args string }{
+		{"terminal", `{"command":"echo \u001b[31mred\u001b[0m\nrm -rf /\u0007"}`},
+		{"search_files", `{"pattern":"a\nb\tc\u001b[2J"}`},
+		{"write_file", "{\"path\":\"a\\u0000b\\u2028c\"}"},
+		{"unknown_tool", `{"k":"v\u001b[1m\nx"}`},
+		{"terminal", "not json \u001b[31m\nmore"}, // invalid payload path
+		// run_go and web_extract return raw argument text from summarize (no
+		// firstLine/Sanitize inside), so these cases pin Analyze's own
+		// Sanitize(summary) rather than an inner helper's.
+		{"run_go", `{"code":"func main() { println(\"hi\") }\u001b[0m\u0007"}`},
+		{"web_extract", `{"url":"https://example.com/\u001b[2Jx"}`},
+	}
+	for _, tc := range cases {
+		summary := Analyze(tc.name, tc.args).Summary
+		if strings.ContainsAny(summary, "\x1b\x07\n\r\t") {
+			t.Errorf("Analyze(%q).Summary = %q still contains control characters", tc.name, summary)
 		}
 	}
 }

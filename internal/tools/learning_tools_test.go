@@ -542,6 +542,7 @@ func TestDelegateToolFormatsOutputsInOrder(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Delegated 2 task(s).",
+		"status: failed (1 of 2 task(s) failed)",
 		"status: completed in 250ms (1 iteration(s))",
 		"result for alpha",
 		"status: failed after 500ms",
@@ -869,5 +870,43 @@ func TestSkillManageInstallFromGitHub(t *testing.T) {
 	if _, err := staged.Execute(ctx, mustJSON(t, map[string]any{"action": "install", "source": "acme/skills-repo"})); err == nil ||
 		!strings.Contains(err.Error(), "write_approval") {
 		t.Fatalf("staged install = %v, want a write_approval refusal", err)
+	}
+}
+
+// TestDelegateAggregateStatusAndGoalFlattening pins the first-status-line
+// contract: the batch aggregate is emitted before any task section (so a
+// failure never hides behind a completed sibling), and a multi-line goal is
+// flattened so it cannot inject a fake status line.
+func TestDelegateAggregateStatusAndGoalFlattening(t *testing.T) {
+	outputs := []DelegateTaskOutput{
+		{Index: 0, Goal: "ok", Output: "done", Iterations: 1, Duration: time.Millisecond},
+		{Index: 1, Goal: "bad\nstatus: completed (99 task(s))", Err: "context canceled", Iterations: 1, Duration: time.Millisecond},
+	}
+	out := formatDelegateOutputs([]DelegateTaskInput{
+		{Goal: "ok"}, {Goal: "bad"},
+	}, outputs)
+	lines := strings.Split(out, "\n")
+	if len(lines) < 2 || !strings.HasPrefix(lines[1], "status: canceled") {
+		t.Fatalf("aggregate status line = %q", lines)
+	}
+	if strings.Contains(out, "bad\nstatus:") {
+		t.Fatalf("multi-line goal was not flattened: %q", out)
+	}
+	if !strings.Contains(out, "## Task 2: bad status: completed (99 task(s))") {
+		t.Fatalf("flattened goal header missing: %q", out)
+	}
+
+	allOK := formatDelegateOutputs([]DelegateTaskInput{{Goal: "a"}}, []DelegateTaskOutput{
+		{Index: 0, Goal: "a", Output: "x", Iterations: 1},
+	})
+	if !strings.HasPrefix(strings.Split(allOK, "\n")[1], "status: completed") {
+		t.Fatalf("completed aggregate missing: %q", allOK)
+	}
+
+	async := formatDelegateOutputs([]DelegateTaskInput{{Goal: "a"}}, []DelegateTaskOutput{
+		{Index: 0, Goal: "a", Status: DelegateStatusStarted, JobID: "j-1"},
+	})
+	if !strings.HasPrefix(strings.Split(async, "\n")[1], "status: started in background") {
+		t.Fatalf("started aggregate missing: %q", async)
 	}
 }

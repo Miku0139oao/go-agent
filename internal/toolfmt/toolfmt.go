@@ -173,12 +173,14 @@ func LiveDuration(d time.Duration) string {
 
 // Analyze formats one tool call. name is the tool name, rawArgs the JSON
 // object it was called with. A truncated or invalid payload still yields a
-// best-effort summary and keeps the raw text as an expansion field.
+// best-effort summary and keeps the raw text as an expansion field. The
+// summary is one line with no control characters or ANSI escapes: arguments
+// are model-controlled, so rendering call sites must never receive raw text.
 func Analyze(name, rawArgs string) Analysis {
 	trimmed := strings.TrimSpace(rawArgs)
 	if args, ok := strictObject(trimmed); ok {
 		summary, kind := summarize(name, args)
-		return Analysis{Summary: summary, Kind: kind, Fields: fieldsOf(args), Valid: true}
+		return Analysis{Summary: Sanitize(summary), Kind: kind, Fields: fieldsOf(args), Valid: true}
 	}
 	recovered := bestEffortObject(trimmed)
 	if len(recovered) == 0 {
@@ -191,8 +193,9 @@ func Analyze(name, rawArgs string) Analysis {
 	} else {
 		an.Summary = Sanitize(trimmed)
 	}
+	an.Summary = Sanitize(an.Summary)
 	an.Fields = append(an.Fields, Field{
-		Label: "raw", Value: trimmed, Content: trimmed, Blob: true,
+		Label: "raw", Value: fmt.Sprintf("(%d lines, %d bytes)", countLines(trimmed), len(trimmed)), Content: trimmed, Blob: true,
 		Lines: countLines(trimmed), Bytes: len(trimmed),
 	})
 	return an
@@ -448,7 +451,9 @@ func fieldsOf(args map[string]any) []Field {
 			return
 		}
 		seen[key] = true
-		f := Field{Label: key}
+		// Keys are model-controlled too: strip control characters and keep
+		// the label one line before it reaches a card row.
+		f := Field{Label: Sanitize(key)}
 		if pathKeys[key] {
 			f.Kind = Path
 		}
@@ -603,41 +608,72 @@ func StatusSniffable(name string) bool {
 	return false
 }
 
-// EndStatus derives a tool's terminal status. An error is authoritative;
-// otherwise only whitelisted tools have their "status:" line interpreted.
+// statusScanLines bounds how far into a whitelisted tool's output the
+// authoritative "status:" line is searched. terminal and run_go put it first,
+// but delegate_task prints a header line before its per-task status and
+// agent_manage prints "job:" before "status:".
+const statusScanLines = 8
+
+// EndStatus derives a tool's terminal status. Only whitelisted tools have
+// their "status:" line interpreted; for them a cancellation is authoritative
+// over the accompanying error (terminal and run_go return status: canceled
+// together with a context.Canceled error). Any other error is a failure, even
+// when the output claims success.
 func EndStatus(name, output string, err error) Status {
+	if StatusSniffable(name) {
+		if st, ok := sniffStatus(output); ok && st == Cancelled {
+			return Cancelled
+		}
+	}
 	if err != nil {
 		return Failed
 	}
-	if !StatusSniffable(name) {
-		return OK
-	}
-	line := ""
-	for _, candidate := range strings.Split(output, "\n") {
-		if strings.TrimSpace(candidate) != "" {
-			line = strings.TrimSpace(candidate)
-			break
+	if StatusSniffable(name) {
+		if st, ok := sniffStatus(output); ok {
+			return st
 		}
 	}
-	if !strings.HasPrefix(line, "status:") {
-		return OK
+	return OK
+}
+
+// sniffStatus finds the first "status:" line within the leading lines of a
+// tool's output and maps it to a terminal state.
+func sniffStatus(output string) (Status, bool) {
+	scanned := 0
+	for _, candidate := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(candidate)
+		if line == "" {
+			continue
+		}
+		scanned++
+		if scanned > statusScanLines {
+			return OK, false
+		}
+		if !strings.HasPrefix(line, "status:") {
+			continue
+		}
+		return statusFromLine(strings.TrimSpace(strings.TrimPrefix(line, "status:")))
 	}
-	rest := strings.TrimSpace(strings.TrimPrefix(line, "status:"))
+	return OK, false
+}
+
+// statusFromLine maps the text after "status:" to a terminal state.
+func statusFromLine(rest string) (Status, bool) {
 	switch {
 	case strings.HasPrefix(rest, "exited with code"):
 		codeText := strings.TrimSpace(strings.TrimPrefix(rest, "exited with code"))
 		if code, err := strconv.Atoi(codeText); err == nil && code != 0 {
-			return Failed
+			return Failed, true
 		}
-		return OK
+		return OK, true
 	case strings.HasPrefix(rest, "timed out"), strings.HasPrefix(rest, "failed"):
-		return Failed
+		return Failed, true
 	case strings.HasPrefix(rest, "canceled"), strings.HasPrefix(rest, "cancelled"):
-		return Cancelled
+		return Cancelled, true
 	case strings.HasPrefix(rest, "completed"), strings.HasPrefix(rest, "started"):
-		return OK
+		return OK, true
 	}
-	return OK
+	return OK, true
 }
 
 // Duration renders an elapsed time for a finished call: exact milliseconds

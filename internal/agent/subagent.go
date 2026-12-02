@@ -183,6 +183,21 @@ func (r *SubagentRunner) childRegistry() *tools.Registry {
 	} else {
 		reg = tools.NewRegistry()
 	}
+	if len(r.cfg.AllowedTools) > 0 {
+		// The run_go script bridge is a snapshot taken from the parent
+		// registry; re-intersect it with the child's narrowed surface so an
+		// allowlist that drops read_file, search_files or a web tool cannot be
+		// bypassed through agentBridge.
+		if candidate, ok := reg.Get("run_go"); ok {
+			if runGo, ok := candidate.(*tools.RunGoTool); ok {
+				names := make(map[string]bool, len(reg.Names()))
+				for _, name := range reg.Names() {
+					names[name] = true
+				}
+				reg.Register(runGo.NarrowScriptBridge(names))
+			}
+		}
+	}
 	if recursionAllowed {
 		childCfg := r.cfg
 		childCfg.AsyncManager = r.async

@@ -266,12 +266,15 @@ type Model struct {
 	argDismissed string
 
 	// /resume completion cache: the session table is read asynchronously and
-	// the last 100 rows are reused for a few seconds of typing.
-	sessionCache   []*store.Session
-	sessionCacheAt time.Time
-	sessionLoading bool
-	sessionErr     error
-	curSessionID   string
+	// the last 100 rows are reused for a few seconds of typing. sessionCacheGen
+	// is bumped by invalidateSessionCache so an in-flight read started before
+	// a change cannot repopulate the cache with pre-change rows.
+	sessionCache    []*store.Session
+	sessionCacheAt  time.Time
+	sessionCacheGen int
+	sessionLoading  bool
+	sessionErr      error
+	curSessionID    string
 
 	// images attached to the next turn (Alt+V pastes from the clipboard)
 	pendingImages []llm.ImagePart
@@ -296,10 +299,13 @@ type Model struct {
 	// the whole turn, so reading it from the render path freezes the UI.
 	modelLabel string
 	// curProvider/curModel/effortLevel cache the active model identity for the
-	// model picker and slash completion, for the same reason as modelLabel.
+	// composer and slash completion, for the same reason as modelLabel.
+	// effortRaw keeps the runner's explicit value ("off" included) so the
+	// effort menu can tell "provider default" apart from an explicit "off".
 	curProvider string
 	curModel    string
 	effortLevel string
+	effortRaw   string
 	// windowTokens is the context window for the session's provider/model and
 	// compressThreshold the effective compression trigger, both resolved in
 	// refreshStats for the same reason.
@@ -500,6 +506,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case slashResultMsg:
 		m.slashPending = false
+		// /compress and /goal ran off the UI thread and may have rotated the
+		// session; the cached /resume list cannot be trusted afterwards.
+		m.invalidateSessionCache()
 		if msg.output != "" {
 			m.appendNotice(msg.output)
 		}
@@ -521,6 +530,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case sessionsMsg:
+		if msg.gen != m.sessionCacheGen {
+			// The read started before a session-changing command; its rows are
+			// stale by construction. Release the latch, drop the rows, and
+			// start a fresh read if the /resume panel is still open.
+			m.sessionLoading = false
+			return m, m.maybeLoadSessions()
+		}
 		m.sessionLoading = false
 		m.sessionCacheAt = msg.at
 		m.sessionErr = msg.err
@@ -1290,7 +1306,8 @@ func (m *Model) finishTurn(msg turnDoneMsg) {
 		}
 	}
 	m.refreshStats()
-	m.menu = nil // the ref index was just dropped; the menu is stale
+	m.invalidateSessionCache() // the finished turn just updated this session's row
+	m.menu = nil               // the ref index was just dropped; the menu is stale
 }
 
 // settleRunningTools marks cards whose ToolEnd never arrived (for example a
@@ -1520,7 +1537,8 @@ func (m *Model) refreshStats() {
 	// paths would block on the turn-held mutex.
 	provider := runner.ProviderName()
 	modelName := runner.ModelName()
-	level := strings.ToLower(strings.TrimSpace(runner.ReasoningEffort()))
+	rawLevel := strings.ToLower(strings.TrimSpace(runner.ReasoningEffort()))
+	level := rawLevel
 	if level == "off" {
 		level = ""
 	}
@@ -1532,6 +1550,7 @@ func (m *Model) refreshStats() {
 	m.curProvider = provider
 	m.curModel = modelName
 	m.effortLevel = level
+	m.effortRaw = rawLevel
 	m.curSessionID = runner.SessionID()
 	m.windowTokens = runner.ContextWindow()
 	m.compressThreshold = runner.CompressThreshold()
@@ -1571,6 +1590,9 @@ func (m *Model) totalTokens() int {
 // long. /undo and /retry are special-cased because they change what the
 // transcript shows and /retry immediately starts a new turn.
 func (m *Model) executeSlash(line string) tea.Cmd {
+	// Any slash may create, switch or delete sessions (/new /resume /fork
+	// /undo /retry /compress /goal), so the cached /resume list is stale.
+	m.invalidateSessionCache()
 	if name := slashName(line); name == "model" && len(strings.Fields(line)) == 1 {
 		// Bare /model opens the picker; /model <name> takes the usual path.
 		if m.busy {

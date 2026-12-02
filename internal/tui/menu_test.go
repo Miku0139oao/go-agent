@@ -328,3 +328,49 @@ func TestBlockRenderCacheReusesLines(t *testing.T) {
 		t.Fatalf("touched block still renders stale text")
 	}
 }
+
+// TestModelPickerClearsWindowOverride pins the picker parity with /model: a
+// window override belongs to the model it was set for, so picking another
+// model must clear it and refresh the cached window figure.
+func TestModelPickerClearsWindowOverride(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{})
+	env.opts.SwitchModelFn = func(_ context.Context, provider, model string) error { return nil }
+	runner := env.opts.Runner
+
+	baseline := runner.ContextWindow()
+	if err := runner.SetContextWindowOverride(64_000); err != nil {
+		t.Fatalf("SetContextWindowOverride: %v", err)
+	}
+	if got := runner.ContextWindow(); got != 64_000 {
+		t.Fatalf("override window = %d, want 64000", got)
+	}
+
+	m := NewModel(context.Background(), env.opts)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.input.SetValue("/model")
+	m.refreshMenu()
+	_, _ = m.Update(keyPress("enter"))
+	if m.menu == nil || m.menu.kind != menuModel {
+		t.Fatalf("bare /model did not open the picker")
+	}
+	// Pick any row that switches (the custom row only edits the composer).
+	idx := -1
+	for i, it := range m.menu.items {
+		if !it.header && !it.custom && !it.disabled {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		t.Fatalf("no selectable model row: %+v", m.menu.items)
+	}
+	m.menu.selected = idx
+	_, _ = m.Update(keyPress("enter"))
+
+	if got := runner.ContextWindow(); got != baseline {
+		t.Fatalf("window after picker switch = %d, want the baseline %d (override not cleared)", got, baseline)
+	}
+	if m.windowTokens != baseline {
+		t.Fatalf("cached windowTokens = %d, want refreshed %d", m.windowTokens, baseline)
+	}
+}

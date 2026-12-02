@@ -692,6 +692,16 @@ func (r *Router) commandSteer(ctx context.Context, adapter Adapter, msg Incoming
 		r.reply(ctx, adapter, msg.Target, "Usage: /steer <guidance for the active turn>")
 		return
 	}
+	if ch.turnActive() {
+		// Only the user who started the active turn may steer it (the same
+		// guard the plain-message steer path applies); in a multi-user channel
+		// anyone else must send a normal message instead.
+		active := ch.currentTarget()
+		if active.UserID == "" || msg.Target.UserID == "" || active.UserID != msg.Target.UserID {
+			r.reply(ctx, adapter, msg.Target, "only the user who started the active turn can steer it — send a normal message to queue")
+			return
+		}
+	}
 	if ch.steerActive(text) {
 		r.reply(ctx, adapter, msg.Target, "Steering the active turn.")
 		return
@@ -925,10 +935,14 @@ type liveTurn struct {
 	// toolTotal counts every tool call in the turn, including the ones the
 	// capped window no longer shows.
 	toolTotal int
-	steers    []string
-	streamed  strings.Builder
-	lastBody  string
-	lastEdit  time.Time
+	// seen records the ToolCallIDs observed in this turn. An end event for a
+	// call whose start already fell out of the capped window must not count
+	// (and display) the call a second time.
+	seen     map[string]bool
+	steers   []string
+	streamed strings.Builder
+	lastBody string
+	lastEdit time.Time
 	// backoff grows after a failed edit (typically a platform rate limit) and
 	// decays on the next success, so a throttled adapter is retried less and
 	// less aggressively instead of hammering the same bucket.
@@ -955,6 +969,7 @@ func newLiveTurn(adapter Adapter, editable EditableAdapter, target Target, model
 		model:    model,
 		started:  now(),
 		interval: interval,
+		seen:     make(map[string]bool),
 		kick:     make(chan struct{}, 1),
 		done:     make(chan struct{}),
 		now:      now,
@@ -994,6 +1009,7 @@ func (l *liveTurn) handle(ev agent.Event) {
 	switch ev.Type {
 	case agent.EventToolStart:
 		analysis := toolfmt.Analyze(ev.ToolName, ev.ToolArgs)
+		l.seen[toolKey(ev.ToolCallID, ev.ToolName)] = true
 		l.appendToolLocked(liveToolStatus{
 			id:      ev.ToolCallID,
 			name:    ev.ToolName,
@@ -1014,19 +1030,36 @@ func (l *liveTurn) handle(ev agent.Event) {
 		}
 		replaced := false
 		for i := len(l.tools) - 1; i >= 0; i-- {
-			if l.tools[i].id == status.id && !l.tools[i].done {
-				status.summary = l.tools[i].summary
-				status.kind = l.tools[i].kind
-				l.tools[i] = status
-				replaced = true
-				break
+			if l.tools[i].done {
+				continue
 			}
+			// The call id is authoritative; some providers end without one,
+			// so fall back to the newest unfinished line for the same tool.
+			if ev.ToolCallID != "" && l.tools[i].id != ev.ToolCallID {
+				continue
+			}
+			if ev.ToolCallID == "" && l.tools[i].name != ev.ToolName {
+				continue
+			}
+			status.summary = l.tools[i].summary
+			status.kind = l.tools[i].kind
+			l.tools[i] = status
+			replaced = true
+			break
 		}
 		if !replaced {
-			analysis := toolfmt.Analyze(ev.ToolName, ev.ToolArgs)
-			status.summary = analysis.Summary
-			status.kind = analysis.Kind
-			l.appendToolLocked(status)
+			key := toolKey(ev.ToolCallID, ev.ToolName)
+			if !l.seen[key] {
+				// No start was ever observed for this call; count and show it.
+				l.seen[key] = true
+				analysis := toolfmt.Analyze(ev.ToolName, ev.ToolArgs)
+				status.summary = analysis.Summary
+				status.kind = analysis.Kind
+				l.appendToolLocked(status)
+			}
+			// Otherwise the start already counted this call and its line has
+			// scrolled out of the capped window; counting it again would
+			// double the reported tool total.
 		}
 	case agent.EventTextDelta:
 		if ev.Text != "" {
@@ -1042,6 +1075,16 @@ func (l *liveTurn) handle(ev agent.Event) {
 	case l.kick <- struct{}{}:
 	default:
 	}
+}
+
+// toolKey identifies one tool call for the live view's duplicate suppression.
+// The call id is authoritative; providers that omit it fall back to the tool
+// name, matching how start and end events pair in that case.
+func toolKey(callID, name string) string {
+	if callID != "" {
+		return "id:" + callID
+	}
+	return "name:" + name
 }
 
 // appendToolLocked adds a status line and caps the visible window. l.mu must
@@ -1240,14 +1283,22 @@ func renderLiveTool(st liveToolStatus) string {
 
 // toolFailureNote extracts a short failure reason from the event: the tool
 // error, or the authoritative status line of a whitelisted execution tool.
+// The status may not be the first line (delegate_task prints its aggregate
+// status on the second line, agent_manage after "job:"), so a short scan
+// mirrors toolfmt's sniffing before falling back to the first line.
 func toolFailureNote(ev agent.Event) string {
 	if ev.ToolErr != nil {
 		return toolfmt.Fit(toolfmt.Sanitize(ev.ToolErr.Error()), liveSummaryCells, toolfmt.Text)
 	}
+	scanned, firstLine := 0, ""
 	for _, raw := range strings.Split(ev.ToolOutput, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
+		}
+		scanned++
+		if scanned > 8 {
+			break
 		}
 		if rest, ok := strings.CutPrefix(line, "status:"); ok {
 			rest = strings.TrimSpace(rest)
@@ -1261,8 +1312,14 @@ func toolFailureNote(ev agent.Event) string {
 			case strings.HasPrefix(rest, "failed"):
 				return "failed"
 			}
+			return toolfmt.Fit(toolfmt.Sanitize(line), liveSummaryCells, toolfmt.Text)
 		}
-		return toolfmt.Fit(toolfmt.Sanitize(line), liveSummaryCells, toolfmt.Text)
+		if firstLine == "" {
+			firstLine = line
+		}
+	}
+	if firstLine != "" {
+		return toolfmt.Fit(toolfmt.Sanitize(firstLine), liveSummaryCells, toolfmt.Text)
 	}
 	return "failed"
 }

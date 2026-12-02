@@ -97,14 +97,46 @@ func (t *RunGoTool) Description() string {
 		"and batch processing instead of ad-hoc Python scripts. The program runs in a temporary module; relative " +
 		"paths resolve against working_dir. Output is capped at 32KB and timed out at 120s."
 	if t.bridgeEnabled() {
-		desc += " Inside the program, agentBridge.ReadFile(path) and agentBridge.SearchFiles(pattern, glob) return " +
-			"the same results as the read_file and search_files tools (read-only: no writes, no shell, no other tools). " +
-			"Use this when a batch task can be fully described from what you already know: one script can replace " +
-			"several dependent read/search turns, typically k -> 2-4 model turns instead of k round trips. " +
-			"Do not script exploratory work where each next step depends on what you just read."
+		// Advertise only the helpers actually in this tool's bridge snapshot:
+		// a delegated child narrowed to read_file must not be told SearchFiles
+		// exists (and vice versa).
+		readFile := t.bridgeTools["read_file"] != nil
+		searchFiles := t.bridgeTools["search_files"] != nil
+		switch {
+		case readFile && searchFiles:
+			desc += " Inside the program, agentBridge.ReadFile(path) and agentBridge.SearchFiles(pattern, glob) return " +
+				"the same results as the read_file and search_files tools (read-only: no writes, no shell, no other tools). " +
+				"Use this when a batch task can be fully described from what you already know: one script can replace " +
+				"several dependent read/search turns, typically k -> 2-4 model turns instead of k round trips. " +
+				"Do not script exploratory work where each next step depends on what you just read."
+		case readFile:
+			desc += " Inside the program, agentBridge.ReadFile(path) returns the same result as the read_file tool " +
+				"(read-only: no writes, no shell, no other tools). Use this when a batch task can be fully described " +
+				"from what you already know: one script can replace several read turns, typically k -> 2-4 model turns " +
+				"instead of k round trips. Do not script exploratory work where each next step depends on what you just read."
+		case searchFiles:
+			desc += " Inside the program, agentBridge.SearchFiles(pattern, glob) returns the same results as the " +
+				"search_files tool (read-only: no writes, no shell, no other tools). Use this when a batch task can be " +
+				"fully described from what you already know: one script can replace several search turns, typically " +
+				"k -> 2-4 model turns instead of k round trips. Do not script exploratory work where each next step " +
+				"depends on what you just read."
+		}
 		if t.bridgeNetwork {
-			desc += " agentBridge.WebSearch(query) and agentBridge.WebExtract(url) are also available; a script that " +
-				"references agentBridge then requires approval because it can reach the network."
+			var web []string
+			if t.bridgeTools["web_search"] != nil {
+				web = append(web, "agentBridge.WebSearch(query)")
+			}
+			if t.bridgeTools["web_extract"] != nil {
+				web = append(web, "agentBridge.WebExtract(url)")
+			}
+			if len(web) > 0 {
+				verb := "are also available"
+				if len(web) == 1 {
+					verb = "is also available"
+				}
+				desc += " " + strings.Join(web, " and ") + " " + verb + "; a script that " +
+					"references agentBridge then requires approval because it can reach the network."
+			}
 		}
 	}
 	return desc

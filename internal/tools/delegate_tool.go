@@ -151,6 +151,30 @@ func (t *DelegateTool) Execute(ctx context.Context, raw json.RawMessage) (string
 func formatDelegateOutputs(tasks []DelegateTaskInput, outputs []DelegateTaskOutput) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Delegated %d task(s).\n", len(tasks))
+	// Aggregate state on the first status line so the card glyph reflects the
+	// whole batch: one failed child must not hide behind a completed sibling,
+	// and a model-authored goal (flattened below) can never spoof the status.
+	var failedN, cancelledN, startedN int
+	for _, out := range outputs {
+		switch {
+		case strings.Contains(strings.ToLower(out.Err), "context canceled"):
+			cancelledN++
+		case out.Err != "":
+			failedN++
+		case out.Status == DelegateStatusStarted && out.JobID != "":
+			startedN++
+		}
+	}
+	switch {
+	case failedN > 0:
+		fmt.Fprintf(&b, "status: failed (%d of %d task(s) failed)\n", failedN, len(tasks))
+	case cancelledN > 0:
+		fmt.Fprintf(&b, "status: canceled (%d of %d task(s) canceled)\n", cancelledN, len(tasks))
+	case startedN > 0:
+		fmt.Fprintf(&b, "status: started in background (%d of %d task(s))\n", startedN, len(tasks))
+	default:
+		fmt.Fprintf(&b, "status: completed (%d task(s))\n", len(tasks))
+	}
 	for i, task := range tasks {
 		var out DelegateTaskOutput
 		if i < len(outputs) {
@@ -163,6 +187,9 @@ func formatDelegateOutputs(tasks []DelegateTaskInput, outputs []DelegateTaskOutp
 		if goal == "" {
 			goal = "(no goal)"
 		}
+		// One-line header: a newline in the goal would otherwise break the
+		// "## Task" framing and could inject a fake status line.
+		goal = strings.Join(strings.Fields(goal), " ")
 		fmt.Fprintf(&b, "\n## Task %d: %s\n", i+1, goal)
 
 		if out.Branch != "" {

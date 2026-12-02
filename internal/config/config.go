@@ -1545,6 +1545,13 @@ func SetField(cfg *Config, dotPath, value string) error {
 		}
 		value = normalized
 	case "network":
+		// The leaf "network" is only a policy vocabulary for security.network.
+		// Sibling leaves (sandbox.network takes Docker network names,
+		// tools.script_bridge.network is a bool) must reach their own fields
+		// with their raw values instead.
+		if !isConfigPath(parts, "security.network") {
+			break
+		}
 		normalized := strings.ToLower(strings.TrimSpace(value))
 		if normalized == "" {
 			normalized = NetworkAllowed
@@ -1581,6 +1588,15 @@ func SetField(cfg *Config, dotPath, value string) error {
 		return cfg.Validate()
 	case "security.deny_commands", "security.deny-commands", "deny_commands", "deny-commands":
 		cfg.Security.DenyCommands = splitList(value)
+		return nil
+	case "tools.script_bridge.network", "tools.script-bridge.network", "tools.scriptbridge.network":
+		// A plain bool sub-key; the leaf "network" normalizer must not treat
+		// it as the security policy.
+		b, err := strconv.ParseBool(strings.TrimSpace(value))
+		if err != nil {
+			return fmt.Errorf("config: tools.script_bridge.network must be true or false, got %q", value)
+		}
+		cfg.Tools.ScriptBridge.Network = b
 		return nil
 	}
 	if err := setPath(reflect.ValueOf(cfg).Elem(), parts, value); err != nil {
@@ -1735,10 +1751,23 @@ func getPath(v reflect.Value, parts []string) (reflect.Value, error) {
 	}
 }
 
-// lookupStructField finds the exported field of struct v whose yaml tag or
-// Go name matches name case-insensitively.
+// isConfigPath reports whether parts address want (case-insensitive), so a
+// leaf-name rule can be scoped to one full path.
+func isConfigPath(parts []string, want string) bool {
+	return strings.EqualFold(strings.Join(parts, "."), want)
+}
+
+// lookupStructField resolves a field by Go name or YAML tag. Separators are
+// ignored on both sides, so "script-bridge", "script_bridge" and "ScriptBridge"
+// all address the same field and config get matches what config set accepted.
 func lookupStructField(v reflect.Value, name string) (reflect.Value, error) {
 	t := v.Type()
+	canon := func(s string) string {
+		s = strings.ToLower(s)
+		s = strings.ReplaceAll(s, "_", "")
+		return strings.ReplaceAll(s, "-", "")
+	}
+	want := canon(name)
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
 		if f.PkgPath != "" {
@@ -1748,7 +1777,7 @@ func lookupStructField(v reflect.Value, name string) (reflect.Value, error) {
 		if tag == "-" {
 			continue
 		}
-		if strings.EqualFold(f.Name, name) || (tag != "" && strings.EqualFold(tag, name)) {
+		if canon(f.Name) == want || (tag != "" && canon(tag) == want) {
 			return v.Field(i), nil
 		}
 	}

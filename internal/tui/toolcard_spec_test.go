@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -176,5 +177,43 @@ func TestToolCardExpandedNarrowScreens(t *testing.T) {
 		if w := ansi.StringWidth(ln); w > m.contentWidth() {
 			t.Fatalf("expanded line %d is %d cells, want <= %d: %q", i, w, m.contentWidth(), stripANSI(ln))
 		}
+	}
+}
+
+// TestToolCardCancelledWithErrorStaysCancelled pins the audit fix: terminal and
+// run_go return both status: canceled and a context error; the card must show
+// ⊘ and the cancelled grammar, never ✗ or an "error:" row.
+func TestToolCardCancelledWithErrorStaysCancelled(t *testing.T) {
+	m := newBlockModel(t)
+	b := toolCardAt(t, m, 100, "terminal", `{"command":"sleep 30"}`)
+	endTool(t, m, b, "status: canceled (process tree killed)", context.Canceled, 2*time.Second)
+
+	if b.tool.status != toolfmt.Cancelled {
+		t.Fatalf("status = %v, want Cancelled", b.tool.status)
+	}
+	if !b.folded {
+		t.Fatal("a cancelled card auto-unfolded like a failure; it must stay folded")
+	}
+	body := stripANSI(strings.Join(m.renderedBlockLines(b), "\n"))
+	if !strings.Contains(body, "⊘") {
+		t.Fatalf("cancelled glyph missing: %q", body)
+	}
+	if strings.Contains(body, "✗") {
+		t.Fatalf("cancelled card rendered the failure glyph: %q", body)
+	}
+	if strings.Contains(body, "error:") {
+		t.Fatalf("cancelled card printed the redundant error row: %q", body)
+	}
+
+	// The expanded view must follow the same grammar. Unfold and invalidate
+	// the render cache the way the fold toggle does (b.touch()).
+	b.folded = false
+	b.touch()
+	expanded := stripANSI(strings.Join(m.renderedBlockLines(b), "\n"))
+	if strings.Contains(expanded, "error:") {
+		t.Fatalf("expanded cancelled card printed the error row: %q", expanded)
+	}
+	if !strings.Contains(expanded, "status: canceled") {
+		t.Fatalf("expanded cancelled card lost its status line: %q", expanded)
 	}
 }

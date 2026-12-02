@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Miku0139oao/go-agent/internal/tools"
@@ -72,5 +73,73 @@ func TestSubagentAllowedToolsNarrowsInheritedSurface(t *testing.T) {
 	}
 	if _, ok := child.Get(tools.SendMediaToolName); ok {
 		t.Fatal("fixed exclusion did not beat the allowlist")
+	}
+}
+
+// readOnlyStaticTool is a staticTool that reports read-only, so the run_go
+// script bridge accepts it as a candidate.
+type readOnlyStaticTool struct{ name string }
+
+func (t readOnlyStaticTool) Name() string        { return t.name }
+func (t readOnlyStaticTool) Description() string { return "read-only static test tool" }
+func (t readOnlyStaticTool) ParametersSchema() map[string]any {
+	return map[string]any{"type": "object", "properties": map[string]any{}}
+}
+func (t readOnlyStaticTool) Execute(context.Context, json.RawMessage) (string, error) {
+	return "", nil
+}
+func (t readOnlyStaticTool) IsReadOnly() bool { return true }
+
+// TestSubagentAllowlistNarrowsRunGoBridge pins audit #5: a child allowlist
+// that drops read_file / search_files / web tools must also remove them from
+// the run_go script bridge, without mutating the parent's snapshot.
+func TestSubagentAllowlistNarrowsRunGoBridge(t *testing.T) {
+	dir := t.TempDir()
+	base := tools.NewRegistry()
+	readFile := readOnlyStaticTool{name: "read_file"}
+	search := readOnlyStaticTool{name: "search_files"}
+	web := readOnlyStaticTool{name: "web_search"}
+	base.Register(readFile)
+	base.Register(search)
+	base.Register(web)
+	runGo := tools.NewRunGoTool(dir, nil)
+	runGo.SetScriptBridge([]tools.Tool{readFile, search, web}, true)
+	base.Register(runGo)
+
+	child := NewSubagentRunner(SubagentConfig{
+		BaseRegistry: base,
+		MaxDepth:     1,
+		AllowedTools: []string{"run_go"},
+	}, 0).childRegistry()
+	childRunGo, ok := child.Get("run_go")
+	if !ok {
+		t.Fatal("run_go missing from the child registry")
+	}
+	if strings.Contains(childRunGo.Description(), "agentBridge") {
+		t.Fatal("child run_go kept a script bridge although only run_go is allowlisted")
+	}
+	if !strings.Contains(runGo.Description(), "agentBridge.ReadFile") {
+		t.Fatal("narrowing mutated the parent run_go bridge")
+	}
+
+	// A partially narrowed allowlist keeps what it grants and drops the rest;
+	// the web bridge disappears with web_search.
+	partial := NewSubagentRunner(SubagentConfig{
+		BaseRegistry: base,
+		MaxDepth:     1,
+		AllowedTools: []string{"run_go", "read_file"},
+	}, 0).childRegistry()
+	partialRunGo, ok := partial.Get("run_go")
+	if !ok {
+		t.Fatal("run_go missing from the narrowed child registry")
+	}
+	if !strings.Contains(partialRunGo.Description(), "agentBridge.ReadFile") {
+		t.Fatal("allowlisted read_file is not reachable through the bridge")
+	}
+	if strings.Contains(partialRunGo.Description(), "WebSearch") {
+		t.Fatal("web bridge survived although web_search is not allowlisted")
+	}
+	if !strings.Contains(runGo.Description(), "WebSearch") {
+		t.Fatal("narrowing mutated the parent run_go network bridge")
 	}
 }

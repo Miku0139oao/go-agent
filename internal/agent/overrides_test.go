@@ -44,8 +44,15 @@ func TestRunnerOverridesArePerRunner(t *testing.T) {
 	if err := r.SetCompressThreshold(1.5); err == nil {
 		t.Fatal("threshold above 1 accepted")
 	}
-	if err := r.SetCompressThreshold(0); err == nil {
-		t.Fatal("zero threshold accepted")
+	if err := r.SetCompressThreshold(-0.1); err == nil {
+		t.Fatal("negative threshold accepted")
+	}
+	// Zero clears the override, restoring the configured threshold.
+	if err := r.SetCompressThreshold(0); err != nil {
+		t.Fatalf("clear threshold: %v", err)
+	}
+	if got := r.CompressThreshold(); got != baseThreshold {
+		t.Fatalf("cleared threshold = %v, want the configured %v", got, baseThreshold)
 	}
 	if err := r.SetContextWindowOverride(-1); err == nil {
 		t.Fatal("negative window accepted")
