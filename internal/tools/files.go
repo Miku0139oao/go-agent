@@ -239,6 +239,8 @@ type WriteFileTool struct {
 	sandboxed bool
 	guard     *CommandGuard
 	gate      instructionGate
+	// syntaxCheckDisabled suppresses the post-write Go syntax warning.
+	syntaxCheckDisabled bool
 }
 
 // SetGuard attaches the session guard: instruction-file writes then require
@@ -250,6 +252,9 @@ func (t *WriteFileTool) SetSandboxed(v bool) { t.sandboxed = v }
 
 // SetFileSafety applies the operator's protected-instruction options.
 func (t *WriteFileTool) SetFileSafety(opts FileSafetyOptions) { t.gate = opts.gate() }
+
+// SetSyntaxCheck enables or disables the post-write Go syntax warning.
+func (t *WriteFileTool) SetSyntaxCheck(enabled bool) { t.syntaxCheckDisabled = !enabled }
 
 // NewWriteFileTool creates a write_file tool rooted at workDir.
 func NewWriteFileTool(workDir string) *WriteFileTool { return &WriteFileTool{workDir: workDir} }
@@ -312,7 +317,19 @@ func (t *WriteFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	if err := writeFileAtomic(path, []byte(args.Content), perm); err != nil {
 		return "", fmt.Errorf("write_file: %w", err)
 	}
-	return fmt.Sprintf("Wrote %d bytes to %s", len(args.Content), path), nil
+	out := fmt.Sprintf("Wrote %d bytes to %s", len(args.Content), path)
+	if warning := t.syntaxWarn(ctx, path, args.Content); warning != "" {
+		out += "\n\n" + warning
+	}
+	return out, nil
+}
+
+// syntaxWarn runs the post-write syntax check unless the operator disabled it.
+func (t *WriteFileTool) syntaxWarn(ctx context.Context, path, content string) string {
+	if t.syntaxCheckDisabled {
+		return ""
+	}
+	return goSyntaxWarning(ctx, path, content)
 }
 
 // fileContentMatches reports whether path already contains content. Read
@@ -340,6 +357,8 @@ type PatchFileTool struct {
 	sandboxed bool
 	guard     *CommandGuard
 	gate      instructionGate
+	// syntaxCheckDisabled suppresses the post-write Go syntax warning.
+	syntaxCheckDisabled bool
 }
 
 // SetGuard attaches the session guard: instruction-file patches then require
@@ -351,6 +370,9 @@ func (t *PatchFileTool) SetSandboxed(v bool) { t.sandboxed = v }
 
 // SetFileSafety applies the operator's protected-instruction options.
 func (t *PatchFileTool) SetFileSafety(opts FileSafetyOptions) { t.gate = opts.gate() }
+
+// SetSyntaxCheck enables or disables the post-write Go syntax warning.
+func (t *PatchFileTool) SetSyntaxCheck(enabled bool) { t.syntaxCheckDisabled = !enabled }
 
 // NewPatchFileTool creates a patch tool rooted at workDir.
 func NewPatchFileTool(workDir string) *PatchFileTool { return &PatchFileTool{workDir: workDir} }
@@ -425,17 +447,31 @@ func (t *PatchFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	}
 	content := string(data)
 	count := strings.Count(content, args.OldString)
-	if count == 0 {
-		return "", fmt.Errorf("patch: old_string was not found in %s", path)
-	}
-	if !args.ReplaceAll && count > 1 {
-		return "", fmt.Errorf("patch: old_string matched %d times in %s; add more context to make it unique or set replace_all", count, path)
-	}
+	fuzzyRules := ""
 	var updated string
-	if args.ReplaceAll {
-		updated = strings.ReplaceAll(content, args.OldString, args.NewString)
+	if count == 0 {
+		// Exact matching is exhausted; try the conservative line-level
+		// fallback (CRLF/LF and trailing whitespace only). It applies only to
+		// a unique whole-line candidate and never when several match.
+		start, end, rules, candidates, ok := fuzzyPatchMatch(content, args.OldString)
+		if candidates >= 2 {
+			return "", fmt.Errorf("patch: old_string matched %d times in %s after %s normalization; add more context (no changes made)", candidates, path, rules)
+		}
+		if !ok {
+			return "", fmt.Errorf("patch: old_string was not found in %s (also tried line-ending/trailing-whitespace normalization)", path)
+		}
+		updated = content[:start] + args.NewString + content[end:]
+		fuzzyRules = rules
+		count = 1
 	} else {
-		updated = strings.Replace(content, args.OldString, args.NewString, 1)
+		if !args.ReplaceAll && count > 1 {
+			return "", fmt.Errorf("patch: old_string matched %d times in %s; add more context to make it unique or set replace_all", count, path)
+		}
+		if args.ReplaceAll {
+			updated = strings.ReplaceAll(content, args.OldString, args.NewString)
+		} else {
+			updated = strings.Replace(content, args.OldString, args.NewString, 1)
+		}
 	}
 	if err := checkpointBefore(ctx, path); err != nil {
 		return "", fmt.Errorf("patch: checkpoint: %w", err)
@@ -443,7 +479,22 @@ func (t *PatchFileTool) Execute(ctx context.Context, raw json.RawMessage) (strin
 	if err := writeFileAtomic(path, []byte(updated), info.Mode().Perm()); err != nil {
 		return "", fmt.Errorf("patch: %w", err)
 	}
-	return fmt.Sprintf("Patched %s (%d replacement(s))", path, count), nil
+	out := fmt.Sprintf("Patched %s (%d replacement(s))", path, count)
+	if fuzzyRules != "" {
+		out = fmt.Sprintf("Patched %s (%d replacement(s); fuzzy match: %s)", path, count, fuzzyRules)
+	}
+	if warning := t.syntaxWarn(ctx, path, updated); warning != "" {
+		out += "\n\n" + warning
+	}
+	return out, nil
+}
+
+// syntaxWarn runs the post-write syntax check unless the operator disabled it.
+func (t *PatchFileTool) syntaxWarn(ctx context.Context, path, content string) string {
+	if t.syntaxCheckDisabled {
+		return ""
+	}
+	return goSyntaxWarning(ctx, path, content)
 }
 
 // ---------------------------------------------------------------------------
@@ -691,19 +742,23 @@ func (t *ReadFileTool) WithConfinedWorkDir(dir string) Tool {
 }
 
 // WithWorkDir implements WorkDirAware.
-func (t *WriteFileTool) WithWorkDir(dir string) Tool { return &WriteFileTool{workDir: dir} }
+func (t *WriteFileTool) WithWorkDir(dir string) Tool {
+	return &WriteFileTool{workDir: dir, syntaxCheckDisabled: t.syntaxCheckDisabled}
+}
 
 // WithConfinedWorkDir implements ConfinedWorkDirAware.
 func (t *WriteFileTool) WithConfinedWorkDir(dir string) Tool {
-	return &WriteFileTool{workDir: dir, confine: true}
+	return &WriteFileTool{workDir: dir, confine: true, syntaxCheckDisabled: t.syntaxCheckDisabled}
 }
 
 // WithWorkDir implements WorkDirAware.
-func (t *PatchFileTool) WithWorkDir(dir string) Tool { return &PatchFileTool{workDir: dir} }
+func (t *PatchFileTool) WithWorkDir(dir string) Tool {
+	return &PatchFileTool{workDir: dir, syntaxCheckDisabled: t.syntaxCheckDisabled}
+}
 
 // WithConfinedWorkDir implements ConfinedWorkDirAware.
 func (t *PatchFileTool) WithConfinedWorkDir(dir string) Tool {
-	return &PatchFileTool{workDir: dir, confine: true}
+	return &PatchFileTool{workDir: dir, confine: true, syntaxCheckDisabled: t.syntaxCheckDisabled}
 }
 
 // WithWorkDir implements WorkDirAware.

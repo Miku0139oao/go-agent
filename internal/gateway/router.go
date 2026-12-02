@@ -1642,6 +1642,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		WebMaxExtractChars:  cfg.Web.MaxExtractChars,
 		EnableRunGo:         true,
 		ScriptBridgeNetwork: cfg.Tools.ScriptBridge.Network,
+		DisableSyntaxCheck:  !cfg.Tools.SyntaxCheckEnabled(),
 		Backend:             r.cfg.Backend,
 		Extra:               r.cfg.ExtraTools,
 		MaxConcurrent:       cfg.Subagent.MaxConcurrent,

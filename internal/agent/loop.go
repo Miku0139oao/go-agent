@@ -324,6 +324,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 			WebMaxExtractChars:  cfg.Config.Web.MaxExtractChars,
 			EnableRunGo:         true,
 			ScriptBridgeNetwork: cfg.Config.Tools.ScriptBridge.Network,
+			DisableSyntaxCheck:  !cfg.Config.Tools.SyntaxCheckEnabled(),
 			Backend:             cfg.Backend,
 			MaxConcurrent:       cfg.Config.Subagent.MaxConcurrent,
 		})

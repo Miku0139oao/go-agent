@@ -309,6 +309,17 @@ type ToolsConfig struct {
 	// ScriptBridge controls the read-only tool bridge available inside run_go
 	// programs (agentBridge).
 	ScriptBridge ScriptBridgeConfig `yaml:"script_bridge"`
+	// SyntaxCheck warns when write_file or patch leaves a .go file that does
+	// not parse. The check runs in-process (go/parser), never a host
+	// toolchain; a warning never blocks or reverts the write. Nil (unset)
+	// means enabled.
+	SyntaxCheck *bool `yaml:"syntax_check,omitempty"`
+}
+
+// SyntaxCheckEnabled reports whether the post-write Go syntax check runs. The
+// zero value (nil) keeps it enabled.
+func (t ToolsConfig) SyntaxCheckEnabled() bool {
+	return t.SyntaxCheck == nil || *t.SyntaxCheck
 }
 
 // ScriptBridgeConfig controls the run_go script bridge. The bridge always
@@ -1549,6 +1560,9 @@ func DefaultYAML() string {
 	b.WriteString("#   search_provider  auto | tavily | brave | duckduckgo (auto prefers a\n")
 	b.WriteString("#                    keyed backend when TAVILY_API_KEY/BRAVE_API_KEY is set)\n")
 	b.WriteString("#   max_extract_chars caps extracted page text\n\n")
+	b.WriteString("# tools.syntax_check (default true) warns when write_file or patch leaves\n")
+	b.WriteString("# a .go file that does not parse. The check is in-process (go/parser), is\n")
+	b.WriteString("# syntax-only, and never reverts the write; set false to disable it.\n\n")
 	b.WriteString("# security.network is a network policy for the agent:\n")
 	b.WriteString("#   allowed  (default) no extra restriction\n")
 	b.WriteString("#   off      web tools are removed, the system prompt says there is no\n")

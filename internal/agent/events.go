@@ -167,6 +167,9 @@ type StandardRegistryOpts struct {
 	// FileSafety carries the protected-instruction settings for the file
 	// tools. The zero value keeps the always-ask gate on.
 	FileSafety tools.FileSafetyOptions
+	// DisableSyntaxCheck turns off the post-write Go syntax warning for
+	// write_file and patch (tools.syntax_check=false). Zero means enabled.
+	DisableSyntaxCheck bool
 }
 
 // BuildStandardRegistry wires the core tool set plus the learning tools and any
@@ -211,6 +214,9 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 			}
 			if sandboxed, ok := t.(interface{ SetSandboxed(bool) }); ok {
 				sandboxed.SetSandboxed(opts.Backend != nil)
+			}
+			if checker, ok := t.(interface{ SetSyntaxCheck(bool) }); ok {
+				checker.SetSyntaxCheck(!opts.DisableSyntaxCheck)
 			}
 		}
 	}

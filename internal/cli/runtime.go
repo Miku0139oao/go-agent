@@ -835,6 +835,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		WebMaxExtractChars:  cfg.Web.MaxExtractChars,
 		EnableRunGo:         true,
 		ScriptBridgeNetwork: cfg.Tools.ScriptBridge.Network,
+		DisableSyntaxCheck:  !cfg.Tools.SyntaxCheckEnabled(),
 		Backend:             rt.ExecBackend,
 		Extra:               extras,
 		MaxConcurrent:       cfg.Subagent.MaxConcurrent,

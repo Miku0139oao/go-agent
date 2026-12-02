@@ -1435,3 +1435,32 @@ func TestGuardrailsConfig(t *testing.T) {
 		t.Fatalf("Validate after SetField: %v", err)
 	}
 }
+
+func TestSyntaxCheckConfig(t *testing.T) {
+	if !DefaultConfig().Tools.SyntaxCheckEnabled() {
+		t.Fatal("syntax check is disabled by default")
+	}
+	cfg := DefaultConfig()
+	if err := decodeConfigYAML([]byte("tools:\n  syntax_check: false\n"), cfg); err != nil {
+		t.Fatalf("decode tools.syntax_check: %v", err)
+	}
+	if cfg.Tools.SyntaxCheckEnabled() {
+		t.Fatal("explicit tools.syntax_check=false was ignored")
+	}
+
+	cfg = DefaultConfig()
+	if err := SetField(cfg, "tools.syntax_check", "false"); err != nil {
+		t.Fatalf("SetField: %v", err)
+	}
+	if cfg.Tools.SyntaxCheckEnabled() {
+		t.Fatal("SetField did not disable the syntax check")
+	}
+	if got, err := GetField(cfg, "tools.syntax_check"); err != nil || got != "false" {
+		t.Fatalf("GetField = %q, %v", got, err)
+	}
+
+	// DefaultYAML must round-trip under the strict decoder.
+	if err := decodeConfigYAML([]byte(DefaultYAML()), DefaultConfig()); err != nil {
+		t.Fatalf("DefaultYAML does not round-trip: %v", err)
+	}
+}
