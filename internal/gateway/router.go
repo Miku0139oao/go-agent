@@ -761,9 +761,9 @@ func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingM
 	}
 }
 
-// commandSteer injects guidance into the active turn without cancelling it.
-// When no turn is running, the text becomes an ordinary prompt, so guidance is
-// never silently dropped.
+// commandSteer injects guidance into the active turn, cancelling only the
+// in-flight model request so it applies immediately. When no turn is running,
+// the text becomes an ordinary prompt, so guidance is never silently dropped.
 func (r *Router) commandSteer(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, args string) {
 	text := strings.TrimSpace(args)
 	if text == "" {
@@ -2603,8 +2603,10 @@ func (c *chatState) turnActive() bool {
 	return c.activeRunner != nil
 }
 
-// steerActive queues guidance for the in-flight turn. It reports false when no
-// turn is running (or the runner rejected the text).
+// steerActive injects guidance into the in-flight turn. A model request that
+// is streaming right now is cancelled so the guidance is applied immediately;
+// at tool/compression boundaries it queues like a plain steer. It reports
+// false when no turn is running (or the runner rejected the text).
 func (c *chatState) steerActive(text string) bool {
 	c.cancelMu.Lock()
 	runner := c.activeRunner
@@ -2612,7 +2614,7 @@ func (c *chatState) steerActive(text string) bool {
 	if runner == nil {
 		return false
 	}
-	return runner.Steer(text)
+	return runner.Redirect(text)
 }
 
 // stopActive cancels the in-flight turn, reporting whether one was active.
