@@ -936,7 +936,10 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 	}
 	if live != nil {
 		liveFinished = true
-		live.finish(ctx, replyText, msg.ID, runErr != nil, failure)
+		// A gone-session reset is a recovered outcome, not a failure: the
+		// reply explains what happened, so the progress record must not stay
+		// in its failed style.
+		live.finish(ctx, replyText, msg.ID, runErr != nil && !goneSession, failure)
 		return
 	}
 	r.replyFinal(ctx, adapter, msg.Target, replyText, msg.ID)
@@ -1029,7 +1032,7 @@ func (r *Router) resetDeletedSession(ch *chatState, runner *agent.SessionRunner)
 	}
 	r.logf("gateway: chat %s: stored session %s was deleted; resetting the chat",
 		ch.key, shortSessionID(runner.SessionID()))
-	ch.retiredRunners = append(ch.retiredRunners, runner)
+	ch.retireRunner(runner)
 	ch.runner = nil
 	ch.setDelegate(nil)
 }
@@ -1057,7 +1060,7 @@ func (r *Router) noteDeletedSession(ch *chatState, runner *agent.SessionRunner) 
 	}
 	r.logf("gateway: chat %s: stored session %s is gone; starting a fresh session",
 		ch.key, shortSessionID(runner.SessionID()))
-	ch.retiredRunners = append(ch.retiredRunners, runner)
+	ch.retireRunner(runner)
 	ch.runner = nil
 	ch.setDelegate(nil)
 	ch.sessionNotice = fmt.Sprintf(
@@ -1679,6 +1682,14 @@ func (l *liveTurn) sendFinal(ctx context.Context, text, replyTo string) {
 // ensureRunner returns the chat's runner, resuming the most recent persisted
 // session for the chat on first use. ch.mu must be held.
 func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target) (*agent.SessionRunner, error) {
+	// resetFresh marks a chat whose cached runner's stored session was
+	// deleted: the recovery starts a new session instead of resuming whatever
+	// older session the chat still has. FindLatestSessionByExternalChat would
+	// happily return an earlier session (for example the one a previous /new
+	// left behind, or an archived one), silently resurrecting a conversation
+	// the user already moved on from while the one-shot notice promises a
+	// fresh session.
+	resetFresh := false
 	if ch.runner != nil {
 		gone, err := r.runnerSessionGone(ctx, ch.runner)
 		if err != nil {
@@ -1690,20 +1701,23 @@ func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target)
 		// The stored session was deleted while the chat was idle: reset before
 		// the turn so the user does not lose a message to the foreign key.
 		r.noteDeletedSession(ch, ch.runner)
+		resetFresh = true
 	}
 	if r.cfg.Store == nil {
 		return nil, errors.New("router has no store")
 	}
 
 	resumeID := ""
-	sess, err := r.cfg.Store.FindLatestSessionByExternalChat(ctx, ch.platform, ch.chatID)
-	switch {
-	case err == nil && sess != nil:
-		resumeID = sess.ID
-	case errors.Is(err, store.ErrNotFound):
-		// Fresh chat: start a new session.
-	case err != nil:
-		return nil, fmt.Errorf("find session: %w", err)
+	if !resetFresh {
+		sess, err := r.cfg.Store.FindLatestSessionByExternalChat(ctx, ch.platform, ch.chatID)
+		switch {
+		case err == nil && sess != nil:
+			resumeID = sess.ID
+		case errors.Is(err, store.ErrNotFound):
+			// Fresh chat: start a new session.
+		case err != nil:
+			return nil, fmt.Errorf("find session: %w", err)
+		}
 	}
 
 	runner, err := r.createRunner(ctx, ch, resumeID)
@@ -1731,8 +1745,10 @@ func (r *Router) ensureExistingRunner(ctx context.Context, ch *chatState) (*agen
 			return ch.runner, nil
 		}
 		r.noteDeletedSession(ch, ch.runner)
-		// Fall through: another process may have created a newer session for
-		// this chat after deleting ours.
+		// Do not fall back to an older session of this chat: the chat has no
+		// live session until the next message creates a fresh one (see
+		// ensureRunner for why resuming an older one is wrong).
+		return nil, nil
 	}
 	if r.cfg.Store == nil {
 		return nil, nil
@@ -2034,7 +2050,7 @@ func (r *Router) commandNew(ctx context.Context, ch *chatState, target Target) s
 		return "Could not start a new session: " + err.Error()
 	}
 	if ch.runner != nil {
-		ch.retiredRunners = append(ch.retiredRunners, ch.runner)
+		ch.retireRunner(ch.runner)
 	}
 	ch.runner = runner
 	ch.setTarget(target)
@@ -2203,7 +2219,7 @@ func (r *Router) deleteOutboxProgressMessages(ctx context.Context, adapter Adapt
 func (r *Router) clearStoredHistory(ctx context.Context, ch *chatState) (string, bool) {
 	prev := ch.runner
 	if prev != nil {
-		ch.retiredRunners = append(ch.retiredRunners, prev)
+		ch.retireRunner(prev)
 		ch.runner = nil
 	}
 	if r.cfg.Store == nil {
@@ -2212,7 +2228,9 @@ func (r *Router) clearStoredHistory(ctx context.Context, ch *chatState) (string,
 	n, err := r.cfg.Store.DeleteSessionsByExternalChat(ctx, ch.platform, ch.chatID)
 	if err != nil {
 		if prev != nil {
-			ch.retiredRunners = ch.retiredRunners[:len(ch.retiredRunners)-1]
+			if last := len(ch.retiredRunners) - 1; last >= 0 && ch.retiredRunners[last] == prev {
+				ch.retiredRunners = ch.retiredRunners[:last]
+			}
 			ch.runner = prev
 		}
 		return fmt.Sprintf("Stored history: delete failed: %v\n", err), false
@@ -2783,6 +2801,26 @@ func (c *chatState) takeClear(user string) clearState {
 		return clearExpired
 	}
 	return clearReady
+}
+
+// maxRetiredRunners bounds how many retired runners a chat keeps for
+// background-job cancellation and shutdown draining. Each retired runner holds
+// its registry, provider client and reviewer alive; without a bound, a
+// long-running gateway whose chat uses /new or /clear often would accumulate
+// them forever. Dropping the oldest entry only means its (usually long
+// finished) background jobs are no longer awaited at shutdown.
+const maxRetiredRunners = 8
+
+// retireRunner appends a retired runner, dropping the oldest entries beyond
+// maxRetiredRunners. ch.mu must be held.
+func (c *chatState) retireRunner(runner *agent.SessionRunner) {
+	if runner == nil {
+		return
+	}
+	c.retiredRunners = append(c.retiredRunners, runner)
+	if extra := len(c.retiredRunners) - maxRetiredRunners; extra > 0 {
+		c.retiredRunners = append([]*agent.SessionRunner(nil), c.retiredRunners[extra:]...)
+	}
 }
 
 // drainBackground cancels and waits for the chat's active and retired runners

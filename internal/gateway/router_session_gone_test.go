@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Miku0139oao/go-agent/internal/agent"
 	"github.com/Miku0139oao/go-agent/internal/llm"
 )
 
@@ -87,5 +88,74 @@ func TestRouterRecoversWhenStoredSessionDeletedMidTurn(t *testing.T) {
 	fresh := f.sessionFor("chat-mid")
 	if fresh.ID == sess.ID {
 		t.Fatal("chat reused the deleted session id")
+	}
+}
+
+// TestRouterRecoveryStartsFreshInsteadOfResumingOlderSession pins the relapse
+// the first recovery shipped with: when the deleted session was created by
+// /new while an older session still existed for the chat, the reset used to
+// fall through to FindLatestSessionByExternalChat and silently resume the old
+// conversation, contradicting the "fresh session" notice. The reset must
+// start a new session, never resurrect an earlier one.
+func TestRouterRecoveryStartsFreshInsteadOfResumingOlderSession(t *testing.T) {
+	f := newRouterFixture(t)
+	f.send("chat-relapse", "hello")
+	older := f.sessionFor("chat-relapse")
+
+	// /new replaces the chat's session; capture the one that will be deleted.
+	f.send("chat-relapse", "/new")
+	current := f.sessionFor("chat-relapse")
+	if current.ID == older.ID {
+		t.Fatal("/new did not create a new session")
+	}
+	if err := f.store.DeleteSession(context.Background(), current.ID); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+
+	f.send("chat-relapse", "next")
+	got := f.lastText()
+	if !strings.Contains(got, "fresh session") || !strings.HasSuffix(got, "mock reply") {
+		t.Fatalf("recovery reply = %q", got)
+	}
+
+	active := f.chatState("chat-relapse")
+	active.mu.Lock()
+	runner := active.runner
+	active.mu.Unlock()
+	if runner == nil {
+		t.Fatal("chat has no runner after recovery")
+	}
+	if id := runner.SessionID(); id == older.ID || id == current.ID {
+		t.Fatalf("recovery resumed session %s (older=%s deleted=%s), want a fresh one",
+			shortSessionID(id), shortSessionID(older.ID), shortSessionID(current.ID))
+	}
+	// The older session must not have been resumed in the store either.
+	if latest := f.sessionFor("chat-relapse"); latest.ID == older.ID {
+		t.Fatal("chat fallback-resumed the older session")
+	}
+}
+
+// TestChatStateRetireRunnerKeepsRecentRunners pins the bound on retired
+// runners: a long-lived chat that keeps replacing sessions must not accumulate
+// every runner (each holding its registry, provider and reviewer) forever.
+func TestChatStateRetireRunnerKeepsRecentRunners(t *testing.T) {
+	ch := &chatState{}
+	runners := make([]*agent.SessionRunner, 0, maxRetiredRunners+3)
+	for i := 0; i < maxRetiredRunners+3; i++ {
+		runner := &agent.SessionRunner{}
+		runners = append(runners, runner)
+		ch.retireRunner(runner)
+	}
+	if len(ch.retiredRunners) != maxRetiredRunners {
+		t.Fatalf("retired runners = %d, want the bound %d", len(ch.retiredRunners), maxRetiredRunners)
+	}
+	for i, want := range runners[3:] {
+		if ch.retiredRunners[i] != want {
+			t.Fatalf("retired runner %d is not the %dth most recent", i, i+1)
+		}
+	}
+	ch.retireRunner(nil) // no-op
+	if len(ch.retiredRunners) != maxRetiredRunners {
+		t.Fatalf("retiring nil changed the list")
 	}
 }
