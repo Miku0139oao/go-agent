@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"sort"
 	"strings"
@@ -152,6 +153,10 @@ type StandardRegistryOpts struct {
 	// OnSkillUse, when non-nil, receives the name of every skill loaded through
 	// skill_view so callers can record curator usage metadata.
 	OnSkillUse func(name string)
+	// SkillProtection reports the user's pin/lock state so skill_manage can
+	// refuse agent mutations of protected skills. When nil and Store is set,
+	// BuildStandardRegistry derives it from Store.SkillProtection.
+	SkillProtection func(ctx context.Context, name string) (pinned, locked bool, err error)
 	// Extra are additional tools (MCP servers, cron management, ...).
 	Extra []tools.Tool
 	// Delegate, when non-nil, enables delegate_task.
@@ -255,7 +260,15 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 		r.Register(view)
 	}
 	if opts.SkillsManager != nil {
-		r.Register(tools.NewSkillManageTool(opts.SkillsManager))
+		manage := tools.NewSkillManageTool(opts.SkillsManager)
+		manage.Protection = opts.SkillProtection
+		if manage.Protection == nil && opts.Store != nil {
+			st := opts.Store
+			manage.Protection = func(ctx context.Context, name string) (bool, bool, error) {
+				return st.SkillProtection(ctx, name)
+			}
+		}
+		r.Register(manage)
 	}
 	if opts.Store != nil {
 		searchTool := tools.NewSessionSearchTool(opts.Store, opts.ExcludeSessionID)

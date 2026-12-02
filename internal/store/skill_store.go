@@ -26,11 +26,18 @@ type SkillUsage struct {
 	Origin     string     `json:"origin"`
 	Stale      bool       `json:"stale"`
 	Archived   bool       `json:"archived"`
+	// Pinned marks a user-protected skill: the curator never transitions it and
+	// the agent cannot delete it.
+	Pinned bool `json:"pinned"`
+	// Locked marks a user-protected skill the agent cannot modify at all
+	// (create/patch/write_file/delete are refused).
+	Locked bool `json:"locked"`
 }
 
 const skillUsageColumns = `name, created_at, last_used_at,
 	COALESCE(use_count, 0), COALESCE(origin, 'user'),
-	COALESCE(stale, 0), COALESCE(archived, 0)`
+	COALESCE(stale, 0), COALESCE(archived, 0),
+	COALESCE(pinned, 0), COALESCE(locked, 0)`
 
 func scanSkillUsage(sc rowScanner) (*SkillUsage, error) {
 	var (
@@ -40,6 +47,7 @@ func scanSkillUsage(sc rowScanner) (*SkillUsage, error) {
 	if err := sc.Scan(
 		&usage.Name, &usage.CreatedAt, &lastUsedAt,
 		&usage.UseCount, &usage.Origin, &usage.Stale, &usage.Archived,
+		&usage.Pinned, &usage.Locked,
 	); err != nil {
 		return nil, err
 	}
@@ -161,6 +169,143 @@ func (s *Store) SetSkillFlags(ctx context.Context, name string, stale, archived 
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetSkillPinned pins or unpins a skill. Pinning clears a stale mark (a user
+// pin is an explicit "keep"); unpinning restarts the aging clock at now so a
+// skill pinned for a long time is not archived on the first pass after unpin.
+// A new row is created with origin user and zero uses, so an untracked pinned
+// name can never be curated as agent-created. Pinned/locked survive
+// RecordSkillCreated and RecordSkillUse.
+func (s *Store) SetSkillPinned(ctx context.Context, name string, pinned bool) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("store: skill name is required")
+	}
+	now := formatDBTime(nowUTC())
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO skill_meta (name, created_at, use_count, origin, stale, archived, pinned, locked)
+		 VALUES (?, ?, 0, ?, 0, 0, ?, 0)
+		 ON CONFLICT(name) DO UPDATE SET
+		     pinned = excluded.pinned,
+		     stale = CASE WHEN excluded.pinned = 1 THEN 0 ELSE skill_meta.stale END,
+		     last_used_at = CASE WHEN excluded.pinned = 0 THEN ? ELSE skill_meta.last_used_at END`,
+		name, now, SkillOriginUser, boolToInt(pinned), now)
+	if err != nil {
+		return fmt.Errorf("store: set skill pinned %s: %w", name, err)
+	}
+	return nil
+}
+
+// SetSkillLocked locks or unlocks a skill. A locked skill cannot be modified
+// by the agent (create/patch/write_file/delete) and is never curated. Locking
+// does not clear a stale mark; use is still recorded so a later unlock starts
+// from fresh usage.
+func (s *Store) SetSkillLocked(ctx context.Context, name string, locked bool) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("store: skill name is required")
+	}
+	now := formatDBTime(nowUTC())
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO skill_meta (name, created_at, use_count, origin, stale, archived, pinned, locked)
+		 VALUES (?, ?, 0, ?, 0, 0, 0, ?)
+		 ON CONFLICT(name) DO UPDATE SET locked = excluded.locked`,
+		name, now, SkillOriginUser, boolToInt(locked))
+	if err != nil {
+		return fmt.Errorf("store: set skill locked %s: %w", name, err)
+	}
+	return nil
+}
+
+// SkillProtection reports the user's pin/lock state for a skill. A skill
+// without a meta row is unprotected. Errors are returned, never read as
+// "unprotected": callers must fail closed.
+func (s *Store) SkillProtection(ctx context.Context, name string) (pinned, locked bool, err error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false, false, fmt.Errorf("store: skill name is required")
+	}
+	var p, l int
+	row := s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(pinned, 0), COALESCE(locked, 0) FROM skill_meta WHERE name = ?`, name)
+	if err := row.Scan(&p, &l); err != nil {
+		if err == sql.ErrNoRows {
+			return false, false, nil
+		}
+		return false, false, fmt.Errorf("store: skill protection %s: %w", name, err)
+	}
+	return p != 0, l != 0, nil
+}
+
+// Skill audit actions. Details never contain credentials: names, dates and
+// paths only.
+const (
+	SkillAuditCuratorRun         = "curator.run"
+	SkillAuditCuratorMarkStale   = "curator.mark_stale"
+	SkillAuditCuratorArchive     = "curator.archive"
+	SkillAuditCuratorArchiveFail = "curator.archive_failed"
+	SkillAuditCuratorClearStale  = "curator.clear_stale"
+	SkillAuditProtectionPin      = "protection.pin"
+	SkillAuditProtectionUnpin    = "protection.unpin"
+	SkillAuditProtectionLock     = "protection.lock"
+	SkillAuditProtectionUnlock   = "protection.unlock"
+)
+
+// SkillAuditEntry is one row of the curator/audit trail.
+type SkillAuditEntry struct {
+	ID     int64     `json:"id"`
+	At     time.Time `json:"at"`
+	Skill  string    `json:"skill,omitempty"`
+	Action string    `json:"action"`
+	Detail string    `json:"detail,omitempty"`
+}
+
+// RecordSkillAudit appends one audit row. Skill is empty for pass-wide entries
+// (curator.run).
+func (s *Store) RecordSkillAudit(ctx context.Context, skill, action, detail string) error {
+	action = strings.TrimSpace(action)
+	if action == "" {
+		return fmt.Errorf("store: skill audit action is required")
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO skill_audit (ts, skill, action, detail) VALUES (?, ?, ?, ?)`,
+		formatDBTime(nowUTC()), strings.TrimSpace(skill), action, detail)
+	if err != nil {
+		return fmt.Errorf("store: record skill audit: %w", err)
+	}
+	return nil
+}
+
+// ListSkillAudit returns audit rows newest first. A non-positive limit means 50
+// and is capped at 500.
+func (s *Store) ListSkillAudit(ctx context.Context, limit int) ([]*SkillAuditEntry, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, ts, COALESCE(skill, ''), action, COALESCE(detail, '')
+		 FROM skill_audit ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list skill audit: %w", err)
+	}
+	defer rows.Close()
+
+	entries := make([]*SkillAuditEntry, 0, 16)
+	for rows.Next() {
+		var entry SkillAuditEntry
+		if err := rows.Scan(&entry.ID, &entry.At, &entry.Skill, &entry.Action, &entry.Detail); err != nil {
+			return nil, fmt.Errorf("store: scan skill audit: %w", err)
+		}
+		entries = append(entries, &entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list skill audit: %w", err)
+	}
+	return entries, nil
 }
 
 // DeleteSkillMeta removes a skill's tracking row (used when the skill itself is

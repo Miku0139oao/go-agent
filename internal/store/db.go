@@ -236,6 +236,8 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"usage_ledger", "credential", `ALTER TABLE usage_ledger ADD COLUMN credential TEXT DEFAULT ''`},
 		{"cron_jobs", "context_from", `ALTER TABLE cron_jobs ADD COLUMN context_from TEXT DEFAULT ''`},
 		{"cron_runs", "context_run_ids", `ALTER TABLE cron_runs ADD COLUMN context_run_ids TEXT DEFAULT ''`},
+		{"skill_meta", "pinned", `ALTER TABLE skill_meta ADD COLUMN pinned INTEGER DEFAULT 0`},
+		{"skill_meta", "locked", `ALTER TABLE skill_meta ADD COLUMN locked INTEGER DEFAULT 0`},
 	} {
 		exists, err := columnExists(ctx, tx, col.table, col.name)
 		if err != nil {
@@ -413,7 +415,9 @@ var schemaStatements = []string{
 		use_count     INTEGER DEFAULT 0,
 		origin        TEXT DEFAULT 'user',
 		stale         INTEGER DEFAULT 0,
-		archived      INTEGER DEFAULT 0
+		archived      INTEGER DEFAULT 0,
+		pinned        INTEGER DEFAULT 0,
+		locked        INTEGER DEFAULT 0
 	)`,
 	`CREATE TABLE IF NOT EXISTS subagent_jobs (
 		id          TEXT PRIMARY KEY,
@@ -458,6 +462,16 @@ var schemaStatements = []string{
 		updated_at DATETIME NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_message_embeddings_model ON message_embeddings(model)`,
+	// skill_audit records curator passes and user protection changes. It is
+	// append-only; rows never contain content, only names, dates and paths.
+	`CREATE TABLE IF NOT EXISTS skill_audit (
+		id     INTEGER PRIMARY KEY AUTOINCREMENT,
+		ts     DATETIME NOT NULL,
+		skill  TEXT NOT NULL DEFAULT '',
+		action TEXT NOT NULL,
+		detail TEXT NOT NULL DEFAULT ''
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_skill_audit_ts ON skill_audit(ts DESC)`,
 }
 
 // postMigrationStatements create indexes over columns added by the additive

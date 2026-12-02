@@ -229,6 +229,10 @@ type SkillManageTool struct {
 	// existing file require that the file was loaded through skill_view during
 	// the current review pass (the tracker records those loads).
 	unattended *SkillReadTracker
+	// Protection reports the user's pin/lock state for a skill. A lookup error
+	// fails closed (the mutation is refused). Nil means no enforcement (tests
+	// only; production registries wire it from the store).
+	Protection func(ctx context.Context, name string) (pinned, locked bool, err error)
 }
 
 // NewSkillManageTool creates a skill_manage tool.
@@ -310,6 +314,9 @@ func (t *SkillManageTool) Execute(ctx context.Context, raw json.RawMessage) (str
 	case "create", "patch", "write_file", "delete":
 		if name == "" {
 			return "", errors.New("skill_manage: name is required")
+		}
+		if err := t.checkProtection(ctx, name, action); err != nil {
+			return "", err
 		}
 	}
 
@@ -407,6 +414,28 @@ func (t *SkillManageTool) Execute(ctx context.Context, raw json.RawMessage) (str
 // install downloads skills from GitHub into the primary skills directory. The
 // security lint always runs with warnings refused: clearing a warning is a
 // human decision made through `go-agent skills install --allow-warnings`.
+// checkProtection enforces the user's pin/lock policy for a mutating action.
+// Locked refuses every agent-initiated mutation (create included, so a locked
+// record cannot be resurrected after its directory was removed); pinned refuses
+// deletion only. A lookup error refuses the mutation: a corrupted protection
+// state must never read as "unlocked".
+func (t *SkillManageTool) checkProtection(ctx context.Context, name, action string) error {
+	if t.Protection == nil {
+		return nil
+	}
+	pinned, locked, err := t.Protection(ctx, name)
+	if err != nil {
+		return fmt.Errorf("skill_manage: cannot verify protection state for %q; refusing to modify: %w", name, err)
+	}
+	if locked {
+		return fmt.Errorf("skill_manage: skill %q is locked by the user; the agent cannot change it. Do not retry or work around it; tell the user what you would change", name)
+	}
+	if pinned && action == "delete" {
+		return fmt.Errorf("skill_manage: skill %q is pinned by the user; ask them to unpin it before deleting", name)
+	}
+	return nil
+}
+
 func (t *SkillManageTool) install(ctx context.Context, args skillManageArgs) (string, error) {
 	source := strings.TrimSpace(args.Source)
 	if source == "" {

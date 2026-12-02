@@ -10,6 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/Miku0139oao/go-agent/internal/curator"
 	"github.com/Miku0139oao/go-agent/internal/skills"
 	"github.com/Miku0139oao/go-agent/internal/store"
 )
@@ -132,7 +133,55 @@ skills without usage metadata are never touched.`,
 		},
 	}
 
-	cmd.AddCommand(listCmd, viewCmd, installCmd, curateCmd, restoreCmd, pendingCmd, approveCmd, discardCmd)
+	pinCmd := &cobra.Command{
+		Use:   "pin <name>",
+		Short: "Pin a skill: the curator and the agent must not delete it",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSkillsProtection(cmd, "pin", args[0])
+		},
+	}
+	unpinCmd := &cobra.Command{
+		Use:   "unpin <name>",
+		Short: "Unpin a skill",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSkillsProtection(cmd, "unpin", args[0])
+		},
+	}
+	lockCmd := &cobra.Command{
+		Use:   "lock <name>",
+		Short: "Lock a skill: the agent cannot create, patch, write or delete it",
+		Long: `Lock a skill against agent modifications. This is a policy guard, not a
+filesystem sandbox: you (and tools outside skill_manage) can still edit files
+under the skills directory. The curator also never touches a locked skill.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSkillsProtection(cmd, "lock", args[0])
+		},
+	}
+	unlockCmd := &cobra.Command{
+		Use:   "unlock <name>",
+		Short: "Unlock a skill",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runSkillsProtection(cmd, "unlock", args[0])
+		},
+	}
+
+	var auditLimit int
+	auditCmd := &cobra.Command{
+		Use:   "audit",
+		Short: "Show the curator and protection audit trail",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return runSkillsAudit(cmd, auditLimit)
+		},
+	}
+	auditCmd.Flags().IntVar(&auditLimit, "limit", 50, "maximum number of audit entries to show")
+
+	cmd.AddCommand(listCmd, viewCmd, installCmd, curateCmd, restoreCmd, pendingCmd, approveCmd, discardCmd,
+		pinCmd, unpinCmd, lockCmd, unlockCmd, auditCmd)
 	return cmd
 }
 
@@ -226,14 +275,13 @@ func runSkillsList(cmd *cobra.Command) error {
 		fmt.Fprintf(out, "no skills installed in %s\n", paths.SkillsDir)
 		return nil
 	}
-	// Annotate agent-created skills the curator has marked stale.
-	stale := map[string]bool{}
+	// Annotate agent-created skills the curator has marked stale, and any
+	// user-protected (pinned/locked) skills.
+	usageByName := map[string]*store.SkillUsage{}
 	if st, _, serr := openStoreOnly(cmd); serr == nil {
 		if usages, uerr := st.ListSkillUsage(context.Background()); uerr == nil {
 			for _, u := range usages {
-				if u.Stale {
-					stale[u.Name] = true
-				}
+				usageByName[u.Name] = u
 			}
 		}
 		_ = st.Close()
@@ -246,8 +294,16 @@ func runSkillsList(cmd *cobra.Command) error {
 		if meta.Source != "" {
 			line += " (" + meta.Source + ")"
 		}
-		if stale[meta.Name] {
-			line += " (stale)"
+		if u := usageByName[meta.Name]; u != nil {
+			if u.Stale {
+				line += " (stale)"
+			}
+			if u.Pinned {
+				line += " (pinned)"
+			}
+			if u.Locked {
+				line += " (locked)"
+			}
 		}
 		fmt.Fprintln(out, line)
 		if desc := strings.TrimSpace(meta.Description); desc != "" {
@@ -298,7 +354,9 @@ func runSkillsView(cmd *cobra.Command, name, supportFile string) error {
 	return nil
 }
 
-// runSkillsCurate applies the curator policy to agent-created skills.
+// runSkillsCurate applies the curator policy to agent-created skills. Output
+// is byte-compatible with the original inline implementation; orchestration,
+// pin/lock protection and the audit trail live in internal/curator.
 func runSkillsCurate(cmd *cobra.Command, dryRun bool) error {
 	cfg, paths, err := loadConfigForHome(cmd)
 	if err != nil {
@@ -309,84 +367,145 @@ func runSkillsCurate(cmd *cobra.Command, dryRun bool) error {
 		return err
 	}
 	defer func() { _ = st.Close() }()
+
+	cur := curator.New(curator.Options{
+		Store:     st,
+		Loader:    newSkillsLoader(cfg, paths),
+		SkillsDir: paths.SkillsDir,
+	})
+	result, err := cur.Run(context.Background(), curator.RunOptions{
+		Trigger: curator.TriggerManual,
+		DryRun:  dryRun,
+	})
+	if err != nil {
+		return err
+	}
+
+	out := cmd.OutOrStdout()
+	errOut := cmd.ErrOrStderr()
+	// Errors carries archive failures ("archive <skill>: <err>") and store
+	// problems in the same wording the inline implementation used.
+	for _, entry := range result.Errors {
+		fmt.Fprintln(errOut, entry)
+	}
+	for _, action := range result.Actions {
+		switch action.Kind {
+		case curator.ActionArchive:
+			if dryRun {
+				fmt.Fprintf(out, "would archive %s (agent-created, unused since %s)\n",
+					action.Skill, action.Ref.Format("2006-01-02"))
+				continue
+			}
+			fmt.Fprintf(out, "archived %s -> %s\n", action.Skill, action.Dest)
+		case curator.ActionMarkStale:
+			if dryRun {
+				fmt.Fprintf(out, "would mark stale: %s (agent-created, unused since %s)\n",
+					action.Skill, action.Ref.Format("2006-01-02"))
+				continue
+			}
+			fmt.Fprintf(out, "marked stale: %s (unused since %s; archived after %s)\n",
+				action.Skill, action.Ref.Format("2006-01-02"),
+				action.UntilArchive.Round(24*time.Hour))
+		case curator.ActionClearStale:
+			fmt.Fprintf(out, "cleared stale mark: %s\n", action.Skill)
+		case curator.ActionArchiveFailed:
+			// Already reported through result.Errors; do not print twice.
+		}
+	}
+	if result.MarkedStale == 0 && result.Archived == 0 && result.ArchiveFailed == 0 {
+		fmt.Fprintln(out, "nothing to curate: no agent-created skills are due")
+	}
+	return nil
+}
+
+// runSkillsProtection implements pin/unpin/lock/unlock: verify the skill is
+// installed, update the protection flag and record one audit row.
+func runSkillsProtection(cmd *cobra.Command, verb, name string) error {
+	cfg, paths, err := loadConfigForHome(cmd)
+	if err != nil {
+		return err
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("skill name is required")
+	}
+	list, err := newSkillsLoader(cfg, paths).List()
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, meta := range list {
+		if meta.Name == name {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("skill %q is not installed", name)
+	}
+
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
 	ctx := context.Background()
 
-	loader := newSkillsLoader(cfg, paths)
-	list, err := loader.List()
-	if err != nil {
+	var (
+		auditAction string
+		message     string
+		setErr      error
+	)
+	switch verb {
+	case "pin":
+		setErr = st.SetSkillPinned(ctx, name, true)
+		auditAction, message = store.SkillAuditProtectionPin, "pinned skill %s\n"
+	case "unpin":
+		setErr = st.SetSkillPinned(ctx, name, false)
+		auditAction, message = store.SkillAuditProtectionUnpin, "unpinned skill %s\n"
+	case "lock":
+		setErr = st.SetSkillLocked(ctx, name, true)
+		auditAction, message = store.SkillAuditProtectionLock, "locked skill %s\n"
+	case "unlock":
+		setErr = st.SetSkillLocked(ctx, name, false)
+		auditAction, message = store.SkillAuditProtectionUnlock, "unlocked skill %s\n"
+	default:
+		return fmt.Errorf("unknown skill protection verb %q", verb)
+	}
+	if setErr != nil {
+		return setErr
+	}
+	if err := st.RecordSkillAudit(ctx, name, auditAction, ""); err != nil {
 		return err
 	}
-	usages, err := st.ListSkillUsage(ctx)
-	if err != nil {
-		return err
-	}
-	byName := make(map[string]*store.SkillUsage, len(usages))
-	for _, u := range usages {
-		byName[u.Name] = u
-	}
+	fmt.Fprintf(cmd.OutOrStdout(), message, name)
+	return nil
+}
 
-	now := time.Now()
+// runSkillsAudit prints the audit trail, newest first.
+func runSkillsAudit(cmd *cobra.Command, limit int) error {
+	st, _, err := openStoreOnly(cmd)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = st.Close() }()
+
+	entries, err := st.ListSkillAudit(context.Background(), limit)
+	if err != nil {
+		return err
+	}
 	out := cmd.OutOrStdout()
-	var staleCount, archivedCount int
-	listed := make(map[string]struct{}, len(list))
-	for _, meta := range list {
-		if meta.Source != "primary" {
-			continue
-		}
-		u := byName[meta.Name]
-		if u == nil || u.Archived {
-			continue
-		}
-		listed[meta.Name] = struct{}{}
-		stale, archive := skills.EvaluateUsage(now, u.CreatedAt, u.LastUsedAt, u.Origin)
-		ref := u.CreatedAt
-		if u.LastUsedAt != nil && !u.LastUsedAt.IsZero() {
-			ref = *u.LastUsedAt
-		}
-		switch {
-		case archive:
-			archivedCount++
-			if dryRun {
-				fmt.Fprintf(out, "would archive %s (agent-created, unused since %s)\n", meta.Name, ref.Format("2006-01-02"))
-				continue
-			}
-			dest, aerr := skills.ArchiveSkill(paths.SkillsDir, meta.Dir)
-			if aerr != nil {
-				fmt.Fprintf(cmd.ErrOrStderr(), "archive %s: %v\n", meta.Name, aerr)
-				continue
-			}
-			_ = st.SetSkillFlags(ctx, meta.Name, false, true)
-			fmt.Fprintf(out, "archived %s -> %s\n", meta.Name, dest)
-		case stale:
-			staleCount++
-			if dryRun {
-				fmt.Fprintf(out, "would mark stale: %s (agent-created, unused since %s)\n", meta.Name, ref.Format("2006-01-02"))
-				continue
-			}
-			_ = st.SetSkillFlags(ctx, meta.Name, true, false)
-			fmt.Fprintf(out, "marked stale: %s (unused since %s; archived after %s)\n",
-				meta.Name, ref.Format("2006-01-02"), (skills.ArchiveAfter - (now.Sub(ref))).Round(24*time.Hour))
-		}
+	if len(entries) == 0 {
+		fmt.Fprintln(out, "no skill audit entries")
+		return nil
 	}
-	// Clear stale marks from skills that were used again (or are gone).
-	for name, u := range byName {
-		if !u.Stale || u.Archived {
-			continue
-		}
-		if _, ok := listed[name]; !ok {
-			continue
-		}
-		stale, _ := skills.EvaluateUsage(now, u.CreatedAt, u.LastUsedAt, u.Origin)
-		if stale {
-			continue
-		}
-		if !dryRun {
-			_ = st.SetSkillFlags(ctx, name, false, false)
-		}
-		fmt.Fprintf(out, "cleared stale mark: %s\n", name)
-	}
-	if staleCount == 0 && archivedCount == 0 {
-		fmt.Fprintln(out, "nothing to curate: no agent-created skills are due")
+	fmt.Fprintf(out, "%-19s  %-20s  %-26s  %s\n", "TIMESTAMP", "SKILL", "ACTION", "DETAIL")
+	for _, entry := range entries {
+		fmt.Fprintf(out, "%s  %-20s  %-26s  %s\n",
+			entry.At.Local().Format("2006-01-02 15:04:05"),
+			clip(dash(entry.Skill), 20),
+			entry.Action,
+			entry.Detail)
 	}
 	return nil
 }

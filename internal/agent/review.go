@@ -43,6 +43,7 @@ Read existing memory and skills before adding so you do not duplicate entries.
 You have only these tools: memory, skills_list, skill_view, skill_manage. You cannot run commands or edit files.
 Memory additions apply immediately; replacing or removing a memory entry is only staged as a proposal for the user to approve.
 You cannot delete or install skills. Before patching SKILL.md or overwriting an existing support file, load it with skill_view first; the write is refused otherwise.
+Never modify a skill locked by the user, and never delete a pinned skill; the tools refuse those changes.
 If nothing durable was learned, reply with exactly NOOP and make no tool calls.
 Otherwise make the tool calls and finish with a one-line summary of what you saved.`
 
@@ -65,6 +66,9 @@ type BackgroundReviewerConfig struct {
 	Memory        tools.MemoryStore
 	SkillsLoader  *skills.Loader
 	SkillsManager *skills.Manager
+	// SkillProtection reports the user's pin/lock state so the reviewer cannot
+	// patch a locked skill or delete a pinned one. A lookup error fails closed.
+	SkillProtection func(ctx context.Context, name string) (pinned, locked bool, err error)
 	// BeforeCall, when set, can veto a review completion (budget guard).
 	BeforeCall func(context.Context) error
 	// OnUsage, when set, receives the usage of every review completion.
@@ -144,6 +148,7 @@ func NewBackgroundReviewer(cfg BackgroundReviewerConfig) *BackgroundReviewer {
 		// Unattended: no deletes or installs, and patch/write_file require the
 		// target to have been loaded with skill_view in the same review pass.
 		manage.SetUnattended(reads)
+		manage.Protection = cfg.SkillProtection
 		registry.Register(manage)
 	}
 	if registry.Len() == 0 {

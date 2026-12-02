@@ -386,6 +386,10 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 		if reviewSkills == nil {
 			reviewSkills = cfg.SkillsManager
 		}
+		var skillProtection func(ctx context.Context, name string) (pinned, locked bool, err error)
+		if cfg.Store != nil {
+			skillProtection = cfg.Store.SkillProtection
+		}
 		r.reviewer = NewBackgroundReviewer(BackgroundReviewerConfig{
 			Provider:        reviewProvider,
 			SummaryProvider: reviewSummary,
@@ -393,9 +397,10 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 			PromptCacheKey:  r.promptCacheKey(),
 			IdleTimeout:     r.idleTimeout,
 			// Leave MaxTokens unset so BackgroundReviewer uses its compact default cap.
-			Memory:        reviewMemory,
-			SkillsLoader:  cfg.SkillsLoader,
-			SkillsManager: reviewSkills,
+			Memory:          reviewMemory,
+			SkillsLoader:    cfg.SkillsLoader,
+			SkillsManager:   reviewSkills,
+			SkillProtection: skillProtection,
 			BeforeCall: func(callCtx context.Context) error {
 				return r.checkBudget(callCtx, nil)
 			},
