@@ -18,8 +18,8 @@ func TestRouterRecordUsageAttributesSession(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	r := &Router{cfg: RouterConfig{Store: st, Config: config.DefaultConfig()}}
-	r.recordUsage("subagent", "sess-g", "mock", "gpt-4o", llm.Usage{InputTokens: 1000, OutputTokens: 100})
+	r := &Router{primary: Resources{Store: st, Config: config.DefaultConfig()}}
+	r.recordUsage(&r.primary, "subagent", "sess-g", "mock", "gpt-4o", llm.Usage{InputTokens: 1000, OutputTokens: 100})
 
 	spent, err := st.SessionUsageUSD(context.Background(), "sess-g")
 	if err != nil {

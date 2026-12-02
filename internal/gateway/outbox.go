@@ -48,7 +48,7 @@ type outboxSettings struct {
 // values to the package defaults so a zero GatewayConfig cannot panic the
 // ticker or degenerate the expiry window.
 func (r *Router) outboxSettings() outboxSettings {
-	cfg := r.config().Gateway.Outbox
+	cfg := r.configFor(&r.primary).Gateway.Outbox
 	out := outboxSettings{
 		poll:        outboxDefaultPoll,
 		retry:       outboxDefaultRetry,
@@ -80,7 +80,7 @@ func (r *Router) outboxSettings() outboxSettings {
 // outboxEnabled reports whether the delivery outbox is active: it needs a
 // store to persist to and gateway.outbox.enabled not set to false.
 func (r *Router) outboxEnabled() bool {
-	return r.cfg.Store != nil && r.config().Gateway.Outbox.IsEnabled()
+	return r.deliveryStore != nil && r.configFor(&r.primary).Gateway.Outbox.IsEnabled()
 }
 
 // New outbox keys: stable identity where one exists (live rows, turn finals),
@@ -182,7 +182,7 @@ func (r *Router) enqueueOutbox(ctx context.Context, e store.OutboxEntry) (int64,
 	}
 	pctx, cancel := persistCtx(ctx)
 	defer cancel()
-	id, _, err := r.cfg.Store.EnqueueOutbox(pctx, e)
+	id, _, err := r.deliveryStore.EnqueueOutbox(pctx, e)
 	if err != nil {
 		return 0, err
 	}
@@ -196,7 +196,7 @@ func (r *Router) deliverNow(ctx context.Context, id int64) error {
 		ctx = context.Background()
 	}
 	pctx, cancel := persistCtx(ctx)
-	entry, ok, err := r.cfg.Store.ClaimOutbox(pctx, id, r.instanceID, r.now())
+	entry, ok, err := r.deliveryStore.ClaimOutbox(pctx, id, r.instanceID, r.now())
 	cancel()
 	if err != nil {
 		return err
@@ -280,7 +280,7 @@ func (r *Router) finishAttempt(ctx context.Context, e store.OutboxEntry, attempt
 	pctx, cancel := persistCtx(ctx)
 	defer cancel()
 	if attemptErr == nil {
-		if err := r.cfg.Store.CompleteOutbox(pctx, e.ID, r.instanceID, store.OutboxSent, "", r.now()); err != nil {
+		if err := r.deliveryStore.CompleteOutbox(pctx, e.ID, r.instanceID, store.OutboxSent, "", r.now()); err != nil {
 			r.logf("gateway: outbox: mark sent: %v", err)
 		}
 		return
@@ -288,13 +288,13 @@ func (r *Router) finishAttempt(ctx context.Context, e store.OutboxEntry, attempt
 	msg := clipRunes(redact.Redact(attemptErr.Error()), outboxErrorMaxRunes)
 	if e.Attempts >= settings.maxAttempts {
 		r.logf("gateway: outbox: delivery of %s/%s failed permanently: %s", e.Platform, e.ChatID, msg)
-		if err := r.cfg.Store.CompleteOutbox(pctx, e.ID, r.instanceID, store.OutboxFailed, msg, r.now()); err != nil {
+		if err := r.deliveryStore.CompleteOutbox(pctx, e.ID, r.instanceID, store.OutboxFailed, msg, r.now()); err != nil {
 			r.logf("gateway: outbox: mark failed: %v", err)
 		}
 		return
 	}
 	next := r.now().Add(outboxBackoff(e.Attempts, settings.retry, settings.maxBackoff))
-	if err := r.cfg.Store.CompleteOutbox(pctx, e.ID, r.instanceID, store.OutboxPending, msg, next); err != nil {
+	if err := r.deliveryStore.CompleteOutbox(pctx, e.ID, r.instanceID, store.OutboxPending, msg, next); err != nil {
 		r.logf("gateway: outbox: schedule retry: %v", err)
 	}
 }
@@ -304,19 +304,19 @@ func (r *Router) finishAttempt(ctx context.Context, e store.OutboxEntry, attempt
 // startup) so rows written while it was enabled cannot accumulate forever
 // after an operator turns the feature off.
 func (r *Router) maintainOutbox(ctx context.Context) {
-	if r.cfg.Store == nil {
+	if r.deliveryStore == nil {
 		return
 	}
 	settings := r.outboxSettings()
 	now := r.now()
 	pctx, cancel := persistCtx(ctx)
 	defer cancel()
-	if n, err := r.cfg.Store.ResetOutboxSending(pctx, r.instanceID, now); err != nil {
+	if n, err := r.deliveryStore.ResetOutboxSending(pctx, r.instanceID, now); err != nil {
 		r.logf("gateway: outbox: reset sending rows: %v", err)
 	} else if n > 0 {
 		r.logf("gateway: outbox: re-queued %d interrupted delivery row(s)", n)
 	}
-	if expired, pruned, err := r.cfg.Store.ExpireOutbox(pctx, now, settings.maxAge); err != nil {
+	if expired, pruned, err := r.deliveryStore.ExpireOutbox(pctx, now, settings.maxAge); err != nil {
 		r.logf("gateway: outbox: expire rows: %v", err)
 	} else if expired > 0 || pruned > 0 {
 		r.logf("gateway: outbox: expired %d row(s), pruned %d", expired, pruned)
@@ -350,7 +350,7 @@ func (r *Router) processOutboxOnce(ctx context.Context) {
 	}
 
 	cctx, ccancel := persistCtx(ctx)
-	claimed, err := r.cfg.Store.ClaimDueOutbox(cctx, r.instanceID, now, outboxClaimBatch)
+	claimed, err := r.deliveryStore.ClaimDueOutbox(cctx, r.instanceID, now, outboxClaimBatch)
 	ccancel()
 	if err != nil {
 		r.logf("gateway: outbox: claim due: %v", err)
@@ -364,7 +364,7 @@ func (r *Router) processOutboxOnce(ctx context.Context) {
 	}
 
 	sctx, scancel := persistCtx(ctx)
-	stale, err := r.cfg.Store.StaleOutboxLive(sctx, r.instanceID, r.now(), outboxClaimBatch)
+	stale, err := r.deliveryStore.StaleOutboxLive(sctx, r.instanceID, r.now(), outboxClaimBatch)
 	scancel()
 	if err != nil {
 		r.logf("gateway: outbox: stale live scan: %v", err)
@@ -378,13 +378,13 @@ func (r *Router) processOutboxOnce(ctx context.Context) {
 		if delErr == nil {
 			// The closer passes the row's own owner: the stale sweep runs on
 			// a restarted instance while the row belongs to the dead one.
-			if err := r.cfg.Store.CloseOutboxLive(wctx, e.ID, e.InstanceID, store.OutboxCleaned, ""); err != nil {
+			if err := r.deliveryStore.CloseOutboxLive(wctx, e.ID, e.InstanceID, store.OutboxCleaned, ""); err != nil {
 				r.logf("gateway: outbox: close stale live row: %v", err)
 			}
 		} else {
 			msg := clipRunes(redact.Redact(delErr.Error()), outboxErrorMaxRunes)
 			next := r.now().Add(outboxBackoff(e.Attempts+1, settings.retry, settings.maxBackoff))
-			if err := r.cfg.Store.RetryOutboxLive(wctx, e.ID, msg, next); err != nil {
+			if err := r.deliveryStore.RetryOutboxLive(wctx, e.ID, msg, next); err != nil {
 				r.logf("gateway: outbox: retry stale live row: %v", err)
 			}
 		}
@@ -449,7 +449,7 @@ func (r *Router) recordLive(ctx context.Context, target Target, messageID string
 	}
 	pctx, cancel := persistCtx(ctx)
 	defer cancel()
-	id, err := r.cfg.Store.RecordOutboxLive(pctx, store.OutboxEntry{
+	id, err := r.deliveryStore.RecordOutboxLive(pctx, store.OutboxEntry{
 		Platform:   target.Platform,
 		ChatID:     target.ChatID,
 		UserID:     target.UserID,
@@ -476,7 +476,7 @@ func (r *Router) closeLive(ctx context.Context, rowID int64, cleaned bool) {
 	}
 	pctx, cancel := persistCtx(ctx)
 	defer cancel()
-	if err := r.cfg.Store.CloseOutboxLive(pctx, rowID, r.instanceID, status, ""); err != nil {
+	if err := r.deliveryStore.CloseOutboxLive(pctx, rowID, r.instanceID, status, ""); err != nil {
 		r.logf("gateway: outbox: close live row: %v", err)
 	}
 }

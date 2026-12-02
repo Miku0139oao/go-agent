@@ -161,21 +161,23 @@ func runWebhookServe(cmd *cobra.Command, _ []string) error {
 	// The router provides Deliver; no adapters are registered here, so any
 	// configured deliver_to fails at delivery time and is only logged.
 	router := gateway.NewRouter(gateway.RouterConfig{
-		Config:          cfg,
-		Paths:           rt.Paths,
-		Store:           rt.Store,
-		Memory:          rt.Memory,
-		ReviewMemory:    rt.ReviewMemoryWriter(),
-		SkillsLoader:    rt.SkillsLoader,
-		SkillsManager:   rt.SkillsManager,
-		ReviewSkills:    rt.ReviewSkillsManager(),
-		WorkingDir:      rt.WorkDir,
-		ExtraTools:      rt.ExtraTools(rt.Cfg.Cron.AllowDangerousFromAgent),
-		Hooks:           rt.Hooks,
-		ProviderFactory: rt.ProviderFor,
-		Backend:         rt.ExecBackend,
-		BTWProvider:     rt.BTWProvider,
-		BTWModel:        rt.BTWModel,
+		Resources: gateway.Resources{
+			Config:          cfg,
+			Paths:           rt.Paths,
+			Store:           rt.Store,
+			Memory:          rt.Memory,
+			ReviewMemory:    rt.ReviewMemoryWriter(),
+			SkillsLoader:    rt.SkillsLoader,
+			SkillsManager:   rt.SkillsManager,
+			ReviewSkills:    rt.ReviewSkillsManager(),
+			WorkingDir:      rt.WorkDir,
+			ExtraTools:      rt.ExtraTools(rt.Cfg.Cron.AllowDangerousFromAgent),
+			Hooks:           rt.Hooks,
+			ProviderFactory: rt.ProviderFor,
+			Backend:         rt.ExecBackend,
+			BTWProvider:     rt.BTWProvider,
+			BTWModel:        rt.BTWModel,
+		},
 	})
 
 	server, handler, hooks, err := newWebhookServer(rt, router.Deliver, nil)

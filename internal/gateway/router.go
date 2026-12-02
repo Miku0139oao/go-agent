@@ -15,7 +15,6 @@ import (
 
 	"github.com/Miku0139oao/go-agent/internal/agent"
 	"github.com/Miku0139oao/go-agent/internal/config"
-	"github.com/Miku0139oao/go-agent/internal/hooks"
 	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/memory"
 	"github.com/Miku0139oao/go-agent/internal/redact"
@@ -89,74 +88,19 @@ const helpText = `Available commands:
 /mcp [server] — list MCP servers and their tools
 /help — this message`
 
-// RouterConfig configures a Router. Config, Store and ProviderFactory are the
-// essentials; everything else improves the assistant's context.
-type RouterConfig struct {
-	// Config is the shared runtime configuration.
-	Config *config.Config
-	// Paths locates the go-agent home files (soul, memories, skills).
-	Paths config.Paths
-	// Store persists sessions and messages.
-	Store *store.Store
-	// Memory provides the frozen MEMORY.md/USER.md snapshots.
-	Memory *memory.Store
-	// ReviewMemory, when non-nil, backs the background reviewer's memory tool
-	// (staged writes under memory.write_approval).
-	ReviewMemory tools.MemoryStore
-	// SkillsLoader discovers skills on disk.
-	SkillsLoader *skills.Loader
-	// SkillsManager enables skill creation and patching tools.
-	SkillsManager *skills.Manager
-	// ReviewSkills, when non-nil, replaces SkillsManager for the background
-	// reviewer (staged writes under skills.write_approval).
-	ReviewSkills *skills.Manager
-	// WorkingDir roots the filesystem and terminal tools.
-	WorkingDir string
-	// ExtraTools are added to every session's registry (MCP tools,
-	// cron.NewManageTool(store), ...).
-	ExtraTools []tools.Tool
-	// ProviderFactory constructs a provider for a provider kind and model. It
-	// lets the router switch models via /model and lets tests inject mocks.
-	// When nil, the router builds providers from Config.
-	ProviderFactory func(providerKind, model string) (llm.Provider, error)
-	// BTWProvider, when non-nil, backs the /btw side-question command with a
-	// dedicated provider (auxiliary.btw.provider). Nil reuses the session's
-	// or the main provider through ProviderFactory.
-	BTWProvider llm.Provider
-	// BTWModel overrides the /btw model; empty uses the session/main model.
-	BTWModel string
-	// TypingInterval is how often SendTyping is called during a turn. A
-	// non-positive value selects DefaultTypingInterval.
-	TypingInterval time.Duration
-	// Backend, when non-nil, routes terminal and run_go execution (for both the
-	// agent tools and subagents) through a sandbox such as Docker.
-	Backend tools.ExecBackend
-	// Env supplies the runtime environment to spawned tools (process env plus
-	// the home's .env). Nil means the bare process environment.
-	Env tools.EnvResolver
-	// StreamEditInterval throttles edits of the live progress message on
-	// adapters that implement EditableAdapter. A non-positive value selects
-	// DefaultStreamEditInterval.
-	StreamEditInterval time.Duration
-	// Hooks runs lifecycle hooks for every session's tool calls. Optional.
-	Hooks *hooks.Runner
-	// SessionSearcher, when non-nil, upgrades session_search to hybrid
-	// (full-text plus semantic recall) for every gateway session.
-	SessionSearcher tools.SessionSearcher
-	// MCP backs the read-only /mcp command. Optional; nil answers "MCP is
-	// not configured." The router never closes it (the runtime owns it).
-	MCP MCPInspector
-	// Logger receives non-fatal diagnostics. Optional.
-	Logger *slog.Logger
-}
-
 // Router is the unified messaging gateway. It owns the registered adapters and
 // one independent conversation state per platform chat. Different chats run
 // concurrently; turns inside one chat are serialized.
 type Router struct {
-	cfg     RouterConfig
-	logger  *slog.Logger
-	factory func(providerKind, model string) (llm.Provider, error)
+	// primary is the primary home's resources. Chats that are not routed to a
+	// profile are bound to it; every per-chat read goes through
+	// resourcesFor/ch.resources, never this field directly.
+	primary Resources
+	// deliveryStore persists outbox rows and inbound cursors. It is always the
+	// primary store: routed profiles never hold delivery state.
+	deliveryStore *store.Store
+	logger        *slog.Logger
+	factory       func(providerKind, model string) (llm.Provider, error)
 
 	mu       sync.RWMutex
 	adapters map[string]Adapter
@@ -190,6 +134,14 @@ type chatState struct {
 	key      string
 	platform string
 	chatID   string
+
+	// profileName is the name of the profile whose resources serve this chat
+	// ("default" for the primary home). resources is the home itself: every
+	// per-chat read of config, stores, workspace and tool plumbing goes
+	// through it. Both are set when the chat is created and rebound when a
+	// route resolves a different profile.
+	profileName string
+	resources   *Resources
 
 	// mu serializes turns (and stateful slash commands) for this chat. It is
 	// held for the whole duration of a turn.
@@ -334,23 +286,31 @@ func (f *chatFIFO) position(t uint64) int {
 	return pos
 }
 
-// NewRouter creates a router. A nil Config falls back to the defaults, and a
-// nil ProviderFactory is replaced by one that builds providers from Config.
+// NewRouter creates a router. A nil Config falls back to the defaults, a nil
+// DeliveryStore falls back to the primary Store, and a nil ProviderFactory is
+// replaced by one that builds providers from Config.
 func NewRouter(cfg RouterConfig) *Router {
+	if cfg.Name == "" {
+		cfg.Name = primaryProfileName
+	}
 	if cfg.Config == nil {
 		cfg.Config = config.DefaultConfig()
+	}
+	if cfg.DeliveryStore == nil {
+		cfg.DeliveryStore = cfg.Store
 	}
 	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	r := &Router{
-		cfg:        cfg,
-		logger:     logger,
-		adapters:   make(map[string]Adapter),
-		chats:      make(map[string]*chatState),
-		instanceID: newInstanceID(),
-		now:        time.Now,
+		primary:       cfg.Resources,
+		deliveryStore: cfg.DeliveryStore,
+		logger:        logger,
+		adapters:      make(map[string]Adapter),
+		chats:         make(map[string]*chatState),
+		instanceID:    newInstanceID(),
+		now:           time.Now,
 	}
 	r.factory = cfg.ProviderFactory
 	if r.factory == nil {
@@ -405,7 +365,7 @@ func (r *Router) mediaToolFor(ch *chatState) tools.Tool {
 		return nil
 	}
 	return newSendMediaTool(sendMediaConfig{
-		workDir: r.cfg.WorkingDir,
+		workDir: r.resourcesFor(ch).WorkingDir,
 		limit: func(kind MediaKind) int64 {
 			if lim, ok := adapter.(MediaLimitAdapter); ok {
 				if n := lim.MaxMediaBytes(kind); n > 0 {
@@ -711,7 +671,7 @@ func (r *Router) DeliverFiles(ctx context.Context, platform, targetChatID, messa
 	sent := 0
 	var total int64
 	for _, path := range files {
-		m, err := loadOutboundMedia(r.cfg.WorkingDir, path, "", limit)
+		m, err := loadOutboundMedia(r.primary.WorkingDir, path, "", limit)
 		if err != nil {
 			r.logf("gateway: deliver files: %s skipped: %v", filepath.Base(path), err)
 			continue
@@ -836,9 +796,9 @@ func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingM
 	case "/model":
 		r.reply(ctx, adapter, msg.Target, r.commandModel(ctx, ch, msg.Target, args))
 	case "/skills":
-		r.reply(ctx, adapter, msg.Target, r.skillsSummary())
+		r.reply(ctx, adapter, msg.Target, r.skillsSummary(ch))
 	case "/memory":
-		r.reply(ctx, adapter, msg.Target, r.memorySummary())
+		r.reply(ctx, adapter, msg.Target, r.memorySummary(ch))
 	case "/undo":
 		r.reply(ctx, adapter, msg.Target, r.commandUndo(ctx, ch, msg.Target))
 	case "/retry":
@@ -856,7 +816,7 @@ func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingM
 	case "/bg":
 		r.commandBG(ctx, adapter, msg, ch, args)
 	case "/mcp":
-		r.reply(ctx, adapter, msg.Target, r.mcpSummary(args))
+		r.reply(ctx, adapter, msg.Target, r.mcpSummary(ch, args))
 	case "/help", "/?":
 		r.reply(ctx, adapter, msg.Target, helpText)
 	default:
@@ -906,11 +866,11 @@ func (r *Router) runTurnAt(ctx context.Context, adapter Adapter, msg IncomingMes
 	// and restricted to the user who started the turn (a multi-user channel
 	// must not let someone else hijack it); everyone else queues in arrival
 	// order. In queue mode the sender gets their position instead.
-	if len(msg.Images) == 0 && r.midTurnSteers() && r.trySteerActiveTurn(ctx, adapter, msg, ch, text) {
+	if len(msg.Images) == 0 && r.midTurnSteers(ch) && r.trySteerActiveTurn(ctx, adapter, msg, ch, text) {
 		ch.arrival.skip(ticket)
 		return
 	}
-	if !r.midTurnSteers() && ch.turnActive() {
+	if !r.midTurnSteers(ch) && ch.turnActive() {
 		if pos := ch.arrival.position(ticket); pos > 0 {
 			r.reply(ctx, adapter, msg.Target, fmt.Sprintf("Queued (#%d) — the current turn is still running.", pos))
 		}
@@ -924,8 +884,8 @@ func (r *Router) runTurnAt(ctx context.Context, adapter Adapter, msg IncomingMes
 
 // midTurnSteers reports whether a message sent during a turn steers it (the
 // default) rather than waiting for the next turn.
-func (r *Router) midTurnSteers() bool {
-	return strings.ToLower(strings.TrimSpace(r.config().Gateway.MidTurn)) != "queue"
+func (r *Router) midTurnSteers(ch *chatState) bool {
+	return strings.ToLower(strings.TrimSpace(r.configFor(r.resourcesFor(ch)).Gateway.MidTurn)) != "queue"
 }
 
 // trySteerActiveTurn injects text into the chat's active turn when the sender
@@ -963,6 +923,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		r.reply(ctx, adapter, msg.Target, "Sorry — I could not start a session: "+err.Error())
 		return
 	}
+	res := r.resourcesFor(ch)
 	ch.setTarget(msg.Target)
 	// A pre-turn reset leaves a one-shot note (the stored session was deleted
 	// between turns); the reply below carries it.
@@ -977,7 +938,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 	}()
 
 	typingDone := make(chan struct{})
-	go r.typingLoop(turnCtx, adapter, msg.Target, typingDone)
+	go r.typingLoop(turnCtx, adapter, msg.Target, r.typingInterval(res), typingDone)
 
 	// Platforms with editable messages get a live progress message that is
 	// throttled-edit while the turn runs and finalized with the answer.
@@ -987,7 +948,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		sink         agent.EventSink
 	)
 	if editable, ok := adapter.(EditableAdapter); ok {
-		live = newLiveTurn(adapter, editable, msg.Target, r.streamEditInterval())
+		live = newLiveTurn(adapter, editable, msg.Target, r.streamEditInterval(res))
 		// The ledger persists the progress message id and (when enabled)
 		// routes the final answer through the outbox.
 		live.ledger = r
@@ -1017,7 +978,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 	// runner that can never persist again.
 	goneSession := errors.Is(runErr, store.ErrSessionMissing)
 	if !goneSession && runErr != nil {
-		if missing, err := r.runnerSessionGone(ctx, runner); err == nil && missing {
+		if missing, err := r.runnerSessionGone(ctx, ch, runner); err == nil && missing {
 			goneSession = true
 		}
 	}
@@ -1076,16 +1037,16 @@ func imageParts(images []ImageAttachment) []llm.ImagePart {
 	return out
 }
 
-// typingLoop reports typing immediately and then every TypingInterval until
-// ctx ends.
-func (r *Router) typingLoop(ctx context.Context, adapter Adapter, target Target, done chan<- struct{}) {
+// typingLoop reports typing immediately and then every interval until ctx
+// ends.
+func (r *Router) typingLoop(ctx context.Context, adapter Adapter, target Target, interval time.Duration, done chan<- struct{}) {
 	defer close(done)
 	if ctx.Err() != nil {
 		return
 	}
 	_ = adapter.SendTyping(ctx, target)
 
-	ticker := time.NewTicker(r.typingInterval())
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -1154,11 +1115,12 @@ func (r *Router) resetDeletedSession(ch *chatState, runner *agent.SessionRunner)
 
 // runnerSessionGone reports whether the runner's stored session row has been
 // deleted by another process. A nil store or runner counts as alive.
-func (r *Router) runnerSessionGone(ctx context.Context, runner *agent.SessionRunner) (bool, error) {
-	if r.cfg.Store == nil || runner == nil {
+func (r *Router) runnerSessionGone(ctx context.Context, ch *chatState, runner *agent.SessionRunner) (bool, error) {
+	st := r.resourcesFor(ch).Store
+	if st == nil || runner == nil {
 		return false, nil
 	}
-	exists, err := r.cfg.Store.SessionExists(ctx, runner.SessionID())
+	exists, err := st.SessionExists(ctx, runner.SessionID())
 	if err != nil {
 		return false, err
 	}
@@ -1810,11 +1772,12 @@ func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target,
 	// fresh session.
 	resetFresh := false
 	window := time.Duration(0)
+	res := r.resourcesFor(ch)
 	if resetIdle {
-		window = r.sessionResetWindow()
+		window = r.sessionResetWindow(res)
 	}
 	if ch.runner != nil {
-		gone, err := r.runnerSessionGone(ctx, ch.runner)
+		gone, err := r.runnerSessionGone(ctx, ch, ch.runner)
 		if err != nil {
 			return nil, fmt.Errorf("check session: %w", err)
 		}
@@ -1826,7 +1789,7 @@ func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target,
 			resetFresh = true
 		} else {
 			if window > 0 {
-				if idle, expired := r.sessionIdleFor(ctx, ch.runner.SessionID(), window); expired {
+				if idle, expired := r.sessionIdleFor(ctx, res, ch.runner.SessionID(), window); expired {
 					if hasLiveBackgroundJobs(ch.runner) {
 						// A background job is still working in this session.
 						// Retiring the runner would strand the job where
@@ -1843,13 +1806,13 @@ func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target,
 			}
 		}
 	}
-	if r.cfg.Store == nil {
+	if res.Store == nil {
 		return nil, errors.New("router has no store")
 	}
 
 	resumeID := ""
 	if !resetFresh {
-		sess, err := r.cfg.Store.FindLatestSessionByExternalChat(ctx, ch.platform, ch.chatID)
+		sess, err := res.Store.FindLatestSessionByExternalChat(ctx, ch.platform, ch.chatID)
 		switch {
 		case err == nil && sess != nil:
 			if window > 0 {
@@ -1881,10 +1844,10 @@ func (r *Router) ensureRunner(ctx context.Context, ch *chatState, target Target,
 	return runner, nil
 }
 
-// sessionResetWindow returns the configured idle-reset window, or 0 when the
-// feature is off (the default).
-func (r *Router) sessionResetWindow() time.Duration {
-	seconds := r.config().Gateway.SessionResetSeconds
+// sessionResetWindow returns the resolved home's configured idle-reset window,
+// or 0 when the feature is off (the default).
+func (r *Router) sessionResetWindow(res *Resources) time.Duration {
+	seconds := r.configFor(res).Gateway.SessionResetSeconds
 	if seconds <= 0 {
 		return 0
 	}
@@ -1895,11 +1858,11 @@ func (r *Router) sessionResetWindow() time.Duration {
 // whether that reaches the idle-reset window. A session row that cannot be
 // read (deleted concurrently) is not treated as idle-expired; the
 // gone-session path handles those.
-func (r *Router) sessionIdleFor(ctx context.Context, sessionID string, window time.Duration) (time.Duration, bool) {
-	if r.cfg.Store == nil {
+func (r *Router) sessionIdleFor(ctx context.Context, res *Resources, sessionID string, window time.Duration) (time.Duration, bool) {
+	if res.Store == nil {
 		return 0, false
 	}
-	sess, err := r.cfg.Store.GetSession(ctx, sessionID)
+	sess, err := res.Store.GetSession(ctx, sessionID)
 	if err != nil {
 		return 0, false
 	}
@@ -1939,7 +1902,7 @@ func (r *Router) noteIdleReset(ch *chatState, sessionID string, idle time.Durati
 // if one exists, or (nil, nil) if the chat has never had a session. ch.mu must be held.
 func (r *Router) ensureExistingRunner(ctx context.Context, ch *chatState) (*agent.SessionRunner, error) {
 	if ch.runner != nil {
-		gone, err := r.runnerSessionGone(ctx, ch.runner)
+		gone, err := r.runnerSessionGone(ctx, ch, ch.runner)
 		if err != nil {
 			return nil, fmt.Errorf("check session: %w", err)
 		}
@@ -1952,10 +1915,11 @@ func (r *Router) ensureExistingRunner(ctx context.Context, ch *chatState) (*agen
 		// ensureRunner for why resuming an older one is wrong).
 		return nil, nil
 	}
-	if r.cfg.Store == nil {
+	res := r.resourcesFor(ch)
+	if res.Store == nil {
 		return nil, nil
 	}
-	sess, err := r.cfg.Store.FindLatestSessionByExternalChat(ctx, ch.platform, ch.chatID)
+	sess, err := res.Store.FindLatestSessionByExternalChat(ctx, ch.platform, ch.chatID)
 	if errors.Is(err, store.ErrNotFound) || sess == nil {
 		return nil, nil
 	}
@@ -1974,18 +1938,19 @@ func (r *Router) ensureExistingRunner(ctx context.Context, ch *chatState) (*agen
 	return runner, nil
 }
 
-// createRunner builds a session runner for the chat, optionally resuming
-// resumeID. ch.mu must be held.
+// createRunner builds a session runner for the chat from the chat's bound
+// resources, optionally resuming resumeID. ch.mu must be held.
 func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID string) (*agent.SessionRunner, error) {
-	cfg := r.config()
-	if r.cfg.Store == nil {
+	res := r.resourcesFor(ch)
+	cfg := r.configFor(res)
+	if res.Store == nil {
 		return nil, errors.New("router has no store")
 	}
 
 	providerKind := cfg.Provider
 	model := cfg.Model
 	if resumeID != "" {
-		sess, err := r.cfg.Store.GetSession(ctx, resumeID)
+		sess, err := res.Store.GetSession(ctx, resumeID)
 		if err != nil {
 			return nil, fmt.Errorf("load session %s: %w", resumeID, err)
 		}
@@ -1997,7 +1962,7 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 		}
 	}
 
-	provider, err := r.factory(providerKind, model)
+	provider, err := r.factoryFor(res)(providerKind, model)
 	if err != nil {
 		return nil, fmt.Errorf("create provider %s/%s: %w", providerKind, model, err)
 	}
@@ -2006,27 +1971,27 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 	var holder *agent.SessionRunner
 	runnerCfg := agent.RunnerConfig{
 		Config:              cfg,
-		Paths:               r.cfg.Paths,
-		Store:               r.cfg.Store,
-		Memory:              r.cfg.Memory,
-		SkillsLoader:        r.cfg.SkillsLoader,
-		SkillsManager:       r.cfg.SkillsManager,
-		ReviewMemory:        r.cfg.ReviewMemory,
-		ReviewSkillsManager: r.cfg.ReviewSkills,
+		Paths:               res.Paths,
+		Store:               res.Store,
+		Memory:              res.Memory,
+		SkillsLoader:        res.SkillsLoader,
+		SkillsManager:       res.SkillsManager,
+		ReviewMemory:        res.ReviewMemory,
+		ReviewSkillsManager: res.ReviewSkills,
 		Provider:            provider,
-		Hooks:               r.cfg.Hooks,
+		Hooks:               res.Hooks,
 		Guard:               ch.guard,
 		ProcessManager:      ch.procMgr,
-		Backend:             r.cfg.Backend,
-		Env:                 r.cfg.Env,
-		WorkingDir:          r.cfg.WorkingDir,
+		Backend:             res.Backend,
+		Env:                 res.Env,
+		WorkingDir:          res.WorkingDir,
 		Source:              ch.platform,
 		ExternalChatID:      ch.chatID,
 	}
 	var agentJobs *agent.AsyncAgentManager
-	if len(r.cfg.ExtraTools) > 0 || r.supportsMedia(ch.platform) {
+	if len(res.ExtraTools) > 0 || r.supportsMedia(ch.platform) {
 		var delegate tools.DelegateFunc
-		runnerCfg.Registry, agentJobs, delegate, err = r.buildRegistry(ch, provider, model, func() string {
+		runnerCfg.Registry, agentJobs, delegate, err = r.buildRegistry(ch, res, provider, model, func() string {
 			holderMu.Lock()
 			defer holderMu.Unlock()
 			if holder == nil {
@@ -2058,23 +2023,23 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 // subagent support (including background jobs), and returns the async job
 // manager plus the delegate entry point so /bg can start jobs without
 // touching the turn mutex.
-func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model string, sessionID func() string) (*tools.Registry, *agent.AsyncAgentManager, tools.DelegateFunc, error) {
-	cfg := r.config()
+func (r *Router) buildRegistry(ch *chatState, res *Resources, provider llm.Provider, model string, sessionID func() string) (*tools.Registry, *agent.AsyncAgentManager, tools.DelegateFunc, error) {
+	cfg := r.configFor(res)
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
-		WorkDir:        r.cfg.WorkingDir,
+		WorkDir:        res.WorkingDir,
 		Guard:          ch.guard,
 		ProcessManager: ch.procMgr,
-		Memory:         r.cfg.Memory,
-		SkillsLoader:   r.cfg.SkillsLoader,
-		SkillsManager:  r.cfg.SkillsManager,
-		Store:          r.cfg.Store,
+		Memory:         res.Memory,
+		SkillsLoader:   res.SkillsLoader,
+		SkillsManager:  res.SkillsManager,
+		Store:          res.Store,
 		OnSkillUse: func(name string) {
-			if r.cfg.Store != nil {
-				_ = r.cfg.Store.RecordSkillUse(context.Background(), name)
+			if res.Store != nil {
+				_ = res.Store.RecordSkillUse(context.Background(), name)
 			}
 		},
 		ExcludeSessionID:    sessionID,
-		SessionSearcher:     r.cfg.SessionSearcher,
+		SessionSearcher:     res.SessionSearcher,
 		EnableWeb:           cfg.Web.IsEnabled() && !cfg.Security.NetworkOff(),
 		DenyNetwork:         cfg.Security.NetworkOff(),
 		WebSearchBackend:    cfg.Web.SearchProvider,
@@ -2082,12 +2047,12 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		EnableRunGo:         true,
 		ScriptBridgeNetwork: cfg.Tools.ScriptBridge.Network,
 		DisableSyntaxCheck:  !cfg.Tools.SyntaxCheckEnabled(),
-		Backend:             r.cfg.Backend,
-		Env:                 r.cfg.Env,
+		Backend:             res.Backend,
+		Env:                 res.Env,
 		// SSH does not see the host workspace; file tools stay only with the
 		// explicit local-tools opt-in (they are not the remote files).
 		AllowUnconfinedFileTools: cfg.Sandbox.SSH.AllowUnconfinedFileTools,
-		Extra:                    r.cfg.ExtraTools,
+		Extra:                    res.ExtraTools,
 		MaxConcurrent:            cfg.Subagent.MaxConcurrent,
 	})
 	// The chat-bound media tool must be present even when subagents are
@@ -2102,7 +2067,7 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 	// the tool only with the explicit local-tools opt-in, confined to the
 	// workspace. MCP tool results save images under the home's MCP media
 	// directory, so a confined tool allows that directory as a root too.
-	if vision := r.visionToolFor(ch, provider, model, sessionID); vision != nil {
+	if vision := r.visionToolFor(ch, res, provider, model, sessionID); vision != nil {
 		registry.Register(vision)
 	}
 	if cfg.Subagent.MaxDepth <= 0 {
@@ -2110,10 +2075,10 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 	}
 
 	prompt, err := agent.BuildSystemPrompt(agent.PromptInputs{
-		SoulPath:        r.cfg.Paths.SoulFile,
-		WorkingDir:      r.cfg.WorkingDir,
-		Memory:          r.cfg.Memory,
-		Skills:          r.cfg.SkillsLoader,
+		SoulPath:        res.Paths.SoulFile,
+		WorkingDir:      res.WorkingDir,
+		Memory:          res.Memory,
+		Skills:          res.SkillsLoader,
 		NetworkOff:      cfg.Security.NetworkOff(),
 		LoadCursorRules: cfg.Context.LoadCursorRules,
 	})
@@ -2130,14 +2095,14 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 		AllowedTools:     cfg.Subagent.AllowedTools,
 		BaseSystemPrompt: prompt,
 		BaseRegistry:     registry,
-		DefaultWorkDir:   r.cfg.WorkingDir,
-		Store:            r.cfg.Store,
+		DefaultWorkDir:   res.WorkingDir,
+		Store:            res.Store,
 		SessionID:        sessionID,
 		Budget:           cfg.Budget,
-		Hooks:            r.cfg.Hooks,
+		Hooks:            res.Hooks,
 		Guardrails:       cfg.Guardrails,
 		OnUsage: func(sessionID, providerName, usedModel string, usage llm.Usage) {
-			r.recordUsage("subagent", sessionID, providerName, usedModel, usage)
+			r.recordUsage(res, "subagent", sessionID, providerName, usedModel, usage)
 		},
 	}, 0)
 	registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
@@ -2151,27 +2116,27 @@ func (r *Router) buildRegistry(ch *chatState, provider llm.Provider, model strin
 // visionToolFor builds the chat's vision_analyze tool, or nil when the
 // file-surface gate keeps it out (a backend that cannot see the host
 // workspace and no explicit local-tools opt-in).
-func (r *Router) visionToolFor(ch *chatState, provider llm.Provider, model string, sessionID func() string) tools.Tool {
-	cfg := r.config()
+func (r *Router) visionToolFor(ch *chatState, res *Resources, provider llm.Provider, model string, sessionID func() string) tools.Tool {
+	cfg := r.configFor(res)
 	if provider == nil {
 		return nil
 	}
-	hostFS := tools.BackendSeesHostWorkspace(r.cfg.Backend)
+	hostFS := tools.BackendSeesHostWorkspace(res.Backend)
 	if !hostFS && !cfg.Sandbox.SSH.AllowUnconfinedFileTools {
 		return nil
 	}
 	mediaDir := ""
-	if r.cfg.Paths.TmpDir != "" {
-		mediaDir = filepath.Join(r.cfg.Paths.TmpDir, "mcp_media")
+	if res.Paths.TmpDir != "" {
+		mediaDir = filepath.Join(res.Paths.TmpDir, "mcp_media")
 	}
-	vision := tools.NewVisionTool(r.cfg.WorkingDir, func(ctx context.Context, req tools.VisionRequest) (string, error) {
+	vision := tools.NewVisionTool(res.WorkingDir, func(ctx context.Context, req tools.VisionRequest) (string, error) {
 		// Vision is a model call outside the main loop; enforce the same
 		// budget gate so pause mode stops it too.
 		budgetSession := ""
 		if sessionID != nil {
 			budgetSession = sessionID()
 		}
-		if exceeded, msg := agent.CheckSpendBudget(ctx, r.cfg.Store, cfg.Budget, budgetSession, time.Now()); exceeded &&
+		if exceeded, msg := agent.CheckSpendBudget(ctx, res.Store, cfg.Budget, budgetSession, time.Now()); exceeded &&
 			!strings.EqualFold(strings.TrimSpace(cfg.Budget.OnExceed), config.BudgetWarn) {
 			return "", fmt.Errorf("vision_analyze: %w: %s", agent.ErrBudgetExceeded, msg)
 		}
@@ -2191,7 +2156,7 @@ func (r *Router) visionToolFor(ch *chatState, provider llm.Provider, model strin
 		if err != nil {
 			return "", err
 		}
-		r.recordUsage("vision", budgetSession, provider.Name(), model, resp.Usage)
+		r.recordUsage(res, "vision", budgetSession, provider.Name(), model, resp.Usage)
 		return resp.Content, nil
 	})
 	vision.DenyNetwork = cfg.Security.NetworkOff()
@@ -2203,18 +2168,23 @@ func (r *Router) visionToolFor(ch *chatState, provider llm.Provider, model strin
 }
 
 // recordUsage appends one auxiliary API call (delegated child work) to the
-// usage ledger, attributed to the session that incurred it so the configured
-// session USD limit counts it. Failures are ignored: accounting never breaks
+// usage ledger of the home that incurred it, attributed to the session so the
+// configured session USD limit counts it and to the profile so per-profile
+// spend stays separable. Failures are ignored: accounting never breaks
 // delivery.
-func (r *Router) recordUsage(source, sessionID, provider, model string, usage llm.Usage) {
-	if r.cfg.Store == nil {
+func (r *Router) recordUsage(res *Resources, source, sessionID, provider, model string, usage llm.Usage) {
+	if res == nil {
+		res = &r.primary
+	}
+	if res.Store == nil {
 		return
 	}
 	var prices map[string]llm.ModelPrice
-	if r.cfg.Config != nil {
-		prices = agent.PriceOverrides(r.cfg.Config.Budget.Prices)
+	if res.Config != nil {
+		prices = agent.PriceOverrides(res.Config.Budget.Prices)
 	}
-	_ = r.cfg.Store.RecordUsage(context.Background(), store.UsageEntry{
+	_ = res.Store.RecordUsage(context.Background(), store.UsageEntry{
+		Profile:          res.ProfileName(),
 		Source:           source,
 		SessionID:        sessionID,
 		Provider:         provider,
@@ -2248,35 +2218,16 @@ func (r *Router) chatFor(target Target) *chatState {
 	return fresh
 }
 
-// newChat builds a chatState with its own approval guard. The guard's handler
-// resolves the adapter lazily so every approval reaches the platform and user
-// that triggered it.
+// newChat builds a chatState bound to the primary home's resources. The
+// guard's handler resolves the adapter lazily so every approval reaches the
+// platform and user that triggered it.
 func (r *Router) newChat(platform, chatID string) *chatState {
 	ch := &chatState{
 		key:      chatKey(platform, chatID),
 		platform: platform,
 		chatID:   chatID,
 	}
-	ch.guard = tools.NewCommandGuard(approvalModeFromConfig(r.config().ApprovalMode), tools.ApprovalFunc(
-		func(ctx context.Context, req tools.ApprovalRequest) (tools.ApprovalDecision, error) {
-			adapter, ok := r.Adapter(platform)
-			if !ok {
-				return tools.DecisionDeny, fmt.Errorf("no adapter registered for platform %q", platform)
-			}
-			target := ch.currentTarget()
-			if strings.TrimSpace(target.Platform) == "" {
-				target.Platform = platform
-			}
-			if strings.TrimSpace(target.ChatID) == "" {
-				target.ChatID = chatID
-			}
-			return adapter.RequestApproval(ctx, target, req)
-		}))
-	if r.config().Security.NetworkOff() {
-		ch.guard.SetDenyNetwork(true)
-	}
-	ch.guard.SetDenyCommands(r.config().Security.DenyCommands)
-	ch.procMgr = tools.NewProcessManager(r.cfg.WorkingDir, ch.guard)
+	r.bindResources(ch, &r.primary)
 	return ch
 }
 
@@ -2442,14 +2393,14 @@ func (r *Router) cancelChatJobs(ch *chatState) int {
 // plus the live progress message ids for the caller to delete from the
 // platform. ch.mu must be held.
 func (r *Router) clearChatOutbox(ctx context.Context, ch *chatState) (int, []string) {
-	if r.cfg.Store == nil {
+	if r.deliveryStore == nil {
 		return 0, nil
 	}
-	ids, err := r.cfg.Store.ChatOutboxProgressIDs(ctx, ch.platform, ch.chatID)
+	ids, err := r.deliveryStore.ChatOutboxProgressIDs(ctx, ch.platform, ch.chatID)
 	if err != nil {
 		r.logf("gateway: clear: list progress messages: %v", err)
 	}
-	n, err := r.cfg.Store.CancelChatOutbox(ctx, ch.platform, ch.chatID)
+	n, err := r.deliveryStore.CancelChatOutbox(ctx, ch.platform, ch.chatID)
 	if err != nil {
 		r.logf("gateway: clear: cancel outbox rows: %v", err)
 		return 0, ids
@@ -2490,10 +2441,11 @@ func (r *Router) clearStoredHistory(ctx context.Context, ch *chatState) (string,
 		ch.retireRunner(prev)
 		ch.runner = nil
 	}
-	if r.cfg.Store == nil {
+	res := r.resourcesFor(ch)
+	if res.Store == nil {
 		return "Stored history: no store configured\n", true
 	}
-	n, err := r.cfg.Store.DeleteSessionsByExternalChat(ctx, ch.platform, ch.chatID)
+	n, err := res.Store.DeleteSessionsByExternalChat(ctx, ch.platform, ch.chatID)
 	if err != nil {
 		if prev != nil {
 			if last := len(ch.retiredRunners) - 1; last >= 0 && ch.retiredRunners[last] == prev {
@@ -2536,9 +2488,10 @@ func (r *Router) commandStatus(ctx context.Context, ch *chatState) string {
 	if ch.guard != nil {
 		mode = ch.guard.Mode()
 	}
-	effort := strings.ToLower(strings.TrimSpace(r.config().ReasoningEffort))
+	res := r.resourcesFor(ch)
+	effort := strings.ToLower(strings.TrimSpace(r.configFor(res).ReasoningEffort))
 	if runner == nil {
-		cfg := r.config()
+		cfg := r.configFor(res)
 		return fmt.Sprintf("No active session yet.\nProvider: %s / %s\nApproval mode: %s\nReasoning effort: %s",
 			cfg.Provider, cfg.Model, mode, effortLabel(effort))
 	}
@@ -2620,7 +2573,7 @@ func (r *Router) commandModel(ctx context.Context, ch *chatState, target Target,
 		return "Usage: /model [provider:]<model>"
 	}
 
-	provider, err := r.factory(providerKind, modelName)
+	provider, err := r.factoryFor(r.resourcesFor(ch))(providerKind, modelName)
 	if err != nil {
 		return fmt.Sprintf("Could not create provider %s/%s: %v", providerKind, modelName, err)
 	}
@@ -2773,7 +2726,7 @@ func (r *Router) commandEffort(ctx context.Context, ch *chatState, target Target
 	// Setting the level is an act on this session, like /model: refresh the
 	// stored activity so the automatic idle reset does not retire this runner
 	// on the very next message and silently drop the level the user just set.
-	r.touchSessionActivity(ctx, runner)
+	r.touchSessionActivity(ctx, ch, runner)
 	return "Reasoning effort set to " + effortLabel(runner.ReasoningEffort()) + "."
 }
 
@@ -2781,21 +2734,23 @@ func (r *Router) commandEffort(ctx context.Context, ch *chatState, target Target
 // any field, marking explicit user interaction for the idle-reset policy. A
 // failure is logged, never surfaced: the command itself already succeeded and
 // the worst case is an idle reset later forgetting the in-memory change.
-func (r *Router) touchSessionActivity(ctx context.Context, runner *agent.SessionRunner) {
-	if r.cfg.Store == nil || runner == nil {
+func (r *Router) touchSessionActivity(ctx context.Context, ch *chatState, runner *agent.SessionRunner) {
+	st := r.resourcesFor(ch).Store
+	if st == nil || runner == nil {
 		return
 	}
-	if err := r.cfg.Store.UpdateSession(ctx, runner.SessionID(), "", "", ""); err != nil {
+	if err := st.UpdateSession(ctx, runner.SessionID(), "", "", ""); err != nil {
 		r.logf("gateway: touch session %s: %v", shortSessionID(runner.SessionID()), err)
 	}
 }
 
-// skillsSummary renders /skills.
-func (r *Router) skillsSummary() string {
-	if r.cfg.SkillsLoader == nil {
+// skillsSummary renders /skills from the chat's bound home.
+func (r *Router) skillsSummary(ch *chatState) string {
+	res := r.resourcesFor(ch)
+	if res.SkillsLoader == nil {
 		return "Skills are not configured."
 	}
-	cmds, err := r.gatewaySkillCommands()
+	cmds, err := r.gatewaySkillCommands(res)
 	if err != nil {
 		return "Could not list skills: " + err.Error()
 	}
@@ -2829,16 +2784,17 @@ func (r *Router) skillsSummary() string {
 	return b.String()
 }
 
-// memorySummary renders /memory.
-func (r *Router) memorySummary() string {
-	if r.cfg.Memory == nil {
+// memorySummary renders /memory from the chat's bound home.
+func (r *Router) memorySummary(ch *chatState) string {
+	res := r.resourcesFor(ch)
+	if res.Memory == nil {
 		return "Memory is not configured."
 	}
-	memContent, memStats, err := r.cfg.Memory.Read(memory.TargetMemory)
+	memContent, memStats, err := res.Memory.Read(memory.TargetMemory)
 	if err != nil {
 		return "Could not read memory: " + err.Error()
 	}
-	userContent, userStats, err := r.cfg.Memory.Read(memory.TargetUser)
+	userContent, userStats, err := res.Memory.Read(memory.TargetUser)
 	if err != nil {
 		return "Could not read memory: " + err.Error()
 	}
@@ -2873,36 +2829,35 @@ func (r *Router) reply(ctx context.Context, adapter Adapter, target Target, text
 	}
 }
 
-// typingInterval returns the effective typing refresh interval.
-func (r *Router) typingInterval() time.Duration {
-	if r.cfg.TypingInterval > 0 {
-		return r.cfg.TypingInterval
+// typingInterval returns the resolved home's effective typing refresh interval.
+func (r *Router) typingInterval(res *Resources) time.Duration {
+	if res != nil && res.TypingInterval > 0 {
+		return res.TypingInterval
 	}
 	return DefaultTypingInterval
 }
 
-// streamEditInterval returns the effective live-edit throttle interval.
-func (r *Router) streamEditInterval() time.Duration {
-	if r.cfg.StreamEditInterval > 0 {
-		return r.cfg.StreamEditInterval
+// streamEditInterval returns the resolved home's effective live-edit throttle
+// interval.
+func (r *Router) streamEditInterval(res *Resources) time.Duration {
+	if res != nil && res.StreamEditInterval > 0 {
+		return res.StreamEditInterval
 	}
 	return DefaultStreamEditInterval
 }
 
-// config returns the configured settings.
-func (r *Router) config() *config.Config {
-	if r.cfg.Config == nil {
-		r.cfg.Config = config.DefaultConfig()
-	}
-	return r.cfg.Config
+// defaultProviderFactory builds providers from the primary Config when no
+// factory was supplied.
+func (r *Router) defaultProviderFactory(providerKind, _ string) (llm.Provider, error) {
+	return r.buildProvider(&r.primary, providerKind)
 }
 
-// defaultProviderFactory builds providers from Config when no factory was
-// supplied. BaseURL is only reused when providerKind matches cfg.Provider so
-// switching to another provider (for example /model anthropic:claude-...) uses
-// that provider's own default endpoint instead of sending incompatible traffic.
-func (r *Router) defaultProviderFactory(providerKind, _ string) (llm.Provider, error) {
-	cfg := r.config()
+// buildProvider builds a provider for res's home from its Config. BaseURL is
+// only reused when providerKind matches cfg.Provider so switching to another
+// provider (for example /model anthropic:claude-...) uses that provider's own
+// default endpoint instead of sending incompatible traffic.
+func (r *Router) buildProvider(res *Resources, providerKind string) (llm.Provider, error) {
+	cfg := r.configFor(res)
 	kind := strings.ToLower(strings.TrimSpace(providerKind))
 	if kind == "" {
 		kind = cfg.Provider

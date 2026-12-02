@@ -444,6 +444,7 @@ func compileDenyGlob(pattern string) denyGlob {
 type CommandGuard struct {
 	mu          sync.RWMutex
 	mode        ApprovalMode
+	modeCeiling ApprovalMode // widest mode SetMode may reach; empty = no ceiling
 	handler     ApprovalHandler
 	allowed     map[string]struct{} // session allowlist for DecisionAllowSession
 	denyNetwork bool                // security.network=off: network commands are dangerous
@@ -469,11 +470,53 @@ func (g *CommandGuard) Mode() ApprovalMode {
 	return g.mode
 }
 
-// SetMode changes the approval mode.
+// SetMode changes the approval mode. When a ceiling is installed, a mode
+// wider than the ceiling is clamped down to it, so neither /yolo nor an
+// "allow always" decision can widen a guard past its home's policy.
 func (g *CommandGuard) SetMode(mode ApprovalMode) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.modeCeiling != "" && approvalModeRank(mode) > approvalModeRank(g.modeCeiling) {
+		mode = g.modeCeiling
+	}
 	g.mode = mode
+}
+
+// SetModeCeiling caps how permissive the guard may become: every later SetMode
+// (including the yolo mode /yolo and DecisionAllowAlways install) that is
+// wider than mode is clamped to mode. An empty mode removes the cap. A primary
+// home installs no ceiling; a profile installs its own configured mode, so its
+// chats can narrow the mode but never widen it.
+func (g *CommandGuard) SetModeCeiling(mode ApprovalMode) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.modeCeiling = mode
+}
+
+// ModeCeiling returns the installed ceiling ("" when there is none).
+func (g *CommandGuard) ModeCeiling() ApprovalMode {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.modeCeiling
+}
+
+// approvalModeRank orders modes by how permissive they are for dangerous
+// commands, from most restrictive to widest: deny-dangerous refuses them,
+// ask-all and ask allow them only after approval, yolo runs them directly.
+// Unknown and empty modes rank widest so they can never sneak past a ceiling.
+func approvalModeRank(mode ApprovalMode) int {
+	switch mode {
+	case ApprovalDenyDangerous:
+		return 0
+	case ApprovalAskAll:
+		return 1
+	case ApprovalAsk:
+		return 2
+	case ApprovalYOLO:
+		return 3
+	default:
+		return 3
+	}
 }
 
 // SetHandler replaces the approval handler.

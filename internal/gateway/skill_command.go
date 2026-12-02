@@ -33,14 +33,15 @@ func gatewayReservedCommands() map[string]bool {
 // separator and fall back to longest-prefix resolution.
 const skillNameSeparator = "\x00"
 
-// gatewaySkillCommands maps the installed skills to command names for the
-// gateway. The gateway answers /skill <name> rather than one command per
-// skill, so these names are what /skills shows and what the user types.
-func (r *Router) gatewaySkillCommands() ([]skills.Command, error) {
-	if r.cfg.SkillsLoader == nil {
+// gatewaySkillCommands maps the installed skills of res's home to command
+// names for the gateway. The gateway answers /skill <name> rather than one
+// command per skill, so these names are what /skills shows and what the user
+// types.
+func (r *Router) gatewaySkillCommands(res *Resources) ([]skills.Command, error) {
+	if res.SkillsLoader == nil {
 		return nil, nil
 	}
-	list, err := r.cfg.SkillsLoader.List()
+	list, err := res.SkillsLoader.List()
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +61,8 @@ func (r *Router) gatewaySkillCommands() ([]skills.Command, error) {
 // after the command therefore still queues behind it, even while the skill
 // lookup below does disk I/O.
 func (r *Router) commandSkill(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, args string, ticket uint64) {
-	if !r.midTurnSteers() && ch.turnActive() {
+	res := r.resourcesFor(ch)
+	if !r.midTurnSteers(ch) && ch.turnActive() {
 		if pos := ch.arrival.position(ticket); pos > 0 {
 			r.reply(ctx, adapter, msg.Target, fmt.Sprintf("Queued (#%d) — the current turn is still running.", pos))
 		}
@@ -68,7 +70,7 @@ func (r *Router) commandSkill(ctx context.Context, adapter Adapter, msg Incoming
 	ch.arrival.wait(ticket)
 	defer ch.arrival.done(ticket)
 
-	if r.cfg.SkillsLoader == nil {
+	if res.SkillsLoader == nil {
 		r.reply(ctx, adapter, msg.Target, "Skills are not configured.")
 		return
 	}
@@ -77,7 +79,7 @@ func (r *Router) commandSkill(ctx context.Context, adapter Adapter, msg Incoming
 		r.reply(ctx, adapter, msg.Target, "Usage: /skill <name> [args] — send /skills for the installed list.")
 		return
 	}
-	cmds, err := r.gatewaySkillCommands()
+	cmds, err := r.gatewaySkillCommands(res)
 	if err != nil {
 		r.reply(ctx, adapter, msg.Target, "Could not list skills: "+err.Error())
 		return
@@ -94,14 +96,14 @@ func (r *Router) commandSkill(ctx context.Context, adapter Adapter, msg Incoming
 		}
 		rest += trailing
 	}
-	detail, err := r.cfg.SkillsLoader.View(chosen.cmd.Skill.Name)
+	detail, err := res.SkillsLoader.View(chosen.cmd.Skill.Name)
 	if err != nil {
 		r.reply(ctx, adapter, msg.Target, "Could not load skill "+chosen.cmd.Skill.Name+": "+err.Error())
 		return
 	}
 	prompt := skills.InvocationPrompt(chosen.cmd, detail.Content, rest)
-	if r.cfg.Store != nil {
-		_ = r.cfg.Store.RecordSkillUse(ctx, chosen.cmd.Skill.Name)
+	if res.Store != nil {
+		_ = res.Store.RecordSkillUse(ctx, chosen.cmd.Skill.Name)
 	}
 	ch.mu.Lock()
 	defer ch.mu.Unlock()

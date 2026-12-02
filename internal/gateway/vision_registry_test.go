@@ -48,7 +48,7 @@ func TestGatewayVisionAnalyzeRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("factory: %v", err)
 	}
-	registry, _, _, err := f.router.buildRegistry(ch, provider, "test-model", func() string { return "" })
+	registry, _, _, err := f.router.buildRegistry(ch, f.router.resourcesFor(ch), provider, "test-model", func() string { return "" })
 	if err != nil {
 		t.Fatalf("buildRegistry: %v", err)
 	}
@@ -81,10 +81,10 @@ func TestGatewayVisionAnalyzeRegistered(t *testing.T) {
 // the operator opted in to unconfined local tools.
 func TestGatewayVisionRespectsRemoteBackendGate(t *testing.T) {
 	f := newRouterFixture(t)
-	f.router.cfg.Backend = noHostWorkspaceBackend{}
+	f.router.primary.Backend = noHostWorkspaceBackend{}
 	ch := f.router.chatFor(Target{Platform: "discord", ChatID: "chan-gate"})
 	provider, _ := f.factory("mock", "test-model")
-	registry, _, _, err := f.router.buildRegistry(ch, provider, "test-model", func() string { return "" })
+	registry, _, _, err := f.router.buildRegistry(ch, f.router.resourcesFor(ch), provider, "test-model", func() string { return "" })
 	if err != nil {
 		t.Fatalf("buildRegistry: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestGatewayVisionRespectsRemoteBackendGate(t *testing.T) {
 	}
 
 	f.cfg.Sandbox.SSH.AllowUnconfinedFileTools = true
-	registry, _, _, err = f.router.buildRegistry(ch, provider, "test-model", func() string { return "" })
+	registry, _, _, err = f.router.buildRegistry(ch, f.router.resourcesFor(ch), provider, "test-model", func() string { return "" })
 	if err != nil {
 		t.Fatalf("buildRegistry with opt-in: %v", err)
 	}

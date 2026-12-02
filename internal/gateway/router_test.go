@@ -525,16 +525,18 @@ func (f *routerFixture) makeRouter(adapter *mockAdapter) *Router {
 // adapter and live-edit throttle.
 func (f *routerFixture) makeRouterWith(adapter Adapter, streamInterval time.Duration) *Router {
 	r := NewRouter(RouterConfig{
-		Config:             f.cfg,
-		Paths:              f.paths,
-		Store:              f.store,
-		Memory:             f.memoryStore,
-		SkillsLoader:       f.skills,
-		WorkingDir:         f.workingDir,
-		ExtraTools:         f.extraTools,
-		ProviderFactory:    f.factory,
-		TypingInterval:     time.Hour,
-		StreamEditInterval: streamInterval,
+		Resources: Resources{
+			Config:             f.cfg,
+			Paths:              f.paths,
+			Store:              f.store,
+			Memory:             f.memoryStore,
+			SkillsLoader:       f.skills,
+			WorkingDir:         f.workingDir,
+			ExtraTools:         f.extraTools,
+			ProviderFactory:    f.factory,
+			TypingInterval:     time.Hour,
+			StreamEditInterval: streamInterval,
+		},
 	})
 	if adapter != nil {
 		r.RegisterAdapter(adapter)
@@ -1508,7 +1510,7 @@ func TestRouterStartFailsWhenAdapterSelfStops(t *testing.T) {
 }
 
 func TestRouterStartWithoutAdapters(t *testing.T) {
-	r := NewRouter(RouterConfig{Config: config.DefaultConfig()})
+	r := NewRouter(RouterConfig{Resources: Resources{Config: config.DefaultConfig()}})
 	if err := r.Start(context.Background()); err == nil {
 		t.Fatal("Start without adapters must fail")
 	}
@@ -1516,7 +1518,7 @@ func TestRouterStartWithoutAdapters(t *testing.T) {
 
 func TestRouterTypingIndicatorLoops(t *testing.T) {
 	f := newRouterFixture(t)
-	f.router.cfg.TypingInterval = 10 * time.Millisecond
+	f.router.primary.TypingInterval = 10 * time.Millisecond
 
 	started := make(chan struct{}, 1)
 	f.provider.setFn(func(ctx context.Context, req llm.ChatRequest) (*llm.CompletionResponse, error) {

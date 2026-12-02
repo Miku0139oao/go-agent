@@ -40,8 +40,10 @@ func boolPtr(v bool) *bool { return &v }
 func newMCPTestRouter(inspector MCPInspector) (*Router, *mockAdapter) {
 	adapter := newMockAdapter("discord")
 	r := NewRouter(RouterConfig{
-		Config: mcpTestConfig(),
-		MCP:    inspector,
+		Resources: Resources{
+			Config: mcpTestConfig(),
+			MCP:    inspector,
+		},
 	})
 	r.RegisterAdapter(adapter)
 	return r, adapter

@@ -27,7 +27,7 @@ func TestRouterDeliverFiles(t *testing.T) {
 	}
 	pngPath := write("chart.png", png)
 	envPath := write(".env", []byte("SECRET=1"))
-	bigPath := write("big.png", append(append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("x"), 8*1024)...)))
+	bigPath := write("big.png", append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("x"), 8*1024)...))
 
 	ctx := context.Background()
 	err := r.DeliverFiles(ctx, "discord", "chan-cron", "Scheduled job finished", []string{

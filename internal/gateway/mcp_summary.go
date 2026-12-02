@@ -60,9 +60,9 @@ func (v mcpServerView) stateLabel() string {
 	}
 }
 
-// mcpServerViews builds the merged server list, sorted by name.
-func (r *Router) mcpServerViews() []mcpServerView {
-	insp := r.cfg.MCP
+// mcpServerViews builds the merged server list for res's home, sorted by name.
+func (r *Router) mcpServerViews(res *Resources) []mcpServerView {
+	insp := res.MCP
 	views := make(map[string]*mcpServerView)
 	get := func(name string) *mcpServerView {
 		view := views[name]
@@ -72,7 +72,7 @@ func (r *Router) mcpServerViews() []mcpServerView {
 		}
 		return view
 	}
-	if cfg := r.config(); cfg != nil {
+	if cfg := r.configFor(res); cfg != nil {
 		for name, server := range cfg.MCPServers {
 			view := get(name)
 			view.configured = true
@@ -106,12 +106,14 @@ func (r *Router) mcpServerViews() []mcpServerView {
 	return out
 }
 
-// mcpSummary renders /mcp and /mcp <server>.
-func (r *Router) mcpSummary(args string) string {
-	if r.cfg.MCP == nil {
+// mcpSummary renders /mcp and /mcp <server> from the chat's bound home; a
+// profile's server list is never merged with the primary one.
+func (r *Router) mcpSummary(ch *chatState, args string) string {
+	res := r.resourcesFor(ch)
+	if res.MCP == nil {
 		return "MCP is not configured."
 	}
-	views := r.mcpServerViews()
+	views := r.mcpServerViews(res)
 	if query := strings.TrimSpace(args); query != "" {
 		return mcpServerDetail(views, query)
 	}
