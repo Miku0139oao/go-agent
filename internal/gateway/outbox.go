@@ -299,25 +299,33 @@ func (r *Router) finishAttempt(ctx context.Context, e store.OutboxEntry, attempt
 	}
 }
 
-// replayOutbox runs the startup recovery pass: interrupted 'sending' rows
-// owned by a dead instance return to pending and over-age rows are expired.
-func (r *Router) replayOutbox(ctx context.Context) {
-	if !r.outboxEnabled() {
+// maintainOutbox runs the store-only half of a worker tick: crash reset and
+// expiry/prune. It runs even when the outbox is disabled (one pass at
+// startup) so rows written while it was enabled cannot accumulate forever
+// after an operator turns the feature off.
+func (r *Router) maintainOutbox(ctx context.Context) {
+	if r.cfg.Store == nil {
 		return
 	}
 	settings := r.outboxSettings()
+	now := r.now()
 	pctx, cancel := persistCtx(ctx)
 	defer cancel()
-	if n, err := r.cfg.Store.ResetOutboxSending(pctx, r.instanceID, r.now()); err != nil {
+	if n, err := r.cfg.Store.ResetOutboxSending(pctx, r.instanceID, now); err != nil {
 		r.logf("gateway: outbox: reset sending rows: %v", err)
 	} else if n > 0 {
 		r.logf("gateway: outbox: re-queued %d interrupted delivery row(s)", n)
 	}
-	if expired, pruned, err := r.cfg.Store.ExpireOutbox(pctx, r.now(), settings.maxAge); err != nil {
+	if expired, pruned, err := r.cfg.Store.ExpireOutbox(pctx, now, settings.maxAge); err != nil {
 		r.logf("gateway: outbox: expire rows: %v", err)
 	} else if expired > 0 || pruned > 0 {
 		r.logf("gateway: outbox: expired %d row(s), pruned %d", expired, pruned)
 	}
+}
+
+// replayOutbox is the startup recovery pass (crash reset plus expiry).
+func (r *Router) replayOutbox(ctx context.Context) {
+	r.maintainOutbox(ctx)
 }
 
 // processOutboxOnce runs one worker tick: crash recovery, expiry, one batch
@@ -335,18 +343,7 @@ func (r *Router) processOutboxOnce(ctx context.Context) {
 	settings := r.outboxSettings()
 	now := r.now()
 
-	pctx, cancel := persistCtx(ctx)
-	if n, err := r.cfg.Store.ResetOutboxSending(pctx, r.instanceID, now); err != nil {
-		r.logf("gateway: outbox: reset sending rows: %v", err)
-	} else if n > 0 {
-		r.logf("gateway: outbox: re-queued %d interrupted delivery row(s)", n)
-	}
-	if expired, pruned, err := r.cfg.Store.ExpireOutbox(pctx, now, settings.maxAge); err != nil {
-		r.logf("gateway: outbox: expire rows: %v", err)
-	} else if expired > 0 || pruned > 0 {
-		r.logf("gateway: outbox: expired %d row(s), pruned %d", expired, pruned)
-	}
-	cancel()
+	r.maintainOutbox(ctx)
 
 	if len(r.adapterList()) == 0 {
 		return
@@ -395,17 +392,19 @@ func (r *Router) processOutboxOnce(ctx context.Context) {
 	}
 }
 
-// outboxLoop is the retry worker. It returns immediately when the outbox is
-// disabled and exits when ctx ends; a second concurrent loop for the same
-// router is refused (Start and StartOutbox may race).
+// outboxLoop is the retry worker. When the outbox is disabled it runs one
+// maintenance-only pass (so old rows do not strand) and stops; otherwise it
+// recovers crashed rows and ticks until ctx ends. A second concurrent loop
+// for the same router is refused (Start and StartOutbox may race).
 func (r *Router) outboxLoop(ctx context.Context) {
-	if !r.outboxEnabled() {
-		return
-	}
 	if !r.outboxRunning.CompareAndSwap(false, true) {
 		return
 	}
 	defer r.outboxRunning.Store(false)
+	if !r.outboxEnabled() {
+		r.maintainOutbox(ctx)
+		return
+	}
 	r.replayOutbox(ctx)
 	ticker := time.NewTicker(r.outboxSettings().poll)
 	defer ticker.Stop()
@@ -421,9 +420,6 @@ func (r *Router) outboxLoop(ctx context.Context) {
 
 // startOutboxLoop starts the single outbox worker for ctx.
 func (r *Router) startOutboxLoop(ctx context.Context) {
-	if !r.outboxEnabled() {
-		return
-	}
 	r.outboxWG.Add(1)
 	go func() {
 		defer r.outboxWG.Done()

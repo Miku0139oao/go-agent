@@ -196,6 +196,10 @@ type chatState struct {
 	// adapter supports editable messages. Guarded by cancelMu so a steering
 	// message can append to it without touching the chat's turn mutex.
 	activeLive *liveTurn
+	// delegate is the chat's current subagent delegate (nil when subagents
+	// are disabled or the runner was retired). Guarded by cancelMu so /bg
+	// never waits behind the turn mutex.
+	delegate tools.DelegateFunc
 
 	// arrival orders the chat's turns by message arrival. Tickets are stamped
 	// where the adapter delivers a message, before its goroutine starts, so
@@ -1954,17 +1958,113 @@ func (r *Router) commandClear(ctx context.Context, adapter Adapter, msg Incoming
 	// channel purge runs after the unlock so the chat stays responsive; it
 	// leaves the confirm message and anything newer untouched, so a turn
 	// that starts meanwhile is never purged.
+	// Stop work that could outlive the history it refers to, then delete the
+	// stored history, all under the turn lock: running /bg children (their
+	// contexts are detached for up to 30 minutes), the chat's persisted
+	// deliveries, and its live progress messages.
+	jobsCanceled := r.cancelChatJobs(ch)
+	ch.setDelegate(nil)
+	canceled, progressIDs := r.clearChatOutbox(ctx, ch)
 	storeLine, cleared := r.clearStoredHistory(ctx, ch)
 	ch.mu.Unlock()
 	var b strings.Builder
+	b.WriteString(r.deleteOutboxProgressMessages(ctx, adapter, msg.Target, progressIDs))
 	b.WriteString(r.purgeChannelHistory(ctx, adapter, msg.Target, msg.ID))
 	b.WriteString(storeLine)
+	if jobsCanceled > 0 {
+		fmt.Fprintf(&b, "Background jobs canceled: %d\n", jobsCanceled)
+	}
+	if canceled > 0 {
+		fmt.Fprintf(&b, "Pending deliveries canceled: %d (stored content deleted)\n", canceled)
+	}
 	if cleared {
 		b.WriteString("A fresh session starts with your next message.")
 	} else {
 		b.WriteString("Stored history was NOT cleared; your next message resumes the existing session.")
 	}
 	r.reply(ctx, adapter, msg.Target, b.String())
+}
+
+// cancelChatJobs cancels the chat's live background subagent jobs across the
+// active and retired runners. Their contexts are detached from the turn, so
+// without this a /bg child would keep acting (up to 30 minutes) on sessions a
+// /clear just deleted. AgentJobs is nil when subagents are disabled. ch.mu
+// must be held.
+func (r *Router) cancelChatJobs(ch *chatState) int {
+	runners := make([]*agent.SessionRunner, 0, len(ch.retiredRunners)+1)
+	if ch.runner != nil {
+		runners = append(runners, ch.runner)
+	}
+	runners = append(runners, ch.retiredRunners...)
+	canceled := 0
+	seen := make(map[string]bool)
+	for _, runner := range runners {
+		if runner == nil {
+			continue
+		}
+		jobs := runner.AgentJobs()
+		if jobs == nil {
+			continue
+		}
+		list, err := jobs.List(200)
+		if err != nil {
+			r.logf("gateway: clear: list background jobs: %v", err)
+			continue
+		}
+		for _, job := range list {
+			if job.Status != store.SubagentRunning || seen[job.ID] {
+				continue
+			}
+			seen[job.ID] = true
+			if jobs.Cancel(job.ID) {
+				canceled++
+			}
+		}
+	}
+	return canceled
+}
+
+// clearChatOutbox cancels the chat's pending/sending deliveries and live
+// progress rows (scrubbing their content, H4) and returns the canceled count
+// plus the live progress message ids for the caller to delete from the
+// platform. ch.mu must be held.
+func (r *Router) clearChatOutbox(ctx context.Context, ch *chatState) (int, []string) {
+	if r.cfg.Store == nil {
+		return 0, nil
+	}
+	ids, err := r.cfg.Store.ChatOutboxProgressIDs(ctx, ch.platform, ch.chatID)
+	if err != nil {
+		r.logf("gateway: clear: list progress messages: %v", err)
+	}
+	n, err := r.cfg.Store.CancelChatOutbox(ctx, ch.platform, ch.chatID)
+	if err != nil {
+		r.logf("gateway: clear: cancel outbox rows: %v", err)
+		return 0, ids
+	}
+	return n, ids
+}
+
+// deleteOutboxProgressMessages best-effort deletes the progress messages of
+// the live rows /clear canceled. The rows are already scrubbed; platforms
+// without delete support simply leave the (now harmless) messages visible.
+func (r *Router) deleteOutboxProgressMessages(ctx context.Context, adapter Adapter, target Target, ids []string) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	deleter, ok := adapter.(DeleteAdapter)
+	if !ok {
+		return fmt.Sprintf("Progress messages: deleted 0 of %d (platform cannot delete)\n", len(ids))
+	}
+	deleted := 0
+	for _, id := range ids {
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
+		if err := deleter.DeleteText(ctx, target, id); err == nil {
+			deleted++
+		}
+	}
+	return fmt.Sprintf("Progress messages: deleted %d of %d\n", deleted, len(ids))
 }
 
 // clearStoredHistory deletes the chat's stored sessions and retires the runner
@@ -2462,6 +2562,20 @@ func (c *chatState) currentLive() *liveTurn {
 	c.cancelMu.Lock()
 	defer c.cancelMu.Unlock()
 	return c.activeLive
+}
+
+// setDelegate records the chat's subagent delegate.
+func (c *chatState) setDelegate(d tools.DelegateFunc) {
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	c.delegate = d
+}
+
+// currentDelegate returns the chat's subagent delegate, or nil.
+func (c *chatState) currentDelegate() tools.DelegateFunc {
+	c.cancelMu.Lock()
+	defer c.cancelMu.Unlock()
+	return c.delegate
 }
 
 // turnActive reports whether a turn currently holds the chat.

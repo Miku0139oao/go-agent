@@ -462,6 +462,72 @@ func TestOutboxRecordLiveDetachedFromCancel(t *testing.T) {
 	}
 }
 
+// TestCommandClearCancelsOutbox pins the /clear integration: pending
+// deliveries become failed with their bodies scrubbed (H4), live progress rows
+// become cleaned and their platform messages are deleted, and the reply
+// reports both counts.
+func TestCommandClearCancelsOutbox(t *testing.T) {
+	f := newRouterFixture(t)
+	ed := newEditableMockAdapter("discord")
+	f.router.RegisterAdapter(ed)
+	ctx := context.Background()
+
+	if _, err := f.router.enqueueOutbox(ctx, store.OutboxEntry{
+		IdemKey:  "final:clear",
+		Platform: "discord",
+		ChatID:   "chat-clear",
+		Kind:     store.OutboxKindFinal,
+		Body:     "an answer that must not survive /clear",
+	}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if id := f.router.recordLive(ctx, Target{Platform: "discord", ChatID: "chat-clear", UserID: "user-1"}, "m-live"); id == 0 {
+		t.Fatal("recordLive returned 0")
+	}
+
+	sendMessage(t, f.router, ed, "chat-clear", "user-1", "/clear")
+	sendMessage(t, f.router, ed, "chat-clear", "user-1", "/clear confirm")
+
+	reply := ed.lastText()
+	if !strings.Contains(reply, "Pending deliveries canceled: 2") {
+		t.Fatalf("reply missing the canceled count: %q", reply)
+	}
+	if !strings.Contains(reply, "Progress messages: deleted 1 of 1") {
+		t.Fatalf("reply missing the progress deletion line: %q", reply)
+	}
+	var sawDelete bool
+	for _, call := range ed.deleteCalls() {
+		if call.MessageID == "m-live" {
+			sawDelete = true
+		}
+	}
+	if !sawDelete {
+		t.Fatalf("progress message not deleted: %+v", ed.deleteCalls())
+	}
+	rows := outboxRows(t, f, "chat-clear")
+	if len(rows) != 2 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	for _, row := range rows {
+		if row.Body != "" || row.MessageID != "" {
+			t.Fatalf("canceled row kept content: %+v", row)
+		}
+		if row.LastError != "canceled by /clear" {
+			t.Fatalf("last_error = %q", row.LastError)
+		}
+		switch row.Kind {
+		case store.OutboxKindFinal:
+			if row.Status != store.OutboxFailed {
+				t.Fatalf("final status = %q", row.Status)
+			}
+		case store.OutboxKindProgress:
+			if row.Status != store.OutboxCleaned {
+				t.Fatalf("progress status = %q", row.Status)
+			}
+		}
+	}
+}
+
 // TestOutboxClaimRaceSendsOnce drives Deliver's synchronous attempt against
 // the worker over the same row: the atomic claim lets exactly one send win
 // and the loser reports no error. Both run on one router because the
