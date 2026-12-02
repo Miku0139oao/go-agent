@@ -189,7 +189,7 @@ func TestFinalAnswerSurvivesShutdown(t *testing.T) {
 func seedStaleLive(t *testing.T, f *routerFixture, adapter *editableMockAdapter) int64 {
 	t.Helper()
 	f.router.RegisterAdapter(adapter)
-	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat-stale", UserID: "u1"}, "m", 0)
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat-stale", UserID: "u1"}, 0)
 	live.ledger = f.router
 	live.begin(context.Background())
 	t.Cleanup(live.stopWorker)

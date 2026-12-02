@@ -1585,11 +1585,11 @@ func TestRouterDeliverMatchesCronSignature(t *testing.T) {
 
 func TestLiveTurnThrottlesEdits(t *testing.T) {
 	adapter := newEditableMockAdapter("discord")
-	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat-1"}, "deepseek-v4", 40*time.Millisecond)
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat-1"}, 40*time.Millisecond)
 	live.begin(context.Background())
 
 	created := adapter.createdMessages()
-	if len(created) != 1 || !strings.Contains(created[0].Text, "🧠") || !strings.Contains(created[0].Text, "thinking") {
+	if len(created) != 1 || !strings.HasPrefix(strings.TrimSpace(created[0].Text), "🧠 thinking · ") {
 		t.Fatalf("initial live message = %+v", created)
 	}
 
@@ -1762,7 +1762,7 @@ func TestRouterSteerCommandRedirectsActiveTurn(t *testing.T) {
 
 func TestLiveTurnEditFailureBacksOff(t *testing.T) {
 	adapter := newEditableMockAdapter("discord")
-	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "deepseek-v4", time.Millisecond)
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, time.Millisecond)
 	live.begin(context.Background())
 	adapter.setFailEdits(100)
 
@@ -1802,7 +1802,7 @@ func TestLiveTurnEditFailureBacksOff(t *testing.T) {
 // through internal/toolfmt — the same summaries as the TUI cards.
 func TestLiveTurnUsesSharedToolfmt(t *testing.T) {
 	adapter := newEditableMockAdapter("discord")
-	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "deepseek-v4", time.Hour)
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, time.Hour)
 	live.begin(context.Background())
 
 	live.handle(agent.Event{
@@ -1840,7 +1840,7 @@ func TestLiveTurnUsesSharedToolfmt(t *testing.T) {
 // per-message cap, and that clipping never drops the header.
 func TestLiveTurnWindowAndClip(t *testing.T) {
 	adapter := newEditableMockAdapter("discord")
-	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "model", time.Hour)
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, time.Hour)
 	live.begin(context.Background())
 	for i := 0; i < 10; i++ {
 		live.handle(agent.Event{
@@ -1876,7 +1876,7 @@ func TestLiveTurnWindowAndClip(t *testing.T) {
 func TestLiveTurnFinishCleansFailedEdit(t *testing.T) {
 	t.Run("delete", func(t *testing.T) {
 		adapter := newEditableMockAdapter("discord")
-		live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "model", time.Hour)
+		live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, time.Hour)
 		live.begin(context.Background())
 		adapter.setFailEdits(1)
 		live.finish(context.Background(), "answer", "msg-1", false, "")
@@ -1893,7 +1893,7 @@ func TestLiveTurnFinishCleansFailedEdit(t *testing.T) {
 
 	t.Run("warning edit", func(t *testing.T) {
 		adapter := newEditableMockAdapter("discord")
-		live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "model", time.Hour)
+		live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, time.Hour)
 		live.begin(context.Background())
 		adapter.setFailEdits(1)
 		adapter.setFailDeletes(true)
@@ -1915,7 +1915,7 @@ func TestLiveTurnFinishCleansFailedEdit(t *testing.T) {
 
 func TestLiveTurnFinishWithoutMessageIDFallsBackToSendText(t *testing.T) {
 	adapter := newEditableMockAdapter("discord")
-	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "model", time.Hour)
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, time.Hour)
 	live.begin(context.Background())
 	live.finish(context.Background(), "cron answer", "", false, "")
 	if got := adapter.lastText(); got != "cron answer" {
@@ -1930,7 +1930,7 @@ func TestLiveTurnFinishWithoutMessageIDFallsBackToSendText(t *testing.T) {
 // process record keeps the glyphs, the answer is plain model text.
 func TestLiveTurnFinalAnswerHasNoProgressWords(t *testing.T) {
 	adapter := newEditableMockAdapter("discord")
-	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "model", time.Hour)
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, time.Hour)
 	live.begin(context.Background())
 	live.handle(agent.Event{Type: agent.EventToolStart, ToolCallID: "1", ToolName: "terminal", ToolArgs: `{"command":"ls"}`})
 	live.handle(agent.Event{Type: agent.EventToolEnd, ToolCallID: "1", ToolName: "terminal", ToolArgs: `{"command":"ls"}`, ToolDuration: time.Millisecond})
@@ -2573,7 +2573,7 @@ func TestRouterSteerCommandRefusesOtherUser(t *testing.T) {
 // again when its end event arrives.
 func TestLiveTurnEvictedToolEndCountsOnce(t *testing.T) {
 	adapter := newEditableMockAdapter("discord")
-	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, "deepseek-v4", time.Hour)
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat"}, time.Hour)
 	live.begin(context.Background())
 
 	// Start more calls than the window holds before any end arrives, so the

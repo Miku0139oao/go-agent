@@ -880,7 +880,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		sink         agent.EventSink
 	)
 	if editable, ok := adapter.(EditableAdapter); ok {
-		live = newLiveTurn(adapter, editable, msg.Target, runner.ModelName(), r.streamEditInterval())
+		live = newLiveTurn(adapter, editable, msg.Target, r.streamEditInterval())
 		// The ledger persists the progress message id and (when enabled)
 		// routes the final answer through the outbox.
 		live.ledger = r
@@ -1047,7 +1047,6 @@ type liveTurn struct {
 	adapter  Adapter
 	editable EditableAdapter
 	target   Target
-	model    string
 	started  time.Time
 	interval time.Duration
 	ctx      context.Context
@@ -1087,7 +1086,7 @@ type liveTurn struct {
 }
 
 // newLiveTurn prepares a live view. begin must be called before the turn runs.
-func newLiveTurn(adapter Adapter, editable EditableAdapter, target Target, model string, interval time.Duration) *liveTurn {
+func newLiveTurn(adapter Adapter, editable EditableAdapter, target Target, interval time.Duration) *liveTurn {
 	if interval <= 0 {
 		interval = DefaultStreamEditInterval
 	}
@@ -1096,7 +1095,6 @@ func newLiveTurn(adapter Adapter, editable EditableAdapter, target Target, model
 		adapter:  adapter,
 		editable: editable,
 		target:   target,
-		model:    model,
 		started:  now(),
 		interval: interval,
 		seen:     make(map[string]bool),
@@ -1336,12 +1334,10 @@ func (l *liveTurn) publish() {
 }
 
 // thinkingLine is the "no events yet" header shown while the model thinks.
+// It deliberately carries no model name: the chat already chose one, and the
+// placeholder is transient chrome, not a status report.
 func (l *liveTurn) thinkingLine(now time.Time) string {
-	model := toolfmt.Sanitize(l.model)
-	if model == "" {
-		model = "model"
-	}
-	line := fmt.Sprintf("🧠 %s · thinking · %s", model, toolfmt.LiveDuration(now.Sub(l.started)))
+	line := fmt.Sprintf("🧠 thinking · %s", toolfmt.LiveDuration(now.Sub(l.started)))
 	return limitLiveRunes(line, liveEditMaxRunes)
 }
 
