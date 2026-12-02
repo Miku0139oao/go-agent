@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -908,7 +909,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		sink = live.handle
 	}
 
-	result, runErr := runner.RunTurnWithMedia(turnCtx, text, imageParts(msg.Images), sink)
+	result, runErr := r.runTurnWithRecovery(turnCtx, runner, text, imageParts(msg.Images), sink)
 
 	cancel() // stop the typing loop before replying
 	select {
@@ -949,6 +950,22 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		return
 	}
 	r.replyFinal(ctx, adapter, msg.Target, replyText, msg.ID)
+}
+
+// runTurnWithRecovery runs one turn, converting a panic in the agent loop
+// into an ordinary turn error. Without it a panic would crash the process and
+// leave the chat's live progress message stuck at "working" forever; as an
+// error the normal failure path finalizes that message, reports the failure
+// to the user, and the bot keeps serving other chats.
+func (r *Router) runTurnWithRecovery(ctx context.Context, runner *agent.SessionRunner, text string, images []llm.ImagePart, sink agent.EventSink) (result *agent.TurnResult, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			r.logf("gateway: turn panic: %v\n%s", p, debug.Stack())
+			result = nil
+			err = fmt.Errorf("internal error: %v", p)
+		}
+	}()
+	return runner.RunTurnWithMedia(ctx, text, images, sink)
 }
 
 // imageParts converts adapter attachments into provider-neutral image parts.

@@ -877,12 +877,16 @@ func (p *ResilientProvider) targetStates() []targetState {
 }
 
 // streamAttempt performs one stream against provider, forwarding every
-// non-error event to out. It reports whether any event was forwarded before
-// the failure (the caller already saw output) and the first error encountered:
-// a setup error from Stream or the first EventError. Usage events are stamped
-// with the provider, model and credential label that actually served the
-// request, so a fallback that took over is priced and accounted with its own
-// usage encoding and a pool rotation is attributable.
+// non-error event to out. It reports whether answer output was forwarded
+// before the failure — text or a tool call, i.e. something the user saw or
+// that would be executed — and the first error encountered. Thinking deltas,
+// usage and done carry no answer text, so a failure after them leaves the
+// retry and fallback paths free to re-issue the request without duplicating
+// anything the user saw. A setup error from Stream or the first EventError is
+// returned. Usage events are stamped with the provider, model and credential
+// label that actually served the request, so a fallback that took over is
+// priced and accounted with its own usage encoding and a pool rotation is
+// attributable.
 func streamAttempt(ctx context.Context, provider Provider, credentialLabel string, req ChatRequest, out chan<- StreamEvent) (committed bool, err error) {
 	ch, err := provider.Stream(ctx, req)
 	if err != nil {
@@ -905,7 +909,13 @@ func streamAttempt(ctx context.Context, provider Provider, credentialLabel strin
 		if !sendEvent(ctx, out, ev) {
 			return committed, ctx.Err()
 		}
-		committed = true
+		switch ev.Type {
+		case EventTextDelta, EventToolCallDelta, EventToolCallDone:
+			// Only answer output commits the stream: a retry or fallback
+			// would otherwise duplicate text the user already read, or run a
+			// tool call twice.
+			committed = true
+		}
 	}
 	return committed, ctx.Err()
 }

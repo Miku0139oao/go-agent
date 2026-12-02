@@ -642,6 +642,10 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	truncatedToolRetries := 0
 	continuationRounds := 0
 	overflowCompressions := 0
+	// A reply with no text and no tool calls is usually a model that spent
+	// its output budget on reasoning; it is retried once per turn with
+	// reasoning off and a larger budget before it becomes a turn error.
+	emptyReplyRetried := false
 	// A steer that never reaches the model (the turn was cancelled, or it landed
 	// just as the final answer was produced) is still persisted before returning,
 	// so the next turn sees it as an ordinary user message instead of losing it.
@@ -677,10 +681,11 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 
 		// callWithOverflow runs one model request, forcing a compression pass
 		// and re-wiring the history when the provider rejects it for context
-		// overflow. Bounded per turn.
-		callWithOverflow := func(extra []llm.Message) (*llm.CompletionResponse, error) {
+		// overflow. Bounded per turn. effortOverride replaces the session's
+		// reasoning effort for this request ("" keeps it).
+		callWithOverflow := func(extra []llm.Message, effortOverride string) (*llm.CompletionResponse, error) {
 			for {
-				resp, callErr := r.callModel(ctx, msgs, extra, maxTokens, sink, result)
+				resp, callErr := r.callModelWithEffort(ctx, msgs, extra, maxTokens, effortOverride, sink, result)
 				if callErr == nil {
 					return resp, nil
 				}
@@ -705,6 +710,7 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 		var resp *llm.CompletionResponse
 		var extra []llm.Message
 		var combined, combinedThinking strings.Builder
+		emptyRetryEffort := "" // "off" while running the empty-reply retry
 		for {
 			var callErr error
 			reqExtra := extra
@@ -715,7 +721,8 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 				})
 				guardrailNotes = nil
 			}
-			resp, callErr = callWithOverflow(reqExtra)
+			resp, callErr = callWithOverflow(reqExtra, emptyRetryEffort)
+			emptyRetryEffort = ""
 			if callErr != nil {
 				if errors.Is(callErr, errModelRedirected) && ctx.Err() == nil {
 					// The user redirected the turn: keep whatever the abandoned
@@ -751,6 +758,25 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 				}
 				emit(sink, Event{Type: EventError, Err: callErr})
 				return result, callErr
+			}
+			// A reply with no text and no tool calls is not an answer. The
+			// usual cause is a reasoning-heavy model that spent the output
+			// budget thinking, so retry once with reasoning explicitly off and
+			// a larger budget; if that also comes back empty, fail the turn
+			// with a diagnosis instead of reporting a silent "done".
+			if !llm.IsTruncatedFinish(resp.FinishReason) && len(resp.ToolCalls) == 0 &&
+				strings.TrimSpace(resp.Content) == "" && strings.TrimSpace(combined.String()) == "" &&
+				ctx.Err() == nil {
+				if !emptyReplyRetried {
+					emptyReplyRetried = true
+					maxTokens = bumpMaxTokens(maxTokens, r.cfg.Config.MaxTokens)
+					emptyRetryEffort = "off"
+					emit(sink, Event{Type: EventNotice, Text: fmt.Sprintf("model returned an empty reply; retrying once with reasoning off and max_tokens=%d", maxTokens)})
+					continue
+				}
+				emptyErr := errors.New("agent: model returned an empty reply (reasoning may have consumed the output budget; raise max_tokens or lower the reasoning effort)")
+				emit(sink, Event{Type: EventError, Err: emptyErr})
+				return result, emptyErr
 			}
 			if !llm.IsTruncatedFinish(resp.FinishReason) {
 				break
@@ -1373,9 +1399,22 @@ func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, extra
 	return r.callModelTools(ctx, msgs, extra, maxTokens, r.frozenTools, sink, result)
 }
 
+// callModelWithEffort is callModel with a per-request reasoning effort
+// override ("" keeps the session's effort). The empty-reply retry uses it to
+// turn reasoning off for one attempt.
+func (r *SessionRunner) callModelWithEffort(ctx context.Context, msgs []llm.Message, extra []llm.Message, maxTokens int, effort string, sink EventSink, result *TurnResult) (*llm.CompletionResponse, error) {
+	return r.callModelToolsEffort(ctx, msgs, extra, maxTokens, r.frozenTools, sink, result, effort)
+}
+
 // callModelTools is callModel with an explicit tool surface; tools may be nil
 // for the no-tools wrap-up that closes an exhausted turn.
 func (r *SessionRunner) callModelTools(ctx context.Context, msgs []llm.Message, extra []llm.Message, maxTokens int, toolDefs []llm.ToolDef, sink EventSink, result *TurnResult) (*llm.CompletionResponse, error) {
+	return r.callModelToolsEffort(ctx, msgs, extra, maxTokens, toolDefs, sink, result, "")
+}
+
+// callModelToolsEffort is callModelTools with a per-request reasoning effort
+// override ("" keeps the session's effort).
+func (r *SessionRunner) callModelToolsEffort(ctx context.Context, msgs []llm.Message, extra []llm.Message, maxTokens int, toolDefs []llm.ToolDef, sink EventSink, result *TurnResult, effortOverride string) (*llm.CompletionResponse, error) {
 	if err := r.checkBudget(ctx, sink); err != nil {
 		return nil, err
 	}
@@ -1388,13 +1427,17 @@ func (r *SessionRunner) callModelTools(ctx context.Context, msgs []llm.Message, 
 		wire = append(wire, msgs...)
 		wire = append(wire, extra...)
 	}
+	effort := r.reasoningEffort
+	if effortOverride != "" {
+		effort = effortOverride
+	}
 	req := llm.ChatRequest{
 		Model:           r.modelName,
 		SystemPrompt:    r.systemPrompt,
 		Messages:        wire,
 		Tools:           toolDefs,
 		MaxTokens:       maxTokens,
-		ReasoningEffort: r.reasoningEffort,
+		ReasoningEffort: effort,
 		PromptCacheKey:  r.promptCacheKey(),
 		CacheTTL:        r.cacheTTL(),
 	}
