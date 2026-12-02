@@ -309,6 +309,11 @@ func streamHTTP(ctx context.Context, client *http.Client, req *http.Request, par
 // req.IdleTimeout is positive, a stream that produces no event for that long is
 // cancelled and reported as an idle-timeout error, so an auxiliary call (a
 // summary, a title, a delegated child) can never hang forever.
+//
+// On failure the accumulated response is returned alongside the error, so a
+// caller that cancels an in-flight request on purpose (turn redirect) can keep
+// the partial text. ToolCalls are populated only on success: a truncated call
+// is never executed or persisted.
 func Collect(ctx context.Context, p Provider, req ChatRequest, onEvent func(StreamEvent)) (*CompletionResponse, error) {
 	if p == nil {
 		return nil, fmt.Errorf("llm: Collect: nil provider")
@@ -361,17 +366,17 @@ func Collect(ctx context.Context, p Provider, req ChatRequest, onEvent func(Stre
 				ev.Err = fmt.Errorf("llm: stream error")
 			}
 			if watchdog.TimedOut() {
-				return nil, fmt.Errorf("llm: stream idle for %s (no output); aborted", req.IdleTimeout)
+				return resp, fmt.Errorf("llm: stream idle for %s (no output); aborted", req.IdleTimeout)
 			}
-			return nil, ev.Err
+			return resp, ev.Err
 		}
 	}
 
 	if watchdog.TimedOut() {
-		return nil, fmt.Errorf("llm: stream idle for %s (no output); aborted", req.IdleTimeout)
+		return resp, fmt.Errorf("llm: stream idle for %s (no output); aborted", req.IdleTimeout)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return resp, err
 	}
 	resp.ToolCalls = acc.result()
 	return resp, nil

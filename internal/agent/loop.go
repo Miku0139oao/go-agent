@@ -224,6 +224,14 @@ type SessionRunner struct {
 	steerMu      sync.Mutex
 	pendingSteer []string
 
+	// redirectMu guards the redirect signal — the cancel function of the model
+	// request currently streaming, if any — and the per-turn redirect counter.
+	// Like steerMu it is independent of mu so Redirect never deadlocks a
+	// running turn.
+	redirectMu        sync.Mutex
+	redirectSig       *redirectSignal
+	redirectsThisTurn int
+
 	// injectedContexts records local project instruction files already appended
 	// as system messages, so a directory is injected at most once per session.
 	injectedContexts map[string]bool
@@ -603,6 +611,12 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	r.compressTurnSkips = 0
 	r.compressNoticeSent = false
 	r.prepareTurnAttempts = 0
+	// A fresh redirect budget per turn; any signal left over from a previous
+	// (cancelled) turn must not be fired by this turn's first redirect.
+	r.redirectMu.Lock()
+	r.redirectsThisTurn = 0
+	r.redirectSig = nil
+	r.redirectMu.Unlock()
 	// A background prepare must not outlive the turn, but a completed one is
 	// kept for a later trigger (history only grows within a turn chain).
 	defer r.cancelPreparedCompression()
@@ -668,7 +682,9 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 					return resp, nil
 				}
 				if !llm.IsContextOverflow(callErr) || overflowCompressions >= maxOverflowCompressions || ctx.Err() != nil {
-					return nil, callErr
+					// Keep the partial response so a redirect can preserve the
+					// text that had already streamed before the cancellation.
+					return resp, callErr
 				}
 				overflowCompressions++
 				emit(sink, Event{Type: EventNotice, Text: fmt.Sprintf("context overflow (attempt %d/%d): compressing before retrying", overflowCompressions, maxOverflowCompressions)})
@@ -698,6 +714,38 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 			}
 			resp, callErr = callWithOverflow(reqExtra)
 			if callErr != nil {
+				if errors.Is(callErr, errModelRedirected) && ctx.Err() == nil {
+					// The user redirected the turn: keep whatever the abandoned
+					// request already produced (its tool calls are dropped — a
+					// truncated call is never executed), persist the partial as
+					// an assistant message, deliver the queued steer as a user
+					// message, and re-issue the request with the new guidance.
+					// The assistant row has no tool_calls, so the role sequence
+					// stays legal for every provider.
+					partial := combined.String() + respText(resp)
+					if strings.TrimSpace(partial) != "" {
+						assistant := &store.Message{SessionID: r.session.ID, Role: "assistant", Content: partial}
+						if perr := r.cfg.Store.AppendMessage(ctx, assistant); perr != nil {
+							emit(sink, Event{Type: EventError, Err: perr})
+							return result, fmt.Errorf("agent: persist redirected partial answer: %w", perr)
+						}
+						result.FinalText = partial
+						result.Thinking += respThinking(resp)
+					}
+					combined.Reset()
+					combinedThinking.Reset()
+					extra = nil
+					if err := r.deliverPendingSteer(ctx); err != nil {
+						return nil, fmt.Errorf("agent: persist steering message: %w", err)
+					}
+					var werr error
+					msgs, werr = r.wireMessages(ctx, false, userMsg.ID, images, turnThinking, turnReasoning)
+					if werr != nil {
+						return nil, werr
+					}
+					emit(sink, Event{Type: EventNotice, Text: "model request redirected; continuing with your new guidance"})
+					continue
+				}
 				emit(sink, Event{Type: EventError, Err: callErr})
 				return result, callErr
 			}
@@ -1049,6 +1097,97 @@ func (r *SessionRunner) Steer(text string) bool {
 	return true
 }
 
+// maxRedirectsPerTurn caps how many in-flight model requests one turn may
+// abandon for redirect guidance. Redirects past the cap degrade to plain steers
+// (delivered at the next boundary), so the turn can never be kept from
+// finishing by repeated redirects.
+const maxRedirectsPerTurn = 5
+
+// errModelRedirected marks a model attempt aborted on purpose because the user
+// redirected the turn. The partial response is kept and the loop re-issues the
+// request with the new guidance; it is never surfaced as an error.
+var errModelRedirected = errors.New("agent: model request redirected by the user")
+
+// redirectSignal is attempt-scoped: it carries the cancel function of the
+// model request currently streaming, so a redirect aborts exactly that request
+// and nothing else (the turn context and running tools are untouched).
+type redirectSignal struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	hit    bool
+}
+
+// fire cancels the attempt. It reports whether a cancel function was attached.
+func (s *redirectSignal) fire() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cancel == nil {
+		return false
+	}
+	s.hit = true
+	s.cancel()
+	return true
+}
+
+// fired reports whether a redirect already canceled this attempt.
+func (s *redirectSignal) fired() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hit
+}
+
+// Redirect queues text like Steer and, when a model request is in flight,
+// cancels only that request so the turn continues immediately with the new
+// guidance. Outside a model call (tools running, compression) it degrades to a
+// plain steer delivered at the next boundary. It reports false when text is
+// empty.
+func (r *SessionRunner) Redirect(text string) bool {
+	if !r.Steer(text) {
+		return false
+	}
+	r.redirectMu.Lock()
+	sig := r.redirectSig
+	if sig == nil || r.redirectsThisTurn >= maxRedirectsPerTurn {
+		r.redirectMu.Unlock()
+		return true
+	}
+	r.redirectsThisTurn++
+	r.redirectMu.Unlock()
+	sig.fire()
+	return true
+}
+
+// setRedirectSignal publishes sig as the attempt a redirect may cancel.
+func (r *SessionRunner) setRedirectSignal(sig *redirectSignal) {
+	r.redirectMu.Lock()
+	r.redirectSig = sig
+	r.redirectMu.Unlock()
+}
+
+// clearRedirectSignal retires sig, if it is still the published one.
+func (r *SessionRunner) clearRedirectSignal(sig *redirectSignal) {
+	r.redirectMu.Lock()
+	if r.redirectSig == sig {
+		r.redirectSig = nil
+	}
+	r.redirectMu.Unlock()
+}
+
+// respText and respThinking read a (possibly nil) partial response safely.
+func respText(resp *llm.CompletionResponse) string {
+	if resp == nil {
+		return ""
+	}
+	return resp.Content
+}
+
+func respThinking(resp *llm.CompletionResponse) string {
+	if resp == nil {
+		return ""
+	}
+	return resp.Thinking
+}
+
 // PendingSteer reports how many steering messages are queued but not yet
 // delivered to the model.
 func (r *SessionRunner) PendingSteer() int {
@@ -1264,14 +1403,15 @@ func (r *SessionRunner) callModelTools(ctx context.Context, msgs []llm.Message, 
 		// nothing visible reached the user, so the retry cannot duplicate
 		// output. Once any delta was forwarded, a reconnect would replay text
 		// the user already saw, so the idle error stands. Each attempt owns its
-		// watchdog and cancel func: the timeout cancels that attempt only.
-		attemptCtx := ctx
+		// watchdog and cancel func: the idle timeout or a redirect cancels that
+		// attempt only, never the turn.
+		attemptCtx, cancel := context.WithCancel(ctx)
 		var watchdog *llm.IdleWatchdog
-		var cancel context.CancelFunc
 		if r.idleTimeout > 0 {
-			attemptCtx, cancel = context.WithCancel(ctx)
 			watchdog = llm.NewIdleWatchdog(r.idleTimeout, cancel)
 		}
+		sig := &redirectSignal{cancel: cancel}
+		r.setRedirectSignal(sig)
 		var sawVisible atomic.Bool
 		resp, err = llm.Collect(attemptCtx, r.provider, req, func(ev llm.StreamEvent) {
 			watchdog.Kick()
@@ -1284,10 +1424,18 @@ func (r *SessionRunner) callModelTools(ctx context.Context, msgs []llm.Message, 
 				emit(sink, Event{Type: EventThinkingDelta, Text: ev.Text})
 			}
 		})
+		// A redirect is classified only when it actually canceled this
+		// attempt (attemptCtx.Err() != nil) while the turn itself is still
+		// alive (ctx.Err() == nil): a provider error that merely raced the
+		// cancel is still surfaced, and a full turn cancel keeps its normal
+		// error path.
+		redirected := err != nil && sig.fired() && attemptCtx.Err() != nil && ctx.Err() == nil
+		r.clearRedirectSignal(sig)
 		idleTimedOut = watchdog.TimedOut()
 		watchdog.Stop()
-		if cancel != nil {
-			cancel()
+		cancel()
+		if redirected {
+			return resp, errModelRedirected
 		}
 		if err == nil || !idleTimedOut || sawVisible.Load() || reconnects >= maxIdleReconnects || ctx.Err() != nil {
 			break
@@ -1299,9 +1447,9 @@ func (r *SessionRunner) callModelTools(ctx context.Context, msgs []llm.Message, 
 	}
 	if err != nil {
 		if idleTimedOut {
-			return nil, fmt.Errorf("agent: model stream idle for %s (no output); aborted", r.idleTimeout)
+			return resp, fmt.Errorf("agent: model stream idle for %s (no output); aborted", r.idleTimeout)
 		}
-		return nil, err
+		return resp, err
 	}
 
 	result.Usage.InputTokens += resp.Usage.InputTokens
