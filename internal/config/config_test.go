@@ -1508,3 +1508,113 @@ func TestPathsMCPCacheDir(t *testing.T) {
 		t.Fatalf("MCPCacheDir not created: %v", err)
 	}
 }
+
+func TestRetentionConfig(t *testing.T) {
+	def := DefaultConfig().Retention
+	want := RetentionConfig{
+		Enabled:          false,
+		IntervalHours:    24,
+		ArchiveAfterDays: 30,
+		PruneAfterDays:   90,
+		CheckpointDays:   7,
+		SpillDays:        7,
+		CronRunDays:      30,
+		Vacuum:           "auto",
+		VacuumMinFreedMB: 32,
+	}
+	if def != want {
+		t.Fatalf("default retention = %+v, want %+v", def, want)
+	}
+
+	// The documented keys decode through the strict decoder (yaml tags).
+	doc := "retention:\n" +
+		"  enabled: true\n" +
+		"  interval_hours: 12\n" +
+		"  archive_after_days: -1\n" +
+		"  prune_after_days: 45\n" +
+		"  max_sessions: 500\n" +
+		"  checkpoint_days: 3\n" +
+		"  spill_days: 2\n" +
+		"  cron_run_days: 14\n" +
+		"  vacuum: always\n" +
+		"  vacuum_min_freed_mb: 64\n"
+	cfg := DefaultConfig()
+	if err := decodeConfigYAML([]byte(doc), cfg); err != nil {
+		t.Fatalf("decode retention: %v", err)
+	}
+	if !cfg.Retention.Enabled || cfg.Retention.IntervalHours != 12 ||
+		cfg.Retention.ArchiveAfterDays != -1 || cfg.Retention.PruneAfterDays != 45 ||
+		cfg.Retention.MaxSessions != 500 || cfg.Retention.CheckpointDays != 3 ||
+		cfg.Retention.SpillDays != 2 || cfg.Retention.CronRunDays != 14 ||
+		cfg.Retention.Vacuum != "always" || cfg.Retention.VacuumMinFreedMB != 64 {
+		t.Fatalf("decoded retention = %+v", cfg.Retention)
+	}
+	if err := decodeConfigYAML([]byte("retention:\n  intervalhour: 1\n"), DefaultConfig()); err == nil {
+		t.Fatal("misspelled retention key was accepted")
+	}
+
+	// Zero means default; negatives disable and are preserved.
+	zeroed := DefaultConfig()
+	zeroed.Retention = RetentionConfig{Enabled: true}
+	zeroed.applyDefaults()
+	if zeroed.Retention.IntervalHours != 24 || zeroed.Retention.ArchiveAfterDays != 30 ||
+		zeroed.Retention.PruneAfterDays != 90 || zeroed.Retention.CheckpointDays != 7 ||
+		zeroed.Retention.SpillDays != 7 || zeroed.Retention.CronRunDays != 30 ||
+		zeroed.Retention.Vacuum != "auto" || zeroed.Retention.VacuumMinFreedMB != 32 {
+		t.Fatalf("applyDefaults retention = %+v", zeroed.Retention)
+	}
+	if !zeroed.Retention.Enabled {
+		t.Fatal("applyDefaults cleared retention.enabled")
+	}
+	negative := DefaultConfig()
+	negative.Retention.ArchiveAfterDays = -1
+	negative.Retention.PruneAfterDays = -1
+	negative.applyDefaults()
+	if negative.Retention.ArchiveAfterDays != -1 || negative.Retention.PruneAfterDays != -1 {
+		t.Fatalf("negative day counts were defaulted: %+v", negative.Retention)
+	}
+
+	// Validation.
+	for _, bad := range []RetentionConfig{
+		{Vacuum: "sometimes"},
+		{IntervalHours: -1},
+		{MaxSessions: -1},
+		{VacuumMinFreedMB: -1},
+		{ArchiveAfterDays: -2},
+		{PruneAfterDays: -2},
+		{CheckpointDays: -2},
+		{SpillDays: -2},
+		{CronRunDays: -2},
+	} {
+		cfg := DefaultConfig()
+		cfg.Retention = bad
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("Validate accepted %+v", bad)
+		}
+	}
+	valid := DefaultConfig()
+	valid.Retention = RetentionConfig{Enabled: true, ArchiveAfterDays: -1, PruneAfterDays: -1, CheckpointDays: -1, SpillDays: -1, CronRunDays: -1, Vacuum: "never"}
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("Validate rejected negative disables: %v", err)
+	}
+
+	// config set/get through reflection uses the yaml tags.
+	set := DefaultConfig()
+	if err := SetField(set, "retention.prune_after_days", "45"); err != nil {
+		t.Fatalf("SetField: %v", err)
+	}
+	if set.Retention.PruneAfterDays != 45 {
+		t.Fatalf("SetField retention = %+v", set.Retention)
+	}
+	if got, err := GetField(set, "retention.vacuum"); err != nil || got != "auto" {
+		t.Fatalf("GetField = %q, %v", got, err)
+	}
+
+	// DefaultYAML documents the section with the documented key names.
+	yamlText := DefaultYAML()
+	for _, key := range []string{"retention:", "prune_after_days:", "vacuum_min_freed_mb: 32", "interval_hours: 24"} {
+		if !strings.Contains(yamlText, key) {
+			t.Fatalf("DefaultYAML missing %q", key)
+		}
+	}
+}

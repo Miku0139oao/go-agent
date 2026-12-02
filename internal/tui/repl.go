@@ -815,7 +815,7 @@ func slashSessions(ctx context.Context, s *Session, _ []string) (string, bool, e
 	if s == nil || s.Opts.Store == nil {
 		return "", false, errors.New("no session store configured")
 	}
-	sessions, err := s.Opts.Store.ListSessions(ctx, 10, 0)
+	sessions, err := s.Opts.Store.ListVisibleSessions(ctx, 10, 0)
 	if err != nil {
 		return "", false, err
 	}

@@ -218,6 +218,9 @@ type Config struct {
 	// detection and per-turn tool caps). Zero fields keep the built-in
 	// defaults, so an absent section is exactly the historical behavior.
 	Guardrails GuardrailsConfig `yaml:"guardrails"`
+	// Retention controls automatic session and disk-artifact housekeeping.
+	// Disabled by default; manual pruning is available via `sessions prune`.
+	Retention RetentionConfig `yaml:"retention"`
 	// Hooks run external commands or webhooks on lifecycle events: before and
 	// after tool calls, cron failures and budget breaches.
 	Hooks hooks.Config `yaml:"hooks"`
@@ -606,6 +609,74 @@ func (g GuardrailsConfig) validate() error {
 	return nil
 }
 
+// RetentionConfig controls automatic session/file retention. It is disabled by
+// default: the gateway housekeeping sweep only runs when Enabled is true, and a
+// manual `go-agent sessions prune` always asks for confirmation. Zero values
+// mean "use the built-in default"; negative day counts disable that sweep.
+type RetentionConfig struct {
+	// Enabled turns on the gateway housekeeping sweep.
+	Enabled bool `yaml:"enabled"`
+	// IntervalHours is the sweep cadence in hours; zero means 24.
+	IntervalHours int `yaml:"interval_hours"`
+	// ArchiveAfterDays archives sessions idle for that many days; zero means
+	// 30, negative disables archiving.
+	ArchiveAfterDays int `yaml:"archive_after_days"`
+	// PruneAfterDays deletes sessions idle for that many days; zero means 90,
+	// negative disables automatic deletion entirely.
+	PruneAfterDays int `yaml:"prune_after_days"`
+	// MaxSessions caps the number of sessions; sessions beyond the newest N
+	// that are already archived are pruned. Zero means no cap.
+	MaxSessions int `yaml:"max_sessions"`
+	// CheckpointDays deletes rollback snapshots older than that many days;
+	// zero means 7, negative disables.
+	CheckpointDays int `yaml:"checkpoint_days"`
+	// SpillDays deletes spilled tool-output logs older than that many days;
+	// zero means 7, negative disables.
+	SpillDays int `yaml:"spill_days"`
+	// CronRunDays deletes cron run history older than that many days; zero
+	// means 30, negative disables.
+	CronRunDays int `yaml:"cron_run_days"`
+	// Vacuum is "auto", "always" or "never"; empty means "auto".
+	Vacuum string `yaml:"vacuum"`
+	// VacuumMinFreedMB is the freelist threshold for Vacuum=auto; zero means
+	// 32 MiB.
+	VacuumMinFreedMB int `yaml:"vacuum_min_freed_mb"`
+}
+
+// validate rejects impossible retention settings. Zero keeps the built-in
+// default and is accepted; day counts must be -1 or greater.
+func (r RetentionConfig) validate() error {
+	switch strings.ToLower(strings.TrimSpace(r.Vacuum)) {
+	case "", "auto", "always", "never":
+	default:
+		return fmt.Errorf("config: retention.vacuum must be auto, always or never, got %q", r.Vacuum)
+	}
+	if r.IntervalHours < 0 {
+		return fmt.Errorf("config: retention.interval_hours must not be negative, got %d", r.IntervalHours)
+	}
+	if r.MaxSessions < 0 {
+		return fmt.Errorf("config: retention.max_sessions must not be negative, got %d", r.MaxSessions)
+	}
+	if r.VacuumMinFreedMB < 0 {
+		return fmt.Errorf("config: retention.vacuum_min_freed_mb must not be negative, got %d", r.VacuumMinFreedMB)
+	}
+	for _, field := range []struct {
+		key   string
+		value int
+	}{
+		{"retention.archive_after_days", r.ArchiveAfterDays},
+		{"retention.prune_after_days", r.PruneAfterDays},
+		{"retention.checkpoint_days", r.CheckpointDays},
+		{"retention.spill_days", r.SpillDays},
+		{"retention.cron_run_days", r.CronRunDays},
+	} {
+		if field.value < -1 {
+			return fmt.Errorf("config: %s must be -1 or greater, got %d", field.key, field.value)
+		}
+	}
+	return nil
+}
+
 // MCPServerConfig describes one Model Context Protocol server.
 type MCPServerConfig struct {
 	// Transport is "stdio", "sse" or "http" (empty means "stdio").
@@ -914,6 +985,17 @@ func DefaultConfig() *Config {
 			MaxWebSearchPerTurn:    50,
 			MaxDelegateTaskPerTurn: 50,
 		},
+		Retention: RetentionConfig{
+			Enabled:          false,
+			IntervalHours:    24,
+			ArchiveAfterDays: 30,
+			PruneAfterDays:   90,
+			CheckpointDays:   7,
+			SpillDays:        7,
+			CronRunDays:      30,
+			Vacuum:           "auto",
+			VacuumMinFreedMB: 32,
+		},
 	}
 }
 
@@ -1150,6 +1232,33 @@ func (c *Config) applyDefaults() {
 	if strings.TrimSpace(c.Sandbox.DockerBinary) == "" {
 		c.Sandbox.DockerBinary = d.Sandbox.DockerBinary
 	}
+	// Retention: zero means "use the default"; negative day counts disable a
+	// sweep and are preserved. MaxSessions zero is a real value (no cap).
+	if c.Retention.IntervalHours == 0 {
+		c.Retention.IntervalHours = d.Retention.IntervalHours
+	}
+	if c.Retention.ArchiveAfterDays == 0 {
+		c.Retention.ArchiveAfterDays = d.Retention.ArchiveAfterDays
+	}
+	if c.Retention.PruneAfterDays == 0 {
+		c.Retention.PruneAfterDays = d.Retention.PruneAfterDays
+	}
+	if c.Retention.CheckpointDays == 0 {
+		c.Retention.CheckpointDays = d.Retention.CheckpointDays
+	}
+	if c.Retention.SpillDays == 0 {
+		c.Retention.SpillDays = d.Retention.SpillDays
+	}
+	if c.Retention.CronRunDays == 0 {
+		c.Retention.CronRunDays = d.Retention.CronRunDays
+	}
+	if strings.TrimSpace(c.Retention.Vacuum) == "" {
+		c.Retention.Vacuum = d.Retention.Vacuum
+	}
+	c.Retention.Vacuum = strings.ToLower(strings.TrimSpace(c.Retention.Vacuum))
+	if c.Retention.VacuumMinFreedMB == 0 {
+		c.Retention.VacuumMinFreedMB = d.Retention.VacuumMinFreedMB
+	}
 }
 
 // Validate reports settings that are out of range or unknown. It is called by
@@ -1274,6 +1383,9 @@ func (c *Config) Validate() error {
 		}
 	}
 	if err := c.Guardrails.validate(); err != nil {
+		return err
+	}
+	if err := c.Retention.validate(); err != nil {
 		return err
 	}
 	for role, aux := range map[string]AuxModelConfig{
@@ -1553,6 +1665,18 @@ func DefaultYAML() string {
 	b.WriteString("#   same_tool_warn/same_tool_halt   consecutive failures of one tool (halt aborts the turn)\n")
 	b.WriteString("#   no_progress_warn/no_progress_block  read-only calls returning the same result\n")
 	b.WriteString("#   max_web_search_per_turn/max_delegate_task_per_turn  executed-call caps per turn\n\n")
+	b.WriteString("# retention controls automatic session and disk-artifact housekeeping.\n")
+	b.WriteString("# Disabled by default: the gateway sweep only runs when enabled is true.\n")
+	b.WriteString("# A manual `go-agent sessions prune` always prints its plan first.\n")
+	b.WriteString("#   interval_hours       gateway sweep cadence (0 = 24)\n")
+	b.WriteString("#   archive_after_days   archive sessions idle this long (0 = 30, -1 disables)\n")
+	b.WriteString("#   prune_after_days     delete sessions idle this long (0 = 90, -1 disables deletion)\n")
+	b.WriteString("#   max_sessions         keep the newest N; older archived sessions are pruned (0 = no cap)\n")
+	b.WriteString("#   checkpoint_days      delete rollback snapshots older than this (0 = 7, -1 disables)\n")
+	b.WriteString("#   spill_days           delete spilled tool-output logs older than this (0 = 7, -1 disables)\n")
+	b.WriteString("#   cron_run_days        delete cron run history older than this (0 = 30, -1 disables)\n")
+	b.WriteString("#   vacuum               auto | always | never\n")
+	b.WriteString("#   vacuum_min_freed_mb  auto vacuum threshold in MiB\n\n")
 	b.WriteString("# server configures the optional read-only dashboard (`go-agent serve`).\n")
 	b.WriteString("# listen defaults to loopback; a non-loopback address requires\n")
 	b.WriteString("# bearer_token_env, naming the environment variable that holds the token.\n\n")

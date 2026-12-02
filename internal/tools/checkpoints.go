@@ -451,3 +451,176 @@ func pathInside(path, dir string) bool {
 	}
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
+
+// ---------------------------------------------------------------------------
+// retention helpers
+// ---------------------------------------------------------------------------
+
+// CheckpointUsage reports how many snapshot files and bytes one session's
+// checkpoint directory holds. It never follows symlinks and refuses a
+// symlinked checkpoint root or session directory, so a planted link cannot
+// redirect a measurement (or a later removal) outside <home>/checkpoints.
+func CheckpointUsage(home, sessionID string) (files int, size int64, err error) {
+	dir, err := checkpointSessionDir(home, sessionID)
+	if err != nil || dir == "" {
+		return 0, 0, err
+	}
+	return measureCheckpointDir(dir)
+}
+
+// RemoveSessionCheckpoints deletes every snapshot of one session and reports
+// how many files and bytes were removed. The session directory is removed
+// only when it is a real directory under <home>/checkpoints (never a symlink).
+func RemoveSessionCheckpoints(home, sessionID string) (files int, size int64, err error) {
+	dir, err := checkpointSessionDir(home, sessionID)
+	if err != nil || dir == "" {
+		return 0, 0, err
+	}
+	files, size, err = measureCheckpointDir(dir)
+	if err != nil {
+		return files, size, err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return files, size, fmt.Errorf("checkpoint: remove %s: %w", dir, err)
+	}
+	return files, size, nil
+}
+
+// PruneCheckpoints removes checkpointed turns older than before across every
+// session directory and then removes empty session directories. A turn's age
+// comes from its manifest's CreatedAt (falling back to the directory mtime).
+// Per-turn failures are collected and joined; other turns are still pruned.
+// The checkpoint root must be a real directory (a symlink is refused).
+func PruneCheckpoints(home string, before time.Time) (turns, files int, size int64, err error) {
+	if before.IsZero() || strings.TrimSpace(home) == "" {
+		return 0, 0, 0, nil
+	}
+	root := filepath.Join(home, checkpointDirName)
+	ok, err := realDir(root)
+	if err != nil || !ok {
+		return 0, 0, 0, err
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("checkpoint: list %s: %w", root, err)
+	}
+	var errs []error
+	for _, session := range entries {
+		if !session.IsDir() {
+			continue // symlinks are not directories here, so they are skipped
+		}
+		sessionDir := filepath.Join(root, session.Name())
+		turnEntries, readErr := os.ReadDir(sessionDir)
+		if readErr != nil {
+			errs = append(errs, readErr)
+			continue
+		}
+		for _, turn := range turnEntries {
+			if !turn.IsDir() {
+				continue
+			}
+			turnDir := filepath.Join(sessionDir, turn.Name())
+			created, dated := checkpointTurnCreated(turnDir)
+			if !dated || !created.Before(before) {
+				continue
+			}
+			nf, nsize, measureErr := measureCheckpointDir(turnDir)
+			if measureErr != nil {
+				errs = append(errs, measureErr)
+				continue
+			}
+			if removeErr := os.RemoveAll(turnDir); removeErr != nil {
+				errs = append(errs, removeErr)
+				continue
+			}
+			turns++
+			files += nf
+			size += nsize
+		}
+		_ = os.Remove(sessionDir) // succeeds only when the dir is empty
+	}
+	return turns, files, size, errors.Join(errs...)
+}
+
+// checkpointSessionDir resolves and validates one session's checkpoint
+// directory. It returns "" when the directory (or the whole checkpoint root)
+// does not exist.
+func checkpointSessionDir(home, sessionID string) (string, error) {
+	home = strings.TrimSpace(home)
+	sessionID = strings.TrimSpace(sessionID)
+	if home == "" || sessionID == "" {
+		return "", nil
+	}
+	root := filepath.Join(home, checkpointDirName)
+	ok, err := realDir(root)
+	if err != nil || !ok {
+		return "", err
+	}
+	dir := filepath.Join(root, sanitizeCheckpointComponent(sessionID))
+	ok, err = realDir(dir)
+	if err != nil || !ok {
+		return "", err
+	}
+	return dir, nil
+}
+
+// realDir reports whether path exists as a real directory. A missing path
+// reports (false, nil); a symlink or a non-directory is an error.
+func realDir(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("checkpoint: refusing symlinked path %s", path)
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("checkpoint: %s is not a directory", path)
+	}
+	return true, nil
+}
+
+// measureCheckpointDir counts regular files and bytes below dir without
+// following symlinks.
+func measureCheckpointDir(dir string) (files int, size int64, err error) {
+	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		if info.Mode().IsRegular() {
+			files++
+			size += info.Size()
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, 0, fmt.Errorf("checkpoint: measure %s: %w", dir, err)
+	}
+	return files, size, nil
+}
+
+// checkpointTurnCreated reads a turn's manifest creation time, falling back to
+// the directory mtime. It reports false when the turn cannot be dated.
+func checkpointTurnCreated(dir string) (time.Time, bool) {
+	if data, err := os.ReadFile(filepath.Join(dir, "manifest.json")); err == nil {
+		var manifest checkpointManifest
+		if json.Unmarshal(data, &manifest) == nil && !manifest.CreatedAt.IsZero() {
+			return manifest.CreatedAt, true
+		}
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return time.Time{}, false
+	}
+	return info.ModTime(), true
+}

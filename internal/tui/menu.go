@@ -1068,7 +1068,9 @@ func (m *Model) maybeLoadSessions() tea.Cmd {
 	storeRef := m.sess.Opts.Store
 	ctx := m.baseCtx
 	return func() tea.Msg {
-		sessions, err := storeRef.ListSessions(ctx, 100, 0)
+		// Archived sessions are hidden from /resume; they stay in the
+		// database (and FTS search) until the retention prune removes them.
+		sessions, err := storeRef.ListVisibleSessions(ctx, 100, 0)
 		return sessionsMsg{sessions: sessions, err: err, at: time.Now(), gen: gen}
 	}
 }

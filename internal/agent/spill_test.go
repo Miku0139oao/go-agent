@@ -230,3 +230,75 @@ func TestReadFileOutputIsExemptFromSpill(t *testing.T) {
 	}
 	t.Fatal("tool result missing")
 }
+
+func TestSpillRetentionHelpers(t *testing.T) {
+	tmp := t.TempDir()
+	session := "sess-1"
+	mustWriteSpill := func(name, content string) string {
+		path := filepath.Join(tmp, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	mustWriteSpill("tool_sess-1_call1.log", "one")
+	mustWriteSpill("tool_sess-1_call2.log", "two")
+	mustWriteSpill("tool_other_call.log", "other")
+	mustWriteSpill("notes.txt", "not a spill file")
+
+	files, size, err := SpillUsage(tmp, session)
+	if err != nil || files != 2 || size != 6 {
+		t.Fatalf("SpillUsage = %d, %d, %v", files, size, err)
+	}
+
+	files, removedSize, err := RemoveSpilledOutput(tmp, session)
+	if err != nil || files != 2 || removedSize != 6 {
+		t.Fatalf("RemoveSpilledOutput = %d, %d, %v", files, removedSize, err)
+	}
+	for _, keep := range []string{"tool_other_call.log", "notes.txt"} {
+		if _, err := os.Stat(filepath.Join(tmp, keep)); err != nil {
+			t.Fatalf("%s was removed: %v", keep, err)
+		}
+	}
+	if files, _, err := SpillUsage(tmp, session); err != nil || files != 0 {
+		t.Fatalf("usage after removal = %d, %v", files, err)
+	}
+
+	old := mustWriteSpill("tool_aged_call.log", "aged")
+	past := time.Now().AddDate(0, 0, -10)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteSpill("tool_fresh_call.log", "fresh")
+	files, size, err = PruneSpilledOutput(tmp, time.Now().AddDate(0, 0, -7))
+	if err != nil || files != 1 || size != 4 {
+		t.Fatalf("PruneSpilledOutput = %d, %d, %v", files, size, err)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Fatalf("aged spill file not removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "tool_fresh_call.log")); err != nil {
+		t.Fatalf("fresh spill file removed: %v", err)
+	}
+}
+
+func TestSpillRetentionRefusesSymlinkedDir(t *testing.T) {
+	base := t.TempDir()
+	target := t.TempDir()
+	if err := os.WriteFile(filepath.Join(target, "tool_x_1.log"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "tmp-link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, _, err := RemoveSpilledOutput(link, "x"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("RemoveSpilledOutput = %v, want symlink refusal", err)
+	}
+	if _, _, err := PruneSpilledOutput(link, time.Now()); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("PruneSpilledOutput = %v, want symlink refusal", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, "tool_x_1.log")); err != nil {
+		t.Fatal("symlink target content was touched")
+	}
+}

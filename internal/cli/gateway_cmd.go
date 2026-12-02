@@ -13,6 +13,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/config"
 	"github.com/Miku0139oao/go-agent/internal/cron"
 	"github.com/Miku0139oao/go-agent/internal/gateway"
+	"github.com/Miku0139oao/go-agent/internal/retention"
 	"github.com/Miku0139oao/go-agent/internal/stt"
 	"github.com/Miku0139oao/go-agent/internal/webhook"
 )
@@ -170,6 +171,20 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	defer cancelSched()
 	schedErrCh := make(chan error, 1)
 	go func() { schedErrCh <- scheduler.Start(schedCtx) }()
+
+	// Retention housekeeping shares the scheduler context: it runs one sweep
+	// at startup (while the DB is quiet) and then every interval_hours. It is
+	// disabled unless retention.enabled is true.
+	if cfg.Retention.Enabled {
+		go retention.RunDaily(schedCtx, retention.Options{
+			Store:   rt.Store,
+			HomeDir: rt.Paths.Home,
+			TmpDir:  rt.Paths.TmpDir,
+			Config:  cfg.Retention,
+		}, func(format string, args ...any) {
+			fmt.Fprintf(cmd.ErrOrStderr(), format+"\n", args...)
+		})
+	}
 
 	webhookErrCh := make(chan error, 1)
 	if webhookServer != nil {

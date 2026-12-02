@@ -1,10 +1,12 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/tools"
@@ -120,4 +122,132 @@ func clampToolOutput(text string) string {
 	}
 	half := spillThresholdBytes / 2
 	return text[:half] + "\n…[middle omitted]…\n" + text[len(text)-half:]
+}
+
+// ---------------------------------------------------------------------------
+// retention helpers
+// ---------------------------------------------------------------------------
+
+// SpillUsage reports how many spilled-output logs and bytes one session owns.
+// Only regular files named tool_<session>_*.log directly under tmpDir count,
+// and a symlinked tmpDir is refused.
+func SpillUsage(tmpDir, sessionID string) (files int, size int64, err error) {
+	return walkSpillFiles(tmpDir, sessionID, nil)
+}
+
+// RemoveSpilledOutput deletes one session's spilled-output logs and reports
+// how many files and bytes were removed. Only regular files are removed, so a
+// planted symlink is never followed or counted.
+func RemoveSpilledOutput(tmpDir, sessionID string) (files int, size int64, err error) {
+	remove := func(path string) error { return os.Remove(path) }
+	return walkSpillFiles(tmpDir, sessionID, remove)
+}
+
+// PruneSpilledOutput removes spilled-output logs older than before and reports
+// how many files and bytes were freed. Per-file failures are collected and
+// joined; other files are still pruned.
+func PruneSpilledOutput(tmpDir string, before time.Time) (files int, size int64, err error) {
+	tmpDir = strings.TrimSpace(tmpDir)
+	if tmpDir == "" || before.IsZero() {
+		return 0, 0, nil
+	}
+	if err := checkSpillDir(tmpDir); err != nil {
+		return 0, 0, err
+	}
+	entries, err := os.ReadDir(tmpDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, fmt.Errorf("spill: list %s: %w", tmpDir, err)
+	}
+	var errs []error
+	for _, entry := range entries {
+		if entry.IsDir() || !isSpillLogName(entry.Name()) {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			errs = append(errs, infoErr)
+			continue
+		}
+		if !info.Mode().IsRegular() || !info.ModTime().Before(before) {
+			continue
+		}
+		if removeErr := os.Remove(filepath.Join(tmpDir, entry.Name())); removeErr != nil {
+			errs = append(errs, removeErr)
+			continue
+		}
+		files++
+		size += info.Size()
+	}
+	return files, size, errors.Join(errs...)
+}
+
+// walkSpillFiles lists one session's spill logs and, when remove is non-nil,
+// removes them.
+func walkSpillFiles(tmpDir, sessionID string, remove func(string) error) (files int, size int64, err error) {
+	tmpDir = strings.TrimSpace(tmpDir)
+	sessionID = strings.TrimSpace(sessionID)
+	if tmpDir == "" || sessionID == "" {
+		return 0, 0, nil
+	}
+	if err := checkSpillDir(tmpDir); err != nil {
+		return 0, 0, err
+	}
+	prefix := "tool_" + spillPart(sessionID) + "_"
+	entries, err := os.ReadDir(tmpDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, fmt.Errorf("spill: list %s: %w", tmpDir, err)
+	}
+	var errs []error
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".log") {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			errs = append(errs, infoErr)
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue // never follow or delete a planted symlink
+		}
+		if remove != nil {
+			if removeErr := remove(filepath.Join(tmpDir, name)); removeErr != nil {
+				errs = append(errs, removeErr)
+				continue
+			}
+		}
+		files++
+		size += info.Size()
+	}
+	return files, size, errors.Join(errs...)
+}
+
+// checkSpillDir validates the spill root: it must exist as a real directory.
+func checkSpillDir(tmpDir string) error {
+	info, err := os.Lstat(tmpDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("spill: stat %s: %w", tmpDir, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("spill: refusing symlinked directory %s", tmpDir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("spill: %s is not a directory", tmpDir)
+	}
+	return nil
+}
+
+// isSpillLogName matches any spilled-output log name.
+func isSpillLogName(name string) bool {
+	return strings.HasPrefix(name, "tool_") && strings.HasSuffix(name, ".log")
 }

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func mustWrite(t *testing.T, path, content string) {
@@ -261,5 +262,94 @@ func TestCheckpointHookErrorBlocksWrite(t *testing.T) {
 	}
 	if got := mustRead(t, path); got != "unchanged" {
 		t.Fatalf("file changed despite hook error: %q", got)
+	}
+}
+
+func TestCheckpointRetentionHelpers(t *testing.T) {
+	home := t.TempDir()
+	work := t.TempDir()
+	fileA := filepath.Join(work, "a.txt")
+	mustWrite(t, fileA, "hello")
+
+	recA := NewCheckpointRecorder(home, "sess-1")
+	if recA == nil {
+		t.Fatal("recorder is nil")
+	}
+	if err := recA.Snapshot("1", fileA); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+
+	fileB := filepath.Join(work, "b.txt")
+	mustWrite(t, fileB, "world")
+	recB := NewCheckpointRecorder(home, "sess-2")
+	if err := recB.Snapshot("1", fileB); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	// Backdate sess-2's turn so the age sweep has a target.
+	manifestPath := filepath.Join(home, checkpointDirName, "sess-2", "1", "manifest.json")
+	var manifest checkpointManifest
+	if err := json.Unmarshal([]byte(mustRead(t, manifestPath)), &manifest); err != nil {
+		t.Fatalf("parse manifest: %v", err)
+	}
+	manifest.CreatedAt = time.Now().AddDate(0, 0, -30)
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	mustWrite(t, manifestPath, string(data))
+
+	files, size, err := CheckpointUsage(home, "sess-1")
+	if err != nil || files == 0 || size == 0 {
+		t.Fatalf("CheckpointUsage = %d, %d, %v", files, size, err)
+	}
+
+	turns, prunedFiles, prunedSize, err := PruneCheckpoints(home, time.Now().AddDate(0, 0, -7))
+	if err != nil {
+		t.Fatalf("PruneCheckpoints: %v", err)
+	}
+	if turns != 1 || prunedFiles == 0 || prunedSize == 0 {
+		t.Fatalf("PruneCheckpoints = %d turns, %d files, %d bytes", turns, prunedFiles, prunedSize)
+	}
+	if _, err := os.Lstat(filepath.Join(home, checkpointDirName, "sess-2", "1")); !os.IsNotExist(err) {
+		t.Fatalf("old turn not removed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(home, checkpointDirName, "sess-1", "1", "manifest.json")); err != nil {
+		t.Fatalf("fresh turn was removed: %v", err)
+	}
+
+	files, size, err = RemoveSessionCheckpoints(home, "sess-1")
+	if err != nil || files == 0 || size == 0 {
+		t.Fatalf("RemoveSessionCheckpoints = %d, %d, %v", files, size, err)
+	}
+	if files, _, err := CheckpointUsage(home, "sess-1"); err != nil || files != 0 {
+		t.Fatalf("usage after removal = %d, %v", files, err)
+	}
+
+	// A traversal-shaped session id is sanitized, never escaped.
+	outside := filepath.Join(home, "checkpoints-evil")
+	mustWrite(t, filepath.Join(outside, "keep"), "keep")
+	if _, _, err := RemoveSessionCheckpoints(home, "../checkpoints-evil"); err != nil {
+		t.Fatalf("sanitized removal: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "keep")); err != nil {
+		t.Fatalf("sanitized removal escaped the checkpoint root: %v", err)
+	}
+}
+
+func TestCheckpointRetentionRefusesSymlinkedRoot(t *testing.T) {
+	home := t.TempDir()
+	target := t.TempDir()
+	mustWrite(t, filepath.Join(target, "x"), "x")
+	if err := os.Symlink(target, filepath.Join(home, checkpointDirName)); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, _, err := RemoveSessionCheckpoints(home, "sess"); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("RemoveSessionCheckpoints = %v, want symlink refusal", err)
+	}
+	if _, _, _, err := PruneCheckpoints(home, time.Now().AddDate(0, 0, -7)); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("PruneCheckpoints = %v, want symlink refusal", err)
+	}
+	if _, err := os.Stat(filepath.Join(target, "x")); err != nil {
+		t.Fatal("symlink target content was touched")
 	}
 }

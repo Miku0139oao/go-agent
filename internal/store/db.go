@@ -232,6 +232,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"cron_jobs", "retry_count", `ALTER TABLE cron_jobs ADD COLUMN retry_count INTEGER DEFAULT 0`},
 		{"cron_jobs", "last_error_notified", `ALTER TABLE cron_jobs ADD COLUMN last_error_notified TEXT DEFAULT ''`},
 		{"sessions", "parent_session_id", `ALTER TABLE sessions ADD COLUMN parent_session_id TEXT DEFAULT ''`},
+		{"sessions", "archived_at", `ALTER TABLE sessions ADD COLUMN archived_at DATETIME DEFAULT NULL`},
 	} {
 		exists, err := columnExists(ctx, tx, col.table, col.name)
 		if err != nil {
@@ -241,6 +242,14 @@ func (s *Store) migrate(ctx context.Context) error {
 			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
 				return fmt.Errorf("migrate %s.%s: %w", col.table, col.name, err)
 			}
+		}
+	}
+	// Indexes over columns created by the additive ALTERs must run *after* the
+	// ALTER loop: on an upgraded database the base CREATE TABLE is a no-op, so
+	// creating these in schemaStatements would fail with "no such column".
+	for _, stmt := range postMigrationStatements {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("schema: %w", err)
 		}
 	}
 
@@ -442,6 +451,15 @@ var schemaStatements = []string{
 		updated_at DATETIME NOT NULL
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_message_embeddings_model ON message_embeddings(model)`,
+}
+
+// postMigrationStatements create indexes over columns added by the additive
+// ALTER loop, so they must run after it on both fresh and upgraded databases.
+var postMigrationStatements = []string{
+	`CREATE INDEX IF NOT EXISTS idx_sessions_archived
+		ON sessions(archived_at)`,
+	`CREATE INDEX IF NOT EXISTS idx_cron_runs_started
+		ON cron_runs(started_at)`,
 }
 
 // ftsStatements create the FTS5 index. It is an external-content table over
