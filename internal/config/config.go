@@ -1057,12 +1057,23 @@ type DiscordConfig struct {
 	// disconnected or restarted gateway does not silently ignore them. It is
 	// a pointer so an absent key means "on", matching gateway.outbox.
 	CatchUp *bool `yaml:"catch_up,omitempty"`
+	// SlashCommands makes the adapter publish the gateway's commands as
+	// native Discord application commands (so they appear in Discord's "/"
+	// picker) and answer interaction events. It is a pointer so an absent key
+	// means "on", matching catch_up.
+	SlashCommands *bool `yaml:"slash_commands,omitempty"`
 }
 
 // CatchUpEnabled reports whether offline catch-up is on. A nil pointer means
 // "enabled by default".
 func (c DiscordConfig) CatchUpEnabled() bool {
 	return c.CatchUp == nil || *c.CatchUp
+}
+
+// SlashCommandsEnabled reports whether the adapter registers native Discord
+// application commands. A nil pointer means "enabled by default".
+func (c DiscordConfig) SlashCommandsEnabled() bool {
+	return c.SlashCommands == nil || *c.SlashCommands
 }
 
 // STTConfig configures speech-to-text for voice messages received through

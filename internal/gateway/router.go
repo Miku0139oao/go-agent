@@ -83,6 +83,7 @@ const helpText = `Available commands:
 /clear [confirm] — delete recent chat messages and this chat's stored history
 /btw <question> — ask a read-only side question about this conversation
 /bg <task> — start a background subagent job
+/mcp [server] — list MCP servers and their tools
 /help — this message`
 
 // RouterConfig configures a Router. Config, Store and ProviderFactory are the
@@ -136,6 +137,9 @@ type RouterConfig struct {
 	// SessionSearcher, when non-nil, upgrades session_search to hybrid
 	// (full-text plus semantic recall) for every gateway session.
 	SessionSearcher tools.SessionSearcher
+	// MCP backs the read-only /mcp command. Optional; nil answers "MCP is
+	// not configured." The router never closes it (the runtime owns it).
+	MCP MCPInspector
 	// Logger receives non-fatal diagnostics. Optional.
 	Logger *slog.Logger
 }
@@ -758,6 +762,8 @@ func (r *Router) handleSlash(ctx context.Context, adapter Adapter, msg IncomingM
 		r.commandBTW(ctx, adapter, msg, ch, args)
 	case "/bg":
 		r.commandBG(ctx, adapter, msg, ch, args)
+	case "/mcp":
+		r.reply(ctx, adapter, msg.Target, r.mcpSummary(args))
 	case "/help", "/?":
 		r.reply(ctx, adapter, msg.Target, helpText)
 	default:

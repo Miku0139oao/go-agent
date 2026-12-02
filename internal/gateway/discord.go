@@ -93,6 +93,10 @@ type DiscordAdapter struct {
 	cursors   map[string]uint64
 	// logger receives catch-up diagnostics. Optional; nil is silent.
 	logger *slog.Logger
+	// commandsRegistered guards one native slash-command registration per
+	// adapter run: Ready can fire again across reconnects, and the command
+	// set only changes when the process restarts. Guarded by mu.
+	commandsRegistered bool
 }
 
 // NewDiscordAdapter creates the adapter. It does not connect; Start does. The
@@ -194,6 +198,7 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 		bot.WithEventListenerFunc(a.onResumed),
 		bot.WithEventListenerFunc(a.onMessageCreate),
 		bot.WithEventListenerFunc(a.onComponentInteractionCreate),
+		bot.WithEventListenerFunc(a.onApplicationCommand),
 	)
 	if err != nil {
 		return fmt.Errorf("discord: create client: %w", err)
@@ -227,6 +232,7 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 		a.stop = nil
 		a.stopRun = nil
 		a.runCtx = nil
+		a.commandsRegistered = false
 		a.mu.Unlock()
 
 		cancelRun()
@@ -316,6 +322,9 @@ func (a *DiscordAdapter) onReady(e *events.Ready) {
 	a.mu.Unlock()
 	if started && ctx != nil {
 		a.beginCatchUp(ctx)
+		// Publish the command surface as native application commands so it
+		// appears in Discord's "/" picker.
+		a.startCommandRegistration(ctx, e.Application.ID, e.Guilds)
 	}
 }
 

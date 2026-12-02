@@ -1,0 +1,348 @@
+package gateway
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+)
+
+// Native Discord application commands. The gateway's slash commands are
+// published with Discord after Ready so they appear in Discord's "/" picker,
+// and interaction events are translated back into the same "/command args"
+// text the text pipeline already understands. Replies keep flowing through
+// the normal SendText path, so a native command answers exactly like typing
+// it: the interaction gets an ephemeral deferred response that is deleted
+// once the command has been dispatched, and the answer arrives as an ordinary
+// channel message.
+const (
+	// slashCommandRegisterTimeout bounds one command registration REST call.
+	slashCommandRegisterTimeout = 30 * time.Second
+	// slashInteractionCleanupTimeout bounds deleting the deferred ephemeral
+	// placeholder after the command was dispatched.
+	slashInteractionCleanupTimeout = 10 * time.Second
+)
+
+// discordSlashCommands returns the application commands registered with
+// Discord. The set mirrors the router's text commands (see helpText).
+func discordSlashCommands() []discord.ApplicationCommandCreate {
+	choices := func(values ...string) []discord.ApplicationCommandOptionChoiceString {
+		out := make([]discord.ApplicationCommandOptionChoiceString, 0, len(values))
+		for _, value := range values {
+			out = append(out, discord.ApplicationCommandOptionChoiceString{Name: value, Value: value})
+		}
+		return out
+	}
+	stringOption := func(name, description string, required bool, values ...string) discord.ApplicationCommandOption {
+		option := discord.ApplicationCommandOptionString{
+			Name:        name,
+			Description: description,
+			Required:    required,
+		}
+		if len(values) > 0 {
+			option.Choices = choices(values...)
+		}
+		return option
+	}
+	return []discord.ApplicationCommandCreate{
+		discord.SlashCommandCreate{Name: "help", Description: "List available commands"},
+		discord.SlashCommandCreate{Name: "status", Description: "Show this chat's session, model and usage status"},
+		discord.SlashCommandCreate{Name: "new", Description: "Start a fresh session"},
+		discord.SlashCommandCreate{Name: "reset", Description: "Start a fresh session (alias for /new)"},
+		discord.SlashCommandCreate{Name: "stop", Description: "Cancel the active turn"},
+		discord.SlashCommandCreate{
+			Name:        "steer",
+			Description: "Redirect the active turn without restarting it",
+			Options: []discord.ApplicationCommandOption{
+				stringOption("guidance", "What the running turn should do instead", true),
+			},
+		},
+		discord.SlashCommandCreate{Name: "compress", Description: "Compress conversation history now"},
+		discord.SlashCommandCreate{
+			Name:        "model",
+			Description: "Switch model, or show the current one",
+			Options: []discord.ApplicationCommandOption{
+				stringOption("model", "Provider/model to switch to, e.g. openrouter:anthropic/claude-sonnet-4", false),
+			},
+		},
+		discord.SlashCommandCreate{Name: "undo", Description: "Remove the last turn from history"},
+		discord.SlashCommandCreate{Name: "retry", Description: "Undo the last turn and run its prompt again"},
+		discord.SlashCommandCreate{Name: "export", Description: "Send the session transcript as Markdown"},
+		discord.SlashCommandCreate{
+			Name:        "effort",
+			Description: "Show or set the reasoning effort",
+			Options: []discord.ApplicationCommandOption{
+				stringOption("level", "Reasoning effort", false, "off", "low", "medium", "high", "xhigh"),
+			},
+		},
+		discord.SlashCommandCreate{Name: "skills", Description: "List available skills"},
+		discord.SlashCommandCreate{Name: "memory", Description: "Show MEMORY.md and USER.md snapshots"},
+		discord.SlashCommandCreate{
+			Name:        "yolo",
+			Description: "Set the approval mode for this chat",
+			Options: []discord.ApplicationCommandOption{
+				stringOption("mode", "Approval mode", false, "on", "off", "ask", "ask-all", "deny"),
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "clear",
+			Description: "Delete recent chat messages and stored history",
+			Options: []discord.ApplicationCommandOption{
+				stringOption("confirm", "Add to actually delete", false, "confirm"),
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "btw",
+			Description: "Ask a read-only side question about this conversation",
+			Options: []discord.ApplicationCommandOption{
+				stringOption("question", "Question about the conversation so far", true),
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "bg",
+			Description: "Start a background subagent job",
+			Options: []discord.ApplicationCommandOption{
+				stringOption("task", "Task for the background job", true),
+			},
+		},
+		discord.SlashCommandCreate{
+			Name:        "mcp",
+			Description: "List MCP servers and their tools",
+			Options: []discord.ApplicationCommandOption{
+				stringOption("server", "Show one server's tools", false),
+			},
+		},
+	}
+}
+
+// discordCommandOptionOrder lists each command's options in the order they are
+// appended to the synthesized text. Discord delivers options as a map, so the
+// declaration order has to be restated here.
+var discordCommandOptionOrder = map[string][]string{
+	"steer":  {"guidance"},
+	"model":  {"model"},
+	"effort": {"level"},
+	"yolo":   {"mode"},
+	"clear":  {"confirm"},
+	"btw":    {"question"},
+	"bg":     {"task"},
+	"mcp":    {"server"},
+}
+
+// slashCommandText rebuilds the "/command args" text from an interaction so a
+// native command runs through the same pipeline as typing it.
+func slashCommandText(data discord.SlashCommandInteractionData) string {
+	name := strings.ToLower(strings.TrimSpace(data.CommandName()))
+	var b strings.Builder
+	b.WriteString("/")
+	b.WriteString(name)
+	for _, optionName := range discordCommandOptionOrder[name] {
+		option, ok := data.Options[optionName]
+		if !ok || option.Type != discord.ApplicationCommandOptionTypeString {
+			continue
+		}
+		value := strings.TrimSpace(option.String())
+		if value == "" {
+			continue
+		}
+		b.WriteString(" ")
+		b.WriteString(value)
+	}
+	return b.String()
+}
+
+// onApplicationCommand answers native Discord slash commands without blocking
+// disgo's single gateway read loop.
+func (a *DiscordAdapter) onApplicationCommand(e *events.ApplicationCommandInteractionCreate) {
+	if e == nil {
+		return
+	}
+	a.mu.Lock()
+	ctx := a.runCtx
+	started := a.started
+	if started {
+		a.wg.Add(1)
+	}
+	a.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		order  *chatFIFO
+		ticket uint64
+	)
+	if channelID := e.Channel().ID(); channelID != 0 && started {
+		// A native command joins its channel's arrival queue like a message,
+		// so it cannot overtake older messages still downloading. /stop
+		// preempts the queue, exactly as it does on the text path.
+		preempt := false
+		if e.Data != nil {
+			preempt = strings.EqualFold(e.Data.CommandName(), "stop")
+		}
+		if !preempt {
+			order = a.channelOrder(channelID.String())
+			ticket = order.take()
+		}
+	}
+	if !started {
+		a.handleApplicationCommand(ctx, e, order, ticket)
+		return
+	}
+	go func() {
+		defer a.wg.Done()
+		a.handleApplicationCommand(ctx, e, order, ticket)
+	}()
+}
+
+// handleApplicationCommand turns one interaction into the synthetic text
+// command it represents, holding the channel's arrival ticket until the
+// router callback returns.
+func (a *DiscordAdapter) handleApplicationCommand(ctx context.Context, e *events.ApplicationCommandInteractionCreate, order *chatFIFO, ticket uint64) {
+	released := order == nil
+	defer func() {
+		if !released {
+			order.skip(ticket)
+		}
+	}()
+	if e == nil || e.Data == nil {
+		return
+	}
+	data, ok := e.Data.(discord.SlashCommandInteractionData)
+	if !ok {
+		// Only slash commands are registered; nothing else to answer.
+		return
+	}
+	channel := e.Channel().ID().String()
+	isDM := e.GuildID() == nil
+	user := e.User()
+
+	if !a.IsAllowed(user, channel, isDM, true) {
+		// Still answer the interaction, or Discord shows "This interaction
+		// failed" to the invoker.
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "Only authorized users can use this bot.",
+			Flags:   discord.MessageFlagEphemeral,
+		}, rest.WithCtx(nonNilCtx(ctx)))
+		return
+	}
+
+	a.mu.Lock()
+	cb := a.onMessage
+	a.mu.Unlock()
+	if cb == nil {
+		// Shutting down: answer before the token expires instead of deferring
+		// a placeholder nobody will finish.
+		_ = e.CreateMessage(discord.MessageCreate{
+			Content: "The bot is shutting down; try again shortly.",
+			Flags:   discord.MessageFlagEphemeral,
+		}, rest.WithCtx(nonNilCtx(ctx)))
+		return
+	}
+
+	// Acknowledge before any queue wait: a running turn can hold this chat's
+	// arrival ticket for minutes, far past Discord's 3-second window. The
+	// ephemeral "thinking" placeholder is deleted below; the answer arrives
+	// as a normal channel message through the router's usual reply path.
+	if err := e.DeferCreateMessage(true, rest.WithCtx(nonNilCtx(ctx))); err != nil {
+		a.logf("discord: defer slash command /%s: %v", data.CommandName(), err)
+	}
+
+	dispatch := func(cb func(context.Context, IncomingMessage), in IncomingMessage) {
+		if order != nil {
+			order.wait(ticket)
+			released = true
+			defer order.done(ticket)
+		}
+		cb(ctx, in)
+	}
+	// The synthetic message carries no platform message ID: an interaction is
+	// not a channel message, so a reply reference or inbound cursor pointing
+	// at it would be wrong.
+	dispatch(cb, IncomingMessage{
+		Target: Target{
+			Platform:    a.Name(),
+			ChatID:      channel,
+			UserID:      user.ID.String(),
+			DisplayName: displayName(user),
+		},
+		Text:        slashCommandText(data),
+		IsDM:        isDM,
+		IsMentioned: true,
+		Timestamp:   e.CreatedAt(),
+	})
+
+	// The deferred placeholder has served its purpose. Deleting it is best
+	// effort: if the token already expired the invoker is left with a stale
+	// ephemeral notice, which is harmless.
+	if client := e.Client(); client != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(nonNilCtx(ctx)), slashInteractionCleanupTimeout)
+		defer cancel()
+		if err := client.Rest.DeleteInteractionResponse(e.ApplicationID(), e.Token(), rest.WithCtx(cleanupCtx)); err != nil {
+			a.logf("discord: delete slash command placeholder: %v", err)
+		}
+	}
+}
+
+// startCommandRegistration publishes the command set after Ready without
+// blocking the gateway read loop. It registers once per adapter run: Ready
+// fires again on every reconnect, but the set only changes when the process
+// restarts, and SetGlobalCommands replaces the whole global set (so re-sending
+// the same list would be idempotent anyway).
+func (a *DiscordAdapter) startCommandRegistration(ctx context.Context, appID snowflake.ID, guilds []discord.UnavailableGuild) {
+	if appID == 0 || !a.cfg.SlashCommandsEnabled() {
+		return
+	}
+	a.mu.Lock()
+	if a.commandsRegistered {
+		a.mu.Unlock()
+		return
+	}
+	a.commandsRegistered = true
+	started := a.started
+	if started {
+		a.wg.Add(1)
+	}
+	a.mu.Unlock()
+	run := func() { a.registerSlashCommands(ctx, appID, guilds) }
+	if !started {
+		run()
+		return
+	}
+	go func() {
+		defer a.wg.Done()
+		run()
+	}()
+}
+
+// registerSlashCommands pushes the command set to Discord: once globally (the
+// set DMs and all guilds fall back to) and once per guild (guild-scoped
+// commands appear instantly instead of waiting for global propagation).
+// Failures are logged, not fatal: the text commands keep working either way.
+func (a *DiscordAdapter) registerSlashCommands(ctx context.Context, appID snowflake.ID, guilds []discord.UnavailableGuild) {
+	client := a.client()
+	if client == nil {
+		return
+	}
+	commands := discordSlashCommands()
+	regCtx, cancel := context.WithTimeout(context.WithoutCancel(nonNilCtx(ctx)), slashCommandRegisterTimeout)
+	_, err := client.Rest.SetGlobalCommands(appID, commands, rest.WithCtx(regCtx))
+	cancel()
+	if err != nil {
+		a.logf("discord: register global slash commands: %v", err)
+	}
+	for _, guild := range guilds {
+		if guild.ID == 0 || guild.Unavailable {
+			continue
+		}
+		guildCtx, guildCancel := context.WithTimeout(context.WithoutCancel(nonNilCtx(ctx)), slashCommandRegisterTimeout)
+		_, err := client.Rest.SetGuildCommands(appID, guild.ID, commands, rest.WithCtx(guildCtx))
+		guildCancel()
+		if err != nil {
+			a.logf("discord: register slash commands in guild %s: %v", guild.ID, err)
+		}
+	}
+}

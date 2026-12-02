@@ -121,6 +121,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		Backend:         rt.ExecBackend,
 		BTWProvider:     rt.BTWProvider,
 		BTWModel:        rt.BTWModel,
+		MCP:             rt.MCP,
 	})
 
 	if waEnabled {
