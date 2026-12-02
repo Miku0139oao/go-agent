@@ -910,6 +910,10 @@ type AuxiliaryConfig struct {
 	Compression AuxModelConfig `yaml:"compression"`
 	Title       AuxModelConfig `yaml:"title"`
 	Review      AuxModelConfig `yaml:"review"`
+	// BTW routes the /btw side-question command. Unlike the background roles,
+	// setting it sends recent chat text to that provider instead of the main
+	// one.
+	BTW AuxModelConfig `yaml:"btw"`
 }
 
 // Budget on_exceed modes.
@@ -957,6 +961,49 @@ type GatewayConfig struct {
 	// turn, matching the TUI; "queue" waits for the next turn and replies with
 	// the queue position. Only the user who started the turn may steer it.
 	MidTurn string `yaml:"mid_turn"`
+	// Outbox persists final answers and cron/webhook deliveries and retries
+	// them across restarts.
+	Outbox OutboxConfig `yaml:"outbox"`
+}
+
+// OutboxConfig controls the gateway delivery outbox. Zero values select the
+// defaults; Enabled is a pointer so an absent key means "on".
+type OutboxConfig struct {
+	// Enabled turns persistence and retry on. nil means enabled.
+	Enabled *bool `yaml:"enabled,omitempty"`
+	// PollSecs is the retry worker tick.
+	PollSecs int `yaml:"poll_secs"`
+	// RetrySecs is the base retry backoff; it doubles per attempt.
+	RetrySecs int `yaml:"retry_secs"`
+	// MaxBackoffSecs caps the backoff.
+	MaxBackoffSecs int `yaml:"max_backoff_secs"`
+	// MaxAttempts makes a row terminal after this many claimed attempts.
+	MaxAttempts int `yaml:"max_attempts"`
+	// MaxAgeHours bounds pending/live rows and the retention of terminal rows.
+	MaxAgeHours int `yaml:"max_age_hours"`
+}
+
+// IsEnabled reports whether the outbox is on. A nil Enabled pointer means
+// "enabled by default".
+func (c OutboxConfig) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
+}
+
+// validate rejects negative values always and, when the outbox is enabled,
+// inconsistent backoff bounds. Zero numerics mean "use the default" (normally
+// filled by applyDefaults; the gateway also clamps hand-built configs), so
+// only explicit positive values participate in the relational checks.
+func (c OutboxConfig) validate() error {
+	if c.PollSecs < 0 || c.RetrySecs < 0 || c.MaxBackoffSecs < 0 || c.MaxAttempts < 0 || c.MaxAgeHours < 0 {
+		return errors.New("config: gateway.outbox values must not be negative")
+	}
+	if !c.IsEnabled() {
+		return nil
+	}
+	if c.RetrySecs > 0 && c.MaxBackoffSecs > 0 && c.MaxBackoffSecs < c.RetrySecs {
+		return fmt.Errorf("config: gateway.outbox.max_backoff_secs (%d) must be >= retry_secs (%d)", c.MaxBackoffSecs, c.RetrySecs)
+	}
+	return nil
 }
 
 // WhatsAppConfig controls the WhatsApp gateway.
@@ -1109,6 +1156,13 @@ func DefaultConfig() *Config {
 		Gateway: GatewayConfig{
 			Discord: DiscordConfig{TokenEnv: DefaultDiscordTokenEnv},
 			MidTurn: "steer",
+			Outbox: OutboxConfig{
+				PollSecs:       5,
+				RetrySecs:      30,
+				MaxBackoffSecs: 1800,
+				MaxAttempts:    8,
+				MaxAgeHours:    24,
+			},
 		},
 		STT: STTConfig{
 			BaseURL:   DefaultSTTBaseURL,
@@ -1330,6 +1384,23 @@ func (c *Config) applyDefaults() {
 	}
 	if strings.TrimSpace(c.Gateway.Discord.TokenEnv) == "" {
 		c.Gateway.Discord.TokenEnv = d.Gateway.Discord.TokenEnv
+	}
+	// Gateway outbox: zero numeric fields take the documented defaults. The
+	// Enabled pointer is never defaulted: nil already means "on".
+	if c.Gateway.Outbox.PollSecs == 0 {
+		c.Gateway.Outbox.PollSecs = d.Gateway.Outbox.PollSecs
+	}
+	if c.Gateway.Outbox.RetrySecs == 0 {
+		c.Gateway.Outbox.RetrySecs = d.Gateway.Outbox.RetrySecs
+	}
+	if c.Gateway.Outbox.MaxBackoffSecs == 0 {
+		c.Gateway.Outbox.MaxBackoffSecs = d.Gateway.Outbox.MaxBackoffSecs
+	}
+	if c.Gateway.Outbox.MaxAttempts == 0 {
+		c.Gateway.Outbox.MaxAttempts = d.Gateway.Outbox.MaxAttempts
+	}
+	if c.Gateway.Outbox.MaxAgeHours == 0 {
+		c.Gateway.Outbox.MaxAgeHours = d.Gateway.Outbox.MaxAgeHours
 	}
 	if strings.TrimSpace(c.STT.BaseURL) == "" {
 		c.STT.BaseURL = d.STT.BaseURL
@@ -1625,12 +1696,16 @@ func (c *Config) Validate() error {
 		"compression": c.Auxiliary.Compression,
 		"title":       c.Auxiliary.Title,
 		"review":      c.Auxiliary.Review,
+		"btw":         c.Auxiliary.BTW,
 	} {
 		if provider := strings.TrimSpace(aux.Provider); provider != "" {
 			if _, ok := knownProviders[strings.ToLower(provider)]; !ok {
 				return fmt.Errorf("config: invalid auxiliary.%s.provider %q", role, aux.Provider)
 			}
 		}
+	}
+	if err := c.Gateway.Outbox.validate(); err != nil {
+		return err
 	}
 	switch strings.ToLower(strings.TrimSpace(c.ReasoningEffort)) {
 	case "", "off", "low", "medium", "high", "xhigh":
@@ -1942,6 +2017,17 @@ func DefaultYAML() string {
 	b.WriteString("# summarization once the prompt reaches 88% of the compression trigger,\n")
 	b.WriteString("# so a later pass can splice the ready summary instead of waiting on\n")
 	b.WriteString("# the summarizer. It uses the same summarizer model and records usage.\n\n")
+	b.WriteString("# gateway.outbox persists final answers and cron/webhook deliveries and\n")
+	b.WriteString("# retries them across restarts (at-least-once delivery).\n")
+	b.WriteString("#   enabled          false disables persistence and retry (default true)\n")
+	b.WriteString("#   poll_secs        retry worker tick (default 5)\n")
+	b.WriteString("#   retry_secs       base retry backoff, doubling per attempt (default 30)\n")
+	b.WriteString("#   max_backoff_secs cap for the exponential backoff (default 1800)\n")
+	b.WriteString("#   max_attempts     row becomes terminal after this many attempts (default 8)\n")
+	b.WriteString("#   max_age_hours    expiry and terminal-row retention (default 24)\n\n")
+	b.WriteString("# auxiliary.btw routes the /btw side-question command to another\n")
+	b.WriteString("# provider/model. Setting it sends recent chat text to that provider;\n")
+	b.WriteString("# empty fields fall back to the main provider/model.\n\n")
 	b.WriteString("# skills.curate optionally runs the deterministic skills curator in the\n")
 	b.WriteString("# background. Both triggers are off by default; `go-agent skills curate`\n")
 	b.WriteString("# always works manually, and pinned/locked skills are never touched.\n")
