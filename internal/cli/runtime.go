@@ -877,6 +877,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 					Images:  []llm.ImagePart{{MIMEType: req.MIMEType, Data: req.Data, Filename: req.Filename}},
 				}},
 				MaxTokens: 1500,
+				CacheTTL:  "off", // one-shot
 			}, nil)
 			if err != nil {
 				return "", err

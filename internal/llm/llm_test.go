@@ -699,6 +699,55 @@ func TestAnthropicSingleUserCacheBreakpointFallback(t *testing.T) {
 	}
 }
 
+// TestAnthropicCacheTTLOption pins audit #20: cache_ttl selects the cache
+// retention ("1h" tags every breakpoint), and "off" (one-shot requests) omits
+// cache_control everywhere so no cache-write price is paid.
+func TestAnthropicCacheTTLOption(t *testing.T) {
+	req := ChatRequest{
+		Model:        "m",
+		SystemPrompt: "sys",
+		Messages:     []Message{{Role: RoleUser, Content: "hi"}},
+		Tools:        []ToolDef{{Name: "t", Description: "d", Parameters: map[string]any{"type": "object"}}},
+	}
+
+	body := buildAnthropicRequest(req)
+	if cc := body.System[0].CacheControl; cc == nil || cc.Type != "ephemeral" || cc.TTL != "" {
+		t.Fatalf("default system cache_control = %+v, want ephemeral without ttl", cc)
+	}
+	if body.Tools[0].CacheControl == nil {
+		t.Fatal("default tool breakpoint missing")
+	}
+
+	req.CacheTTL = "1h"
+	body = buildAnthropicRequest(req)
+	if cc := body.System[0].CacheControl; cc == nil || cc.TTL != "1h" {
+		t.Fatalf("1h system cache_control = %+v, want ttl 1h", cc)
+	}
+	if cc := body.Tools[0].CacheControl; cc == nil || cc.TTL != "1h" {
+		t.Fatalf("1h tool cache_control = %+v, want ttl 1h", cc)
+	}
+	mblocks := body.Messages[len(body.Messages)-1].Content
+	if cc := mblocks[len(mblocks)-1].CacheControl; cc == nil || cc.TTL != "1h" {
+		t.Fatalf("1h message cache_control = %+v, want ttl 1h", cc)
+	}
+
+	req.CacheTTL = "off"
+	body = buildAnthropicRequest(req)
+	if body.System[0].CacheControl != nil {
+		t.Fatal("off wrote system cache_control")
+	}
+	if body.Tools[0].CacheControl != nil {
+		t.Fatal("off wrote tool cache_control")
+	}
+	for _, m := range body.Messages {
+		for _, b := range m.Content {
+			if b.CacheControl != nil {
+				t.Fatalf("off wrote message cache_control: %+v", b)
+			}
+		}
+	}
+}
+
 func TestAnthropicMergesConsecutiveUserTurns(t *testing.T) {
 	body := buildAnthropicRequest(ChatRequest{
 		Model: "m",

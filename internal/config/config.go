@@ -134,6 +134,13 @@ type Config struct {
 	// "off" (the default, also "") omits it; "auto" sends the session id so
 	// providers can route consecutive turns of one session to the same cache.
 	CacheKey string `yaml:"cache_key"`
+	// CacheTTL selects Anthropic prompt-cache retention: "auto" (the default,
+	// also "") keeps the provider's 5-minute ephemeral cache, "5m" is explicit,
+	// "1h" requests the extended retention (write price is higher, but human
+	// sessions often pause past five minutes), and "off" disables cache writes
+	// for interactive requests. One-shot requests (titles, summaries, vision)
+	// never write cache regardless.
+	CacheTTL string `yaml:"cache_ttl"`
 	// APIKeyEnv optionally names the environment variable that holds the API
 	// key. When empty, ResolveAPIKey consults the provider's conventional
 	// variables.
@@ -1069,6 +1076,11 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("config: invalid cache_key %q (want off or auto)", c.CacheKey)
 	}
+	switch strings.ToLower(strings.TrimSpace(c.CacheTTL)) {
+	case "", "auto", "5m", "1h", "off":
+	default:
+		return fmt.Errorf("config: invalid cache_ttl %q (want auto, 5m, 1h or off)", c.CacheTTL)
+	}
 	if c.CompressThreshold <= 0 || c.CompressThreshold > 1 {
 		return fmt.Errorf("config: compress_threshold must be in (0, 1], got %v", c.CompressThreshold)
 	}
@@ -1504,6 +1516,17 @@ func SetField(cfg *Config, dotPath, value string) error {
 		}
 		if normalized != "off" && normalized != "auto" {
 			return fmt.Errorf("config: invalid cache_key %q (want off or auto)", value)
+		}
+		value = normalized
+	case "cache_ttl", "cache-ttl":
+		normalized := strings.ToLower(strings.TrimSpace(value))
+		if normalized == "" {
+			normalized = "auto"
+		}
+		switch normalized {
+		case "auto", "5m", "1h", "off":
+		default:
+			return fmt.Errorf("config: invalid cache_ttl %q (want auto, 5m, 1h or off)", value)
 		}
 		value = normalized
 	case "search_provider", "search-provider":

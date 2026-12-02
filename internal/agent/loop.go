@@ -1191,6 +1191,23 @@ func (r *SessionRunner) promptCacheKey() string {
 	return r.session.ID
 }
 
+// cacheTTL resolves the prompt-cache retention for interactive requests:
+// "auto" and "5m" keep the provider default, "1h" opts into the extended
+// retention, and "off" disables cache writes.
+func (r *SessionRunner) cacheTTL() string {
+	if r.cfg.Config == nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(r.cfg.Config.CacheTTL)) {
+	case "1h":
+		return "1h"
+	case "off":
+		return "off"
+	default:
+		return ""
+	}
+}
+
 func (r *SessionRunner) callModel(ctx context.Context, msgs []llm.Message, extra []llm.Message, maxTokens int, sink EventSink, result *TurnResult) (*llm.CompletionResponse, error) {
 	return r.callModelTools(ctx, msgs, extra, maxTokens, r.frozenTools, sink, result)
 }
@@ -1218,6 +1235,7 @@ func (r *SessionRunner) callModelTools(ctx context.Context, msgs []llm.Message, 
 		MaxTokens:       maxTokens,
 		ReasoningEffort: r.reasoningEffort,
 		PromptCacheKey:  r.promptCacheKey(),
+		CacheTTL:        r.cacheTTL(),
 	}
 	var resp *llm.CompletionResponse
 	var err error
@@ -2183,6 +2201,8 @@ func (r *SessionRunner) maybeGenerateTitle(ctx context.Context, userMessage, fin
 			MaxTokens:      40,
 			PromptCacheKey: r.promptCacheKey(),
 			IdleTimeout:    r.idleTimeout,
+			// One-shot: never pay cache-write prices for a title prompt.
+			CacheTTL: "off",
 		}, nil)
 		if err != nil {
 			return

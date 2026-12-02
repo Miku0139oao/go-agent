@@ -1266,3 +1266,45 @@ func TestCacheKeyValidationAndSetField(t *testing.T) {
 		t.Fatal("SetField accepted an invalid cache_key")
 	}
 }
+
+func TestCacheTTLValidationAndSetField(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		ok    bool
+	}{
+		{"", true},
+		{"auto", true},
+		{"5m", true},
+		{"1h", true},
+		{"OFF", true},
+		{"10m", false},
+		{"forever", false},
+	} {
+		cfg := DefaultConfig()
+		cfg.CacheTTL = tc.value
+		err := cfg.Validate()
+		if tc.ok && err != nil {
+			t.Fatalf("cache_ttl %q rejected: %v", tc.value, err)
+		}
+		if !tc.ok && err == nil {
+			t.Fatalf("cache_ttl %q accepted", tc.value)
+		}
+	}
+
+	cfg := DefaultConfig()
+	if err := SetField(cfg, "cache_ttl", "1H"); err != nil {
+		t.Fatalf("SetField(1h): %v", err)
+	}
+	if cfg.CacheTTL != "1h" {
+		t.Fatalf("SetField stored %q, want 1h", cfg.CacheTTL)
+	}
+	if err := SetField(cfg, "cache_ttl", ""); err != nil {
+		t.Fatalf("SetField(empty): %v", err)
+	}
+	if cfg.CacheTTL != "auto" {
+		t.Fatalf("SetField(empty) stored %q, want auto", cfg.CacheTTL)
+	}
+	if err := SetField(cfg, "cache_ttl", "2h"); err == nil {
+		t.Fatal("SetField accepted an invalid cache_ttl")
+	}
+}

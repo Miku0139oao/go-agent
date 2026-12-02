@@ -392,6 +392,9 @@ func summarizeSpan(ctx context.Context, provider llm.Provider, model string, cfg
 			ReasoningEffort: attempt.reasoning,
 			PromptCacheKey:  cfg.PromptCacheKey,
 			IdleTimeout:     cfg.IdleTimeout,
+			// A summary is a one-shot request; writing prompt cache for it
+			// would just pay cache-write prices for a prefix nobody reuses.
+			CacheTTL: "off",
 		}, nil)
 		if err != nil {
 			if firstErr != nil {

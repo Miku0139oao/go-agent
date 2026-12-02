@@ -66,10 +66,27 @@ func (p *AnthropicProvider) endpoint() string {
 
 type anthropicCacheControl struct {
 	Type string `json:"type"`
+	// TTL requests the extended (1h) retention; empty keeps the default 5m.
+	TTL string `json:"ttl,omitempty"`
 }
 
 func ephemeralCache() *anthropicCacheControl {
 	return &anthropicCacheControl{Type: "ephemeral"}
+}
+
+// anthropicCacheControlFor resolves the cache_control block for one request:
+// nil disables cache writes entirely (one-shot requests), "1h" asks for the
+// extended retention, and anything else keeps the default expire-after-5m
+// ephemeral cache.
+func anthropicCacheControlFor(ttl string) *anthropicCacheControl {
+	switch strings.ToLower(strings.TrimSpace(ttl)) {
+	case "off":
+		return nil
+	case "1h":
+		return &anthropicCacheControl{Type: "ephemeral", TTL: "1h"}
+	default:
+		return ephemeralCache()
+	}
 }
 
 type anthropicImageSource struct {
@@ -330,8 +347,11 @@ func buildAnthropicMessages(msgs []Message) []anthropicMessage {
 // applyAnthropicMessageCacheBreakpoint places a cache_control breakpoint on
 // the penultimate user message's last content block (the sole user message
 // when the conversation has only one), enabling sliding prefix caching across
-// turns.
-func applyAnthropicMessageCacheBreakpoint(msgs []anthropicMessage) {
+// turns. A nil cache disables the breakpoint (one-shot requests).
+func applyAnthropicMessageCacheBreakpoint(msgs []anthropicMessage, cache *anthropicCacheControl) {
+	if cache == nil {
+		return
+	}
 	var userIdx []int
 	for i, m := range msgs {
 		if m.Role == "user" {
@@ -349,7 +369,7 @@ func applyAnthropicMessageCacheBreakpoint(msgs []anthropicMessage) {
 	if len(blocks) == 0 {
 		return
 	}
-	blocks[len(blocks)-1].CacheControl = ephemeralCache()
+	blocks[len(blocks)-1].CacheControl = cache
 }
 
 // anthropicCurrentTurnMissingThinking reports whether any assistant tool-call
@@ -403,11 +423,12 @@ func buildAnthropicRequest(req ChatRequest) anthropicRequestBody {
 		body.Temperature = nil
 	}
 
+	cache := anthropicCacheControlFor(req.CacheTTL)
 	if req.SystemPrompt != "" {
 		body.System = []anthropicContentBlock{{
 			Type:         "text",
 			Text:         req.SystemPrompt,
-			CacheControl: ephemeralCache(),
+			CacheControl: cache,
 		}}
 	}
 
@@ -422,11 +443,11 @@ func buildAnthropicRequest(req ChatRequest) anthropicRequestBody {
 			InputSchema: schema,
 		})
 	}
-	if n := len(body.Tools); n > 0 {
-		body.Tools[n-1].CacheControl = ephemeralCache()
+	if n := len(body.Tools); n > 0 && cache != nil {
+		body.Tools[n-1].CacheControl = cache
 	}
 
-	applyAnthropicMessageCacheBreakpoint(body.Messages)
+	applyAnthropicMessageCacheBreakpoint(body.Messages, cache)
 	return body
 }
 

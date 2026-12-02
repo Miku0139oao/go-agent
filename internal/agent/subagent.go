@@ -483,6 +483,7 @@ func (r *SubagentRunner) iterationLimitSummary(ctx context.Context, systemPrompt
 		Messages:     reqMessages,
 		MaxTokens:    r.cfg.MaxTokens,
 		IdleTimeout:  r.cfg.IdleTimeout,
+		CacheTTL:     "off", // one-shot wrap-up
 	}, nil)
 	if err != nil {
 		return "", err

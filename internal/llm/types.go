@@ -108,6 +108,11 @@ type ChatRequest struct {
 	// IdleTimeout, when > 0, aborts the stream in Collect if no event arrives
 	// for this long. It is consumed by Collect and never sent to providers.
 	IdleTimeout time.Duration
+	// CacheTTL selects prompt-cache retention where the provider supports it:
+	// "" keeps the provider default (5 minutes), "1h" requests the extended
+	// retention, and "off" disables cache writes entirely — one-shot requests
+	// (titles, summaries, vision) should not pay cache-write prices.
+	CacheTTL string
 }
 
 // StreamEventType discriminates StreamEvent payloads.
