@@ -63,6 +63,12 @@ func runACP(cmd *cobra.Command) error {
 	printWarnings(cmd, rt.WarningsSnapshot())
 	rt.StartCurator(ctx)
 
+	// Report the real build version over ACP so clients can tell binary builds
+	// apart (e.g. "0.1.0" would hide a stale install behind a newer config).
+	if v := strings.TrimSpace(BuildVersion); v != "" && v != "dev" {
+		acp.AgentVersion = v
+	}
+
 	server := acp.NewServer(backend, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 	return server.Serve(ctx)
 }
