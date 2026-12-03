@@ -85,6 +85,19 @@ Archives contain the binary as `go-agent.exe` (Windows) or `go-agent`.
 `go-agent --version` reports `go-agent version <version>` (`dev` for source
 builds).
 
+On Windows the latest release installs without Go:
+
+```powershell
+irm https://github.com/Miku0139oao/go-agent/releases/latest/download/install.ps1 | iex
+```
+
+The script verifies `checksums.txt`, installs into
+`%LOCALAPPDATA%\Programs\go-agent` and adds that directory to the user PATH.
+`-Version`, `-Dir` and `-NoPath` — or `GO_AGENT_VERSION`,
+`GO_AGENT_INSTALL_DIR` and `GO_AGENT_NO_PATH` with `irm | iex` — override the
+defaults, and `go-agent upgrade` later fetches the newest stable release.
+Linux and macOS use `install.sh` from the repository root.
+
 Manual path: `./go-agent config init` creates the home directory (default
 `~/.go-agent`, or `$GO_AGENT_HOME`/`--home`), a commented `config.yaml`,
 `SOUL.md` and an `.env` template. Add a key to `.env` — `OPENAI_API_KEY`,
