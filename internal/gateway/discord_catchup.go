@@ -9,7 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
 )
 
 // Offline catch-up: Discord never redelivers messages that were sent while a
@@ -29,6 +32,12 @@ const (
 	// answered. It tracks catchUpMaxMessages: both exist so a long outage
 	// surfaces recent context, never the whole backlog.
 	catchUpMaxAge = 7 * 24 * time.Hour
+	// catchUpGuildMaxAge bounds how old a missed guild-channel message may be
+	// and still be answered. In a shared channel the conversation has usually
+	// moved on by the time a restarted gateway replays the backlog, and
+	// answering a stale message reads as an unprompted reply; DMs keep the
+	// wider window because a late answer there is still useful.
+	catchUpGuildMaxAge = 10 * time.Minute
 	// catchUpCursorWriteTimeout bounds one cursor write. The write outlives
 	// the dispatch context so a shutdown does not lose a cursor and replay
 	// the message on the next start.
@@ -213,6 +222,12 @@ func (a *DiscordAdapter) catchUpChat(ctx context.Context, chat string) {
 	if a.cursorFor(chat) == 0 {
 		return
 	}
+	// REST message lists carry no guild_id on the messages themselves (the
+	// field only exists inside message_reference), so the message objects
+	// cannot tell a DM from a guild channel. The channel object can: treating
+	// a guild backlog as a DM would skip the address check and answer every
+	// missed message.
+	isDM := a.catchUpChannelIsDM(ctx, client, channelID)
 	msgs, err := client.Rest.GetMessages(channelID, 0, 0, 0, catchUpMaxMessages, rest.WithCtx(nonNilCtx(ctx)))
 	if err != nil {
 		a.logf("discord: catch-up fetch %s: %v", chat, err)
@@ -224,7 +239,9 @@ func (a *DiscordAdapter) catchUpChat(ctx context.Context, chat string) {
 	// Discord returns the newest page first; replay oldest-first so the
 	// session sees the conversation in the order it happened.
 	sort.Slice(msgs, func(i, j int) bool { return msgs[i].ID < msgs[j].ID })
-	cutoff := time.Now().Add(-catchUpMaxAge)
+	now := time.Now()
+	cutoff := now.Add(-catchUpMaxAge)
+	guildCutoff := now.Add(-catchUpGuildMaxAge)
 	dispatch := func(cb func(context.Context, IncomingMessage), in IncomingMessage) {
 		if a.alreadyProcessed(chat, in.ID) {
 			return
@@ -237,13 +254,34 @@ func (a *DiscordAdapter) catchUpChat(ctx context.Context, chat string) {
 		if a.alreadyProcessed(chat, m.ID.String()) {
 			continue
 		}
-		if !m.CreatedAt.IsZero() && m.CreatedAt.Before(cutoff) {
-			continue
+		if !m.CreatedAt.IsZero() {
+			if m.CreatedAt.Before(cutoff) {
+				continue
+			}
+			// A guild-channel backlog older than a few minutes is stale; in a
+			// live channel the conversation has moved on, so answering it now
+			// reads as an unprompted reply.
+			if !isDM && m.CreatedAt.Before(guildCutoff) {
+				continue
+			}
 		}
-		a.processMessage(ctx, *m, m.GuildID == nil, a.isBotMentioned(m.Content), chat, dispatch)
+		a.processMessage(ctx, *m, isDM, a.isBotMentioned(m.Content), chat, dispatch)
 	}
 	// Move the cursor past everything just fetched — other users' messages,
 	// the bot's own replies and anything skipped as too old included — so the
 	// next catch-up starts after this page instead of rescanning it.
 	a.advanceCursor(ctx, chat, msgs[len(msgs)-1].ID.String())
+}
+
+// catchUpChannelIsDM reports whether chat is a DM or group DM channel. It is
+// one REST lookup per tracked chat per catch-up; when the lookup fails the
+// chat is treated as a guild channel, because requiring an address is the safe
+// side.
+func (a *DiscordAdapter) catchUpChannelIsDM(ctx context.Context, client *bot.Client, channelID snowflake.ID) bool {
+	channel, err := client.Rest.GetChannel(channelID, rest.WithCtx(nonNilCtx(ctx)))
+	if err != nil {
+		a.logf("discord: catch-up channel lookup %s: %v", channelID, err)
+		return false
+	}
+	return channel.Type() == discord.ChannelTypeDM || channel.Type() == discord.ChannelTypeGroupDM
 }

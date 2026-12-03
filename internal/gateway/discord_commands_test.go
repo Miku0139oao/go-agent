@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -258,8 +259,9 @@ func TestDiscordNativeCommandDenied(t *testing.T) {
 }
 
 // TestDiscordNativeCommandRegistration pins Ready-time registration: the
-// command set goes out globally and per reachable guild exactly once, and
-// unavailable guilds are skipped.
+// command set goes out globally and per guild exactly once. READY marks every
+// guild unavailable until its GUILD_CREATE arrives; those guilds must be
+// registered anyway, or guild-scoped commands never appear.
 func TestDiscordNativeCommandRegistration(t *testing.T) {
 	fake := &commandTestREST{}
 	a, client, _ := newCommandTestAdapter(t, config.DiscordConfig{AllowedUserIDs: []string{"42"}}, fake)
@@ -271,7 +273,7 @@ func TestDiscordNativeCommandRegistration(t *testing.T) {
 				User:        discord.OAuth2User{User: discord.User{ID: 123}},
 				Application: discord.PartialApplication{ID: 77},
 				Guilds: []discord.UnavailableGuild{
-					{ID: 5},
+					{ID: 5, Unavailable: true},
 					{ID: 6, Unavailable: true},
 				},
 			},
@@ -298,11 +300,50 @@ func TestDiscordNativeCommandRegistration(t *testing.T) {
 			t.Fatalf("registered set is missing %q: %v", want, names)
 		}
 	}
-	if got := len(fake.guildCalls[5]); got != 1 {
-		t.Fatalf("guild 5 registration calls = %d, want 1", got)
+	for _, guildID := range []snowflake.ID{5, 6} {
+		if got := len(fake.guildCalls[guildID]); got != 1 {
+			t.Fatalf("guild %d registration calls = %d, want 1", guildID, got)
+		}
 	}
-	if _, ok := fake.guildCalls[6]; ok {
-		t.Fatalf("unavailable guild 6 was registered")
+}
+
+// TestDiscordCommandRegistrationRetriesAfterFailure pins the retry: one
+// registration run retries a transient failure, and a run that still fails
+// leaves the flag unset so the next Ready tries again instead of staying
+// silent until a restart.
+func TestDiscordCommandRegistrationRetriesAfterFailure(t *testing.T) {
+	fake := &commandTestREST{globalErr: errors.New("network down")}
+	a, client, _ := newCommandTestAdapter(t, config.DiscordConfig{AllowedUserIDs: []string{"42"}}, fake)
+	a.registerRetryDelay = 0
+
+	ready := func() *events.Ready {
+		return &events.Ready{
+			GenericEvent: events.NewGenericEvent(client, 0, 0),
+			EventReady: gateway.EventReady{
+				User:        discord.OAuth2User{User: discord.User{ID: 123}},
+				Application: discord.PartialApplication{ID: 77},
+			},
+		}
+	}
+	a.onReady(ready())
+	a.wg.Wait()
+
+	fake.mu.Lock()
+	if len(fake.globalCalls) != 3 {
+		fake.mu.Unlock()
+		t.Fatalf("global calls after a failed run = %d, want 3 attempts", len(fake.globalCalls))
+	}
+	fake.globalErr = nil
+	fake.mu.Unlock()
+
+	// The failed run cleared the flag, so the next Ready retries and succeeds.
+	a.onReady(ready())
+	a.wg.Wait()
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.globalCalls) != 4 {
+		t.Fatalf("global calls after recovery = %d, want 4", len(fake.globalCalls))
 	}
 }
 

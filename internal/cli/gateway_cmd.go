@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"time"
@@ -192,6 +193,11 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 				envName, rt.Paths.EnvFile)
 		}
 		adapter := gateway.NewDiscordAdapter(cfg.Gateway.Discord, token)
+		// Surface adapter diagnostics — slash-command registration failures,
+		// catch-up fetch errors, unusable attachments — on stderr, which the
+		// service manager captures. Without this every logf line was dropped
+		// and a failed registration stayed invisible.
+		adapter.SetLogger(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 		adapter.SetTranscriber(transcriber)
 		// /skill autocompletes the installed skills; the loader rescans on
 		// every query so a skill installed mid-run shows up without a restart.

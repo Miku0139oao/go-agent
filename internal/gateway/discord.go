@@ -58,6 +58,9 @@ type DiscordAdapter struct {
 
 	// httpClient fetches message attachments. Tests may replace it.
 	httpClient *http.Client
+	// registerRetryDelay is the pause before retrying one failed slash-command
+	// registration call. Tests shorten it.
+	registerRetryDelay time.Duration
 	// allowAnyImageHostForTest disables the Discord CDN host allowlist so
 	// httptest servers can serve attachments. Tests only; never set in
 	// production.
@@ -106,9 +109,10 @@ type DiscordAdapter struct {
 // token is usually resolved from cfg.TokenEnv by the caller.
 func NewDiscordAdapter(cfg config.DiscordConfig, token string) *DiscordAdapter {
 	a := &DiscordAdapter{
-		cfg:    cfg,
-		token:  strings.TrimSpace(token),
-		broker: NewApprovalBroker(DefaultApprovalTimeout),
+		cfg:                cfg,
+		token:              strings.TrimSpace(token),
+		broker:             NewApprovalBroker(DefaultApprovalTimeout),
+		registerRetryDelay: time.Second,
 	}
 	a.httpClient = a.newImageHTTPClient()
 	return a

@@ -452,7 +452,17 @@ func (a *DiscordAdapter) startCommandRegistration(ctx context.Context, appID sno
 		a.wg.Add(1)
 	}
 	a.mu.Unlock()
-	run := func() { a.registerSlashCommands(ctx, appID, guilds) }
+	run := func() {
+		if a.registerSlashCommands(ctx, appID, guilds) {
+			return
+		}
+		// Leave the flag unset so the next Ready retries. A registration that
+		// failed on a laggy start used to stay missing until the next process
+		// restart, with no log line anywhere.
+		a.mu.Lock()
+		a.commandsRegistered = false
+		a.mu.Unlock()
+	}
 	if !started {
 		run()
 		return
@@ -467,29 +477,68 @@ func (a *DiscordAdapter) startCommandRegistration(ctx context.Context, appID sno
 // set DMs and all guilds fall back to) and once per guild (guild-scoped
 // commands appear instantly instead of waiting for global propagation).
 // Failures are logged, not fatal: the text commands keep working either way.
-func (a *DiscordAdapter) registerSlashCommands(ctx context.Context, appID snowflake.ID, guilds []discord.UnavailableGuild) {
+// It reports whether every publish call succeeded so the caller can retry on
+// the next Ready.
+func (a *DiscordAdapter) registerSlashCommands(ctx context.Context, appID snowflake.ID, guilds []discord.UnavailableGuild) bool {
 	client := a.client()
 	if client == nil {
-		return
+		return false
 	}
 	commands := discordSlashCommands()
-	regCtx, cancel := context.WithTimeout(context.WithoutCancel(nonNilCtx(ctx)), slashCommandRegisterTimeout)
-	_, err := client.Rest.SetGlobalCommands(appID, commands, rest.WithCtx(regCtx))
-	cancel()
-	if err != nil {
-		a.logf("discord: register global slash commands: %v", err)
+	ok := true
+	if !a.publishCommands(ctx, "global", func(regCtx context.Context) error {
+		_, err := client.Rest.SetGlobalCommands(appID, commands, rest.WithCtx(regCtx))
+		return err
+	}) {
+		ok = false
 	}
 	for _, guild := range guilds {
-		if guild.ID == 0 || guild.Unavailable {
+		// READY lists every guild as unavailable until its GUILD_CREATE
+		// arrives, and guild-scoped registration only needs the ID, so
+		// unavailable guilds are registered too. Skipping them left only the
+		// global set, which Discord propagates for up to an hour — the
+		// commands looked missing in the meantime.
+		if guild.ID == 0 {
 			continue
 		}
-		guildCtx, guildCancel := context.WithTimeout(context.WithoutCancel(nonNilCtx(ctx)), slashCommandRegisterTimeout)
-		_, err := client.Rest.SetGuildCommands(appID, guild.ID, commands, rest.WithCtx(guildCtx))
-		guildCancel()
-		if err != nil {
-			a.logf("discord: register slash commands in guild %s: %v", guild.ID, err)
+		guildID := guild.ID
+		if !a.publishCommands(ctx, "guild "+guildID.String(), func(regCtx context.Context) error {
+			_, err := client.Rest.SetGuildCommands(appID, guildID, commands, rest.WithCtx(regCtx))
+			return err
+		}) {
+			ok = false
 		}
 	}
+	return ok
+}
+
+// publishCommands runs one registration call, retrying transient failures
+// before giving up. Registration happens once per process; without the retry
+// a single failed REST call on a flaky start left the slash commands missing
+// until the gateway was restarted again.
+func (a *DiscordAdapter) publishCommands(ctx context.Context, label string, fn func(context.Context) error) bool {
+	for attempt := 1; attempt <= 3; attempt++ {
+		regCtx, cancel := context.WithTimeout(context.WithoutCancel(nonNilCtx(ctx)), slashCommandRegisterTimeout)
+		err := fn(regCtx)
+		cancel()
+		if err == nil {
+			return true
+		}
+		if attempt == 3 {
+			a.logf("discord: register %s slash commands: %v", label, err)
+			return false
+		}
+		delay := time.Duration(attempt) * a.registerRetryDelay
+		if delay <= 0 {
+			continue
+		}
+		select {
+		case <-time.After(delay):
+		case <-nonNilCtx(ctx).Done():
+			return false
+		}
+	}
+	return false
 }
 
 // preemptsArrivalQueue reports whether a native slash command answers without
