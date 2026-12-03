@@ -122,6 +122,54 @@ func TestSessionNewAdvertisesConfigOptions(t *testing.T) {
 	}
 }
 
+// TestConfigOptionsEmitLegacyAndCurrentIDs pins the dual id/configId wire
+// shape. ACP drafts moved the option identifier from "id" to "configId", and
+// T3 Code straddles both: session/new accepts either generation, but its
+// session/load result is decoded with the strict legacy schema, which requires
+// "id". A load response missing it fails the whole resume, which is how a
+// thread becomes unable to start turns after the app restarts.
+func TestConfigOptionsEmitLegacyAndCurrentIDs(t *testing.T) {
+	session := newConfigSession("sess-ids")
+	backend := &fakeBackend{
+		newFn: func(context.Context, string, []MCPServerSpec, PermissionFunc) (Session, error) {
+			return session, nil
+		},
+		loadFn: func(context.Context, string, string, []MCPServerSpec, PermissionFunc) (Session, error) {
+			return session, nil
+		},
+	}
+	p := newTestPeer(t, backend)
+	_ = p.mustInitialize(t)
+
+	res, rpcErr := p.call("session/new", SessionNewParams{Cwd: "/tmp"})
+	requireOK(t, rpcErr)
+	assertDualOptionIDs(t, res, "session/new")
+
+	loadRes, rpcErr := p.call("session/load", SessionLoadParams{SessionID: "sess-ids", Cwd: "/tmp"})
+	requireOK(t, rpcErr)
+	assertDualOptionIDs(t, loadRes, "session/load")
+}
+
+// assertDualOptionIDs checks every config option in a response carries both
+// "id" and "configId" with the same non-empty value.
+func assertDualOptionIDs(t *testing.T, raw []byte, label string) {
+	t.Helper()
+	var shape struct {
+		ConfigOptions []map[string]any `json:"configOptions"`
+	}
+	mustUnmarshal(t, raw, &shape)
+	if len(shape.ConfigOptions) == 0 {
+		t.Fatalf("%s carried no configOptions", label)
+	}
+	for _, option := range shape.ConfigOptions {
+		id, _ := option["id"].(string)
+		configID, _ := option["configId"].(string)
+		if id == "" || configID == "" || id != configID {
+			t.Fatalf("%s option id=%q configId=%q, want both equal and non-empty: %v", label, id, configID, option)
+		}
+	}
+}
+
 // TestSetConfigOptionAppliesAndNotifies pins the request path: the option is
 // applied through the provider, the response carries the refreshed list, and
 // a config_option_update notification follows.

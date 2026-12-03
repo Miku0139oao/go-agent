@@ -345,6 +345,34 @@ type SessionConfigOption struct {
 	Options      []SessionConfigOptionValue `json:"options"`
 }
 
+// MarshalJSON emits the option under both the current "configId" key and the
+// legacy "id" key. ACP drafts moved from id to configId, and clients straddle
+// both generations: T3 Code decodes session/new with either shape but decodes
+// the session/load result with the strict legacy schema, which requires "id".
+// Emitting both keeps one response valid for both generations.
+func (o SessionConfigOption) MarshalJSON() ([]byte, error) {
+	type wireOption struct {
+		ID           string                     `json:"id"`
+		ConfigID     string                     `json:"configId"`
+		Name         string                     `json:"name"`
+		Description  string                     `json:"description,omitempty"`
+		Category     string                     `json:"category,omitempty"`
+		Type         string                     `json:"type"`
+		CurrentValue string                     `json:"currentValue"`
+		Options      []SessionConfigOptionValue `json:"options"`
+	}
+	return json.Marshal(wireOption{
+		ID:           o.ConfigID,
+		ConfigID:     o.ConfigID,
+		Name:         o.Name,
+		Description:  o.Description,
+		Category:     o.Category,
+		Type:         o.Type,
+		CurrentValue: o.CurrentValue,
+		Options:      o.Options,
+	})
+}
+
 // SessionSetConfigOptionParams is the session/set_config_option request
 // payload. Value is a JSON string for the select options this server
 // advertises; object forms ({"value": ...} / {"id": ...}) are also accepted.
