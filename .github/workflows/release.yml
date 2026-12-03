@@ -57,6 +57,16 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Attach installer script
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Keeps releases/latest/download/install.ps1 resolvable on every
+          # release, which is the documented irm one-liner URL.
+          gh release upload "$TAG" install.ps1 --clobber --repo "$GITHUB_REPOSITORY"
+
   docker:
     name: docker image
     runs-on: ubuntu-latest
