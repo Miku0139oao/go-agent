@@ -37,11 +37,13 @@ const (
 	StopRefused   = "refused"
 )
 
-// AgentName and AgentVersion identify this agent in initialize responses.
-const (
-	AgentName    = "go-agent"
-	AgentVersion = "0.1.0"
-)
+// AgentName identifies this agent in initialize responses.
+const AgentName = "go-agent"
+
+// AgentVersion is the version reported in initialize responses. The CLI sets it
+// from the build version so clients (and their logs) can tell builds apart
+// instead of seeing a constant that never matches the binary.
+var AgentVersion = "0.1.0"
 
 // PermissionDecision is the backend-facing outcome of a permission request.
 // It intentionally differs from the ACP option IDs clients send back.
