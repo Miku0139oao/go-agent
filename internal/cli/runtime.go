@@ -120,6 +120,12 @@ type Runtime struct {
 
 	runnerMu sync.Mutex
 	runners  []*agent.SessionRunner
+
+	// closeMu guards closed, making Close idempotent: commands defer Close
+	// and the gateway's shutdown path also closes explicitly with its own
+	// deadline.
+	closeMu sync.Mutex
+	closed  bool
 }
 
 func (rt *Runtime) addWarning(msg string) {
@@ -950,10 +956,33 @@ func (rt *Runtime) StartCurator(ctx context.Context) {
 	}()
 }
 
-// Close releases background processes, MCP sessions and the store.
+// Close releases background processes, MCP sessions and the store. It uses a
+// 10-second budget for background waits; the gateway uses CloseWithContext to
+// share its single shutdown deadline instead.
 func (rt *Runtime) Close() error {
+	return rt.CloseWithContext(nil)
+}
+
+// CloseWithContext releases background processes, MCP sessions, the store and
+// the profile home lock. ctx bounds every wait (background reviewers, the
+// embedding indexer, the curator); a nil ctx keeps the historical 10-second
+// budget. Close is idempotent: the deferred call in a command and an explicit
+// shutdown call may both run.
+func (rt *Runtime) CloseWithContext(ctx context.Context) error {
 	if rt == nil {
 		return nil
+	}
+	rt.closeMu.Lock()
+	if rt.closed {
+		rt.closeMu.Unlock()
+		return nil
+	}
+	rt.closed = true
+	rt.closeMu.Unlock()
+	if ctx == nil {
+		var cancelShutdown context.CancelFunc
+		ctx, cancelShutdown = context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelShutdown()
 	}
 	rt.procMu.Lock()
 	pms := append([]*tools.ProcessManager(nil), rt.procManagers...)
@@ -968,23 +997,21 @@ func (rt *Runtime) Close() error {
 	runners := append([]*agent.SessionRunner(nil), rt.runners...)
 	rt.runners = nil
 	rt.runnerMu.Unlock()
-	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancelShutdown()
 	for _, runner := range runners {
 		if runner != nil {
-			_ = runner.ShutdownBackground(shutdownCtx)
+			_ = runner.ShutdownBackground(ctx)
 		}
 	}
 
 	// Stop the embedding indexer before closing SQLite so it cannot write to a
 	// closed database.
-	_ = rt.stopEmbeddings(shutdownCtx)
+	_ = rt.stopEmbeddings(ctx)
 
 	var errs []error
 	// The curator may still be writing skill flags/audit rows: cancel and wait
 	// for any in-flight pass before closing SQLite.
 	if rt.Curator != nil {
-		if err := rt.Curator.Close(shutdownCtx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if err := rt.Curator.Close(ctx); err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			errs = append(errs, fmt.Errorf("curator: %w", err))
 		}
 	}

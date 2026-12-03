@@ -2668,20 +2668,21 @@ func (r *Router) commandStatus(ctx context.Context, ch *chatState) string {
 	effort := strings.ToLower(strings.TrimSpace(r.configFor(res).ReasoningEffort))
 	if runner == nil {
 		cfg := r.configFor(res)
-		return fmt.Sprintf("No active session yet.\nProvider: %s / %s\nApproval mode: %s\nReasoning effort: %s",
-			cfg.Provider, cfg.Model, mode, effortLabel(effort))
+		return fmt.Sprintf("No active session yet.\nProfile: %s\nProvider: %s / %s\nApproval mode: %s\nReasoning effort: %s",
+			res.ProfileName(), cfg.Provider, cfg.Model, mode, effortLabel(effort))
 	}
 	stats, err := runner.Stats(ctx)
 	if err != nil {
 		return "Could not read session stats: " + err.Error()
 	}
-	return formatStatus(stats, mode, runner.ReasoningEffort())
+	return formatStatus(stats, res.ProfileName(), mode, runner.ReasoningEffort())
 }
 
 // formatStatus renders an agent.SessionStats block.
-func formatStatus(stats agent.SessionStats, mode tools.ApprovalMode, effort string) string {
+func formatStatus(stats agent.SessionStats, profile string, mode tools.ApprovalMode, effort string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Session: %s (%s)\n", shortSessionID(stats.SessionID), stats.Source)
+	fmt.Fprintf(&b, "Profile: %s\n", profile)
 	fmt.Fprintf(&b, "Provider: %s / %s\n", stats.Provider, stats.Model)
 	fmt.Fprintf(&b, "Tokens: in %d, out %d, cache read %d (%.0f%% cached)\n",
 		stats.InputTokens, stats.OutputTokens, stats.CacheReadTokens, stats.CacheHitRate*100)

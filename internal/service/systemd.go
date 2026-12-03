@@ -15,8 +15,9 @@ func (m *Manager) systemdUnitPath() string {
 }
 
 // systemdUnit renders the --user unit. Restart=on-failure gives crash
-// recovery, and TimeoutStopSec is longer than the router's 15s drain so
-// systemd does not SIGKILL a graceful shutdown.
+// recovery. TimeoutStopSec=60 leaves headroom over the gateway's single
+// 45-second shutdown budget (router drain, scheduler, webhook, profile
+// close, store close), so systemd never SIGKILLs a graceful shutdown.
 func (m *Manager) systemdUnit() string {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
@@ -30,7 +31,7 @@ func (m *Manager) systemdUnit() string {
 	fmt.Fprintf(&b, "Environment=%s\n", systemdQuote("GO_AGENT_HOME="+m.home))
 	b.WriteString("Restart=on-failure\n")
 	b.WriteString("RestartSec=5\n")
-	b.WriteString("TimeoutStopSec=25\n\n")
+	b.WriteString("TimeoutStopSec=60\n\n")
 	b.WriteString("[Install]\n")
 	b.WriteString("WantedBy=default.target\n")
 	return b.String()
