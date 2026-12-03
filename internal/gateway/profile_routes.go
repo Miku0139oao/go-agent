@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"sort"
 	"strings"
 
@@ -9,6 +10,46 @@ import (
 
 	"github.com/Miku0139oao/go-agent/internal/config"
 )
+
+// ErrRouteUnmatched reports that the chat matched no enabled profile route and
+// the unmatched policy is "deny": the message is dropped without a reply (the
+// router logs a warning). It is deliberately distinct from ErrProfileUnavailable
+// so an unmatched chat never gets the "profile unavailable" notice meant for a
+// broken route.
+var ErrRouteUnmatched = errors.New("no profile route matches this chat")
+
+// ErrProfileUnavailable wraps every failure to serve a matched route: the
+// profile home is missing, locked by another process, over capacity, has no
+// sandbox, or failed to load. The router never falls back to the primary home;
+// it logs the cause and tells the chat, rate-limited, to contact the operator.
+var ErrProfileUnavailable = errors.New("the routed profile is unavailable")
+
+// profileCommandsNeedingResources lists the slash commands that must resolve a
+// profile before they run (§3.6). Everything else — /stop, /steer, /help,
+// /yolo, /effort and the approval replies — answers immediately, even while a
+// profile is cold-loading or unavailable.
+var profileCommandsNeedingResources = map[string]bool{
+	"/status":   true,
+	"/model":    true,
+	"/new":      true,
+	"/reset":    true,
+	"/compress": true,
+	"/skills":   true,
+	"/memory":   true,
+	"/mcp":      true,
+	"/skill":    true,
+	"/btw":      true,
+	"/clear":    true,
+	"/undo":     true,
+	"/export":   true,
+	"/retry":    true,
+}
+
+// commandNeedsProfileResources reports whether the slash command (lowercased,
+// with leading slash) must resolve its chat's profile first.
+func commandNeedsProfileResources(cmd string) bool {
+	return profileCommandsNeedingResources[strings.ToLower(strings.TrimSpace(cmd))]
+}
 
 // RouteIdentity is one inbound event's routing identity (§3.1): the platform
 // plus candidate IDs for the chat and the sender, most actual first. Adapters
