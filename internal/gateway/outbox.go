@@ -192,6 +192,14 @@ func (r *Router) enqueueOutbox(ctx context.Context, e store.OutboxEntry) (int64,
 // deliverNow claims the row by id and performs one attempt, then records the
 // outcome. A claim miss (another claimer owns delivery) is a success no-op.
 func (r *Router) deliverNow(ctx context.Context, id int64) error {
+	_, err := r.deliverNowOutcome(ctx, id)
+	return err
+}
+
+// deliverNowOutcome is deliverNow plus whether the row reached a final state:
+// sent, or failed with no retries left. Callers that would otherwise never hear
+// about the failure (replyFinal) use it to fall back to a direct send.
+func (r *Router) deliverNowOutcome(ctx context.Context, id int64) (terminal bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -199,19 +207,20 @@ func (r *Router) deliverNow(ctx context.Context, id int64) error {
 	entry, ok, err := r.deliveryStore.ClaimOutbox(pctx, id, r.instanceID, r.now())
 	cancel()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !ok {
-		return nil
+		return false, nil
 	}
 	actx, acancel := context.WithTimeout(ctx, outboxFirstAttemptTimeout)
 	attemptErr := r.attemptOutboxEntry(actx, entry)
 	acancel()
-	r.finishAttempt(ctx, entry, attemptErr)
-	return attemptErr
+	return r.finishAttempt(ctx, entry, attemptErr), attemptErr
 }
 
-// attemptOutboxEntry performs one delivery attempt for a claimed row.
+// attemptOutboxEntry performs one delivery attempt for a claimed row. A row
+// whose answer was split into several chunks resumes at the first chunk not yet
+// delivered, so a retry after a partial failure never repeats earlier text.
 func (r *Router) attemptOutboxEntry(ctx context.Context, e store.OutboxEntry) error {
 	adapter, ok := r.Adapter(e.Platform)
 	if !ok {
@@ -231,24 +240,55 @@ func (r *Router) attemptOutboxEntry(ctx context.Context, e store.OutboxEntry) er
 	if len(chunks) == 0 {
 		chunks = []string{body}
 	}
-	if e.ReplyTo != "" {
-		if reply, ok := adapter.(ReplyAdapter); ok {
-			if err := reply.SendTextReply(ctx, target, e.ReplyTo, chunks[0]); err == nil {
-				for _, chunk := range chunks[1:] {
-					if strings.TrimSpace(chunk) == "" {
-						continue
-					}
-					if err := adapter.SendText(ctx, target, chunk); err != nil {
-						return err
-					}
-				}
-				return nil
-			}
-			// Reply sends can fail where plain sends succeed; fall through to
-			// the plain path exactly like the direct sendFinal does.
-		}
+	sent := e.SentChunks
+	if sent < 0 {
+		sent = 0
 	}
-	return adapter.SendText(ctx, target, body)
+	if sent >= len(chunks) {
+		// An earlier attempt delivered everything but died before recording it.
+		// Re-sending would duplicate the answer.
+		return nil
+	}
+	reply, canReply := adapter.(ReplyAdapter)
+	for i := sent; i < len(chunks); i++ {
+		if strings.TrimSpace(chunks[i]) == "" {
+			// Advance the cursor over an empty chunk instead of renumbering the
+			// rest, so a later resume still lines up with the chunker.
+			r.recordOutboxChunks(ctx, e, i+1)
+			continue
+		}
+		var err error
+		if i == 0 && e.ReplyTo != "" && canReply {
+			// Reply sends can fail where plain sends succeed; fall back to the
+			// plain path for this chunk exactly like the direct send.
+			if replyErr := reply.SendTextReply(ctx, target, e.ReplyTo, chunks[i]); replyErr == nil {
+				err = nil
+			} else {
+				err = adapter.SendText(ctx, target, chunks[i])
+			}
+		} else {
+			err = adapter.SendText(ctx, target, chunks[i])
+		}
+		if err != nil {
+			return err
+		}
+		r.recordOutboxChunks(ctx, e, i+1)
+	}
+	return nil
+}
+
+// recordOutboxChunks persists the chunk cursor after one successful send. A
+// failure here only risks repeating that chunk on a later retry, so it is
+// logged rather than failing a delivery that already reached the user.
+func (r *Router) recordOutboxChunks(ctx context.Context, e store.OutboxEntry, chunks int) {
+	if e.ID == 0 || r.deliveryStore == nil {
+		return
+	}
+	pctx, cancel := persistCtx(ctx)
+	defer cancel()
+	if err := r.deliveryStore.RecordOutboxChunks(pctx, e.ID, r.instanceID, chunks); err != nil {
+		r.logf("gateway: outbox: record sent chunks: %v", err)
+	}
 }
 
 // cleanupProgressMessage removes a progress message, falling back to editing
@@ -274,8 +314,9 @@ func (r *Router) cleanupProgressMessage(ctx context.Context, adapter Adapter, ta
 
 // finishAttempt records the outcome of one claimed attempt: sent on success,
 // a scheduled retry with exponential backoff while attempts remain, or a
-// terminal failure.
-func (r *Router) finishAttempt(ctx context.Context, e store.OutboxEntry, attemptErr error) {
+// terminal failure. It reports whether the row reached a final state, so a
+// caller that just performed the first attempt knows no retry will follow.
+func (r *Router) finishAttempt(ctx context.Context, e store.OutboxEntry, attemptErr error) bool {
 	settings := r.outboxSettings()
 	pctx, cancel := persistCtx(ctx)
 	defer cancel()
@@ -283,7 +324,7 @@ func (r *Router) finishAttempt(ctx context.Context, e store.OutboxEntry, attempt
 		if err := r.deliveryStore.CompleteOutbox(pctx, e.ID, r.instanceID, store.OutboxSent, "", r.now()); err != nil {
 			r.logf("gateway: outbox: mark sent: %v", err)
 		}
-		return
+		return true
 	}
 	msg := clipRunes(redact.Redact(attemptErr.Error()), outboxErrorMaxRunes)
 	if e.Attempts >= settings.maxAttempts {
@@ -291,12 +332,13 @@ func (r *Router) finishAttempt(ctx context.Context, e store.OutboxEntry, attempt
 		if err := r.deliveryStore.CompleteOutbox(pctx, e.ID, r.instanceID, store.OutboxFailed, msg, r.now()); err != nil {
 			r.logf("gateway: outbox: mark failed: %v", err)
 		}
-		return
+		return true
 	}
 	next := r.now().Add(outboxBackoff(e.Attempts, settings.retry, settings.maxBackoff))
 	if err := r.deliveryStore.CompleteOutbox(pctx, e.ID, r.instanceID, store.OutboxPending, msg, next); err != nil {
 		r.logf("gateway: outbox: schedule retry: %v", err)
 	}
+	return false
 }
 
 // maintainOutbox runs the store-only half of a worker tick: crash reset and
@@ -507,7 +549,13 @@ func (r *Router) deliverFinal(ctx context.Context, adapter Adapter, target Targe
 		r.logf("gateway: outbox: enqueue final: %v", err)
 		return false
 	}
-	if err := r.deliverNow(ctx, id); err != nil {
+	if terminal, err := r.deliverNowOutcome(ctx, id); err != nil {
+		if terminal {
+			// No retry will follow, so the answer is lost unless the caller
+			// falls back to a direct send.
+			r.logf("gateway: outbox: final delivery failed permanently: %v", err)
+			return false
+		}
 		r.logf("gateway: outbox: first final attempt failed (retry scheduled): %v", err)
 	}
 	return true

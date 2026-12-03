@@ -52,6 +52,10 @@ type OutboxEntry struct {
 	MessageID     string
 	Status        OutboxStatus
 	Attempts      int
+	// SentChunks counts how many leading chunks of Body have already been
+	// delivered. A retry resumes at SentChunks instead of resending the whole
+	// answer, so a failure on chunk 3 of 5 does not duplicate chunks 1-2.
+	SentChunks    int
 	NextAttemptAt time.Time
 	LastError     string
 	InstanceID    string
@@ -75,6 +79,7 @@ var outboxSchema = []string{
 		message_id      TEXT NOT NULL DEFAULT '',
 		status          TEXT NOT NULL,
 		attempts        INTEGER NOT NULL DEFAULT 0,
+		sent_chunks     INTEGER NOT NULL DEFAULT 0,
 		next_attempt_at DATETIME NOT NULL,
 		last_error      TEXT NOT NULL DEFAULT '',
 		instance_id     TEXT NOT NULL DEFAULT '',
@@ -86,8 +91,8 @@ var outboxSchema = []string{
 }
 
 const outboxColumns = `id, idem_key, platform, chat_id, user_id, kind, body, reply_to,
-	message_id, status, attempts, next_attempt_at, last_error, instance_id,
-	created_at, updated_at`
+	message_id, status, attempts, sent_chunks, next_attempt_at, last_error,
+	instance_id, created_at, updated_at`
 
 // ensureOutbox applies the outbox DDL. It must run before any transaction is
 // opened: the store uses a single pooled connection (SetMaxOpenConns(1)), so
@@ -96,12 +101,41 @@ const outboxColumns = `id, idem_key, platform, chat_id, user_id, kind, body, rep
 // first — reads included — so the schema also exists on :memory: databases
 // and legacy files opened before the table was introduced.
 func (s *Store) ensureOutbox(ctx context.Context) error {
+	s.outboxOnce.Do(func() {
+		s.outboxErr = s.applyOutboxSchema(ctx)
+	})
+	return s.outboxErr
+}
+
+// applyOutboxSchema creates the table and adds the columns introduced after the
+// first release. It must not use a transaction (see ensureOutbox's doc).
+func (s *Store) applyOutboxSchema(ctx context.Context) error {
 	for _, stmt := range outboxSchema {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("store: outbox schema: %w", err)
 		}
 	}
+	// Chunked-delivery progress (added after the table shipped): existing
+	// databases get the column here, new ones already have it.
+	for _, col := range outboxAddedColumns {
+		exists, err := columnExists(ctx, s.db, "gateway_outbox", col.name)
+		if err != nil {
+			return fmt.Errorf("store: outbox schema: %w", err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, col.ddl); err != nil {
+			return fmt.Errorf("store: outbox schema %s: %w", col.name, err)
+		}
+	}
 	return nil
+}
+
+// outboxAddedColumns are the gateway_outbox columns added after the table first
+// shipped. They are applied lazily because the table itself is lazy.
+var outboxAddedColumns = []struct{ name, ddl string }{
+	{"sent_chunks", `ALTER TABLE gateway_outbox ADD COLUMN sent_chunks INTEGER NOT NULL DEFAULT 0`},
 }
 
 // scanOutboxEntry reads one full row. DATETIME columns are scanned through
@@ -112,8 +146,8 @@ func scanOutboxEntry(scan func(dest ...any) error) (OutboxEntry, error) {
 	var next, created, updated sql.NullTime
 	if err := scan(
 		&e.ID, &e.IdemKey, &e.Platform, &e.ChatID, &e.UserID, &kind, &e.Body,
-		&e.ReplyTo, &e.MessageID, &status, &e.Attempts, &next, &e.LastError,
-		&e.InstanceID, &created, &updated,
+		&e.ReplyTo, &e.MessageID, &status, &e.Attempts, &e.SentChunks, &next,
+		&e.LastError, &e.InstanceID, &created, &updated,
 	); err != nil {
 		return OutboxEntry{}, err
 	}
@@ -293,6 +327,28 @@ func (s *Store) ClaimDueOutbox(ctx context.Context, instanceID string, now time.
 		return nil, err
 	}
 	return out, nil
+}
+
+// RecordOutboxChunks records how many leading chunks of a claimed row have
+// been delivered, so a retry resumes at that chunk instead of resending the
+// whole answer. The update is guarded by status=sending AND instance_id so a
+// row canceled by /clear or swept after a crash is never touched; zero rows
+// affected is not an error (the row was handled elsewhere).
+func (s *Store) RecordOutboxChunks(ctx context.Context, id int64, instanceID string, chunks int) error {
+	if err := s.ensureOutbox(ctx); err != nil {
+		return err
+	}
+	if chunks < 0 {
+		chunks = 0
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`UPDATE gateway_outbox
+		 SET sent_chunks = ?, updated_at = ?
+		 WHERE id = ? AND status = ? AND instance_id = ?`,
+		chunks, formatDBTime(time.Now()), id, string(OutboxSending), instanceID); err != nil {
+		return fmt.Errorf("store: record outbox chunks: %w", err)
+	}
+	return nil
 }
 
 // CompleteOutbox records the outcome of one claimed attempt. The update is
