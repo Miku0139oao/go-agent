@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"path/filepath"
 	"log"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1221,17 +1221,22 @@ func TestShutdownCanceledRunIsNotReportedAsFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunJobNow: %v", err)
 	}
-	if run.Status != "canceled" {
-		t.Fatalf("run status = %q, want canceled", run.Status)
+	if run.Status != "interrupted" {
+		t.Fatalf("run status = %q, want interrupted", run.Status)
 	}
 	if got := atomic.LoadInt32(&deliveries); got != 0 {
-		t.Fatalf("deliveries = %d, want 0 (a shutdown cancel must not notify)", got)
+		t.Fatalf("deliveries = %d, want 0 (a shutdown interrupt must not notify)", got)
 	}
 	persisted, err := st.GetCronJob(context.Background(), job.ID)
 	if err != nil {
 		t.Fatalf("GetCronJob: %v", err)
 	}
 	if persisted.NextRunAt == nil {
-		t.Fatal("job stopped rescheduling after a shutdown cancel")
+		t.Fatal("job stopped rescheduling after a shutdown interrupt")
+	}
+	// The interrupted occurrence must be retried right away, not skipped until
+	// the next scheduled slot: otherwise a restart silently swallows the work.
+	if !persisted.NextRunAt.Equal(base) {
+		t.Fatalf("next run = %v, want %v (retry the interrupted occurrence now)", persisted.NextRunAt, base)
 	}
 }
