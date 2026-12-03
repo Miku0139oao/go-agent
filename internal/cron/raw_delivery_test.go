@@ -464,6 +464,43 @@ func TestSchedulerRawOutputLimit(t *testing.T) {
 		}
 	})
 
+	t.Run("raw default cap is 20000", func(t *testing.T) {
+		// Pin the documented bound itself, not just "larger than wrapped": an
+		// unset RawOutputLimit must fall back to exactly 20000 runes.
+		if DefaultRawOutputLimit != 20000 {
+			t.Fatalf("DefaultRawOutputLimit = %d, want the documented 20000", DefaultRawOutputLimit)
+		}
+		st := newTestStore(t)
+		clock := newTestClock(time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC))
+		job := createRawJob(t, st, &store.CronJob{
+			Name: "overlong-raw", ScheduleType: ScheduleTypeCron, ScheduleExpr: "0 9 * * *",
+			Prompt: "p", DeliveryPlatform: "discord", DeliveryTarget: "chan-overlong",
+			DeliverRaw: rawBool(true),
+		})
+		capture := &deliveryCapture{}
+		overlong := strings.Repeat("z", DefaultRawOutputLimit+3000)
+		s := NewScheduler(st, func(context.Context, *store.CronJob) (string, error) {
+			return overlong, nil
+		}, capture.deliver, 0)
+		s.NowFunc = clock.Now
+		s.Logger = quietLogger()
+
+		if _, err := s.RunJobNow(context.Background(), job.ID); err != nil {
+			t.Fatalf("RunJobNow: %v", err)
+		}
+		messages, _, _ := capture.snapshot()
+		if len(messages) != 1 {
+			t.Fatalf("deliveries = %d, want 1", len(messages))
+		}
+		got := messages[0].message
+		if n := utf8.RuneCountInString(got); n != DefaultRawOutputLimit {
+			t.Fatalf("overlong raw output delivered %d runes, want the %d-rune cap", n, DefaultRawOutputLimit)
+		}
+		if !strings.HasSuffix(got, "…") {
+			t.Fatalf("overlong raw output is not marked truncated: %q", got[len(got)-3:])
+		}
+	})
+
 	t.Run("custom raw cap", func(t *testing.T) {
 		st := newTestStore(t)
 		clock := newTestClock(time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC))
