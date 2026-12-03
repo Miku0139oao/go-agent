@@ -1341,7 +1341,7 @@ func TestUsageCommandBySession(t *testing.T) {
 	for _, want := range []string{
 		"Usage by session", "SESSION", "TITLE", "HIT%",
 		first.ID[:8], second.ID[:8], "Fix the parser", "Deploy notes",
-		"(unattrib)", "40.0%", "0.0%", "Cache hit rate:",
+		"(unattrib)", "66.7%", "0.0%", "Cache hit rate:",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("usage --by-session missing %q:\n%s", want, out)

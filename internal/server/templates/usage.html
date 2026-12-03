@@ -5,7 +5,7 @@
   <div class="stat"><div class="label">API calls</div><div class="value">{{num .Today.Calls}}</div></div>
   <div class="stat"><div class="label">Input tokens</div><div class="value">{{num .Today.InputTokens}}</div></div>
   <div class="stat"><div class="label">Output tokens</div><div class="value">{{num .Today.OutputTokens}}</div></div>
-  <div class="stat"><div class="label">Cache hit rate</div><div class="value">{{pct .Today.CacheReadTokens .Today.InputTokens}}</div></div>
+  <div class="stat"><div class="label">Cache hit rate</div><div class="value">{{pct .Today.CacheReadTokens .Today.PromptTokens}}</div></div>
   <div class="stat"><div class="label">Estimated spend</div><div class="value">{{usd .Today.EstimatedUSD}}</div></div>
 </div>
 
@@ -28,7 +28,7 @@
       <td>{{num .OutputTokens}}</td>
       <td>{{num .CacheReadTokens}}</td>
       <td>{{num .CacheWriteTokens}}</td>
-      <td>{{pct .CacheReadTokens .InputTokens}}</td>
+      <td>{{pct .CacheReadTokens .PromptTokens}}</td>
       <td>{{usd .EstimatedUSD}}</td>
     </tr>
   {{end}}

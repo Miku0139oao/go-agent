@@ -125,3 +125,45 @@ func TestEstimateCostUSDByProviderNotModel(t *testing.T) {
 		t.Fatalf("exclusive-under-openai cost = %v, want %v", got, wantEdge)
 	}
 }
+
+func TestDeepSeekPricesUseOffPeakFloor(t *testing.T) {
+	// Aliases that all land on DeepSeek-V4.1-Flash must resolve to the
+	// off-peak (cheapest published) tier, with cache reads at 2% of a miss
+	// and no cache-write fee.
+	for _, model := range []string{
+		"deepseek-flash", "deepseek-v4-flash", "deepseek-v4.1-flash",
+		"deepseek/deepseek-v4.1-flash",
+	} {
+		price, ok := ResolveModelPrice(model, nil)
+		if !ok {
+			t.Fatalf("%s: no built-in price", model)
+		}
+		if price.Input != 0.15 || price.Output != 0.60 {
+			t.Fatalf("%s: price = %+v, want input 0.15 output 0.60", model, price)
+		}
+		if price.CacheRead != 0.003 {
+			t.Fatalf("%s: cache read = %v, want 0.003", model, price.CacheRead)
+		}
+		if price.CacheWrite != 0 {
+			t.Fatalf("%s: cache write = %v, want 0 (DeepSeek bills none)", model, price.CacheWrite)
+		}
+	}
+
+	// 1M prompt tokens at 92% cache hit plus 30k output.
+	u := Usage{InputTokens: 1_000_000, CacheReadTokens: 920_000, OutputTokens: 30_000}
+	want := 80_000*0.15/1e6 + 920_000*0.003/1e6 + 30_000*0.60/1e6
+	if got := EstimateCostUSD("custom", "deepseek-v4.1-flash", u, nil); math.Abs(got-want) > 1e-12 {
+		t.Fatalf("deepseek cost = %v, want %v", got, want)
+	}
+}
+
+func TestPromptTokensNormalization(t *testing.T) {
+	openai := Usage{InputTokens: 1000, CacheReadTokens: 900}
+	if got := EffectivePromptTokens("custom", openai); got != 1000 {
+		t.Fatalf("inclusive prompt total = %d, want 1000", got)
+	}
+	anthropic := Usage{InputTokens: 100, CacheReadTokens: 800, CacheCreationTokens: 100}
+	if got := EffectivePromptTokens("anthropic", anthropic); got != 1000 {
+		t.Fatalf("exclusive prompt total = %d, want 1000", got)
+	}
+}

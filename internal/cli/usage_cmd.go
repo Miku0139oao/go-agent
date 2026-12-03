@@ -82,11 +82,12 @@ func runUsage(cmd *cobra.Command, today, month, bySource, bySession bool) error 
 			fmt.Fprintf(out, "%-10s %-24s %7d %12d %12d %12d %12d %7s %10.4f %s\n",
 				id, clip(dash(row.Title), 24), row.Calls, row.InputTokens, row.OutputTokens,
 				row.CacheReadTokens, row.CacheWriteTokens,
-				cacheHitRateValues(row.InputTokens, row.CacheReadTokens), row.EstimatedUSD, last)
+				cacheHitRateValues(row.PromptTokens, row.CacheReadTokens), row.EstimatedUSD, last)
 			total.Calls += row.Calls
 			total.InputTokens += row.InputTokens
 			total.OutputTokens += row.OutputTokens
 			total.CacheReadTokens += row.CacheReadTokens
+			total.PromptTokens += row.PromptTokens
 			total.CacheWriteTokens += row.CacheWriteTokens
 			total.EstimatedUSD += row.EstimatedUSD
 		}
@@ -113,6 +114,7 @@ func runUsage(cmd *cobra.Command, today, month, bySource, bySession bool) error 
 			total.InputTokens += row.InputTokens
 			total.OutputTokens += row.OutputTokens
 			total.CacheReadTokens += row.CacheReadTokens
+			total.PromptTokens += row.PromptTokens
 			total.CacheWriteTokens += row.CacheWriteTokens
 			total.EstimatedUSD += row.EstimatedUSD
 		}
@@ -148,15 +150,17 @@ func printUsageRow(out io.Writer, source string, row store.UsageTotals) {
 		source, row.Calls, row.InputTokens, row.OutputTokens, row.CacheReadTokens, row.CacheWriteTokens, row.EstimatedUSD)
 }
 
-// cacheHitRate renders cache_read / (input + cache_read).
+// cacheHitRate renders cache_read / prompt_total, where prompt_total is the
+// normalized prompt size from the store (see store.promptTokensSQL). Dividing
+// by input_tokens alone halves the rate for OpenAI-compatible adapters, whose
+// prompt_tokens already include the cached part.
 func cacheHitRate(t store.UsageTotals) string {
-	return cacheHitRateValues(t.InputTokens, t.CacheReadTokens)
+	return cacheHitRateValues(t.PromptTokens, t.CacheReadTokens)
 }
 
-func cacheHitRateValues(input, cacheRead int) string {
-	denom := input + cacheRead
-	if denom <= 0 {
+func cacheHitRateValues(promptTokens, cacheRead int) string {
+	if promptTokens <= 0 {
 		return "n/a"
 	}
-	return fmt.Sprintf("%.1f%%", float64(cacheRead)*100/float64(denom))
+	return fmt.Sprintf("%.1f%%", float64(cacheRead)*100/float64(promptTokens))
 }
