@@ -1186,3 +1186,52 @@ func TestSchedulerCrossProcessClaimRunsJobOnce(t *testing.T) {
 		t.Fatalf("got %d run rows, want 1", len(runs))
 	}
 }
+
+func TestShutdownCanceledRunIsNotReportedAsFailure(t *testing.T) {
+	st := newTestStore(t)
+	base := time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
+	next := base
+	job := &store.CronJob{
+		Name: "mn-dc", ScheduleType: ScheduleTypeCron, ScheduleExpr: "*/1 * * * *",
+		Script: "poll.sh", Enabled: true, NextRunAt: &next,
+		DeliveryPlatform: "whatsapp", DeliveryTarget: "242@lid",
+	}
+	if err := st.CreateCronJob(context.Background(), job); err != nil {
+		t.Fatalf("CreateCronJob: %v", err)
+	}
+
+	var deliveries int32
+	s := NewScheduler(st, func(context.Context, *store.CronJob) (string, error) {
+		t.Fatal("script job must not reach the agent executor")
+		return "", nil
+	}, func(context.Context, string, string, string) error {
+		atomic.AddInt32(&deliveries, 1)
+		return nil
+	}, time.Minute)
+	s.Logger = quietLogger()
+	s.NowFunc = func() time.Time { return base }
+	// The script runner reports the shutdown cancellation the shell produced.
+	s.RunCommand = func(context.Context, *store.CronJob, string) (string, int, error) {
+		return "", 0, context.Canceled
+	}
+	// Start's context is canceled: the scheduler is shutting down.
+	s.stopping.Store(true)
+
+	run, err := s.RunJobNow(context.Background(), job.ID)
+	if err != nil {
+		t.Fatalf("RunJobNow: %v", err)
+	}
+	if run.Status != "canceled" {
+		t.Fatalf("run status = %q, want canceled", run.Status)
+	}
+	if got := atomic.LoadInt32(&deliveries); got != 0 {
+		t.Fatalf("deliveries = %d, want 0 (a shutdown cancel must not notify)", got)
+	}
+	persisted, err := st.GetCronJob(context.Background(), job.ID)
+	if err != nil {
+		t.Fatalf("GetCronJob: %v", err)
+	}
+	if persisted.NextRunAt == nil {
+		t.Fatal("job stopped rescheduling after a shutdown cancel")
+	}
+}
