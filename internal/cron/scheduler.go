@@ -40,6 +40,12 @@ const (
 	DefaultMaxConcurrentJobs = 4
 	// DefaultOutputSummaryLimit caps the output summary persisted per run.
 	DefaultOutputSummaryLimit = 4000
+	// DefaultRawOutputLimit caps the stored and delivered output of a raw-mode
+	// run. Raw delivery exists to relay a job's output verbatim, so the
+	// wrapped-mode 4000-rune summary would routinely cut notifications; the
+	// larger bound still keeps a runaway job's output from filling the chat
+	// and the database.
+	DefaultRawOutputLimit = 20000
 )
 
 // RetryBackoffs are the waits before each retry of a transiently failing job
@@ -252,6 +258,36 @@ func truncateSummary(s string, limit int) string {
 	return string(runes[:limit-1]) + "…"
 }
 
+// FormatRawDeliveryMessage renders a raw-mode delivery. A successful run is
+// delivered exactly as produced (trimmed), with no wrapper, status line or
+// timestamp. A failed run is still delivered, prefixed with an explicit
+// failure notice so it cannot be mistaken for a normal result. An empty
+// message means there is nothing to send.
+func FormatRawDeliveryMessage(job *store.CronJob, run *store.CronRun) string {
+	if job == nil || run == nil {
+		return ""
+	}
+	output := strings.TrimSpace(run.OutputSummary)
+	if strings.EqualFold(strings.TrimSpace(run.Status), "error") {
+		name := strings.TrimSpace(job.Name)
+		if name == "" {
+			name = job.ID
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "⚠️ 工作失敗：%s", name)
+		if errText := strings.TrimSpace(run.Error); errText != "" {
+			b.WriteString("\n")
+			b.WriteString(errText)
+		}
+		if output != "" {
+			b.WriteString("\n\n")
+			b.WriteString(output)
+		}
+		return b.String()
+	}
+	return output
+}
+
 // Scheduler polls the store for due cron jobs and executes them with bounded
 // concurrency. A job that is still running is never launched a second time,
 // even if it outlives several poll intervals.
@@ -285,8 +321,17 @@ type Scheduler struct {
 	// DefaultMaxConcurrentJobs when <= 0.
 	MaxConcurrent int
 	// OutputSummaryLimit caps the stored summary length. Defaults to
-	// DefaultOutputSummaryLimit when <= 0.
+	// DefaultOutputSummaryLimit when <= 0. Raw-mode runs use RawOutputLimit
+	// instead.
 	OutputSummaryLimit int
+	// DefaultDeliverRaw selects raw delivery for jobs that leave their own
+	// deliver_raw unset (config: cron.deliver_raw). False keeps the wrapped
+	// "Scheduled job ... finished" notification.
+	DefaultDeliverRaw bool
+	// RawOutputLimit caps the stored summary (and therefore the delivered
+	// text) of a raw-mode run, in runes. Defaults to DefaultRawOutputLimit
+	// when <= 0.
+	RawOutputLimit int
 	// NowFunc supplies the current time. Defaults to time.Now. Set it before
 	// starting the scheduler to make run timing deterministic in tests.
 	NowFunc func() time.Time
@@ -345,6 +390,22 @@ func (s *Scheduler) outputLimit() int {
 		return s.OutputSummaryLimit
 	}
 	return DefaultOutputSummaryLimit
+}
+
+// rawDelivery reports whether a job's results are delivered verbatim. An
+// explicit per-job setting wins over the scheduler default (cron.deliver_raw).
+func (s *Scheduler) rawDelivery(job *store.CronJob) bool {
+	if job != nil && job.DeliverRaw != nil {
+		return *job.DeliverRaw
+	}
+	return s.DefaultDeliverRaw
+}
+
+func (s *Scheduler) rawOutputLimit() int {
+	if s.RawOutputLimit > 0 {
+		return s.RawOutputLimit
+	}
+	return DefaultRawOutputLimit
 }
 
 func (s *Scheduler) logf(format string, args ...any) {
@@ -538,7 +599,14 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 	if job.DeliverAttachments && !job.NoAgent && strings.TrimSpace(job.Script) == "" && execErr == nil && !skipped {
 		mediaFiles, output = ExtractMediaDirectives(output)
 	}
-	if summary := truncateSummary(output, s.outputLimit()); summary != "" {
+	// Raw delivery relays the output verbatim, so it gets the larger raw cap;
+	// wrapped delivery keeps the historical summarization limit.
+	raw := s.rawDelivery(job)
+	limit := s.outputLimit()
+	if raw {
+		limit = s.rawOutputLimit()
+	}
+	if summary := truncateSummary(output, limit); summary != "" {
 		run.OutputSummary = summary
 	}
 	switch {
@@ -618,7 +686,17 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		strings.TrimSpace(job.DeliveryPlatform) != "" &&
 		strings.TrimSpace(job.DeliveryTarget) != "" {
 		message := FormatDeliveryMessage(job, run)
-		if derr := s.Deliver(ctx, job.DeliveryPlatform, job.DeliveryTarget, message); derr != nil {
+		if raw {
+			message = FormatRawDeliveryMessage(job, run)
+		}
+		if strings.TrimSpace(message) == "" {
+			// Raw delivery adds no wrapper, so a successful run whose text is
+			// empty after MEDIA: lines were stripped has nothing to say. Its
+			// attachments still go out, with an empty caption.
+			if len(mediaFiles) > 0 {
+				s.deliverJobFiles(ctx, job, "", mediaFiles)
+			}
+		} else if derr := s.Deliver(ctx, job.DeliveryPlatform, job.DeliveryTarget, message); derr != nil {
 			// Delivery problems are reported but never fail the run.
 			s.logf("cron: deliver job %s to %s/%s: %v", job.ID, job.DeliveryPlatform, job.DeliveryTarget, derr)
 		} else if len(mediaFiles) > 0 {
