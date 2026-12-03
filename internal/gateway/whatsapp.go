@@ -622,6 +622,45 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 	if imageEligible {
 		images = a.downloadWhatsAppImage(ctx, evt.Message.GetImageMessage(), mimeType)
 	}
+	if sticker := evt.Message.GetStickerMessage(); sticker != nil {
+		// A sticker carries no text of its own; without the note the message
+		// would be dropped as non-text. Its declared emojis (or the
+		// accessibility label AI stickers carry) give the model something to
+		// read. Static webp stickers ride along as images; animated ones
+		// cannot be decoded by the model APIs here.
+		label := strings.Join(strings.Fields(sticker.GetEmojis()), " ")
+		if label == "" {
+			label = strings.Join(strings.Fields(sticker.GetAccessibilityLabel()), " ")
+		}
+		if r := []rune(label); len(r) > 80 {
+			label = string(r[:80]) + "…"
+		}
+		kind := "sticker"
+		if sticker.GetIsAnimated() {
+			kind = "animated sticker"
+		}
+		note := "[" + kind + "]"
+		if label != "" {
+			note = "[" + kind + ": " + label + "]"
+		}
+		if strings.TrimSpace(text) == "" {
+			text = note
+		} else {
+			text = strings.TrimSpace(text) + "\n\n" + note
+		}
+		if stickerMIME, ok := eligibleWhatsAppSticker(sticker); ok {
+			images = append(images, a.downloadWhatsAppSticker(ctx, sticker, stickerMIME)...)
+		}
+	}
+	if quoted := whatsAppQuotedContext(evt.Message, ownJID, ownLID); quoted != "" {
+		// A quote-reply carries its target in contextInfo; without this the
+		// agent sees only "what about this?" with no referent.
+		if strings.TrimSpace(text) == "" {
+			text = quoted
+		} else {
+			text = quoted + "\n" + strings.TrimSpace(text)
+		}
+	}
 	if audioMIME, ok := eligibleWhatsAppAudio(evt.Message); ok {
 		if note := a.transcribeWhatsAppAudio(ctx, evt.Message.GetAudioMessage(), audioMIME); note != "" {
 			if strings.TrimSpace(text) == "" {
@@ -1025,6 +1064,97 @@ func extractWhatsAppText(msg *waE2E.Message) string {
 	return ""
 }
 
+// whatsAppContextInfo returns the message's quote-reply context, if any.
+func whatsAppContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
+	if msg == nil {
+		return nil
+	}
+	if ext := msg.GetExtendedTextMessage(); ext != nil {
+		return ext.GetContextInfo()
+	}
+	if img := msg.GetImageMessage(); img != nil {
+		return img.GetContextInfo()
+	}
+	if sticker := msg.GetStickerMessage(); sticker != nil {
+		return sticker.GetContextInfo()
+	}
+	if audio := msg.GetAudioMessage(); audio != nil {
+		return audio.GetContextInfo()
+	}
+	if video := msg.GetVideoMessage(); video != nil {
+		return video.GetContextInfo()
+	}
+	return msg.GetDocumentMessage().GetContextInfo()
+}
+
+// whatsAppQuotedSnippet renders the interesting part of a quoted message:
+// its text, an image caption, or a bracketed placeholder for media.
+func whatsAppQuotedSnippet(msg *waE2E.Message) string {
+	if msg == nil {
+		return ""
+	}
+	if conv := strings.TrimSpace(msg.GetConversation()); conv != "" {
+		return conv
+	}
+	if ext := msg.GetExtendedTextMessage(); ext != nil {
+		if text := strings.TrimSpace(ext.GetText()); text != "" {
+			return text
+		}
+	}
+	if img := msg.GetImageMessage(); img != nil {
+		if caption := strings.TrimSpace(img.GetCaption()); caption != "" {
+			return caption
+		}
+		return "[image]"
+	}
+	if msg.GetStickerMessage() != nil {
+		return "[sticker]"
+	}
+	if msg.GetAudioMessage() != nil {
+		return "[audio]"
+	}
+	if msg.GetVideoMessage() != nil {
+		return "[video]"
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		if name := strings.TrimSpace(doc.GetFileName()); name != "" {
+			return "[document: " + name + "]"
+		}
+		return "[document]"
+	}
+	return ""
+}
+
+// whatsAppQuotedContext renders a quote-reply's target as a one-line note the
+// agent can interpret, so "this" and "that" in the reply have a referent.
+// WhatsApp usually embeds the quoted message; without it only the fact that
+// this is a reply is recorded.
+func whatsAppQuotedContext(msg *waE2E.Message, ownJID, ownLID types.JID) string {
+	info := whatsAppContextInfo(msg)
+	if info == nil {
+		return ""
+	}
+	snippet := strings.Join(strings.Fields(whatsAppQuotedSnippet(info.GetQuotedMessage())), " ")
+	if snippet == "" {
+		if strings.TrimSpace(info.GetStanzaID()) == "" {
+			return ""
+		}
+		return "[replying to an earlier message]"
+	}
+	if r := []rune(snippet); len(r) > 400 {
+		snippet = string(r[:399]) + "…"
+	}
+	target := "a message"
+	if p, err := types.ParseJID(info.GetParticipant()); err == nil && p.User != "" {
+		if sameJID(p, ownJID) || sameJID(p, ownLID) {
+			target = "the bot's message"
+		} else {
+			target = "the user's message"
+		}
+	}
+	return "[replying to " + target + ": \"" + snippet + "\"]"
+}
+
 // eligibleWhatsAppImage reports whether msg carries an image worth downloading:
 // a supported MIME type no larger than MaxImageBytesPerFile. The caption is
 // returned so it can serve as the message text.
@@ -1066,6 +1196,53 @@ func (a *WhatsAppAdapter) downloadWhatsAppImage(ctx context.Context, img *waE2E.
 	}
 	if len(data) > MaxImageBytesPerFile {
 		a.warnf("whatsapp: image exceeds %d bytes; skipped", MaxImageBytesPerFile)
+		return nil
+	}
+	return []ImageAttachment{{MIMEType: mimeType, Data: data}}
+}
+
+// eligibleWhatsAppSticker reports whether a sticker can be handed to the model
+// as a still image: a non-animated, supported image type within the image size
+// cap. Animated stickers (and anything too large) only contribute a text note.
+func eligibleWhatsAppSticker(sticker *waE2E.StickerMessage) (string, bool) {
+	if sticker == nil || sticker.GetIsAnimated() {
+		return "", false
+	}
+	mimeType := NormalizeImageMIME(sticker.GetMimetype())
+	if mimeType == "" {
+		mimeType = "image/webp"
+	}
+	if !IsSupportedImageMIME(mimeType) {
+		return "", false
+	}
+	if sticker.GetFileLength() > MaxImageBytesPerFile {
+		return "", false
+	}
+	return mimeType, true
+}
+
+// downloadWhatsAppSticker fetches one sticker. Failures are non-fatal: the
+// "[sticker]" note already keeps the message visible to the agent.
+func (a *WhatsAppAdapter) downloadWhatsAppSticker(ctx context.Context, sticker *waE2E.StickerMessage, mimeType string) []ImageAttachment {
+	if sticker == nil {
+		return nil
+	}
+	a.mu.Lock()
+	client := a.client
+	a.mu.Unlock()
+	if client == nil {
+		return nil
+	}
+	data, err := client.Download(ctx, sticker)
+	if err != nil {
+		a.warnf("whatsapp: download sticker: %v", err)
+		return nil
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	if len(data) > MaxImageBytesPerFile {
+		a.warnf("whatsapp: sticker exceeds %d bytes; skipped", MaxImageBytesPerFile)
 		return nil
 	}
 	return []ImageAttachment{{MIMEType: mimeType, Data: data}}
