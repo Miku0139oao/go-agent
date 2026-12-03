@@ -1954,16 +1954,25 @@ func effortPromptDirective(level string) string {
 }
 
 // systemPromptForEffort returns the base system prompt plus the effort
-// directive for the given level. The runner appends it to every request so the
+// directive for the given level and, while the session guard is in plan mode,
+// the plan-mode directive. The runner appends it to every request so the
 // setting reaches models whose provider ignores the wire parameter. Callers
 // inside a turn hold r.mu; the base prompt itself is immutable after
 // construction.
 func (r *SessionRunner) systemPromptForEffort(level string) string {
+	prompt := r.systemPrompt
 	if d := effortPromptDirective(level); d != "" {
-		return r.systemPrompt + "\n\n" + d
+		prompt += "\n\n" + d
 	}
-	return r.systemPrompt
+	if r.cfg.Guard != nil && r.cfg.Guard.Mode() == tools.ApprovalPlan {
+		prompt += "\n\n" + planModePromptDirective
+	}
+	return prompt
 }
+
+// planModePromptDirective tells the model it is in read-only plan mode so it
+// investigates and proposes instead of trying to act.
+const planModePromptDirective = "Plan mode is active: you are read-only. Investigate the task with read_file, search_files, web tools and read-only shell commands (ls, cat, grep, git status/diff/log, ...). Do not write or patch files, do not run tests, builds or anything else with side effects — those tools refuse in this mode. Finish the turn with a concise, ordered plan the user can approve; the user leaves plan mode to execute it."
 
 // SetContextWindowOverride pins this runner's context window in tokens,
 // overriding the configuration's model lookup. Zero clears the override so the

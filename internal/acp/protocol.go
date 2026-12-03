@@ -77,7 +77,23 @@ const (
 	UpdateAgentThoughtChunk = "agent_thought_chunk"
 	UpdateToolCall          = "tool_call"
 	UpdateToolCallUpdate    = "tool_call_update"
+	// UpdateConfigOption carries a refreshed []SessionConfigOption list after a
+	// configuration change.
+	UpdateConfigOption = "config_option_update"
 )
+
+// Session config option categories. Clients such as T3 Code drive their model
+// picker from category "model", their reasoning-effort control from
+// "thought_level", and their mode picker from "mode".
+const (
+	ConfigCategoryMode         = "mode"
+	ConfigCategoryModel        = "model"
+	ConfigCategoryThoughtLevel = "thought_level"
+)
+
+// ConfigOptionTypeSelect is the only config option type emitted; every option
+// is a single-choice list.
+const ConfigOptionTypeSelect = "select"
 
 // Tool call kinds.
 const (
@@ -271,6 +287,10 @@ type SessionNewParams struct {
 type SessionNewResult struct {
 	SessionID string        `json:"sessionId"`
 	Modes     *SessionModes `json:"modes,omitempty"`
+	// ConfigOptions advertises the session's selectable configuration (model,
+	// thought level, mode) with category fields. Newer clients ignore the
+	// legacy modes object and drive their pickers from these.
+	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
 }
 
 // SessionLoadParams is the client's session/load request.
@@ -282,7 +302,8 @@ type SessionLoadParams struct {
 
 // SessionLoadResult is the agent's session/load response.
 type SessionLoadResult struct {
-	Modes *SessionModes `json:"modes,omitempty"`
+	Modes         *SessionModes         `json:"modes,omitempty"`
+	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
 }
 
 // SessionCancelParams is the session/cancel notification payload.
@@ -300,6 +321,67 @@ type SessionSetModeParams struct {
 type SessionSetModelParams struct {
 	SessionID string `json:"sessionId"`
 	ModelID   string `json:"modelId"`
+}
+
+// SessionConfigOptionValue is one selectable value of a config option.
+type SessionConfigOptionValue struct {
+	Value       string `json:"value"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+// SessionConfigOption describes one session configuration selector. Category
+// tells capable clients what the option controls (model, thought_level, mode);
+// clients also match on well-known ConfigID values.
+type SessionConfigOption struct {
+	ConfigID     string                     `json:"configId"`
+	Name         string                     `json:"name"`
+	Description  string                     `json:"description,omitempty"`
+	Category     string                     `json:"category,omitempty"`
+	Type         string                     `json:"type"`
+	CurrentValue string                     `json:"currentValue"`
+	Options      []SessionConfigOptionValue `json:"options"`
+}
+
+// SessionSetConfigOptionParams is the session/set_config_option request
+// payload. Value is a JSON string for the select options this server
+// advertises; object forms ({"value": ...} / {"id": ...}) are also accepted.
+type SessionSetConfigOptionParams struct {
+	SessionID string          `json:"sessionId"`
+	ConfigID  string          `json:"configId"`
+	Value     json.RawMessage `json:"value"`
+	Type      string          `json:"type,omitempty"`
+}
+
+// SessionSetConfigOptionResult is the session/set_config_option response: the
+// refreshed config option list after the change was applied.
+type SessionSetConfigOptionResult struct {
+	ConfigOptions []SessionConfigOption `json:"configOptions"`
+}
+
+// DecodeConfigOptionValue accepts the wire value of a session/set_config_option
+// request: a JSON string (the common case), or an object carrying the string
+// under "value" or "id". boolean and null values are not supported.
+func DecodeConfigOptionValue(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		return s, true
+	}
+	var obj struct {
+		Value string `json:"value"`
+		ID    string `json:"id"`
+	}
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return "", false
+	}
+	if obj.Value != "" || obj.ID == "" {
+		return obj.Value, true
+	}
+	return obj.ID, true
 }
 
 // SessionSteerParams is the session/steer request payload. Steer does not
@@ -453,6 +535,9 @@ type UpdatePayload struct {
 	Kind          string          `json:"kind,omitempty"`
 	Status        string          `json:"status,omitempty"`
 	RawInput      json.RawMessage `json:"rawInput,omitempty"`
+	// ConfigOptions carries the refreshed option list for
+	// UpdateConfigOption; nil for every other update kind.
+	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
 }
 
 // SessionUpdate is the session/update notification payload.
@@ -635,6 +720,19 @@ type Session interface {
 // advertised.
 type ModeProvider interface {
 	Modes() []SessionMode
+}
+
+// ConfigOptionProvider is an optional Session extension that advertises and
+// applies session configuration options (model, thought level, mode). It is
+// the extension modern ACP clients use to pass model and reasoning-effort
+// selections to the agent.
+type ConfigOptionProvider interface {
+	// ConfigOptions returns the current option list, including each option's
+	// current value.
+	ConfigOptions() []SessionConfigOption
+	// SetConfigOption applies one option change and returns the refreshed
+	// option list.
+	SetConfigOption(ctx context.Context, configID, value string) ([]SessionConfigOption, error)
 }
 
 // SteerProvider is an optional Session extension that accepts mid-turn

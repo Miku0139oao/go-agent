@@ -1048,14 +1048,20 @@ func (rt *Runtime) ApprovalGuard(mode string) *tools.CommandGuard {
 // CronCommandGate returns the execution-time vetting hook for the scheduler's
 // shell commands (script/no_agent bodies and pre_checks). Headless runs refuse
 // dangerous commands unless the job opted in with allow_dangerous and the
-// profile is not locked to deny-dangerous — the same policy MakeCronJobExecutor
-// applies to an agent job's tool calls.
+// profile is not locked to deny-dangerous or plan — the same policy
+// MakeCronJobExecutor applies to an agent job's tool calls.
 func (rt *Runtime) CronCommandGate() func(context.Context, *store.CronJob, string) error {
-	profileDeny := rt != nil && rt.Cfg != nil &&
-		strings.EqualFold(strings.TrimSpace(rt.Cfg.ApprovalMode), config.ApprovalDenyDangerous)
+	profileMode := ""
+	if rt != nil && rt.Cfg != nil {
+		profileMode = strings.ToLower(strings.TrimSpace(rt.Cfg.ApprovalMode))
+	}
+	profileLocked := profileMode == config.ApprovalDenyDangerous || profileMode == config.ApprovalPlan
 	return func(ctx context.Context, job *store.CronJob, command string) error {
 		mode := config.ApprovalDenyDangerous
-		if job != nil && job.AllowDangerous && !profileDeny {
+		if profileMode == config.ApprovalPlan {
+			mode = config.ApprovalPlan
+		}
+		if job != nil && job.AllowDangerous && !profileLocked {
 			mode = config.ApprovalYOLO
 		}
 		guard := rt.ApprovalGuard(mode)
@@ -1075,6 +1081,8 @@ func toolsApprovalMode(mode string) tools.ApprovalMode {
 		return tools.ApprovalAskAll
 	case config.ApprovalDenyDangerous:
 		return tools.ApprovalDenyDangerous
+	case config.ApprovalPlan:
+		return tools.ApprovalPlan
 	default:
 		return tools.ApprovalAsk
 	}
@@ -1603,15 +1611,23 @@ func (rt *Runtime) CronFailureHook() func(context.Context, *store.CronJob, *stor
 
 // MakeCronJobExecutor adapts the runtime to cron.JobExecutor. Each run gets an
 // isolated session (source "cron"). Dangerous commands are refused unless the
-// job opted in with allow_dangerous AND the profile is not locked to deny-dangerous.
+// job opted in with allow_dangerous AND the profile is not locked to
+// deny-dangerous or plan.
 func MakeCronJobExecutor(rt *Runtime) cron.JobExecutor {
 	return func(ctx context.Context, job *store.CronJob) (string, error) {
 		if job == nil {
 			return "", errors.New("cron: nil job")
 		}
+		profileMode := ""
+		if rt.Cfg != nil {
+			profileMode = strings.ToLower(strings.TrimSpace(rt.Cfg.ApprovalMode))
+		}
+		profileLocked := profileMode == config.ApprovalDenyDangerous || profileMode == config.ApprovalPlan
 		mode := config.ApprovalDenyDangerous
-		profileDeny := rt.Cfg != nil && strings.EqualFold(strings.TrimSpace(rt.Cfg.ApprovalMode), config.ApprovalDenyDangerous)
-		if job.AllowDangerous && !profileDeny {
+		if profileMode == config.ApprovalPlan {
+			mode = config.ApprovalPlan
+		}
+		if job.AllowDangerous && !profileLocked {
 			mode = config.ApprovalYOLO
 		}
 		guard := rt.ApprovalGuard(mode)

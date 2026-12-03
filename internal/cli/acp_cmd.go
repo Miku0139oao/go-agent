@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/Miku0139oao/go-agent/internal/acp"
 	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/config"
 	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/mcp"
 	"github.com/Miku0139oao/go-agent/internal/tools"
@@ -251,6 +253,7 @@ func (s *acpSession) CurrentMode() string { return string(guardModeOf(s.guard)) 
 // Modes advertises the approval modes ACP clients may switch between.
 func (s *acpSession) Modes() []acp.SessionMode {
 	return []acp.SessionMode{
+		{ID: string(tools.ApprovalPlan), Name: "Plan", Description: "Read-only: investigate and propose a plan; no changes"},
 		{ID: string(tools.ApprovalAsk), Name: "Ask", Description: "Ask before dangerous commands"},
 		{ID: string(tools.ApprovalAskAll), Name: "Ask All", Description: "Ask before every command"},
 		{ID: string(tools.ApprovalDenyDangerous), Name: "Deny Dangerous", Description: "Refuse dangerous commands, allow the rest"},
@@ -313,12 +316,212 @@ func (s *acpSession) RunPrompt(ctx context.Context, in acp.PromptInput, sink fun
 func (s *acpSession) SetMode(modeID string) error {
 	mode := tools.ApprovalMode(strings.ToLower(strings.TrimSpace(modeID)))
 	switch mode {
-	case tools.ApprovalAsk, tools.ApprovalAskAll, tools.ApprovalDenyDangerous, tools.ApprovalYOLO:
+	case tools.ApprovalPlan, tools.ApprovalAsk, tools.ApprovalAskAll, tools.ApprovalDenyDangerous, tools.ApprovalYOLO:
 		s.guard.SetMode(mode)
 		return nil
 	default:
-		return fmt.Errorf("acp: unknown mode %q (want %s, %s, %s or %s)",
-			modeID, tools.ApprovalAsk, tools.ApprovalAskAll, tools.ApprovalDenyDangerous, tools.ApprovalYOLO)
+		return fmt.Errorf("acp: unknown mode %q (want %s, %s, %s, %s or %s)",
+			modeID, tools.ApprovalPlan, tools.ApprovalAsk, tools.ApprovalAskAll, tools.ApprovalDenyDangerous, tools.ApprovalYOLO)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// session config options
+// ---------------------------------------------------------------------------
+
+// ConfigOption IDs. Clients such as T3 Code also match on the category, but a
+// stable id keeps older clients working.
+const (
+	configIDModel     = "model"
+	configIDEffort    = "thought_level"
+	configIDMode      = "mode"
+	configEffortUnset = "default"
+)
+
+// ConfigOptions advertises the session's model, reasoning effort and approval
+// mode selectors (acp.ConfigOptionProvider). Modern ACP clients send
+// session/set_config_option for these; the legacy options object alone does
+// not carry model or effort.
+func (s *acpSession) ConfigOptions() []acp.SessionConfigOption {
+	return []acp.SessionConfigOption{
+		s.modelConfigOption(),
+		s.effortConfigOption(),
+		s.modeConfigOption(),
+	}
+}
+
+// SetConfigOption applies one configuration change and returns the refreshed
+// option list.
+func (s *acpSession) SetConfigOption(ctx context.Context, configID, value string) ([]acp.SessionConfigOption, error) {
+	switch strings.ToLower(strings.TrimSpace(configID)) {
+	case configIDModel:
+		if err := s.SetModel(ctx, value); err != nil {
+			return nil, err
+		}
+	case configIDEffort:
+		level := strings.ToLower(strings.TrimSpace(value))
+		if level == configEffortUnset {
+			level = ""
+		}
+		if err := s.runner.SetReasoningEffort(level); err != nil {
+			return nil, err
+		}
+	case configIDMode:
+		if err := s.SetMode(value); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("acp: unknown config option %q", configID)
+	}
+	return s.ConfigOptions(), nil
+}
+
+// modelConfigOption builds the model picker: the current provider/model plus
+// every model the configuration mentions (primary, fallback, auxiliary routes
+// and context-window overrides). Values are "provider:model" so a selection
+// switches the provider too.
+func (s *acpSession) modelConfigOption() acp.SessionConfigOption {
+	cfg := s.rt.Cfg
+	currentProvider := s.runner.ProviderName()
+	currentModel := s.runner.ModelName()
+
+	type modelEntry struct{ provider, model string }
+	entries := []modelEntry{{currentProvider, currentModel}}
+	add := func(provider, model string) {
+		provider = strings.TrimSpace(provider)
+		model = strings.TrimSpace(model)
+		if model == "" {
+			return
+		}
+		if provider == "" {
+			provider = currentProvider
+		}
+		for _, e := range entries {
+			if e.provider == provider && e.model == model {
+				return
+			}
+		}
+		entries = append(entries, modelEntry{provider, model})
+	}
+	if cfg != nil {
+		add(cfg.Provider, cfg.Model)
+		if cfg.Fallback.Enabled() {
+			add(cfg.Fallback.Provider, cfg.Fallback.Model)
+		}
+		for _, fb := range cfg.FallbackProviders {
+			add(fb.Provider, fb.Model)
+		}
+		aux := []config.AuxModelConfig{
+			cfg.Auxiliary.Compression,
+			cfg.Auxiliary.Title,
+			cfg.Auxiliary.Review,
+			cfg.Auxiliary.BTW,
+		}
+		for _, a := range aux {
+			if strings.TrimSpace(a.Model) == "" {
+				continue // provider-only overrides inherit the main model
+			}
+			add(a.Provider, a.Model)
+		}
+		overrideKeys := make([]string, 0, len(cfg.ContextWindowOverrides))
+		for key := range cfg.ContextWindowOverrides {
+			overrideKeys = append(overrideKeys, key)
+		}
+		sort.Strings(overrideKeys)
+		for _, key := range overrideKeys {
+			if head, tail, ok := strings.Cut(key, ":"); ok {
+				add(head, tail)
+			} else if !strings.Contains(key, "/") {
+				add(currentProvider, key)
+			}
+		}
+	}
+
+	options := make([]acp.SessionConfigOptionValue, 0, len(entries))
+	for _, e := range entries {
+		value := e.model
+		description := ""
+		if e.provider != "" {
+			value = e.provider + ":" + e.model
+			description = "provider: " + e.provider
+		}
+		options = append(options, acp.SessionConfigOptionValue{
+			Value:       value,
+			Name:        e.model,
+			Description: description,
+		})
+	}
+	current := currentModel
+	if currentProvider != "" && currentModel != "" {
+		current = currentProvider + ":" + currentModel
+	}
+	return acp.SessionConfigOption{
+		ConfigID:     configIDModel,
+		Name:         "Model",
+		Category:     acp.ConfigCategoryModel,
+		Type:         acp.ConfigOptionTypeSelect,
+		CurrentValue: current,
+		Options:      options,
+	}
+}
+
+// effortConfigOption builds the reasoning-effort selector. "default" maps to
+// an empty level, i.e. the model's own default.
+func (s *acpSession) effortConfigOption() acp.SessionConfigOption {
+	options := []acp.SessionConfigOptionValue{
+		{Value: configEffortUnset, Name: "Default", Description: "Use the model's default reasoning effort"},
+	}
+	for _, level := range llm.EffortLevels {
+		options = append(options, acp.SessionConfigOptionValue{Value: level, Name: effortDisplayName(level)})
+	}
+	current := strings.ToLower(strings.TrimSpace(s.runner.ReasoningEffort()))
+	if current == "" {
+		current = configEffortUnset
+	}
+	return acp.SessionConfigOption{
+		ConfigID:     configIDEffort,
+		Name:         "Reasoning Effort",
+		Category:     acp.ConfigCategoryThoughtLevel,
+		Type:         acp.ConfigOptionTypeSelect,
+		CurrentValue: current,
+		Options:      options,
+	}
+}
+
+// modeConfigOption builds the mode selector from the same approval modes the
+// legacy modes object advertises.
+func (s *acpSession) modeConfigOption() acp.SessionConfigOption {
+	modes := s.Modes()
+	options := make([]acp.SessionConfigOptionValue, 0, len(modes))
+	for _, m := range modes {
+		options = append(options, acp.SessionConfigOptionValue{Value: m.ID, Name: m.Name, Description: m.Description})
+	}
+	return acp.SessionConfigOption{
+		ConfigID:     configIDMode,
+		Name:         "Mode",
+		Category:     acp.ConfigCategoryMode,
+		Type:         acp.ConfigOptionTypeSelect,
+		CurrentValue: s.CurrentMode(),
+		Options:      options,
+	}
+}
+
+func effortDisplayName(level string) string {
+	switch level {
+	case "off":
+		return "Off"
+	case "low":
+		return "Low"
+	case "medium":
+		return "Medium"
+	case "high":
+		return "High"
+	case "xhigh":
+		return "Extra High"
+	case "max":
+		return "Max"
+	default:
+		return level
 	}
 }
 

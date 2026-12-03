@@ -20,6 +20,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/memory"
 	"github.com/Miku0139oao/go-agent/internal/skills"
 	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 // runCLI executes a fresh command tree rooted at home.
@@ -837,8 +838,21 @@ func TestACPCommandEndToEnd(t *testing.T) {
 	if err := json.Unmarshal(msg.Result, &newRes); err != nil || newRes.SessionID == "" {
 		t.Fatalf("session/new result = %+v err=%v", newRes, err)
 	}
-	if newRes.Modes == nil || len(newRes.Modes.AvailableModes) != 4 {
-		t.Fatalf("session/new modes = %+v, want 4 approval modes", newRes.Modes)
+	if newRes.Modes == nil || len(newRes.Modes.AvailableModes) != 5 {
+		t.Fatalf("session/new modes = %+v, want 5 modes (plan, ask, ask-all, deny-dangerous, yolo)", newRes.Modes)
+	}
+	for _, opt := range newRes.ConfigOptions {
+		if opt.ConfigID == "mode" {
+			found := false
+			for _, v := range opt.Options {
+				if v.Value == string(tools.ApprovalPlan) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("mode config option is missing plan: %+v", opt.Options)
+			}
+		}
 	}
 
 	// session/set_mode switches the approval policy.

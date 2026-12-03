@@ -259,6 +259,8 @@ func (s *Server) dispatchRequest(ctx context.Context, msg RPCMessage) {
 		s.handleSetMode(msg)
 	case "session/set_model":
 		s.handleSetModel(ctx, msg)
+	case "session/set_config_option":
+		s.handleSetConfigOption(ctx, msg)
 	case "session/steer":
 		s.handleSteer(msg)
 	case "session/prompt":
@@ -337,7 +339,11 @@ func (s *Server) handleSessionNew(ctx context.Context, msg RPCMessage) {
 		s.sendError(msg.ID, ErrCodeInternal, err.Error())
 		return
 	}
-	s.sendResult(msg.ID, SessionNewResult{SessionID: sess.ID(), Modes: modesFor(sess)})
+	s.sendResult(msg.ID, SessionNewResult{
+		SessionID:     sess.ID(),
+		Modes:         modesFor(sess),
+		ConfigOptions: configOptionsFor(sess),
+	})
 }
 
 func (s *Server) handleSessionLoad(ctx context.Context, msg RPCMessage) {
@@ -374,7 +380,10 @@ func (s *Server) handleSessionLoad(ctx context.Context, msg RPCMessage) {
 	for _, entry := range history {
 		s.emitHistory(sess.ID(), entry)
 	}
-	s.sendResult(msg.ID, SessionLoadResult{Modes: modesFor(sess)})
+	s.sendResult(msg.ID, SessionLoadResult{
+		Modes:         modesFor(sess),
+		ConfigOptions: configOptionsFor(sess),
+	})
 }
 
 func (s *Server) registerSession(sess Session) error {
@@ -445,6 +454,15 @@ func modesFor(sess Session) *SessionModes {
 	return &SessionModes{CurrentModeID: current, AvailableModes: avail}
 }
 
+// configOptionsFor returns the session's advertised config options, or nil
+// when the session does not implement ConfigOptionProvider.
+func configOptionsFor(sess Session) []SessionConfigOption {
+	if cp, ok := sess.(ConfigOptionProvider); ok {
+		return cp.ConfigOptions()
+	}
+	return nil
+}
+
 func (s *Server) handleCancelRequest(msg RPCMessage) {
 	var p SessionCancelParams
 	if err := json.Unmarshal(msg.Params, &p); err != nil {
@@ -496,6 +514,7 @@ func (s *Server) handleSetMode(msg RPCMessage) {
 		return
 	}
 	s.sendResult(msg.ID, struct{}{})
+	s.emitConfigOptionUpdate(st)
 }
 
 func (s *Server) handleSetModel(ctx context.Context, msg RPCMessage) {
@@ -514,6 +533,58 @@ func (s *Server) handleSetModel(ctx context.Context, msg RPCMessage) {
 		return
 	}
 	s.sendResult(msg.ID, struct{}{})
+	s.emitConfigOptionUpdate(st)
+}
+
+// handleSetConfigOption applies one session configuration change (model,
+// thought level or mode) through the session's ConfigOptionProvider and
+// replies with the refreshed option list. A config_option_update notification
+// follows so clients that keep the list live stay in sync.
+func (s *Server) handleSetConfigOption(ctx context.Context, msg RPCMessage) {
+	var p SessionSetConfigOptionParams
+	if err := json.Unmarshal(msg.Params, &p); err != nil {
+		s.sendError(msg.ID, ErrCodeInvalidParams, "invalid session/set_config_option params: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(p.ConfigID) == "" {
+		s.sendError(msg.ID, ErrCodeInvalidParams, "session/set_config_option: configId is required")
+		return
+	}
+	st := s.lookupSession(p.SessionID)
+	if st == nil {
+		s.sendError(msg.ID, ErrCodeInvalidParams, fmt.Sprintf("unknown session %q", p.SessionID))
+		return
+	}
+	provider, ok := st.sess.(ConfigOptionProvider)
+	if !ok {
+		s.sendError(msg.ID, ErrCodeInvalidRequest, "session "+p.SessionID+" does not support config options")
+		return
+	}
+	value, ok := DecodeConfigOptionValue(p.Value)
+	if !ok {
+		s.sendError(msg.ID, ErrCodeInvalidParams, "session/set_config_option: value must be a string")
+		return
+	}
+	options, err := provider.SetConfigOption(ctx, p.ConfigID, value)
+	if err != nil {
+		s.sendError(msg.ID, ErrCodeInternal, "set config option: "+err.Error())
+		return
+	}
+	s.sendResult(msg.ID, SessionSetConfigOptionResult{ConfigOptions: options})
+	s.emitRawUpdate(UpdatePayload{SessionUpdate: UpdateConfigOption, ConfigOptions: options}, st.id)
+}
+
+// emitConfigOptionUpdate pushes a config_option_update notification when the
+// session advertises config options, keeping clients in sync after a legacy
+// session/set_mode or session/set_model call.
+func (s *Server) emitConfigOptionUpdate(st *sessionState) {
+	if _, ok := st.sess.(ConfigOptionProvider); !ok {
+		return
+	}
+	s.emitRawUpdate(UpdatePayload{
+		SessionUpdate: UpdateConfigOption,
+		ConfigOptions: configOptionsFor(st.sess),
+	}, st.id)
 }
 
 // ---------------------------------------------------------------------------

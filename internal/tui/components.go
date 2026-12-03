@@ -1273,6 +1273,8 @@ func composerModeLabel(mode tools.ApprovalMode) string {
 		return "ask-all"
 	case tools.ApprovalAsk:
 		return "ask"
+	case tools.ApprovalPlan:
+		return "plan"
 	default:
 		return "deny-dangerous"
 	}
