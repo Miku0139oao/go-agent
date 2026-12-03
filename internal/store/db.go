@@ -58,6 +58,10 @@ type Store struct {
 	// journalModeQuery runs one PRAGMA journal_mode statement. It is a field
 	// so tests can simulate filesystems and SQLite builds that refuse WAL.
 	journalModeQuery func(ctx context.Context, pragma string) (string, error)
+	// outboxOnce guards the lazily applied gateway outbox schema, which lives
+	// outside schemaStatements because the table is only needed by the gateway.
+	outboxOnce sync.Once
+	outboxErr  error
 }
 
 // Open opens (or creates) the SQLite database at dbPath and runs the idempotent
@@ -299,9 +303,15 @@ func tableExists(ctx context.Context, tx *sql.Tx, name string) (bool, error) {
 	return n > 0, nil
 }
 
+// rowQuerier is the query surface shared by *sql.DB and *sql.Tx, so helpers
+// like columnExists work both inside a migration transaction and outside one.
+type rowQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 // columnExists reports whether table already has a column named name.
-func columnExists(ctx context.Context, tx *sql.Tx, table, name string) (bool, error) {
-	rows, err := tx.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+func columnExists(ctx context.Context, q rowQuerier, table, name string) (bool, error) {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return false, err
 	}

@@ -68,6 +68,9 @@ type mockAdapter struct {
 	// (outbox retry tests); sendErr, when set, is the error they return.
 	failSends int
 	sendErr   error
+	// succeedFirst swallows that many calls before failSends counts down, so a
+	// test can make an early chunk succeed and a later one fail.
+	succeedFirst int
 }
 
 func newMockAdapter(name string) *mockAdapter {
@@ -101,6 +104,10 @@ func (a *mockAdapter) SendText(_ context.Context, target Target, text string) er
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.sent = append(a.sent, sentMessage{Target: target, Text: text})
+	if a.succeedFirst > 0 {
+		a.succeedFirst--
+		return nil
+	}
 	if a.failSends > 0 {
 		a.failSends--
 		if a.sendErr != nil {
@@ -116,6 +123,14 @@ func (a *mockAdapter) setFailSends(n int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.failSends = n
+}
+
+// setSucceedFirst lets the next n SendText calls succeed before failSends
+// starts counting down.
+func (a *mockAdapter) setSucceedFirst(n int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.succeedFirst = n
 }
 
 // setSendErr sets the error a failing SendText returns.
