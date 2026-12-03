@@ -228,6 +228,8 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	scheduler.CheckCommand = rt.CronCommandGate()
 	scheduler.OnFailure = rt.CronFailureHook()
 	scheduler.Env = rt.Env
+	scheduler.DefaultDeliverRaw = cfg.Cron.DeliverRaw
+	scheduler.RawOutputLimit = cfg.Cron.RawOutputLimit
 
 	enabledJobs, err := rt.Store.ListCronJobs(ctx, true)
 	if err != nil {

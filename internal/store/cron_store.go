@@ -42,12 +42,18 @@ type CronJob struct {
 	// the form MEDIA:<absolute path> in the agent's output become attachments
 	// delivered after the text. Only the CLI (`cron add --deliver-attachments`)
 	// sets it; agent-created jobs always keep it false.
-	DeliverAttachments bool       `json:"deliver_attachments,omitempty"`
-	AllowDangerous     bool       `json:"allow_dangerous"`
-	Enabled            bool       `json:"enabled"`
-	NextRunAt          *time.Time `json:"next_run_at,omitempty"`
-	LastRunAt          *time.Time `json:"last_run_at,omitempty"`
-	LastStatus         string     `json:"last_status,omitempty"`
+	DeliverAttachments bool `json:"deliver_attachments,omitempty"`
+	// DeliverRaw selects raw delivery: the run's output is sent verbatim, with
+	// no "Scheduled job ... finished" wrapper, and a failed run arrives as an
+	// explicit failure notice. nil inherits the runtime default
+	// (cron.deliver_raw, itself false = wrapped). Only the CLI
+	// (`cron add --deliver-raw`) sets it; agent-created jobs leave it nil.
+	DeliverRaw     *bool      `json:"deliver_raw,omitempty"`
+	AllowDangerous bool       `json:"allow_dangerous"`
+	Enabled        bool       `json:"enabled"`
+	NextRunAt      *time.Time `json:"next_run_at,omitempty"`
+	LastRunAt      *time.Time `json:"last_run_at,omitempty"`
+	LastStatus     string     `json:"last_status,omitempty"`
 	// RetryCount counts the retries already spent on the current streak of
 	// transient failures (0 when no retry is pending).
 	RetryCount int `json:"retry_count,omitempty"`
@@ -85,7 +91,7 @@ const cronJobColumns = `id, name, schedule_type, schedule_expr, prompt,
 	COALESCE(timezone, ''), COALESCE(pre_check_trigger, ''),
 	COALESCE(no_agent, 0), COALESCE(retry_count, 0),
 	COALESCE(last_error_notified, ''), COALESCE(context_from, ''),
-	COALESCE(deliver_attachments, 0)`
+	COALESCE(deliver_attachments, 0), deliver_raw`
 
 const cronRunColumns = `id, job_id, started_at, finished_at,
 	COALESCE(status, ''), COALESCE(output_summary, ''), COALESCE(error, ''),
@@ -96,6 +102,7 @@ func scanCronJob(sc rowScanner) (*CronJob, error) {
 		job         CronJob
 		nextRunAt   sql.NullTime
 		lastRunAt   sql.NullTime
+		deliverRaw  sql.NullBool
 		contextFrom string
 	)
 	if err := sc.Scan(
@@ -108,11 +115,13 @@ func scanCronJob(sc rowScanner) (*CronJob, error) {
 		&job.Timezone, &job.PreCheckTrigger,
 		&job.NoAgent, &job.RetryCount,
 		&job.LastErrorNotified, &contextFrom, &job.DeliverAttachments,
+		&deliverRaw,
 	); err != nil {
 		return nil, err
 	}
 	job.NextRunAt = nullTimePtr(nextRunAt)
 	job.LastRunAt = nullTimePtr(lastRunAt)
+	job.DeliverRaw = nullBoolPtr(deliverRaw)
 	refs, err := decodeContextFrom(contextFrom)
 	if err != nil {
 		return nil, err
@@ -202,6 +211,24 @@ func nullTimePtr(nt sql.NullTime) *time.Time {
 	return &t
 }
 
+// nullBoolPtr converts a nullable 0/1 column into an optional bool: NULL means
+// "not set" and is preserved as nil (distinct from an explicit false).
+func nullBoolPtr(nb sql.NullBool) *bool {
+	if !nb.Valid {
+		return nil
+	}
+	v := nb.Bool
+	return &v
+}
+
+// boolPtrArg renders an optional bool as NULL (not set) or 0/1.
+func boolPtrArg(b *bool) any {
+	if b == nil {
+		return nil
+	}
+	return boolToInt(*b)
+}
+
 // CreateCronJob inserts job. A zero ID gets a UUID and a zero CreatedAt gets
 // the current time. The Enabled field is stored as given: set it to true for
 // a job the scheduler should pick up.
@@ -225,8 +252,8 @@ func (s *Store) CreateCronJob(ctx context.Context, job *CronJob) error {
 			delivery_platform, delivery_target, allow_dangerous, enabled,
 			next_run_at, last_run_at, last_status, created_at,
 			timezone, pre_check_trigger, no_agent, retry_count, last_error_notified,
-			context_from, deliver_attachments
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			context_from, deliver_attachments, deliver_raw
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.ID, job.Name, job.ScheduleType, job.ScheduleExpr, job.Prompt,
 		job.PreCheck, job.Script,
 		job.DeliveryPlatform, job.DeliveryTarget,
@@ -235,7 +262,7 @@ func (s *Store) CreateCronJob(ctx context.Context, job *CronJob) error {
 		job.LastStatus, formatDBTime(job.CreatedAt),
 		job.Timezone, job.PreCheckTrigger, boolToInt(job.NoAgent),
 		job.RetryCount, job.LastErrorNotified, contextFrom,
-		boolToInt(job.DeliverAttachments))
+		boolToInt(job.DeliverAttachments), boolPtrArg(job.DeliverRaw))
 	if err != nil {
 		return fmt.Errorf("store: create cron job: %w", err)
 	}

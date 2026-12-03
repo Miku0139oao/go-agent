@@ -30,6 +30,7 @@ type cronAddOptions struct {
 	contextFrom        []string
 	allowDangerous     bool
 	deliverAttachments bool
+	deliverRaw         bool
 }
 
 func newCronCmd() *cobra.Command {
@@ -79,6 +80,8 @@ func newCronCmd() *cobra.Command {
 		"allow dangerous commands while this job runs")
 	addCmd.Flags().BoolVar(&addOpts.deliverAttachments, "deliver-attachments", false,
 		"deliver files the agent declares with MEDIA:<absolute path> lines as attachments (agent jobs only)")
+	addCmd.Flags().BoolVar(&addOpts.deliverRaw, "deliver-raw", false,
+		"deliver the run's output verbatim instead of the \"Scheduled job ... finished\" wrapper; a failed run still arrives as an explicit failure notice")
 
 	pauseCmd := &cobra.Command{
 		Use:   "pause <id>",
@@ -250,6 +253,12 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 		Enabled:            true,
 		NextRunAt:          &nextRunAt,
 	}
+	// Only an explicit flag records a per-job choice; without it the job
+	// inherits cron.deliver_raw at delivery time.
+	if cmd.Flags().Changed("deliver-raw") {
+		raw := opts.deliverRaw
+		job.DeliverRaw = &raw
+	}
 	if err := st.CreateCronJob(context.Background(), job); err != nil {
 		return err
 	}
@@ -264,6 +273,9 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	fmt.Fprintf(out, "  next run: %s\n", nextRunAt.Local().Format(time.RFC3339))
 	if platform != "" {
 		fmt.Fprintf(out, "  delivery: %s/%s\n", platform, target)
+	}
+	if job.DeliverRaw != nil {
+		fmt.Fprintf(out, "  deliver raw: %t\n", *job.DeliverRaw)
 	}
 	if len(contextFrom) > 0 {
 		fmt.Fprintf(out, "  context from: %s\n", strings.Join(contextFrom, ", "))
@@ -395,6 +407,8 @@ func runCronRunNow(cmd *cobra.Command, id string) error {
 	scheduler := cron.NewScheduler(rt.Store, MakeCronJobExecutor(rt), nil, 0)
 	scheduler.CheckCommand = rt.CronCommandGate()
 	scheduler.OnFailure = rt.CronFailureHook()
+	scheduler.DefaultDeliverRaw = rt.Cfg.Cron.DeliverRaw
+	scheduler.RawOutputLimit = rt.Cfg.Cron.RawOutputLimit
 	run, err := scheduler.RunJobNow(ctx, strings.TrimSpace(id))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {

@@ -48,6 +48,9 @@ const (
 	DefaultSubagentMaxIterations = 40
 	DefaultSearchProvider        = "auto"
 	DefaultMaxExtractChars       = 16000
+	// DefaultCronRawOutputLimit caps the output of a raw-delivered cron run
+	// (cron.raw_output_limit), in runes.
+	DefaultCronRawOutputLimit    = 20000
 	DefaultDiscordTokenEnv       = "DISCORD_BOT_TOKEN"
 	DefaultRetryMaxRetries       = 3
 	DefaultRetryInitialBackoffMs = 500
@@ -369,6 +372,15 @@ type CronConfig struct {
 	// by default: otherwise a single tool call silently schedules unattended
 	// YOLO runs. Humans enable dangerous jobs by editing config, not the model.
 	AllowDangerousFromAgent bool `yaml:"allow_dangerous_from_agent"`
+	// DeliverRaw makes raw delivery the default for jobs that leave their own
+	// deliver_raw unset: the run's output is delivered verbatim (no "Scheduled
+	// job ... finished" wrapper) and failures arrive as an explicit notice.
+	// Default false. `cron add --deliver-raw` overrides it per job.
+	DeliverRaw bool `yaml:"deliver_raw"`
+	// RawOutputLimit caps a raw-delivered run's output, in runes. Zero (or
+	// absent) means DefaultCronRawOutputLimit; wrapped runs keep their
+	// 4000-rune summary limit.
+	RawOutputLimit int `yaml:"raw_output_limit"`
 }
 
 // BuiltinToolNames is the set of standard tool names the registry may expose.
@@ -1218,6 +1230,7 @@ func DefaultConfig() *Config {
 			NudgeTurns:      DefaultNudgeTurns,
 		},
 		Skills: SkillsConfig{},
+		Cron:   CronConfig{RawOutputLimit: DefaultCronRawOutputLimit},
 		Subagent: SubagentConfig{
 			MaxConcurrent: DefaultMaxConcurrentSubagent,
 			MaxDepth:      DefaultMaxSubagentDepth,
@@ -1480,6 +1493,11 @@ func (c *Config) applyDefaults() {
 	// inherit DefaultMaxSubagentDepth from DefaultConfig().
 	if c.Subagent.MaxIterations == 0 {
 		c.Subagent.MaxIterations = d.Subagent.MaxIterations
+	}
+	// Cron raw delivery: only the cap has a numeric default. DeliverRaw's zero
+	// value (false) is the documented default and is never overridden.
+	if c.Cron.RawOutputLimit == 0 {
+		c.Cron.RawOutputLimit = d.Cron.RawOutputLimit
 	}
 	if strings.TrimSpace(c.Web.SearchProvider) == "" {
 		c.Web.SearchProvider = d.Web.SearchProvider
@@ -1748,6 +1766,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Subagent.MaxIterations <= 0 {
 		return fmt.Errorf("config: subagent.max_iterations must be positive, got %d", c.Subagent.MaxIterations)
+	}
+	if c.Cron.RawOutputLimit < 0 {
+		return fmt.Errorf("config: cron.raw_output_limit must not be negative, got %d", c.Cron.RawOutputLimit)
 	}
 	if c.Web.MaxExtractChars <= 0 {
 		return fmt.Errorf("config: web.max_extract_chars must be positive, got %d", c.Web.MaxExtractChars)
