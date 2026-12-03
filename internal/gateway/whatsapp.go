@@ -285,6 +285,93 @@ type WhatsAppAdapter struct {
 	sentIDs map[string]struct{}
 	sentQ   []string
 	sentPos int
+
+	// promptMu guards promptRefs: the message ID of a sent approval prompt
+	// mapped to the pending approval it belongs to, so an emoji reaction on
+	// that message can answer it (WhatsApp cannot render buttons).
+	promptMu   sync.Mutex
+	promptRefs map[string]approvalPromptRef
+}
+
+// approvalPromptRef ties a sent approval prompt message to its pending
+// approval.
+type approvalPromptRef struct {
+	scope   ApprovalScope
+	shortID string
+}
+
+// setPromptRef records the approval prompt message ID.
+func (a *WhatsAppAdapter) setPromptRef(msgID string, ref approvalPromptRef) {
+	if msgID == "" {
+		return
+	}
+	a.promptMu.Lock()
+	defer a.promptMu.Unlock()
+	if a.promptRefs == nil {
+		a.promptRefs = make(map[string]approvalPromptRef)
+	}
+	a.promptRefs[msgID] = ref
+}
+
+// promptRef looks up the approval a prompt message ID belongs to.
+func (a *WhatsAppAdapter) promptRef(msgID string) (approvalPromptRef, bool) {
+	a.promptMu.Lock()
+	defer a.promptMu.Unlock()
+	ref, ok := a.promptRefs[msgID]
+	return ref, ok
+}
+
+// deletePromptRef drops the mapping once the approval is settled.
+func (a *WhatsAppAdapter) deletePromptRef(msgID string) {
+	a.promptMu.Lock()
+	defer a.promptMu.Unlock()
+	delete(a.promptRefs, msgID)
+}
+
+// whatsAppReactionDecision maps a reaction emoji to an approval decision.
+// Variation selectors (U+FE0F) are stripped so both emoji presentations
+// (e.g. ✔ and ✔️) match.
+func whatsAppReactionDecision(text string) (tools.ApprovalDecision, bool) {
+	normalized := strings.TrimSpace(strings.ReplaceAll(text, "️", ""))
+	switch normalized {
+	case "✅", "✔", "☑", "👍":
+		return tools.DecisionAllowOnce, true
+	case "❌", "✖", "🚫", "👎":
+		return tools.DecisionDeny, true
+	}
+	return "", false
+}
+
+// handleApprovalReaction resolves a pending approval when its requester reacts
+// to the prompt message: ✅/👍 approve once, ❌/👎 deny. Only the requester's
+// reaction counts; the broker enforces the actor match. Reactions on anything
+// else, removals and unrelated emoji are ignored silently.
+func (a *WhatsAppAdapter) handleApprovalReaction(ctx context.Context, info types.MessageInfo, reaction *waE2E.ReactionMessage, alt, ownJID types.JID) {
+	broker := a.broker
+	if broker == nil {
+		return
+	}
+	targetID := reaction.GetKey().GetID()
+	if targetID == "" {
+		return
+	}
+	ref, ok := a.promptRef(targetID)
+	if !ok {
+		return
+	}
+	decision, ok := whatsAppReactionDecision(reaction.GetText())
+	if !ok {
+		return
+	}
+	userID := a.targetUserID(info.Sender, alt, ownJID, info.IsFromMe)
+	actor := ApprovalScope{Platform: a.Name(), ChatID: info.Chat.String(), UserID: userID}
+	matched, err := broker.Resolve(ref.shortID, actor, decision)
+	if err != nil || !matched {
+		return
+	}
+	a.deletePromptRef(targetID)
+	target := Target{Platform: a.Name(), ChatID: info.Chat.String(), UserID: userID}
+	_ = a.SendText(ctx, target, approvalDecisionReply(decision))
 }
 
 // allowedJID is one parsed entry of WhatsAppConfig.AllowedJIDs.
@@ -515,6 +602,14 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 	alt := a.verifiedAlt(ctx, info.Sender, info.SenderAlt)
 	isSelfChat := info.IsFromMe && (sameJID(info.Chat, ownJID) || sameJID(info.Chat, ownLID))
 
+	// An emoji reaction on one of our approval prompts answers it: WhatsApp
+	// cannot render buttons, and on a phone long-press → react beats typing
+	// a verb and a six-character id.
+	if reaction := evt.Message.GetReactionMessage(); reaction != nil {
+		a.handleApprovalReaction(ctx, info, reaction, alt, ownJID)
+		return
+	}
+
 	text := extractWhatsAppText(evt.Message)
 	caption, mimeType, imageEligible := eligibleWhatsAppImage(evt.Message)
 	if strings.TrimSpace(text) == "" {
@@ -725,16 +820,25 @@ func (a *WhatsAppAdapter) recordSentID(id string) {
 // SendText chunks text and sends each part, remembering returned message IDs
 // so the self-chat echo is dropped.
 func (a *WhatsAppAdapter) SendText(ctx context.Context, target Target, text string) error {
+	_, err := a.sendTextReturnID(ctx, target, text)
+	return err
+}
+
+// sendTextReturnID sends text like SendText and returns the message ID of the
+// last message sent (empty when nothing was sent). Approval prompts use it to
+// remember which message a reaction must target.
+func (a *WhatsAppAdapter) sendTextReturnID(ctx context.Context, target Target, text string) (string, error) {
 	a.mu.Lock()
 	client := a.client
 	a.mu.Unlock()
 	if client == nil {
-		return errors.New("whatsapp: not started")
+		return "", errors.New("whatsapp: not started")
 	}
 	jid, err := parseChatJID(target.ChatID)
 	if err != nil {
-		return fmt.Errorf("whatsapp: %w", err)
+		return "", fmt.Errorf("whatsapp: %w", err)
 	}
+	last := ""
 	for _, chunk := range ChunkText(text, whatsappChunkRunes) {
 		if strings.TrimSpace(chunk) == "" {
 			continue
@@ -745,13 +849,17 @@ func (a *WhatsAppAdapter) SendText(ctx context.Context, target Target, text stri
 		a.recordSentID(string(msgID))
 		resp, err := client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(chunk)}, whatsmeow.SendRequestExtra{ID: msgID})
 		if err != nil {
-			return fmt.Errorf("whatsapp: send to %s: %w", jid.String(), err)
+			return last, fmt.Errorf("whatsapp: send to %s: %w", jid.String(), err)
 		}
-		if resp.ID != "" && resp.ID != msgID {
-			a.recordSentID(string(resp.ID))
+		last = string(msgID)
+		if resp.ID != "" {
+			last = string(resp.ID)
+			if resp.ID != msgID {
+				a.recordSentID(string(resp.ID))
+			}
 		}
 	}
-	return nil
+	return last, nil
 }
 
 // SendTyping reports the composing chat state, best effort.
@@ -878,9 +986,12 @@ func (a *WhatsAppAdapter) RequestApproval(ctx context.Context, target Target, re
 	shortID, ch, cancel := broker.Register(scope)
 	defer cancel()
 
-	if err := a.SendText(ctx, target, formatApprovalPrompt(req, shortID)); err != nil {
+	promptID, err := a.sendTextReturnID(ctx, target, formatApprovalPrompt(req, shortID, true))
+	if err != nil {
 		return tools.DecisionDeny, err
 	}
+	a.setPromptRef(promptID, approvalPromptRef{scope: scope, shortID: shortID})
+	defer a.deletePromptRef(promptID)
 	return broker.Wait(ctx, shortID, ch)
 }
 

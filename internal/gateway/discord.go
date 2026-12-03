@@ -1244,7 +1244,7 @@ func (a *DiscordAdapter) client() *bot.Client {
 // approvalMessage builds the approval prompt with its interactive button row.
 func approvalMessage(req tools.ApprovalRequest, shortID string) discord.MessageCreate {
 	return discord.NewMessageCreate().
-		WithContent(formatApprovalPrompt(req, shortID)).
+		WithContent(formatApprovalPrompt(req, shortID, false)).
 		AddActionRow(approvalButtons(shortID)...)
 }
 
