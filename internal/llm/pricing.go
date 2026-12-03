@@ -15,11 +15,14 @@ type ModelPrice struct {
 
 // withDerivedCache fills cache prices from the input price when unset:
 // cache reads bill at 10% and cache writes at 125% of input, the common
-// published ratios.
+// published ratios. A price that sets CacheRead explicitly opts out of the
+// derivation, so a vendor that bills cache reads but not cache writes
+// (DeepSeek) keeps CacheWrite at zero instead of inheriting 125% of input.
 func (p ModelPrice) withDerivedCache() ModelPrice {
-	if p.CacheRead == 0 {
-		p.CacheRead = math.Round(p.Input*0.1*1000) / 1000
+	if p.CacheRead != 0 {
+		return p
 	}
+	p.CacheRead = math.Round(p.Input*0.1*1000) / 1000
 	if p.CacheWrite == 0 {
 		p.CacheWrite = p.Input * 1.25
 	}
@@ -29,6 +32,11 @@ func (p ModelPrice) withDerivedCache() ModelPrice {
 // defaultModelPrices lists approximate list prices for common models. Keys
 // are lower-case model prefixes; the longest matching prefix wins. Unknown
 // models cost 0 unless the user supplies budget.prices overrides.
+//
+// DeepSeek quotes two tiers: peak hours (01:00-04:00 and 06:00-10:00 UTC on
+// weekdays) cost twice the off-peak rate. The table records the off-peak
+// floor, the cheapest published price, so estimates never overstate spend;
+// use budget.prices to bill the peak tier instead.
 var defaultModelPrices = map[string]ModelPrice{
 	"claude-opus":      {Input: 15, Output: 75},
 	"claude-sonnet":    {Input: 3, Output: 15},
@@ -43,6 +51,15 @@ var defaultModelPrices = map[string]ModelPrice{
 	"o3":               {Input: 2.00, Output: 8.00},
 	"gemini-2.5-flash": {Input: 0.30, Output: 2.50},
 	"gemini-2.5-pro":   {Input: 1.25, Output: 10},
+
+	// DeepSeek bills no cache-write fee and hits bill at 2% of the miss
+	// rate, not 10%, so CacheRead is always explicit here.
+	"deepseek-flash":      {Input: 0.15, Output: 0.60, CacheRead: 0.003},
+	"deepseek-v4.1-flash": {Input: 0.15, Output: 0.60, CacheRead: 0.003},
+	"deepseek-v4-flash":   {Input: 0.15, Output: 0.60, CacheRead: 0.003},
+	"deepseek-v4-pro":     {Input: 0.66, Output: 1.98, CacheRead: 0.022},
+	"deepseek-chat":       {Input: 0.15, Output: 0.60, CacheRead: 0.003},
+	"deepseek-reasoner":   {Input: 0.66, Output: 1.98, CacheRead: 0.022},
 }
 
 // ResolveModelPrice returns the price for a model, preferring the longest

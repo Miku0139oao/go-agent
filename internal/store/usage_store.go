@@ -32,7 +32,11 @@ type UsageTotals struct {
 	OutputTokens     int
 	CacheReadTokens  int
 	CacheWriteTokens int
-	EstimatedUSD     float64
+	// PromptTokens is the normalized prompt total (see promptTokensSQL), the
+	// denominator for a cache hit rate. It differs from InputTokens for
+	// Anthropic, which reports cache tokens outside input_tokens.
+	PromptTokens int
+	EstimatedUSD float64
 }
 
 // SessionUsageTotals aggregates one session's usage rows.
@@ -44,8 +48,21 @@ type SessionUsageTotals struct {
 	OutputTokens     int
 	CacheReadTokens  int
 	CacheWriteTokens int
+	PromptTokens     int
 	EstimatedUSD     float64
 	LastUsed         time.Time
+}
+
+// promptTokensSQL normalizes one ledger row's prompt total across providers.
+// OpenAI- and Gemini-compatible adapters report a prompt_tokens total that
+// already includes cached tokens, so it doubles as the denominator; the
+// Anthropic adapter reports cache reads and cache creations outside
+// input_tokens, so they have to be added back. Using the raw input_tokens
+// for everyone inflates the denominator of OpenAI-style rows and reports a
+// cache hit rate roughly half of the real value.
+func promptTokensSQL(alias string) string {
+	return fmt.Sprintf("%[1]sinput_tokens + CASE WHEN lower(trim(%[1]sprovider)) IN ('anthropic','claude')"+
+		" THEN %[1]scache_read_tokens + %[1]scache_write_tokens ELSE 0 END", alias)
 }
 
 // RecordUsage appends one API call to the usage ledger.
@@ -83,10 +100,12 @@ func (s *Store) UsageTotalsSince(ctx context.Context, since time.Time) (UsageTot
 		        COALESCE(SUM(output_tokens),0),
 		        COALESCE(SUM(cache_read_tokens),0),
 		        COALESCE(SUM(cache_write_tokens),0),
+		        COALESCE(SUM(`+promptTokensSQL("")+`),0),
 		        COALESCE(SUM(estimated_usd),0)
 		 FROM usage_ledger WHERE ts >= ?`,
 		formatDBTime(since)).Scan(
-		&t.Calls, &t.InputTokens, &t.OutputTokens, &t.CacheReadTokens, &t.CacheWriteTokens, &t.EstimatedUSD)
+		&t.Calls, &t.InputTokens, &t.OutputTokens, &t.CacheReadTokens, &t.CacheWriteTokens,
+		&t.PromptTokens, &t.EstimatedUSD)
 	if err != nil {
 		return UsageTotals{}, fmt.Errorf("store: usage totals: %w", err)
 	}
@@ -103,6 +122,7 @@ func (s *Store) UsageTotalsBySourceSince(ctx context.Context, since time.Time) (
 		        COALESCE(SUM(output_tokens),0),
 		        COALESCE(SUM(cache_read_tokens),0),
 		        COALESCE(SUM(cache_write_tokens),0),
+		        COALESCE(SUM(`+promptTokensSQL("")+`),0),
 		        COALESCE(SUM(estimated_usd),0)
 		 FROM usage_ledger WHERE ts >= ?
 		 GROUP BY source
@@ -115,7 +135,8 @@ func (s *Store) UsageTotalsBySourceSince(ctx context.Context, since time.Time) (
 	var out []UsageTotals
 	for rows.Next() {
 		var t UsageTotals
-		if err := rows.Scan(&t.Source, &t.Calls, &t.InputTokens, &t.OutputTokens, &t.CacheReadTokens, &t.CacheWriteTokens, &t.EstimatedUSD); err != nil {
+		if err := rows.Scan(&t.Source, &t.Calls, &t.InputTokens, &t.OutputTokens, &t.CacheReadTokens,
+			&t.CacheWriteTokens, &t.PromptTokens, &t.EstimatedUSD); err != nil {
 			return nil, fmt.Errorf("store: usage by source: %w", err)
 		}
 		out = append(out, t)
@@ -135,6 +156,7 @@ func (s *Store) UsageTotalsBySessionSince(ctx context.Context, since time.Time) 
 		        COALESCE(SUM(u.output_tokens),0),
 		        COALESCE(SUM(u.cache_read_tokens),0),
 		        COALESCE(SUM(u.cache_write_tokens),0),
+		        COALESCE(SUM(`+promptTokensSQL("u.")+`),0),
 		        COALESCE(SUM(u.estimated_usd),0),
 		        COALESCE(MAX(u.ts),'')
 		 FROM usage_ledger u
@@ -152,7 +174,7 @@ func (s *Store) UsageTotalsBySessionSince(ctx context.Context, since time.Time) 
 		var t SessionUsageTotals
 		var last string
 		if err := rows.Scan(&t.SessionID, &t.Title, &t.Calls, &t.InputTokens, &t.OutputTokens,
-			&t.CacheReadTokens, &t.CacheWriteTokens, &t.EstimatedUSD, &last); err != nil {
+			&t.CacheReadTokens, &t.CacheWriteTokens, &t.PromptTokens, &t.EstimatedUSD, &last); err != nil {
 			return nil, fmt.Errorf("store: usage by session: %w", err)
 		}
 		t.LastUsed = parseStoredTime(last)
