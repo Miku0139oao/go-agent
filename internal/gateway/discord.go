@@ -188,6 +188,10 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 				gateway.IntentDirectMessages,
 				gateway.IntentMessageContent,
 			),
+			// A bot that never sends presence keeps showing as offline in
+			// Discord even while its gateway session is healthy; identify
+			// with online so operators can see the bot is up.
+			gateway.WithPresenceOpts(gateway.WithOnlineStatus(discord.OnlineStatusOnline)),
 			gateway.WithCloseHandler(func(_ gateway.Gateway, closeErr error, reconnect bool) {
 				if !reconnect && closeErr != nil {
 					select {

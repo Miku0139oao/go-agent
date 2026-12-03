@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -420,6 +421,10 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 	a.mu.Unlock()
 
 	if !a.IsAllowed(ctx, info.Sender, info.SenderAlt, info.Chat, ownJID, ownLID, info.IsFromMe) {
+		// Deny-by-default is silent on the wire; record the refused identity
+		// so a missing reply can be traced to the allowlist.
+		log.Printf("whatsapp: ignored message %s from %s (alt %q) in %s (from_me=%v)",
+			msgID, info.Sender, info.SenderAlt.String(), info.Chat, info.IsFromMe)
 		return
 	}
 	// SenderAlt is a stanza claim; it only stands in for the sender's
@@ -451,6 +456,7 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 		}
 	}
 	if strings.TrimSpace(text) == "" && len(images) == 0 {
+		log.Printf("whatsapp: ignored non-text message %s from %s in %s", msgID, info.Sender, info.Chat)
 		return
 	}
 	if cb == nil {
@@ -477,6 +483,7 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 		}
 	}
 
+	log.Printf("whatsapp: message %s from %s in %s", msgID, info.Sender, info.Chat)
 	timestamp := info.Timestamp
 	if timestamp.IsZero() {
 		timestamp = time.Now()
