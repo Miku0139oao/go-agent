@@ -369,14 +369,17 @@ func TestTurnCancelStillAborts(t *testing.T) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 	// The steer is still durable: flushLeftoverSteer persists it so the next
-	// turn sees it.
+	// turn sees it. A redirect that lands just after the turn finished
+	// flushing is not lost either — Steer keeps it queued for the next turn,
+	// which persists it at its start. Accept both interleavings; the turn
+	// goroutine unwinds concurrently with the cancel/Redirect pair.
 	var sawSteer bool
 	for _, row := range storedRows(t, h, runner.SessionID()) {
 		if row[0] == "user" && strings.Contains(row[1], "late guidance") {
 			sawSteer = true
 		}
 	}
-	if !sawSteer {
+	if !sawSteer && runner.PendingSteer() == 0 {
 		t.Fatal("steer racing a cancellation was lost")
 	}
 }
