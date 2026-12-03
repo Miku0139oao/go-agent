@@ -75,3 +75,75 @@ jobs:
           go build -trimpath -ldflags "-s -w" -o "$out" ./cmd/agent
           test -f "$out"
           ls -lh "$out"
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/agent_${{ matrix.goos }}_${{ matrix.goarch }}*
+          retention-days: 14
+          if-no-files-found: error
+
+  # Rolling nightly prerelease from master: after both test matrices and all
+  # cross-builds pass, the binaries land on a single "nightly" release that is
+  # deleted and recreated at the newest green commit. Versioned releases are
+  # cut from v* tags by release.yml; `go-agent upgrade` reads
+  # /releases/latest, which skips prereleases, so nightly never auto-upgrades
+  # anyone.
+  nightly:
+    name: nightly release
+    needs: [test, cross-build]
+    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Stage assets
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for f in dist/agent_*; do
+            base="$(basename "$f")"
+            stem="${base#agent_}"
+            case "$stem" in
+              *.exe) name="go-agent_nightly_${stem%.exe}.exe" ;;
+              *) name="go-agent_nightly_${stem}" ;;
+            esac
+            cp "$f" "out/$name"
+          done
+          (cd out && sha256sum -- * > checksums.txt)
+          ls -lh out
+
+      - name: Publish nightly release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<NOTES
+          Rolling build of the latest master commit.
+
+          - Commit: $SHA
+          - Workflow run: $RUN_URL
+
+          This is a prerelease: go-agent upgrade (which reads /releases/latest)
+          ignores it. Versioned releases are cut from v* tags by release.yml.
+          NOTES
+          # Delete and recreate so the nightly tag always points at the newest
+          # green master commit. A run cancelled mid-publish is repaired by the
+          # next master push.
+          gh release delete nightly -R "$REPO" --cleanup-tag --yes 2>/dev/null || true
+          gh api -X DELETE "repos/$REPO/git/refs/tags/nightly" 2>/dev/null || true
+          gh release create nightly -R "$REPO" \
+            --target "$SHA" \
+            --prerelease \
+            --title "Nightly (master)" \
+            --notes-file notes.md \
+            out/*
