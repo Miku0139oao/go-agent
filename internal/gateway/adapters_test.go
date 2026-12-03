@@ -278,6 +278,34 @@ func TestApprovalBrokerExplicitID(t *testing.T) {
 	}
 }
 
+// TestApprovalSlashReplies pins the command-style form: "/verb id" resolves
+// only when the id matches a pending approval for the actor, so the documented
+// chat command "/yolo off" (and bare "/yolo") still reaches the router instead
+// of being swallowed as an approval answer.
+func TestApprovalSlashReplies(t *testing.T) {
+	b := NewApprovalBroker(2 * time.Second)
+	scope := testApprovalScope("chan-1", "user-a")
+	id, ch, cancel := b.Register(scope)
+	defer cancel()
+
+	for _, text := range []string{"/yolo", "/yolo off", "／yolo ask-all", "/approve maybe"} {
+		if handled, _ := b.TryParseTextReply(text, scope); handled {
+			t.Fatalf("%q was parsed as an approval reply", text)
+		}
+	}
+	// The pending request survived those attempts: the id form resolves it.
+	handled, reply := b.TryParseTextReply("／yolo "+id, scope)
+	if !handled {
+		t.Fatal("slash explicit-ID reply not recognized")
+	}
+	if reply != "Approval mode set to yolo — future commands run without asking." {
+		t.Fatalf("reply = %q", reply)
+	}
+	if d, err := b.Wait(context.Background(), id, ch); err != nil || d != tools.DecisionAllowAlways {
+		t.Fatalf("Wait = %q, %v", d, err)
+	}
+}
+
 func TestApprovalBrokerBareReplyRequiresSinglePending(t *testing.T) {
 	b := NewApprovalBroker(2 * time.Second)
 	scope := testApprovalScope("chan-1", "user-a")
@@ -455,11 +483,19 @@ func TestApprovalBrokerContextCancel(t *testing.T) {
 func TestApprovalPromptMentionsReplySyntax(t *testing.T) {
 	prompt := formatApprovalPrompt(tools.ApprovalRequest{
 		ID: "approval-1", Command: "rm -rf build", Reason: "recursive forced delete", WorkingDir: "/tmp",
-	}, "ab12cd")
-	for _, want := range []string{"ab12cd", "rm -rf build", "recursive forced delete", "approve ab12cd", "always ab12cd", "deny ab12cd"} {
+	}, "ab12cd", true)
+	for _, want := range []string{"ab12cd", "rm -rf build", "recursive forced delete", "approve | always | yolo | deny", "react ✅ / ❌", "deny ab12cd"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
+	}
+	// The id is written once, not repeated per verb.
+	if n := strings.Count(prompt, "ab12cd"); n != 2 {
+		t.Fatalf("id appears %d times, want header + one example:\n%s", n, prompt)
+	}
+	// Buttons cover Discord; its text footer drops the reaction hint.
+	if got := formatApprovalPrompt(tools.ApprovalRequest{Command: "ls"}, "ab12cd", false); strings.Contains(got, "react") {
+		t.Fatalf("discord prompt leaked the reaction hint:\n%s", got)
 	}
 }
 
@@ -1107,8 +1143,8 @@ func TestApprovalPromptShowsDetailAndYoloFooter(t *testing.T) {
 		ID:      "approval-1",
 		Command: "run_go: package main",
 		Detail:  detail,
-	}, "ab12cd")
-	for _, want := range []string{"Detail:", "fmt.Println", "approve ab12cd", "always ab12cd", "yolo ab12cd", "deny ab12cd"} {
+	}, "ab12cd", false)
+	for _, want := range []string{"Detail:", "fmt.Println", "approve | always | yolo | deny", "deny ab12cd"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
@@ -1119,7 +1155,7 @@ func TestApprovalPromptShowsDetailAndYoloFooter(t *testing.T) {
 	huge := formatApprovalPrompt(tools.ApprovalRequest{
 		Command: "run_go: package main",
 		Detail:  strings.Repeat("x", 5000),
-	}, "ab12cd")
+	}, "ab12cd", false)
 	if n := utf8.RuneCountInString(huge); n > 2000 {
 		t.Fatalf("prompt is %d runes, want <= 2000", n)
 	}

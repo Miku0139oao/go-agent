@@ -385,11 +385,17 @@ func (b *ApprovalBroker) Resolve(shortID string, actor ApprovalScope, decision t
 // Only requests registered for the actor's exact platform, chat and user are
 // visible here; bare answers ("approve", "yes", "deny", ...) are recognized
 // only when exactly one such request is pending.
+//
+// A command-style reply ("/yolo ab12", the form people copy from the prompt
+// with a leading slash) only counts as an approval when it carries an id that
+// actually resolves: text such as "/yolo off" is a documented chat command and
+// must keep reaching the router untouched.
 func (b *ApprovalBroker) TryParseTextReply(text string, actor ApprovalScope) (handled bool, replyMsg string) {
 	fields := strings.Fields(strings.TrimSpace(text))
 	if len(fields) == 0 || len(fields) > 2 {
 		return false, ""
 	}
+	slashed := strings.HasPrefix(fields[0], "/") || strings.HasPrefix(fields[0], "／")
 	decision, ok := approvalReplyVerbs[strings.ToLower(trimReplyToken(fields[0]))]
 	if !ok {
 		return false, ""
@@ -400,6 +406,20 @@ func (b *ApprovalBroker) TryParseTextReply(text string, actor ApprovalScope) (ha
 	// for the agent; parsing it as an approval answer would swallow it.
 	if len(b.pendingIDsFor(actor)) == 0 {
 		return false, ""
+	}
+
+	if slashed {
+		// "/yolo ab12" approves; "/yolo", "/yolo off" and anything else with
+		// an id that does not resolve belong to the chat-command router.
+		if len(fields) != 2 {
+			return false, ""
+		}
+		id := strings.ToLower(trimReplyToken(fields[1]))
+		matched, err := b.Resolve(id, actor, decision)
+		if err != nil || !matched {
+			return false, ""
+		}
+		return true, approvalDecisionReply(decision)
 	}
 
 	if len(fields) == 1 {
@@ -504,9 +524,10 @@ var approvalReplyVerbs = map[string]tools.ApprovalDecision{
 	"no":      tools.DecisionDeny,
 }
 
-// trimReplyToken strips punctuation and emphasis that people wrap IDs in.
+// trimReplyToken strips punctuation and emphasis that people wrap IDs in,
+// including the leading slash of command-style replies ("/yolo ab12").
 func trimReplyToken(token string) string {
-	return strings.Trim(token, "`*_.,!?:;\"'()[]<>")
+	return strings.Trim(token, "/／`*_.,!?:;\"'()[]<>")
 }
 
 // validDecision reports whether d is a decision the broker understands.
@@ -541,10 +562,12 @@ func approvalDecisionReply(d tools.ApprovalDecision) string {
 }
 
 // formatApprovalPrompt renders the text shown next to a pending approval.
-// Command/reason/dir/detail values are redacted and bounded so the shortID
+// Command/reason/dir/detail values are redacted and bounded so the reply
 // footer is never truncated away on platforms with message-length caps (such
 // as Discord). Detail carries the full script behind a short summary.
-func formatApprovalPrompt(req tools.ApprovalRequest, shortID string) string {
+// reactions adds the emoji-reaction hint used where the platform cannot show
+// buttons (WhatsApp).
+func formatApprovalPrompt(req tools.ApprovalRequest, shortID string, reactions bool) string {
 	clip := func(s string, maxRunes int) string {
 		s = redact.Redact(strings.TrimSpace(s))
 		r := []rune(s)
@@ -592,13 +615,14 @@ func formatApprovalPrompt(req tools.ApprovalRequest, shortID string) string {
 		b.WriteString(clip(detail, budget))
 		b.WriteString("\n")
 	}
-	b.WriteString("Reply: approve ")
-	b.WriteString(shortID)
-	b.WriteString(" | always ")
-	b.WriteString(shortID)
-	b.WriteString(" | yolo ")
-	b.WriteString(shortID)
-	b.WriteString(" | deny ")
+	// Short footer: a bare verb answers the only pending request, so the id
+	// is only needed when several prompts compete. Without this, answering on
+	// a phone meant retyping a six-character id every time.
+	b.WriteString("Reply: approve | always | yolo | deny")
+	if reactions {
+		b.WriteString(" — or react ✅ / ❌")
+	}
+	b.WriteString("\nMore than one pending? Include the id: deny ")
 	b.WriteString(shortID)
 	return b.String()
 }
