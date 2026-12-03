@@ -330,7 +330,11 @@ func (r *Router) finishAttempt(ctx context.Context, e store.OutboxEntry, attempt
 	if e.Attempts >= settings.maxAttempts {
 		r.logf("gateway: outbox: delivery of %s/%s failed permanently: %s", e.Platform, e.ChatID, msg)
 		if err := r.deliveryStore.CompleteOutbox(pctx, e.ID, r.instanceID, store.OutboxFailed, msg, r.now()); err != nil {
+			// The row is still "sending", so a restart's ResetOutboxSending will
+			// re-queue it. Do NOT report a terminal state: the caller would send
+			// directly now and the worker would send again later.
 			r.logf("gateway: outbox: mark failed: %v", err)
+			return false
 		}
 		return true
 	}
