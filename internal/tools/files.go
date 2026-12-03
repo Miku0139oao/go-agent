@@ -288,6 +288,9 @@ type writeFileArgs struct {
 
 // Execute implements Tool.
 func (t *WriteFileTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+	if t.guard != nil && t.guard.PlanMode() {
+		return "", errors.New("write_file: approval mode is plan (read-only); describe the change in your plan and let the user switch modes to apply it")
+	}
 	var args writeFileArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", fmt.Errorf("write_file: invalid arguments: %w", err)
@@ -410,6 +413,9 @@ type patchArgs struct {
 
 // Execute implements Tool.
 func (t *PatchFileTool) Execute(ctx context.Context, raw json.RawMessage) (string, error) {
+	if t.guard != nil && t.guard.PlanMode() {
+		return "", errors.New("patch: approval mode is plan (read-only); describe the change in your plan and let the user switch modes to apply it")
+	}
 	var args patchArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return "", fmt.Errorf("patch: invalid arguments: %w", err)

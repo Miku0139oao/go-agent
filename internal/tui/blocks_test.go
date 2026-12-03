@@ -190,6 +190,10 @@ func TestModelApprovalModeCycle(t *testing.T) {
 		t.Fatalf("guard mode = %v, want deny-dangerous", guard.Mode())
 	}
 	m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	if guard.Mode() != tools.ApprovalPlan {
+		t.Fatalf("guard mode = %v, want plan", guard.Mode())
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
 	if guard.Mode() != tools.ApprovalAsk {
 		t.Fatalf("guard mode = %v, want ask after a full cycle", guard.Mode())
 	}

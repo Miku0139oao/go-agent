@@ -25,6 +25,12 @@ const (
 	// ApprovalDenyDangerous allows ordinary commands but refuses ones that
 	// match the dangerous-command classifier.
 	ApprovalDenyDangerous ApprovalMode = "deny-dangerous"
+	// ApprovalPlan is read-only planning: the agent may inspect the workspace
+	// (file reads, searches and a small allowlist of read-only shell
+	// commands) but cannot modify files or run anything with side effects.
+	// The runner also tells the model it is planning and to finish its turn
+	// with a plan. The user switches back to another mode to execute.
+	ApprovalPlan ApprovalMode = "plan"
 )
 
 // ApprovalDecision is the answer returned by an ApprovalHandler.
@@ -470,6 +476,11 @@ func (g *CommandGuard) Mode() ApprovalMode {
 	return g.mode
 }
 
+// PlanMode reports whether the guard is in the read-only plan mode.
+func (g *CommandGuard) PlanMode() bool {
+	return g.Mode() == ApprovalPlan
+}
+
 // SetMode changes the approval mode. When a ceiling is installed, a mode
 // wider than the ceiling is clamped down to it, so neither /yolo nor an
 // "allow always" decision can widen a guard past its home's policy.
@@ -501,11 +512,14 @@ func (g *CommandGuard) ModeCeiling() ApprovalMode {
 }
 
 // approvalModeRank orders modes by how permissive they are for dangerous
-// commands, from most restrictive to widest: deny-dangerous refuses them,
-// ask-all and ask allow them only after approval, yolo runs them directly.
-// Unknown and empty modes rank widest so they can never sneak past a ceiling.
+// commands, from most restrictive to widest: plan is read-only, deny-dangerous
+// refuses dangerous commands, ask-all and ask allow them only after approval,
+// yolo runs them directly. Unknown and empty modes rank widest so they can
+// never sneak past a ceiling.
 func approvalModeRank(mode ApprovalMode) int {
 	switch mode {
+	case ApprovalPlan:
+		return -1
 	case ApprovalDenyDangerous:
 		return 0
 	case ApprovalAskAll:
@@ -517,6 +531,111 @@ func approvalModeRank(mode ApprovalMode) int {
 	default:
 		return 3
 	}
+}
+
+// planReadOnlyCommands are the simple commands plan mode may run. Each one
+// only reads; none of them writes, deletes or spawns arbitrary code through
+// its own flags.
+var planReadOnlyCommands = map[string]bool{
+	"ls": true, "dir": true, "pwd": true, "cat": true, "head": true,
+	"tail": true, "wc": true, "file": true, "stat": true, "du": true,
+	"df": true, "tree": true, "grep": true, "rg": true, "echo": true,
+	"true": true, "which": true, "whereis": true, "printenv": true,
+	"uname": true, "whoami": true, "id": true, "date": true,
+}
+
+// planGitReadOnlySubs are git subcommands that never modify the worktree,
+// index, refs or configuration.
+var planGitReadOnlySubs = map[string]bool{
+	"status": true, "diff": true, "log": true, "show": true, "blame": true,
+	"rev-parse": true, "ls-files": true, "ls-tree": true, "shortlog": true,
+	"describe": true, "grep": true,
+}
+
+// planGitListOnlySubs list state when they have no positional operands:
+// `git branch` lists, but `git branch new` creates a branch and `git tag v1`
+// creates a tag. Only known listing flags are accepted.
+var planGitListOnlySubs = map[string]bool{
+	"branch": true, "tag": true, "remote": true,
+}
+
+// planModeRefusal refuses everything plan mode cannot prove is read-only. The
+// error message tells the model how to proceed instead.
+func planModeRefusal(displayCmd string) error {
+	if planModeCommandAllowed(displayCmd) {
+		return nil
+	}
+	return fmt.Errorf("command refused: approval mode is %q (read-only) and %q is not a read-only command; investigate with read-only tools and read-only commands (ls, cat, grep, git status/diff/log, ...), then present a plan — the user leaves plan mode to execute it", ApprovalPlan, displayCmd)
+}
+
+// planModeCommandAllowed reports whether cmd is on plan mode's read-only
+// allowlist. This is a policy guardrail, not a sandbox: it splits on shell
+// separators, refuses output redirection and command substitution, and
+// refuses anything it does not recognize.
+func planModeCommandAllowed(cmd string) bool {
+	normalized := strings.ToLower(whitespaceRun.ReplaceAllString(strings.TrimSpace(cmd), " "))
+	if normalized == "" {
+		return false
+	}
+	// Command substitution and output redirection hide writes inside an
+	// otherwise read-only command.
+	if strings.Contains(normalized, "$(") ||
+		strings.Contains(normalized, "`") ||
+		strings.Contains(normalized, "<(") ||
+		strings.Contains(normalized, ">") {
+		return false
+	}
+	for _, segment := range splitShellSegments(normalized) {
+		fields := strings.Fields(segment)
+		if len(fields) == 0 {
+			continue
+		}
+		base := commandBase(fields[0])
+		if base == "git" {
+			if !planGitSegmentAllowed(fields[1:]) {
+				return false
+			}
+			continue
+		}
+		if !planReadOnlyCommands[base] {
+			return false
+		}
+	}
+	return true
+}
+
+// planGitSegmentAllowed judges the arguments after a bare `git`. Global flags
+// before the subcommand (-C, -c) are not accepted: -c can inject aliases that
+// shell out, so only the subcommand itself is trusted.
+func planGitSegmentAllowed(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+	if planGitReadOnlySubs[sub] {
+		for _, a := range rest {
+			if strings.HasPrefix(a, "--output") {
+				return false // git diff/log --output=<file> writes a file
+			}
+		}
+		return true
+	}
+	if planGitListOnlySubs[sub] {
+		for _, a := range rest {
+			switch a {
+			case "-a", "--all", "-r", "--remotes", "-v", "--verbose", "-vv",
+				"-l", "--list", "--show-current", "--no-color", "--color":
+				continue
+			}
+			if strings.HasPrefix(a, "--sort=") || strings.HasPrefix(a, "--format=") || strings.HasPrefix(a, "--contains=") {
+				continue
+			}
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 // SetHandler replaces the approval handler.
@@ -584,6 +703,14 @@ func (g *CommandGuard) RequireApproval(ctx context.Context, displayCmd, detail, 
 	}
 	if err := g.floorRefusal(displayCmd); err != nil {
 		return err
+	}
+	// Plan mode refuses non-read-only actions before any approval prompt or
+	// session allowlist can apply: an "allow always" decision taken in a wider
+	// mode must not let a mutating action through while the user is planning.
+	if g.PlanMode() {
+		if err := planModeRefusal(displayCmd); err != nil {
+			return err
+		}
 	}
 	cacheKey := approvalCacheKey(workingDir, displayCmd)
 
@@ -685,6 +812,13 @@ func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error 
 	if err := g.floorRefusal(cmd); err != nil {
 		return err
 	}
+	// Plan mode is enforced before the session allowlist as well: only its
+	// read-only allowlist may run while the user is planning.
+	if g.PlanMode() {
+		if err := planModeRefusal(cmd); err != nil {
+			return err
+		}
+	}
 
 	cacheKey := approvalCacheKey(workingDir, cmd)
 	g.mu.Lock()
@@ -712,6 +846,10 @@ func (g *CommandGuard) Check(ctx context.Context, cmd, workingDir string) error 
 	dangerous, reason := classifyWithNetworkPolicy(cmd, denyNetwork)
 
 	switch mode {
+	case ApprovalPlan:
+		// Normally handled above; re-check in case the mode changed between
+		// the two reads.
+		return planModeRefusal(cmd)
 	case ApprovalYOLO:
 		// yolo means "do not ask", not "ignore the operator's network
 		// policy": a network-off session must not reach the network just
@@ -772,6 +910,13 @@ func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd
 	if err := g.floorRefusal(displayCmd); err != nil {
 		return err
 	}
+	// Plan mode is read-only; a classified action (run_go, MCP calls) is only
+	// allowed when the display command itself is on the read-only allowlist.
+	if g.PlanMode() {
+		if err := planModeRefusal(displayCmd); err != nil {
+			return err
+		}
+	}
 	if strings.TrimSpace(cacheKey) == "" {
 		cacheKey = approvalCacheKey(workingDir, displayCmd)
 	}
@@ -806,6 +951,10 @@ func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd
 	}
 
 	switch mode {
+	case ApprovalPlan:
+		// Normally handled above; re-check in case the mode changed between
+		// the two reads.
+		return planModeRefusal(displayCmd)
 	case ApprovalYOLO:
 		if denyNetwork && IsNetworkCommand(displayCmd) {
 			return networkPolicyRefusal(displayCmd)

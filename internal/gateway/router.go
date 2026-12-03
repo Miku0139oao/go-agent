@@ -3087,6 +3087,8 @@ func approvalModeFromConfig(mode string) tools.ApprovalMode {
 		return tools.ApprovalAskAll
 	case config.ApprovalDenyDangerous:
 		return tools.ApprovalDenyDangerous
+	case config.ApprovalPlan:
+		return tools.ApprovalPlan
 	default:
 		return tools.ApprovalAsk
 	}

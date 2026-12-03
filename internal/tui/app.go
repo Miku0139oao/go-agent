@@ -1032,7 +1032,8 @@ func (m *Model) cycleApprovalMode() tea.Cmd {
 		tools.ApprovalAsk:           tools.ApprovalAskAll,
 		tools.ApprovalAskAll:        tools.ApprovalYOLO,
 		tools.ApprovalYOLO:          tools.ApprovalDenyDangerous,
-		tools.ApprovalDenyDangerous: tools.ApprovalAsk,
+		tools.ApprovalDenyDangerous: tools.ApprovalPlan,
+		tools.ApprovalPlan:          tools.ApprovalAsk,
 	}[guard.Mode()]
 	if !ok {
 		next = tools.ApprovalAsk

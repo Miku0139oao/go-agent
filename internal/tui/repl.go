@@ -1461,6 +1461,8 @@ func approvalModeLabel(mode tools.ApprovalMode) string {
 		return "ASK-ALL"
 	case tools.ApprovalDenyDangerous:
 		return "DENY"
+	case tools.ApprovalPlan:
+		return "PLAN"
 	default:
 		return "ASK"
 	}

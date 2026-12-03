@@ -93,11 +93,13 @@ var subscriptionAuthProviders = map[string]struct{}{
 //	"ask-all"        every command prompts, safe or dangerous.
 //	"deny-dangerous" safe commands run; dangerous commands are refused.
 //	"yolo"           every command runs without prompting.
+//	"plan"           read-only planning: files and side effects are refused.
 const (
 	ApprovalAsk           = "ask"
 	ApprovalAskAll        = "ask-all"
 	ApprovalYOLO          = "yolo"
 	ApprovalDenyDangerous = "deny-dangerous"
+	ApprovalPlan          = "plan"
 )
 
 var validApprovalModes = map[string]struct{}{
@@ -105,6 +107,7 @@ var validApprovalModes = map[string]struct{}{
 	ApprovalAskAll:        {},
 	ApprovalYOLO:          {},
 	ApprovalDenyDangerous: {},
+	ApprovalPlan:          {},
 }
 
 // knownProviders are the provider names the chat backend understands. The
@@ -163,7 +166,8 @@ type Config struct {
 	CompressThreshold float64 `yaml:"compress_threshold"`
 	// SummaryModel optionally overrides Model for compression summaries.
 	SummaryModel string `yaml:"summary_model"`
-	// ApprovalMode is one of "ask", "ask-all", "deny-dangerous" or "yolo".
+	// ApprovalMode is one of "ask", "ask-all", "deny-dangerous", "yolo" or
+	// "plan" (read-only planning).
 	ApprovalMode string `yaml:"approval_mode"`
 	// ReasoningEffort optionally tunes thinking/reasoning effort ("off",
 	// "low", "medium", "high", "xhigh", "max"). Empty leaves the model
@@ -1702,8 +1706,8 @@ func (c *Config) Validate() error {
 		return errors.New("config: provider must not be empty")
 	}
 	if _, ok := validApprovalModes[c.ApprovalMode]; !ok {
-		return fmt.Errorf("config: invalid approval_mode %q (want %s, %s, %s or %s)",
-			c.ApprovalMode, ApprovalAsk, ApprovalAskAll, ApprovalDenyDangerous, ApprovalYOLO)
+		return fmt.Errorf("config: invalid approval_mode %q (want %s, %s, %s, %s or %s)",
+			c.ApprovalMode, ApprovalAsk, ApprovalAskAll, ApprovalDenyDangerous, ApprovalYOLO, ApprovalPlan)
 	}
 	switch strings.ToLower(strings.TrimSpace(c.CacheKey)) {
 	case "", "off", "auto":
@@ -2143,7 +2147,8 @@ func DefaultYAML() string {
 	b.WriteString("#   ask            safe commands run immediately; dangerous commands prompt (default)\n")
 	b.WriteString("#   ask-all        every command prompts for approval, safe or dangerous\n")
 	b.WriteString("#   deny-dangerous safe commands run; dangerous commands are refused\n")
-	b.WriteString("#   yolo           every command runs without prompting\n\n")
+	b.WriteString("#   yolo           every command runs without prompting\n")
+	b.WriteString("#   plan           read-only planning: writes and side effects are refused\n\n")
 	b.WriteString("# retry controls backoff for transient LLM request failures.\n")
 	b.WriteString("#   max_retries         retries after the first attempt (0 disables retries)\n")
 	b.WriteString("#   initial_backoff_ms  first retry delay in milliseconds\n")
