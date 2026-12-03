@@ -491,12 +491,25 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 		return
 	}
 
+	userID := author.ID.String()
+	target := Target{Platform: "discord", ChatID: channel, UserID: userID, DisplayName: displayName(author)}
+
 	// Attachments are fetched before dispatch so the agent sees the image and
 	// voice data with the message. A message carrying only an attachment (or
 	// only a bare mention) is still delivered.
-	images := a.extractImages(ctx, msg.Attachments)
+	images, imageSkips := a.extractImagesWithSkips(ctx, msg.Attachments)
+	for _, skip := range imageSkips {
+		// The extension and size help operators diagnose a missing screenshot;
+		// the raw filename is user content and stays out of the log.
+		a.logf("discord: attachment not usable (ext=%q size=%d): %v", skip.ext, skip.size, skip.reason)
+	}
 	audioNotes := a.transcribeAudio(ctx, msg.Attachments)
 	if strings.TrimSpace(text) == "" && len(images) == 0 && len(audioNotes) == 0 {
+		if len(msg.Attachments) > 0 {
+			// An attachment-only message whose attachment could not be used
+			// used to vanish without a trace; tell the sender why instead.
+			_ = a.SendText(ctx, target, discordAttachmentNotice(imageSkips))
+		}
 		return
 	}
 	if len(audioNotes) > 0 {
@@ -507,9 +520,6 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 			text = strings.TrimSpace(text) + "\n\n" + transcripts
 		}
 	}
-
-	userID := author.ID.String()
-	target := Target{Platform: "discord", ChatID: channel, UserID: userID, DisplayName: displayName(author)}
 
 	if broker := a.broker; broker != nil && strings.TrimSpace(text) != "" {
 		scope := ApprovalScope{Platform: a.Name(), ChatID: channel, UserID: userID}
@@ -1114,24 +1124,86 @@ func (a *DiscordAdapter) downloadAttachment(ctx context.Context, att *discord.At
 // attachments. Failures are skipped so one broken attachment never blocks the
 // message.
 func (a *DiscordAdapter) extractImages(ctx context.Context, atts []discord.Attachment) []ImageAttachment {
+	images, _ := a.extractImagesWithSkips(ctx, atts)
+	return images
+}
+
+// discordAttachmentSkip records one attachment that was not turned into an
+// image part: why, plus the extension and declared size (safe to log — no
+// filename).
+type discordAttachmentSkip struct {
+	ext    string
+	size   int64
+	reason error
+}
+
+// extractImagesWithSkips is extractImages plus one skip entry per attachment
+// that produced no image, so a missing screenshot can be explained to the
+// sender and the operator instead of vanishing silently.
+func (a *DiscordAdapter) extractImagesWithSkips(ctx context.Context, atts []discord.Attachment) ([]ImageAttachment, []discordAttachmentSkip) {
 	if len(atts) == 0 {
-		return nil
+		return nil, nil
 	}
 	images := make([]ImageAttachment, 0, MaxImagesPerMessage)
+	skips := make([]discordAttachmentSkip, 0, len(atts))
 	for i := range atts {
+		att := &atts[i]
 		if len(images) >= MaxImagesPerMessage {
-			break
+			skips = append(skips, discordAttachmentSkip{
+				ext:    strings.ToLower(path.Ext(att.Filename)),
+				size:   int64(att.Size),
+				reason: fmt.Errorf("more than %d images in one message", MaxImagesPerMessage),
+			})
+			continue
 		}
-		img, err := a.downloadImage(ctx, &atts[i])
+		img, err := a.downloadImage(ctx, att)
 		if err != nil {
+			skips = append(skips, discordAttachmentSkip{
+				ext:    strings.ToLower(path.Ext(att.Filename)),
+				size:   int64(att.Size),
+				reason: err,
+			})
 			continue
 		}
 		images = append(images, *img)
 	}
 	if len(images) == 0 {
-		return nil
+		return nil, skips
 	}
-	return images
+	return images, skips
+}
+
+// discordAttachmentNotice explains why an attachment-only message produced no
+// deliverable content.
+func discordAttachmentNotice(skips []discordAttachmentSkip) string {
+	supported := fmt.Sprintf(
+		"Supported attachments are images (png/jpeg/webp/gif, up to %d MiB each) and voice messages.",
+		MaxImageBytesPerFile/(1<<20))
+	if len(skips) == 0 {
+		return "I couldn't read the attached file. " + supported
+	}
+	tooLarge, unsupported, failed := 0, 0, 0
+	for _, skip := range skips {
+		msg := skip.reason.Error()
+		switch {
+		case strings.Contains(msg, "too large"):
+			tooLarge++
+		case strings.Contains(msg, "not a supported image"):
+			unsupported++
+		default:
+			failed++
+		}
+	}
+	switch {
+	case tooLarge == len(skips):
+		return "I couldn't read the attached image: it is larger than the per-image size limit. " + supported
+	case unsupported == len(skips):
+		return "I couldn't read the attached file: that type is not supported. " + supported
+	case failed == len(skips):
+		return "I couldn't download the attached file, so it never reached me. Please try sending it again."
+	default:
+		return "I couldn't use the attachments in that message. " + supported
+	}
 }
 
 // audioAttachmentMIME returns the normalized MIME type of att when it is a

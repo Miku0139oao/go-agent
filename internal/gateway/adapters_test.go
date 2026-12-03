@@ -3,7 +3,9 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1474,6 +1476,112 @@ func TestDiscordImageOnlyMessageDispatched(t *testing.T) {
 	}
 	if len(got[0].Images) != 1 || got[0].Images[0].MIMEType != "image/png" {
 		t.Fatalf("dispatched images = %+v", got[0].Images)
+	}
+}
+
+// TestDiscordExtractImagesWithSkips pins the per-attachment reasons behind a
+// dropped image, so a missing screenshot can be explained instead of vanishing
+// silently.
+func TestDiscordExtractImagesWithSkips(t *testing.T) {
+	srv, _ := newImageTestServer(t)
+	defer srv.Close()
+
+	a := NewDiscordAdapter(config.DiscordConfig{}, "token")
+	a.allowAnyImageHostForTest = true
+	a.httpClient = srv.Client()
+
+	strPtr := func(s string) *string { return &s }
+	atts := []discord.Attachment{
+		{URL: srv.URL + "/ok.png", Filename: "shot.png", ContentType: strPtr("image/png"), Size: len(testPNG)},
+		{URL: srv.URL + "/notes.txt", Filename: "notes.txt", ContentType: strPtr("text/plain"), Size: 12},
+		{URL: srv.URL + "/ok.png", Filename: "huge.png", ContentType: strPtr("image/png"), Size: MaxImageBytesPerFile + 1},
+	}
+	images, skips := a.extractImagesWithSkips(context.Background(), atts)
+	if len(images) != 1 || images[0].Filename != "shot.png" {
+		t.Fatalf("images = %+v, want the single ok.png", images)
+	}
+	if len(skips) != 2 {
+		t.Fatalf("skips = %d, want 2: %+v", len(skips), skips)
+	}
+	var reasons []string
+	for _, s := range skips {
+		reasons = append(reasons, s.reason.Error())
+		if s.ext == "" {
+			t.Fatalf("skip lacks its extension: %+v", s)
+		}
+	}
+	joined := strings.Join(reasons, "\n")
+	if !strings.Contains(joined, "not a supported image") {
+		t.Fatalf("unsupported type not reported: %q", joined)
+	}
+	if !strings.Contains(joined, "too large") {
+		t.Fatalf("oversize attachment not reported: %q", joined)
+	}
+}
+
+// TestDiscordAttachmentNotice pins the sender-facing explanation for an
+// attachment-only message whose attachment could not be used.
+func TestDiscordAttachmentNotice(t *testing.T) {
+	cases := []struct {
+		name  string
+		skips []discordAttachmentSkip
+		want  string
+	}{
+		{"no detail", nil, "couldn't read the attached file"},
+		{"too large", []discordAttachmentSkip{{reason: errors.New("discord: attachment too large")}}, "larger than the per-image size limit"},
+		{"unsupported type", []discordAttachmentSkip{{reason: errors.New("discord: not a supported image")}}, "that type is not supported"},
+		{"download failed", []discordAttachmentSkip{{reason: errors.New("discord: fetch attachment: status 500")}}, "couldn't download"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := discordAttachmentNotice(tc.skips)
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("notice = %q, want it to mention %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDiscordImageOnlyUnusableAttachmentNotSilent pins the reported symptom:
+// an image-only message whose image cannot be downloaded used to disappear
+// without any log line. It must now leave a skip reason in the log (without
+// the raw filename) and try to tell the sender why.
+func TestDiscordImageOnlyUnusableAttachmentNotSilent(t *testing.T) {
+	a := NewDiscordAdapter(config.DiscordConfig{AllowedUserIDs: []string{"42"}}, "token")
+	a.botUserID = "999"
+	var logged bytes.Buffer
+	a.SetLogger(slog.New(slog.NewTextHandler(&logged, nil)))
+	a.onMessage = func(context.Context, IncomingMessage) {
+		t.Fatal("a message with no usable content must not dispatch")
+	}
+
+	msg := &disgoevents.MessageCreate{GenericMessage: &disgoevents.GenericMessage{
+		MessageID: snowflake.ID(2),
+		ChannelID: snowflake.ID(7777),
+		Message: discord.Message{
+			ID:        snowflake.ID(2),
+			ChannelID: snowflake.ID(7777),
+			Author:    discord.User{ID: 42, Username: "alice"},
+			Attachments: []discord.Attachment{{
+				URL:         "https://cdn.discordapp.com/attachments/1/2/huge.png",
+				Filename:    "huge.png",
+				ContentType: func(s string) *string { return &s }("image/png"),
+				Size:        MaxImageBytesPerFile + 1,
+			}},
+			CreatedAt: time.Now(),
+		},
+	}}
+	a.handleMessage(context.Background(), msg)
+
+	out := logged.String()
+	if !strings.Contains(out, "attachment not usable") {
+		t.Fatalf("skip was not logged: %q", out)
+	}
+	if !strings.Contains(out, "too large") {
+		t.Fatalf("log lacks the skip reason: %q", out)
+	}
+	if strings.Contains(out, "huge.png") {
+		t.Fatalf("log carries the raw filename: %q", out)
 	}
 }
 
