@@ -2403,24 +2403,6 @@ func GetField(cfg *Config, dotPath string) (string, error) {
 	return formatFieldValue(v)
 }
 
-// splitDotPath splits a dotted path, returning nil for empty or malformed
-// input.
-func splitDotPath(path string) []string {
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return nil
-	}
-	parts := strings.Split(path, ".")
-	for i, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return nil
-		}
-		parts[i] = part
-	}
-	return parts
-}
-
 // setPath descends v along parts and assigns value at the leaf.
 func setPath(v reflect.Value, parts []string, value string) error {
 	if len(parts) == 0 {
@@ -2455,15 +2437,19 @@ func setPath(v reflect.Value, parts []string, value string) error {
 			return fmt.Errorf("map key type %s is not supported", keyType)
 		}
 		elemType := v.Type().Elem()
-		// The next path element names the map key.
-		key := reflect.ValueOf(part).Convert(keyType)
 		if v.IsNil() {
 			v.Set(reflect.MakeMap(v.Type()))
 		}
+		// The key may span several segments because it may contain dots; see
+		// mapKeySegments.
+		n := mapKeySegments(parts, elemType, v)
+		keyName := strings.Join(parts[:n], ".")
+		key := reflect.ValueOf(keyName).Convert(keyType)
+		rest = parts[n:]
 		if len(rest) == 0 {
 			// With nothing left, the map value itself is the leaf.
-			if elemType.Kind() == reflect.Struct || elemType.Kind() == reflect.Map {
-				return fmt.Errorf("%q refers to a structured value; address one of its fields", part)
+			if descendableValueType(elemType) {
+				return fmt.Errorf("%q refers to a structured value; address one of its fields", keyName)
 			}
 			scalar := reflect.New(elemType).Elem()
 			if err := assignScalar(scalar, value); err != nil {
@@ -2472,8 +2458,8 @@ func setPath(v reflect.Value, parts []string, value string) error {
 			v.SetMapIndex(key, scalar)
 			return nil
 		}
-		if elemType.Kind() != reflect.Struct {
-			return fmt.Errorf("cannot descend into %s value %q", elemType, part)
+		if !descendableValueType(elemType) {
+			return fmt.Errorf("cannot descend into %s value %q", elemType, keyName)
 		}
 		elem := reflect.New(elemType).Elem()
 		if cur := v.MapIndex(key); cur.IsValid() {
@@ -2517,15 +2503,19 @@ func getPath(v reflect.Value, parts []string) (reflect.Value, error) {
 		if keyType.Kind() != reflect.String {
 			return reflect.Value{}, fmt.Errorf("map key type %s is not supported", keyType)
 		}
+		// The key may span several segments because it may contain dots; see
+		// mapKeySegments. Resolve it before the nil check so the diagnostic
+		// names the whole key.
+		n := mapKeySegments(parts, v.Type().Elem(), v)
+		keyName := strings.Join(parts[:n], ".")
 		if v.IsNil() {
-			return reflect.Value{}, fmt.Errorf("no entry %q", part)
+			return reflect.Value{}, fmt.Errorf("no entry %q", keyName)
 		}
-		// The next path element names the map key.
-		entry := v.MapIndex(reflect.ValueOf(part).Convert(keyType))
+		entry := v.MapIndex(reflect.ValueOf(keyName).Convert(keyType))
 		if !entry.IsValid() {
-			return reflect.Value{}, fmt.Errorf("no entry %q", part)
+			return reflect.Value{}, fmt.Errorf("no entry %q", keyName)
 		}
-		return getPath(entry, rest)
+		return getPath(entry, parts[n:])
 
 	default:
 		return reflect.Value{}, fmt.Errorf("cannot descend into %s at %q", v.Kind(), part)
