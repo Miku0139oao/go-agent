@@ -16,8 +16,13 @@ func TestCronRawConfigDefaults(t *testing.T) {
 	if cfg.Cron.DeliverRaw {
 		t.Fatal("cron.deliver_raw defaults to true; want false")
 	}
-	if cfg.Cron.RawOutputLimit != DefaultCronRawOutputLimit {
-		t.Fatalf("cron.raw_output_limit = %d, want %d", cfg.Cron.RawOutputLimit, DefaultCronRawOutputLimit)
+	// Pin the documented literal, not just "matches the constant": changing
+	// the constant must fail this test.
+	if cfg.Cron.RawOutputLimit != 20000 {
+		t.Fatalf("cron.raw_output_limit = %d, want the documented 20000", cfg.Cron.RawOutputLimit)
+	}
+	if DefaultCronRawOutputLimit != 20000 {
+		t.Fatalf("DefaultCronRawOutputLimit = %d, want the documented 20000", DefaultCronRawOutputLimit)
 	}
 }
 
