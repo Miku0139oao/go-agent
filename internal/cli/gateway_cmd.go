@@ -70,7 +70,7 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	ctx, stop := commandSignalContext(cmd)
 	defer stop()
 
-	home, err := effectiveHomeFromCmd(cmd)
+	home, err := gatewayBaseHome(cmd)
 	if err != nil {
 		return err
 	}
@@ -107,29 +107,67 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		}
 	}
 
-	router := gateway.NewRouter(gateway.RouterConfig{
-		Resources: gateway.Resources{
-			Config:          cfg,
-			Paths:           rt.Paths,
-			Store:           rt.Store,
-			Memory:          rt.Memory,
-			ReviewMemory:    rt.ReviewMemoryWriter(),
-			SkillsLoader:    rt.SkillsLoader,
-			SkillsManager:   rt.SkillsManager,
-			ReviewSkills:    rt.ReviewSkillsManager(),
-			WorkingDir:      rt.WorkDir,
-			ExtraTools:      rt.ExtraTools(rt.Cfg.Cron.AllowDangerousFromAgent),
-			Hooks:           rt.Hooks,
-			SessionSearcher: rt.SessionSearcher(),
-			ProviderFactory: rt.ProviderFor,
-			Backend:         rt.ExecBackend,
-			Env:             rt.Env,
-			BTWProvider:     rt.BTWProvider,
-			BTWModel:        rt.BTWModel,
-			MCP:             rt.MCP,
-		},
+	primary := gateway.Resources{
+		Config:          cfg,
+		Paths:           rt.Paths,
+		Store:           rt.Store,
+		Memory:          rt.Memory,
+		ReviewMemory:    rt.ReviewMemoryWriter(),
+		SkillsLoader:    rt.SkillsLoader,
+		SkillsManager:   rt.SkillsManager,
+		ReviewSkills:    rt.ReviewSkillsManager(),
+		WorkingDir:      rt.WorkDir,
+		ExtraTools:      rt.ExtraTools(rt.Cfg.Cron.AllowDangerousFromAgent),
+		Hooks:           rt.Hooks,
+		SessionSearcher: rt.SessionSearcher(),
+		ProviderFactory: rt.ProviderFor,
+		Backend:         rt.ExecBackend,
+		Env:             rt.Env,
+		BTWProvider:     rt.BTWProvider,
+		BTWModel:        rt.BTWModel,
+		MCP:             rt.MCP,
+	}
+	routerCfg := gateway.RouterConfig{
+		Resources:     primary,
 		DeliveryStore: rt.Store,
-	})
+	}
+	// Profile routing (§2): the table is static for the process and validated
+	// here — gateway start is the only place a bad route is fatal, so the CLI
+	// can always load the config to fix it. No routes (or the kill switch)
+	// leaves the router exactly as before.
+	var profileCache *ProfileCache
+	if len(cfg.Gateway.ProfileRoutes) > 0 {
+		if !cfg.Gateway.MultiplexProfilesEnabled() {
+			fmt.Fprintf(cmd.ErrOrStderr(),
+				"warning: gateway.multiplex_profiles is false; ignoring %d profile route(s)\n",
+				len(cfg.Gateway.ProfileRoutes))
+		} else {
+			if err := config.ValidateProfileRoutes(rt.Paths.Home, cfg.Gateway.ProfileRoutes); err != nil {
+				return err
+			}
+			if err := config.ValidateProfileRouting(cfg.Gateway); err != nil {
+				return err
+			}
+			for _, line := range config.ProfileRouteHomesMissing(rt.Paths.Home, cfg.Gateway.ProfileRoutes) {
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", line)
+			}
+			profileCache = NewProfileCache(ProfileCacheOptions{
+				BaseHome: rt.Paths.Home,
+				Gateway:  cfg.Gateway,
+				Primary:  &primary,
+			})
+			routerCfg.Profiles = profileCache
+		}
+	}
+	router := gateway.NewRouter(routerCfg)
+	if profileCache != nil {
+		profileCache.SetEvictHook(router.RetireProfileChats)
+		defer func() {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			profileCache.CloseAll(shutdownCtx)
+		}()
+	}
 
 	if waEnabled {
 		adapter := gateway.NewWhatsAppAdapter(cfg.Gateway.WhatsApp, rt.Paths.WhatsAppDB)
@@ -262,6 +300,27 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		runErr = err
 	}
 	return runErr
+}
+
+// gatewayBaseHome resolves the base home for the gateway. The gateway always
+// runs from the base home: --profile, GO_AGENT_PROFILE and active_profile no
+// longer select its home (gateway.profile_routes decide which profiles serve
+// which chats), and a --home that names a profile home is refused. Without
+// this, `go-agent profile use guest` followed by `gateway start` would boot
+// the gateway out of the guest home — whose preset clears the gateway block —
+// and crash-loop the service.
+func gatewayBaseHome(cmd *cobra.Command) (string, error) {
+	if profile := profileFromCmd(cmd); profile != "" {
+		return "", fmt.Errorf("gateway: --profile %q does not apply to the gateway; run it from the base home and route chats with gateway.profile_routes", profile)
+	}
+	if env := strings.TrimSpace(os.Getenv(config.EnvProfile)); env != "" {
+		return "", fmt.Errorf("gateway: %s=%q does not apply to the gateway; unset it and route chats with gateway.profile_routes", config.EnvProfile, env)
+	}
+	home := homeFromCmd(cmd)
+	if name := config.ProfileNameFromHome(home); name != config.DefaultProfileName {
+		return "", fmt.Errorf("gateway: %s is the %q profile home; run the gateway from the base home and route chats with gateway.profile_routes", home, name)
+	}
+	return home, nil
 }
 
 // gatewaySurfaces reports which surfaces `gateway start` should bring up.

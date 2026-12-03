@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -101,6 +102,10 @@ type Router struct {
 	deliveryStore *store.Store
 	logger        *slog.Logger
 	factory       func(providerKind, model string) (llm.Provider, error)
+	// profiles resolves each inbound message to the profile that serves its
+	// chat. Nil means profile routing is off: every chat is served by the
+	// primary resources, exactly as before routing existed.
+	profiles ProfileResolver
 
 	mu       sync.RWMutex
 	adapters map[string]Adapter
@@ -142,6 +147,15 @@ type chatState struct {
 	// route resolves a different profile.
 	profileName string
 	resources   *Resources
+	// profile mirrors profileName for lock-free reads outside ch.mu (profile
+	// eviction selects chats without taking the turn mutex). Nil until
+	// bindResources runs.
+	profile atomic.Pointer[string]
+
+	// noticeMu guards profileNoticeAt, the last time this chat was told its
+	// routed profile is unavailable (at most once per 30 minutes).
+	noticeMu        sync.Mutex
+	profileNoticeAt time.Time
 
 	// mu serializes turns (and stateful slash commands) for this chat. It is
 	// held for the whole duration of a turn.
@@ -307,6 +321,7 @@ func NewRouter(cfg RouterConfig) *Router {
 		primary:       cfg.Resources,
 		deliveryStore: cfg.DeliveryStore,
 		logger:        logger,
+		profiles:      cfg.Profiles,
 		adapters:      make(map[string]Adapter),
 		chats:         make(map[string]*chatState),
 		instanceID:    newInstanceID(),
@@ -749,6 +764,25 @@ func (r *Router) HandleMessage(ctx context.Context, adapter Adapter, msg Incomin
 		ticket = ch.arrival.take()
 	}
 
+	// Profile routing (§3.6): resolve before any command or turn needs the
+	// chat's resources. Commands that do not touch resources (/stop, /steer,
+	// /help, /yolo, ...) skip resolution and answer immediately; every other
+	// message holds the profile lease for its whole handling, including the
+	// turn. Without a resolver (no routes configured) this block is inert.
+	if r.profiles != nil {
+		needsProfile := true
+		if strings.HasPrefix(text, "/") {
+			needsProfile = commandNeedsProfileResources(strings.Fields(text)[0])
+		}
+		if needsProfile {
+			release, ok := r.resolveChatProfile(ctx, adapter, msg, ch, ticket)
+			if !ok {
+				return
+			}
+			defer release()
+		}
+	}
+
 	if strings.HasPrefix(text, "/") {
 		// Commands answer immediately — a /stop must reach a running turn —
 		// and release their arrival slot so queued turns proceed in order.
@@ -758,6 +792,86 @@ func (r *Router) HandleMessage(ctx context.Context, adapter Adapter, msg Incomin
 		return
 	}
 	r.runTurnAt(ctx, adapter, msg, ch, text, ticket)
+}
+
+// profileUnavailableNotice is the short reply a routed chat gets when its
+// profile cannot be served (missing home, home lock, capacity, load failure,
+// sandbox violation). It is rate-limited per chat; the detailed cause is
+// only in the log.
+const profileUnavailableNotice = "This chat's assistant profile is temporarily unavailable. Please contact the administrator."
+
+// profileUnavailableNoticeInterval bounds how often one chat hears the
+// unavailable notice.
+const profileUnavailableNoticeInterval = 30 * time.Minute
+
+// resolveChatProfile resolves the profile that serves this message, binds the
+// chat to it and returns the lease release function. When ok is false the
+// message has already been disposed of (ticket skipped, warning logged, and —
+// for an unavailable profile — the rate-limited notice sent) and the caller
+// must stop.
+func (r *Router) resolveChatProfile(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, ticket uint64) (release func(), ok bool) {
+	res, rel, err := r.profiles.ForChat(ctx, RouteIdentityFromMessage(msg.Target.Platform, msg))
+	if err == nil && res == nil {
+		err = fmt.Errorf("%w: resolver returned no resources", ErrProfileUnavailable)
+	}
+	if err != nil {
+		ch.arrival.skip(ticket)
+		if errors.Is(err, ErrRouteUnmatched) {
+			// Unmatched chats are dropped silently (no reply, no session):
+			// only the log notes them, without message content.
+			r.logf("gateway: dropping message for unmatched %s chat %s: %v",
+				msg.Target.Platform, chatIdentifierTag(msg.Target.ChatID), err)
+			return nil, false
+		}
+		r.logf("gateway: profile unavailable for %s chat %s: %v",
+			msg.Target.Platform, chatIdentifierTag(msg.Target.ChatID), err)
+		if ch.profileNoticeDue(r.now()) {
+			r.reply(ctx, adapter, msg.Target, profileUnavailableNotice)
+		}
+		return nil, false
+	}
+	if rel == nil {
+		rel = func() {}
+	}
+	r.bindResolved(ch, res)
+	return rel, true
+}
+
+// bindResolved points the chat at the profile the resolver returned. Chats are
+// created bound to the primary resources; the first routed message rebinds
+// them. Rebinding away from a different profile retires the old runner and
+// process manager first (§3.6): a runner built against another home's store
+// must never serve the new profile's turn.
+func (r *Router) bindResolved(ch *chatState, res *Resources) {
+	if ch == nil || res == nil {
+		return
+	}
+	if r.resourcesFor(ch) == res {
+		return
+	}
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	if ch.resources == res {
+		return
+	}
+	if ch.runner != nil {
+		ch.retireRunner(ch.runner)
+		ch.runner = nil
+		ch.setDelegate(nil)
+	}
+	if ch.procMgr != nil {
+		ch.procMgr.CloseAll()
+	}
+	r.bindResources(ch, res)
+}
+
+// chatIdentifierTag renders a chat id for logs as a short non-reversible tag:
+// operators can correlate messages for one chat without the log carrying the
+// raw platform identifier (spec §3.5).
+func chatIdentifierTag(chatID string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(chatID))
+	return fmt.Sprintf("#%08x", h.Sum64()&0xffffffff)
 }
 
 // handleSlash dispatches a slash command. Every command consumes the message;
@@ -2242,6 +2356,68 @@ func (r *Router) adapterList() []Adapter {
 	return out
 }
 
+// RetireProfileChats detaches every chat bound to profileName from its
+// profile: it retires the chat's runner and process manager, drains their
+// background work and rebinds the chat to the primary resources. The
+// chatState itself, its arrival FIFO and its session history in the profile's
+// store are untouched, so the next message re-resolves and rebinds. It is the
+// profile cache's eviction hook; it never closes a store.
+//
+// It reports false when a chat is busy (running turn or live background job);
+// the caller must then keep the profile resident and retry later. force (only
+// used while shutting down) also cancels live background subagent jobs.
+func (r *Router) RetireProfileChats(ctx context.Context, profileName string, force bool) bool {
+	name := strings.TrimSpace(profileName)
+	if name == "" {
+		return true
+	}
+	r.mu.RLock()
+	chats := make([]*chatState, 0, len(r.chats))
+	for _, ch := range r.chats {
+		chats = append(chats, ch)
+	}
+	r.mu.RUnlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ok := true
+	for _, ch := range chats {
+		if ch.boundProfile() != name {
+			continue
+		}
+		if !ch.mu.TryLock() {
+			// The turn mutex is held although the cache sees no lease: treat
+			// it as busy rather than blocking eviction on a live turn.
+			ok = false
+			continue
+		}
+		if r.resourcesFor(ch).ProfileName() != name {
+			ch.mu.Unlock()
+			continue
+		}
+		if ch.turnActive() || hasLiveBackgroundJobs(ch.runner) {
+			ch.mu.Unlock()
+			ok = false
+			continue
+		}
+		if force {
+			r.cancelChatJobs(ch)
+		}
+		if ch.procMgr != nil {
+			ch.procMgr.CloseAll()
+		}
+		if ch.runner != nil {
+			_ = ch.runner.ShutdownBackground(ctx)
+			ch.retireRunner(ch.runner)
+			ch.runner = nil
+		}
+		ch.setDelegate(nil)
+		r.bindResources(ch, &r.primary)
+		ch.mu.Unlock()
+	}
+	return ok
+}
+
 // stopChatTurns cancels every active turn and drains background work.
 func (r *Router) stopChatTurns(ctx context.Context) {
 	r.mu.RLock()
@@ -2979,6 +3155,28 @@ func (c *chatState) turnActive() bool {
 	c.cancelMu.Lock()
 	defer c.cancelMu.Unlock()
 	return c.activeRunner != nil
+}
+
+// boundProfile returns the chat's profile name without taking ch.mu (the
+// atomically mirrored copy). It is for lock-free selection only; anything
+// acting on the chat must re-read under ch.mu.
+func (c *chatState) boundProfile() string {
+	if p := c.profile.Load(); p != nil {
+		return *p
+	}
+	return primaryProfileName
+}
+
+// profileNoticeDue reports whether the chat may hear the profile-unavailable
+// notice now, recording the send when it may.
+func (c *chatState) profileNoticeDue(now time.Time) bool {
+	c.noticeMu.Lock()
+	defer c.noticeMu.Unlock()
+	if !c.profileNoticeAt.IsZero() && now.Sub(c.profileNoticeAt) < profileUnavailableNoticeInterval {
+		return false
+	}
+	c.profileNoticeAt = now
+	return true
 }
 
 // steerActive injects guidance into the in-flight turn. A model request that

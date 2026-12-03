@@ -30,6 +30,26 @@ import (
 // waits for it; sessions can begin while servers are still connecting.
 const mcpConnectTimeout = 30 * time.Second
 
+// profileMCPConnectTimeout bounds a routed profile's synchronous MCP connect:
+// the first turn must already see the profile's tools, so the load waits, but
+// never longer than this.
+const profileMCPConnectTimeout = 10 * time.Second
+
+// RuntimeRole selects how a runtime is loaded. RolePrimary is the full
+// process-wide runtime every front end loads. RoleProfile is a routed
+// profile's runtime: it never runs background services (curator, embeddings
+// indexer, retention loop), connects MCP synchronously within a bounded
+// budget, works in <home>/workspace and holds the home's runtime lock.
+type RuntimeRole int
+
+const (
+	// RolePrimary is the full runtime (the zero value, so existing callers are
+	// unchanged).
+	RolePrimary RuntimeRole = iota
+	// RoleProfile is a lazily loaded routed profile.
+	RoleProfile
+)
+
 // Runtime is the shared, process-wide state every CLI front end needs: the
 // loaded configuration, the home paths, the SQLite store, memory/skills, the
 // MCP connections and the chat provider.
@@ -60,6 +80,11 @@ type Runtime struct {
 	AuthStore *auth.Store
 	// Hooks runs the configured lifecycle hooks. Nil when none are configured.
 	Hooks *hooks.Runner
+
+	// HomeLock holds the single-instance lock of a profile home (nil for the
+	// primary home, which is deliberately shared with the CLI). Close releases
+	// it after the store closes.
+	HomeLock *config.HomeLock
 
 	// Embeddings holds the semantic-recall service (HTTP client, hybrid
 	// searcher, background indexer). Nil unless embeddings.enabled is set.
@@ -168,6 +193,9 @@ type RuntimeOptions struct {
 	// SkipMCP disables MCP server connections (status/list commands that only
 	// need the store).
 	SkipMCP bool
+	// Role selects the loading profile: the full primary runtime (default) or
+	// a routed profile runtime. See RuntimeRole.
+	Role RuntimeRole
 }
 
 // LoadRuntime loads the configuration and every shared resource.
@@ -179,19 +207,52 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	if home == "" {
 		home = config.ResolveHomeDir()
 	}
-	workDir := strings.TrimSpace(opts.WorkDir)
-	if workDir == "" {
-		if wd, err := os.Getwd(); err == nil {
-			workDir = wd
+	var workDir string
+	if opts.Role == RoleProfile {
+		// A routed profile always works inside its own home: the process-level
+		// --workdir never applies, so a profile can never read or write the
+		// primary's workspace.
+		workDir = filepath.Join(home, "workspace")
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			return nil, fmt.Errorf("create profile workspace %s: %w", workDir, err)
+		}
+	} else {
+		workDir = strings.TrimSpace(opts.WorkDir)
+		if workDir == "" {
+			if wd, err := os.Getwd(); err == nil {
+				workDir = wd
+			}
+		}
+	}
+
+	// A profile home may be served by only one go-agent process at a time.
+	// The lock is taken before store.Open (and its migrations) and held until
+	// Close, so the gateway, the CLI/TUI, acp and webhook all exclude each
+	// other on the same profile home. The primary home is never locked: the
+	// CLI and the gateway share it by design.
+	var homeLock *config.HomeLock
+	if config.ProfileNameFromHome(home) != config.DefaultProfileName {
+		lock, err := config.LockHome(home)
+		if err != nil {
+			return nil, err
+		}
+		homeLock = lock
+	}
+	releaseLock := func() {
+		if homeLock != nil {
+			_ = homeLock.Release()
+			homeLock = nil
 		}
 	}
 
 	paths := config.NewPaths(home)
 	if err := paths.EnsureDirs(); err != nil {
+		releaseLock()
 		return nil, err
 	}
 	cfg, paths, err := config.Load(home)
 	if err != nil {
+		releaseLock()
 		return nil, err
 	}
 	if v := strings.TrimSpace(opts.ProviderOverride); v != "" {
@@ -207,16 +268,19 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		cfg.ReasoningEffort = strings.ToLower(v)
 	}
 	if err := cfg.Validate(); err != nil {
+		releaseLock()
 		return nil, err
 	}
 
 	execBackend, err := buildExecBackend(cfg)
 	if err != nil {
+		releaseLock()
 		return nil, err
 	}
 
 	st, err := store.Open(paths.StateDB)
 	if err != nil {
+		releaseLock()
 		return nil, err
 	}
 
@@ -229,6 +293,7 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		Profile:     config.ProfileNameFromHome(home),
 		Store:       st,
 		ExecBackend: execBackend,
+		HomeLock:    homeLock,
 		Memory: memory.New(paths.MemoriesDir,
 			cfg.Memory.MemoryCharLimit, cfg.Memory.UserCharLimit),
 		SkillsLoader: newSkillsLoader(cfg, paths),
@@ -236,6 +301,7 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		AuthStore:    auth.NewStore(paths.AuthDir),
 		Hooks:        hooks.New(cfg.Hooks),
 	}
+	// From here on every error path closes rt, which releases the home lock.
 	if rt.Hooks != nil {
 		rt.Hooks.SetEnv(rt.Env)
 	}
@@ -271,7 +337,21 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	rt.SkillsManager.OnDelete = func(name string) {
 		_ = rt.Store.DeleteSkillMeta(context.Background(), name)
 	}
-	if cfg.Skills.Curate.OnStartup || cfg.Skills.Curate.IdleMinutes > 0 {
+	// A routed profile only serves gateway traffic: background services of the
+	// primary runtime (curator, embeddings indexer, cron, webhook) never run
+	// here, and the profile's own copies of those settings are inert. Say so
+	// once instead of silently ignoring them.
+	if opts.Role == RoleProfile {
+		if jobs, err := st.ListCronJobs(ctx, false); err == nil && len(jobs) > 0 {
+			rt.addWarning(fmt.Sprintf(
+				"profile home has %d cron job(s); profile cron execution is not supported in this version and they will not run",
+				len(jobs)))
+		}
+		if cfg.Webhook.Enabled {
+			rt.addWarning("profile webhook configuration is ignored; only the base home serves the webhook endpoint")
+		}
+	}
+	if opts.Role != RoleProfile && (cfg.Skills.Curate.OnStartup || cfg.Skills.Curate.IdleMinutes > 0) {
 		rt.Curator = curator.New(curator.Options{
 			Store:     rt.Store,
 			Loader:    rt.SkillsLoader,
@@ -295,13 +375,24 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 
 	// Semantic recall is an optional enhancement: a misconfigured or offline
 	// embeddings endpoint degrades to a warning and pure-FTS search, never a
-	// startup failure.
-	if err := rt.initEmbeddings(); err != nil {
-		rt.addWarning(err.Error())
+	// startup failure. A routed profile skips the indexer entirely: its
+	// background chatter would contend with the primary's and the profile's
+	// agent sessions are short-lived.
+	if opts.Role != RoleProfile {
+		if err := rt.initEmbeddings(); err != nil {
+			rt.addWarning(err.Error())
+		}
 	}
 
 	if !opts.SkipMCP {
-		rt.connectMCP(ctx)
+		if opts.Role == RoleProfile {
+			// The profile's first turn must already see its MCP tools, so the
+			// connect is synchronous and bounded; a server that misses the
+			// budget is simply absent for this load with a warning.
+			rt.connectMCPBlocking(ctx, profileMCPConnectTimeout)
+		} else {
+			rt.connectMCP(ctx)
+		}
 	}
 	return rt, nil
 }
@@ -752,7 +843,46 @@ func (rt *Runtime) ProviderFor(providerKind, _ string) (llm.Provider, error) {
 // mcp_search/mcp_describe/mcp_call meta tools see a server as soon as it
 // connects.
 func (rt *Runtime) connectMCP(ctx context.Context) {
-	var eager, lazyServers []mcp.ServerConfig
+	eager, lazyServers := rt.planMCP()
+	// Register lazy servers before any session can be built, so ExtraTools
+	// exposes the meta tools even when mcp.lazy_tools is false.
+	rt.MCP.AddLazy(lazyServers)
+	if len(eager) == 0 {
+		return
+	}
+	// Detach from the caller's cancellation: the CLI context may be replaced
+	// when an interactive front end takes over signal handling.
+	base := context.WithoutCancel(ctx)
+	go func() {
+		connectCtx, cancel := context.WithTimeout(base, mcpConnectTimeout)
+		defer cancel()
+		for _, err := range rt.MCP.ConnectAll(connectCtx, eager) {
+			rt.addWarning(err.Error())
+		}
+	}()
+}
+
+// connectMCPBlocking connects every enabled eager MCP server synchronously
+// within timeout. A routed profile uses it so its first turn already sees the
+// profile's tools; servers that miss the budget are absent for this load
+// (their failure is a warning, not a load failure).
+func (rt *Runtime) connectMCPBlocking(ctx context.Context, timeout time.Duration) {
+	eager, lazyServers := rt.planMCP()
+	rt.MCP.AddLazy(lazyServers)
+	if len(eager) == 0 {
+		return
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for _, err := range rt.MCP.ConnectAll(connectCtx, eager) {
+		rt.addWarning(err.Error())
+	}
+}
+
+// planMCP builds the server configurations for this home and splits them into
+// eager and lazy servers. The network policy and env expansion apply to both
+// modes, before any dial.
+func (rt *Runtime) planMCP() (eager, lazyServers []mcp.ServerConfig) {
 	names := make([]string, 0, len(rt.Cfg.MCPServers))
 	for name := range rt.Cfg.MCPServers {
 		names = append(names, name)
@@ -797,22 +927,7 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 			eager = append(eager, serverCfg)
 		}
 	}
-	// Register lazy servers before any session can be built, so ExtraTools
-	// exposes the meta tools even when mcp.lazy_tools is false.
-	rt.MCP.AddLazy(lazyServers)
-	if len(eager) == 0 {
-		return
-	}
-	// Detach from the caller's cancellation: the CLI context may be replaced
-	// when an interactive front end takes over signal handling.
-	base := context.WithoutCancel(ctx)
-	go func() {
-		connectCtx, cancel := context.WithTimeout(base, mcpConnectTimeout)
-		defer cancel()
-		for _, err := range rt.MCP.ConnectAll(connectCtx, eager) {
-			rt.addWarning(err.Error())
-		}
-	}()
+	return eager, lazyServers
 }
 
 // StartCurator runs one startup curation pass when skills.curate.on_startup is
@@ -879,6 +994,12 @@ func (rt *Runtime) Close() error {
 	if rt.Store != nil {
 		errs = append(errs, rt.Store.Close())
 	}
+	// Release the single-instance lock last, after the store is closed: a
+	// process that acquires it next must find a fully released home.
+	if rt.HomeLock != nil {
+		errs = append(errs, rt.HomeLock.Release())
+		rt.HomeLock = nil
+	}
 	return errors.Join(errs...)
 }
 
@@ -932,12 +1053,27 @@ func toolsApprovalMode(mode string) tools.ApprovalMode {
 	}
 }
 
-// ExtraTools returns the non-standard tools every session registry receives:
-// the MCP tools (lazily exposed meta tools by default) and the cron
-// management tool. allowDangerous controls whether the cron tool's schema
-// offers allow_dangerous at all; it defaults to off so a model cannot
+// ExtraTools returns the non-standard tools every primary-home session
+// registry receives: the MCP tools (lazily exposed meta tools by default) and
+// the cron management tool. allowDangerous controls whether the cron tool's
+// schema offers allow_dangerous at all; it defaults to off so a model cannot
 // schedule unattended YOLO runs by itself.
 func (rt *Runtime) ExtraTools(allowDangerous bool) []tools.Tool {
+	return rt.buildExtraTools(true, allowDangerous)
+}
+
+// ProfileExtraTools returns the non-standard tools a routed profile session
+// receives: its own MCP tools only. Cron management is stripped regardless of
+// the profile's configuration — profiles never run cron in this version, and
+// a cron_manage tool that could only schedule jobs nothing executes would be
+// a lie.
+func (rt *Runtime) ProfileExtraTools() []tools.Tool {
+	return rt.buildExtraTools(false, false)
+}
+
+// buildExtraTools assembles the extras; includeCron controls whether the cron
+// management tool is registered.
+func (rt *Runtime) buildExtraTools(includeCron, allowDangerous bool) []tools.Tool {
 	eagerDirect := rt.Cfg != nil && !rt.Cfg.MCP.Lazy()
 	var extras []tools.Tool
 	if rt.MCP != nil {
@@ -951,7 +1087,7 @@ func (rt *Runtime) ExtraTools(allowDangerous bool) []tools.Tool {
 			extras = append(extras, rt.MCP.Tools()...)
 		}
 	}
-	if rt.Store != nil {
+	if includeCron && rt.Store != nil {
 		mt := cron.NewManageTool(rt.Store)
 		if rt.Cfg != nil && strings.EqualFold(strings.TrimSpace(rt.Cfg.ApprovalMode), config.ApprovalDenyDangerous) {
 			mt.DenyDangerous = true

@@ -85,8 +85,10 @@ func newServiceCmd() *cobra.Command {
 }
 
 // serviceManagerFromCmd builds a Manager for the resolved executable and home.
+// The service always runs the gateway, so it follows the gateway's base-home
+// rules: --profile / GO_AGENT_PROFILE / a profile home are refused.
 func serviceManagerFromCmd(cmd *cobra.Command) (*service.Manager, error) {
-	home, err := effectiveHomeFromCmd(cmd)
+	home, err := gatewayBaseHome(cmd)
 	if err != nil {
 		return nil, err
 	}

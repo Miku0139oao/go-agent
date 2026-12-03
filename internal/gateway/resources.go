@@ -91,13 +91,17 @@ func (r *Resources) ProfileName() string {
 }
 
 // RouterConfig configures a Router: the primary home's Resources plus the
-// primary-only delivery store.
+// primary-only delivery store and the optional profile resolver.
 type RouterConfig struct {
 	Resources
 	// DeliveryStore persists outbox rows and inbound cursors. It defaults to
 	// Resources.Store. Only the primary home ever holds outbox data, so a
 	// routed profile's store never receives any.
 	DeliveryStore *store.Store
+	// Profiles resolves each inbound message to the profile that serves its
+	// chat. Nil means profile routing is off (every chat is primary), which is
+	// also what a gateway with no profile_routes configures.
+	Profiles ProfileResolver
 }
 
 // resourcesFor returns the home bound to a chat, falling back to the primary
@@ -144,6 +148,8 @@ func (r *Router) bindResources(ch *chatState, res *Resources) {
 	}
 	ch.resources = res
 	ch.profileName = res.ProfileName()
+	profileName := ch.profileName
+	ch.profile.Store(&profileName)
 	cfg := r.configFor(res)
 	mode := approvalModeFromConfig(cfg.ApprovalMode)
 	guard := tools.NewCommandGuard(mode, tools.ApprovalFunc(
