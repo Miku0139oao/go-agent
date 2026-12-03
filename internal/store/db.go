@@ -253,6 +253,9 @@ func (s *Store) migrate(ctx context.Context) error {
 		{"cron_runs", "context_run_ids", `ALTER TABLE cron_runs ADD COLUMN context_run_ids TEXT DEFAULT ''`},
 		{"skill_meta", "pinned", `ALTER TABLE skill_meta ADD COLUMN pinned INTEGER DEFAULT 0`},
 		{"skill_meta", "locked", `ALTER TABLE skill_meta ADD COLUMN locked INTEGER DEFAULT 0`},
+		// Per-job command timeout; 0 (the default) keeps inheriting the
+		// scheduler-wide bound, so upgraded rows behave exactly as before.
+		{"cron_jobs", "timeout_seconds", `ALTER TABLE cron_jobs ADD COLUMN timeout_seconds INTEGER DEFAULT 0`},
 	} {
 		exists, err := columnExists(ctx, tx, col.table, col.name)
 		if err != nil {
@@ -395,7 +398,8 @@ var schemaStatements = []string{
 		last_error_notified TEXT DEFAULT '',
 		context_from      TEXT DEFAULT '',
 		deliver_attachments INTEGER DEFAULT 0,
-		deliver_raw       INTEGER
+		deliver_raw       INTEGER,
+		timeout_seconds   INTEGER DEFAULT 0
 	)`,
 	`CREATE INDEX IF NOT EXISTS idx_cron_jobs_due
 		ON cron_jobs(enabled, next_run_at)`,

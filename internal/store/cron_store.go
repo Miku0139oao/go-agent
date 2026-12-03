@@ -57,6 +57,11 @@ type CronJob struct {
 	// RetryCount counts the retries already spent on the current streak of
 	// transient failures (0 when no retry is pending).
 	RetryCount int `json:"retry_count,omitempty"`
+	// TimeoutSeconds bounds one run's script/no_agent command. 0 inherits the
+	// scheduler default (cron.command_timeout, itself 2m). Long jobs — a PDF
+	// download, a mailbox sweep — need more than the default or they time out
+	// every single occurrence and never finish.
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
 	// LastErrorNotified is the error text most recently delivered, used to
 	// dedupe notifications for consecutive identical failures.
 	LastErrorNotified string `json:"last_error_notified,omitempty"`
@@ -91,7 +96,8 @@ const cronJobColumns = `id, name, schedule_type, schedule_expr, prompt,
 	COALESCE(timezone, ''), COALESCE(pre_check_trigger, ''),
 	COALESCE(no_agent, 0), COALESCE(retry_count, 0),
 	COALESCE(last_error_notified, ''), COALESCE(context_from, ''),
-	COALESCE(deliver_attachments, 0), deliver_raw`
+	COALESCE(deliver_attachments, 0), deliver_raw,
+	COALESCE(timeout_seconds, 0)`
 
 const cronRunColumns = `id, job_id, started_at, finished_at,
 	COALESCE(status, ''), COALESCE(output_summary, ''), COALESCE(error, ''),
@@ -115,7 +121,7 @@ func scanCronJob(sc rowScanner) (*CronJob, error) {
 		&job.Timezone, &job.PreCheckTrigger,
 		&job.NoAgent, &job.RetryCount,
 		&job.LastErrorNotified, &contextFrom, &job.DeliverAttachments,
-		&deliverRaw,
+		&deliverRaw, &job.TimeoutSeconds,
 	); err != nil {
 		return nil, err
 	}
@@ -252,8 +258,8 @@ func (s *Store) CreateCronJob(ctx context.Context, job *CronJob) error {
 			delivery_platform, delivery_target, allow_dangerous, enabled,
 			next_run_at, last_run_at, last_status, created_at,
 			timezone, pre_check_trigger, no_agent, retry_count, last_error_notified,
-			context_from, deliver_attachments, deliver_raw
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			context_from, deliver_attachments, deliver_raw, timeout_seconds
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		job.ID, job.Name, job.ScheduleType, job.ScheduleExpr, job.Prompt,
 		job.PreCheck, job.Script,
 		job.DeliveryPlatform, job.DeliveryTarget,
@@ -262,7 +268,7 @@ func (s *Store) CreateCronJob(ctx context.Context, job *CronJob) error {
 		job.LastStatus, formatDBTime(job.CreatedAt),
 		job.Timezone, job.PreCheckTrigger, boolToInt(job.NoAgent),
 		job.RetryCount, job.LastErrorNotified, contextFrom,
-		boolToInt(job.DeliverAttachments), boolPtrArg(job.DeliverRaw))
+		boolToInt(job.DeliverAttachments), boolPtrArg(job.DeliverRaw), job.TimeoutSeconds)
 	if err != nil {
 		return fmt.Errorf("store: create cron job: %w", err)
 	}

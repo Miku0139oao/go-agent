@@ -31,6 +31,7 @@ type cronAddOptions struct {
 	allowDangerous     bool
 	deliverAttachments bool
 	deliverRaw         bool
+	timeoutSeconds     int
 }
 
 func newCronCmd() *cobra.Command {
@@ -82,6 +83,8 @@ func newCronCmd() *cobra.Command {
 		"deliver files the agent declares with MEDIA:<absolute path> lines as attachments (agent jobs only)")
 	addCmd.Flags().BoolVar(&addOpts.deliverRaw, "deliver-raw", false,
 		"deliver the run's output verbatim instead of the \"Scheduled job ... finished\" wrapper; a failed run still arrives as an explicit failure notice")
+	addCmd.Flags().IntVar(&addOpts.timeoutSeconds, "timeout", 0,
+		"seconds this job's script/no_agent command may run before it is killed (0 = the scheduler default, 2m)")
 
 	pauseCmd := &cobra.Command{
 		Use:   "pause <id>",
@@ -251,6 +254,7 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 		DeliverAttachments: opts.deliverAttachments,
 		AllowDangerous:     opts.allowDangerous,
 		Enabled:            true,
+		TimeoutSeconds:     opts.timeoutSeconds,
 		NextRunAt:          &nextRunAt,
 	}
 	// Only an explicit flag records a per-job choice; without it the job
@@ -276,6 +280,9 @@ func runCronAdd(cmd *cobra.Command, opts cronAddOptions) error {
 	}
 	if job.DeliverRaw != nil {
 		fmt.Fprintf(out, "  deliver raw: %t\n", *job.DeliverRaw)
+	}
+	if job.TimeoutSeconds > 0 {
+		fmt.Fprintf(out, "  timeout: %ds\n", job.TimeoutSeconds)
 	}
 	if len(contextFrom) > 0 {
 		fmt.Fprintf(out, "  context from: %s\n", strings.Join(contextFrom, ", "))

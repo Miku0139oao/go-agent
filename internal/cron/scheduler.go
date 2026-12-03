@@ -625,10 +625,10 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 	case execErr != nil && s.stopping.Load() && isContextCanceled(execErr):
 		// Shutting down canceled this run mid-flight. Recording it as a
 		// failure (and delivering a raw failure notice) would turn every
-		// service restart into a false alarm, so mark it canceled, deliver
-		// nothing, and keep the normal schedule.
-		run.Status = "canceled"
-		run.Error = "canceled by shutdown"
+		// service restart into a false alarm, so mark it interrupted and
+		// deliver nothing.
+		run.Status = "interrupted"
+		run.Error = "interrupted by shutdown"
 		execErr = nil
 	case execErr != nil:
 		run.Status = "error"
@@ -663,16 +663,35 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 			nextRunAt = nil
 		}
 	}
+	// A run cut short by a shutdown must not also lose its occurrence: the
+	// normal schedule would push it to the next slot and the work would simply
+	// never happen. Re-run it as soon as the service is back, without treating
+	// the interruption as a failure.
+	if run.Status == "interrupted" {
+		retryAt := finishedAt
+		nextRunAt = &retryAt
+	}
 
 	// Dedupe notifications for consecutive identical terminal errors. A
 	// retrying run keeps the previous marker: it is not a terminal outcome.
+	//
+	// The marker is only advanced once the notice actually reached the user
+	// (see the delivery block below). Advancing it here would let a failure whose
+	// delivery never happened — no target, no Deliver, a network error — silence
+	// every later occurrence of the same error, which is how a job can fail for a
+	// day without a single notification.
 	lastErrorNotified := job.LastErrorNotified
 	suppressDelivery := run.Status == "error" && lastErrorNotified != "" && run.Error == lastErrorNotified
 	switch run.Status {
-	case "error":
-		lastErrorNotified = run.Error
-	case "ok", "skipped", "canceled":
+	case "ok", "skipped", "canceled", "interrupted":
 		lastErrorNotified = ""
+	}
+	// A terminal failure must never disappear silently: however the delivery
+	// gate below resolves, say why nothing is going out. Without this a job can
+	// fail every occurrence for a day and leave no trace outside cron_runs.
+	if run.Status == "error" && suppressDelivery {
+		s.logf("cron: job %s failed again with the same error; notification suppressed (already reported once): %s",
+			job.ID, run.Error)
 	}
 
 	// Persist with a context that ignores cancellation: a job that already
@@ -697,7 +716,8 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		s.OnFailure(context.WithoutCancel(ctx), job, run)
 	}
 
-	if !skipped && !silent && run.Status != "retrying" && run.Status != "canceled" && !suppressDelivery && s.Deliver != nil &&
+	failureDelivered := false
+	if !skipped && !silent && run.Status != "retrying" && run.Status != "canceled" && run.Status != "interrupted" && !suppressDelivery && s.Deliver != nil &&
 		strings.TrimSpace(job.DeliveryPlatform) != "" &&
 		strings.TrimSpace(job.DeliveryTarget) != "" {
 		message := FormatDeliveryMessage(job, run)
@@ -711,11 +731,35 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 			if len(mediaFiles) > 0 {
 				s.deliverJobFiles(ctx, job, "", mediaFiles)
 			}
+			failureDelivered = run.Status == "error"
 		} else if derr := s.Deliver(ctx, job.DeliveryPlatform, job.DeliveryTarget, message); derr != nil {
 			// Delivery problems are reported but never fail the run.
 			s.logf("cron: deliver job %s to %s/%s: %v", job.ID, job.DeliveryPlatform, job.DeliveryTarget, derr)
-		} else if len(mediaFiles) > 0 {
-			s.deliverJobFiles(ctx, job, message, mediaFiles)
+		} else {
+			failureDelivered = run.Status == "error"
+			if len(mediaFiles) > 0 {
+				s.deliverJobFiles(ctx, job, message, mediaFiles)
+			}
+		}
+	} else if run.Status == "error" && !suppressDelivery {
+		// Explain the remaining ways a failure notification can be dropped, so
+		// "the job kept failing and nothing arrived" is a one-line diagnosis.
+		switch {
+		case s.Deliver == nil:
+			s.logf("cron: job %s failed but no delivery function is configured", job.ID)
+		case strings.TrimSpace(job.DeliveryPlatform) == "" || strings.TrimSpace(job.DeliveryTarget) == "":
+			s.logf("cron: job %s failed but has no delivery target; the failure is visible only in cron_runs", job.ID)
+		}
+	}
+
+	// Advance the dedupe marker only for a failure the user actually saw.
+	// Everything else keeps the previous marker, so the next identical failure
+	// tries to notify again instead of being silenced by a delivery that never
+	// happened.
+	if run.Status == "error" && failureDelivered && lastErrorNotified != run.Error {
+		lastErrorNotified = run.Error
+		if err := s.Store.UpdateCronJobRunState(persistCtx, job.ID, nextRunAt, startedAt, run.Status, retryCount, lastErrorNotified); err != nil {
+			s.logf("cron: record failure-notification state for job %s: %v", job.ID, err)
 		}
 	}
 
@@ -852,7 +896,7 @@ func (s *Scheduler) executeJob(ctx context.Context, job *store.CronJob) (output 
 		if err := s.checkCommand(ctx, job, command); err != nil {
 			return "", false, false, nil, fmt.Errorf("script refused: %w", err)
 		}
-		out, code, runErr := s.runCommand(ctx, job, command, s.scriptTimeout())
+		out, code, runErr := s.runCommand(ctx, job, command, s.jobCommandTimeout(job))
 		if runErr != nil {
 			return out, false, false, nil, fmt.Errorf("script: %w", runErr)
 		}
@@ -944,6 +988,17 @@ func (s *Scheduler) scriptTimeout() time.Duration {
 		return s.CommandTimeout
 	}
 	return DefaultCommandTimeout
+}
+
+// jobCommandTimeout resolves the command bound for one job: a per-job
+// timeout_seconds wins, otherwise the scheduler-wide default. A long job (a
+// PDF download, a mailbox sweep) that keeps hitting the default times out on
+// every occurrence, so it has to be able to ask for more.
+func (s *Scheduler) jobCommandTimeout(job *store.CronJob) time.Duration {
+	if job != nil && job.TimeoutSeconds > 0 {
+		return time.Duration(job.TimeoutSeconds) * time.Second
+	}
+	return s.scriptTimeout()
 }
 
 // preCheckTimeout bounds pre-check commands.
