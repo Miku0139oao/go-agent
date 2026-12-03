@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -362,6 +363,10 @@ type Scheduler struct {
 	inFlight map[string]struct{}
 	sem      chan struct{}
 	wg       sync.WaitGroup
+	// stopping is set when Start's context is canceled: a run canceled in
+	// that window is a shutdown casualty, not a job failure, and must not be
+	// reported as one.
+	stopping atomic.Bool
 }
 
 // NewScheduler creates a scheduler. A non-positive pollInterval selects
@@ -442,6 +447,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 		return errors.New("cron: scheduler has no executor")
 	}
 	s.initWorkers()
+	s.stopping.Store(false)
 
 	interval := s.PollInterval
 	if interval <= 0 {
@@ -454,6 +460,7 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			s.stopping.Store(true)
 			return nil
 		case <-ticker.C:
 			s.pollDue(ctx)
@@ -615,6 +622,14 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		if strings.TrimSpace(run.OutputSummary) == "" {
 			run.OutputSummary = "pre-check did not wake the agent"
 		}
+	case execErr != nil && s.stopping.Load() && isContextCanceled(execErr):
+		// Shutting down canceled this run mid-flight. Recording it as a
+		// failure (and delivering a raw failure notice) would turn every
+		// service restart into a false alarm, so mark it canceled, deliver
+		// nothing, and keep the normal schedule.
+		run.Status = "canceled"
+		run.Error = "canceled by shutdown"
+		execErr = nil
 	case execErr != nil:
 		run.Status = "error"
 		run.Error = execErr.Error()
@@ -656,7 +671,7 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 	switch run.Status {
 	case "error":
 		lastErrorNotified = run.Error
-	case "ok", "skipped":
+	case "ok", "skipped", "canceled":
 		lastErrorNotified = ""
 	}
 
@@ -682,7 +697,7 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		s.OnFailure(context.WithoutCancel(ctx), job, run)
 	}
 
-	if !skipped && !silent && run.Status != "retrying" && !suppressDelivery && s.Deliver != nil &&
+	if !skipped && !silent && run.Status != "retrying" && run.Status != "canceled" && !suppressDelivery && s.Deliver != nil &&
 		strings.TrimSpace(job.DeliveryPlatform) != "" &&
 		strings.TrimSpace(job.DeliveryTarget) != "" {
 		message := FormatDeliveryMessage(job, run)
@@ -767,6 +782,18 @@ func isRetryableError(err error) bool {
 		}
 	}
 	return false
+}
+
+// isContextCanceled reports whether err is a context-cancellation failure,
+// either wrapped (errors.Is) or flattened into the message by a runner.
+func isContextCanceled(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "context canceled")
 }
 
 // retryableErrorPatterns are lowercase substrings that mark a failure as
