@@ -23,8 +23,8 @@ func lastNoticeText(m *Model) string {
 }
 
 // TestBusyRunsReadOnlySlashCommands pins the mid-turn allowlist: /help and the
-// other read-only listings run while a turn is in flight, while dangerous
-// commands still ask the user to wait.
+// other read-only listings run while a turn is in flight, while mutating
+// commands are queued for the turn's end instead of rejected.
 func TestBusyRunsReadOnlySlashCommands(t *testing.T) {
 	m := newBlockModel(t)
 	m.busy = true
@@ -61,38 +61,44 @@ func TestBusyRunsReadOnlySlashCommands(t *testing.T) {
 		t.Fatalf("mid-turn /memory discard was not rejected: %q", got)
 	}
 
-	// /new stays blocked: it swaps the session out from under the turn.
+	// /new cannot swap the session out from under the turn, so it is queued
+	// and runs when the turn finishes — one Enter is enough, no second press.
 	m.input.SetValue("/new")
 	m.submit()
-	if got := lastNoticeText(m); !strings.Contains(got, "turn is running") {
-		t.Fatalf("mid-turn /new was not rejected: %q", got)
+	if got := lastNoticeText(m); !strings.Contains(got, "queued") {
+		t.Fatalf("mid-turn /new was not queued: %q", got)
 	}
-	if !strings.Contains(lastNoticeText(m), "/help") || !strings.Contains(lastNoticeText(m), "/agents") {
-		t.Fatalf("busy notice does not name the commands that remain available: %q", lastNoticeText(m))
+	if got := lastNoticeText(m); !strings.Contains(got, "esc cancels") {
+		t.Fatalf("queue notice does not say Esc cancels: %q", got)
 	}
 	if got := m.sess.Runner.SessionID(); got != sessionID {
-		t.Fatalf("blocked /new still switched the session: %s -> %s", sessionID, got)
+		t.Fatalf("queued /new switched the session mid-turn: %s -> %s", sessionID, got)
 	}
+	if len(m.queuedSlashes) != 1 || m.queuedSlashes[0] != "/new" {
+		t.Fatalf("queue = %v, want [/new]", m.queuedSlashes)
+	}
+	m.queuedSlashes = nil // the queue has its own tests below
 
-	// The same gate holds for the other mutating commands.
+	// The same holds for the other mutating commands.
 	for _, line := range []string{"/compress", "/model test-model"} {
 		m.input.SetValue(line)
 		m.submit()
-		if got := lastNoticeText(m); !strings.Contains(got, "turn is running") {
-			t.Fatalf("mid-turn %s was not rejected: %q", line, got)
+		if got := lastNoticeText(m); !strings.Contains(got, "queued") {
+			t.Fatalf("mid-turn %s was not queued: %q", line, got)
 		}
 	}
+	m.queuedSlashes = nil
 }
 
 // TestSlashAllowsMidTurn pins the allowlist itself so a future command can
 // only opt in explicitly.
 func TestSlashAllowsMidTurn(t *testing.T) {
-	for _, name := range []string{"help", "skills", "memory", "sessions", "agents", "/help", " Help "} {
+	for _, name := range []string{"help", "skills", "memory", "sessions", "agents", "effort", "/help", " Help "} {
 		if !SlashAllowsMidTurn(name) {
 			t.Fatalf("SlashAllowsMidTurn(%q) = false, want true", name)
 		}
 	}
-	for _, name := range []string{"new", "compress", "model", "effort", "status", "export", "undo", "retry", "resume", "fork", "", "nope"} {
+	for _, name := range []string{"new", "compress", "model", "status", "export", "undo", "retry", "resume", "fork", "", "nope"} {
 		if SlashAllowsMidTurn(name) {
 			t.Fatalf("SlashAllowsMidTurn(%q) = true, want false", name)
 		}
@@ -176,5 +182,137 @@ func TestMidTurnCommandsDoNotBlockOnTheTurnMutex(t *testing.T) {
 	// The turn goroutine (and the runner mutex it held) finishes without any
 	// further UI pumping; busy clears in finishTurn when the event loop reads
 	// turnDoneMsg, which this test does not drive.
+	m.wg.Wait()
+}
+
+// TestQueuedSlashRunsWhenTurnEnds pins the single-Enter fix: a command that
+// cannot run mid-turn is queued, clears the composer, and executes when the
+// turn finishes instead of waiting for another Enter.
+func TestQueuedSlashRunsWhenTurnEnds(t *testing.T) {
+	m := newBlockModel(t)
+	m.busy = true
+	m.input.SetValue("/status")
+	if cmd := m.submit(); cmd != nil {
+		t.Fatal("/status was expected to queue, not run a command")
+	}
+	if got := m.input.Value(); got != "" {
+		t.Fatalf("composer kept %q after queueing", got)
+	}
+	if len(m.queuedSlashes) != 1 || m.queuedSlashes[0] != "/status" {
+		t.Fatalf("queue = %v, want [/status]", m.queuedSlashes)
+	}
+	if got := lastNoticeText(m); !strings.Contains(got, "queued") {
+		t.Fatalf("queue notice = %q", got)
+	}
+
+	// The turn ends; the queue drains without any further input.
+	_, _ = m.Update(turnDoneMsg{})
+	if len(m.queuedSlashes) != 0 {
+		t.Fatalf("queue not drained: %v", m.queuedSlashes)
+	}
+	view := stripANSI(m.viewport.GetContent())
+	if !strings.Contains(view, "running queued /status") {
+		t.Fatalf("transcript missing the queued-run notice:\n%s", view)
+	}
+	if !strings.Contains(view, "provider") || !strings.Contains(view, "messages") {
+		t.Fatalf("queued /status did not produce its report:\n%s", view)
+	}
+}
+
+// TestInterruptClearsQueuedSlashes pins the escape hatch: Esc while busy
+// cancels the turn and the queued commands with it.
+func TestInterruptClearsQueuedSlashes(t *testing.T) {
+	m := newBlockModel(t)
+	m.busy = true
+	m.input.SetValue("/compress")
+	m.submit()
+	if len(m.queuedSlashes) != 1 {
+		t.Fatalf("queue = %v, want one entry", m.queuedSlashes)
+	}
+	m.interrupt()
+	if len(m.queuedSlashes) != 0 {
+		t.Fatalf("interrupt kept queued commands: %v", m.queuedSlashes)
+	}
+	view := stripANSI(m.viewport.GetContent())
+	if !strings.Contains(view, "queued commands cleared") || !strings.Contains(view, "interrupted") {
+		t.Fatalf("interrupt notices missing:\n%s", view)
+	}
+}
+
+// TestQueuedAsyncCommandChains pins ordering: an asynchronous queued command
+// (/compress) delays the next queued one until its result lands, then the
+// queue keeps draining.
+func TestQueuedAsyncCommandChains(t *testing.T) {
+	m := newBlockModel(t)
+	m.busy = true
+	m.input.SetValue("/compress")
+	m.submit()
+	m.input.SetValue("/status")
+	m.submit()
+	if len(m.queuedSlashes) != 2 {
+		t.Fatalf("queue = %v, want two entries", m.queuedSlashes)
+	}
+
+	_, cmd := m.Update(turnDoneMsg{})
+	if !m.slashPending {
+		t.Fatal("queued /compress did not start")
+	}
+	if cmd == nil {
+		t.Fatal("queued /compress returned no command")
+	}
+	if len(m.queuedSlashes) != 1 || m.queuedSlashes[0] != "/status" {
+		t.Fatalf("queue = %v, want [/status] left behind the async command", m.queuedSlashes)
+	}
+
+	// The async result arrives; the next queued command runs in that handler.
+	_, _ = m.Update(slashResultMsg{output: "compressed 3 messages into a summary"})
+	if len(m.queuedSlashes) != 0 {
+		t.Fatalf("queue not drained after the async result: %v", m.queuedSlashes)
+	}
+	view := stripANSI(m.viewport.GetContent())
+	if !strings.Contains(view, "compressed 3 messages") || !strings.Contains(view, "running queued /status") {
+		t.Fatalf("drain order lost:\n%s", view)
+	}
+}
+
+// TestMidTurnEffortAppliesWithoutBlocking pins /effort during a real turn: it
+// must answer on the UI goroutine while the turn holds the runner mutex, take
+// effect, and tell the user it applies from the next round.
+func TestMidTurnEffortAppliesWithoutBlocking(t *testing.T) {
+	provider := &gateProvider{release: make(chan struct{}), started: make(chan struct{})}
+	env := newTestEnv(t, provider)
+	m := NewModel(context.Background(), env.opts)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	m.input.SetValue("hello")
+	m.submit()
+	select {
+	case <-provider.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the turn never reached the provider")
+	}
+
+	answered := make(chan struct{})
+	go func() {
+		m.input.SetValue("/effort max")
+		m.submit()
+		close(answered)
+	}()
+	select {
+	case <-answered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("mid-turn /effort blocked on the runner mutex the turn holds")
+	}
+	if got := m.sess.Runner.ReasoningEffort(); got != "max" {
+		t.Fatalf("effort = %q, want max", got)
+	}
+	if got := m.input.Value(); got != "" {
+		t.Fatalf("composer kept %q after a mid-turn /effort", got)
+	}
+	if got := lastNoticeText(m); !strings.Contains(got, "next round") {
+		t.Fatalf("effort notice = %q, want the next-round hint", got)
+	}
+
+	close(provider.release)
 	m.wg.Wait()
 }

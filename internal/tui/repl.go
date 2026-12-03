@@ -178,7 +178,7 @@ func slashRegistry() []slashSpec {
 		{name: "rollback", usage: "/rollback [turn_id|list]", summary: "restore files to before a turn's edits", run: slashRollback},
 		{name: "retry", usage: "/retry", summary: "run the last prompt again", noArgs: true, run: slashRetry},
 		{name: "export", usage: "/export [path]", summary: "export the transcript as Markdown", noArgs: true, run: slashExport},
-		{name: "effort", usage: "/effort [off|low|medium|high|xhigh|max]", summary: "show or set reasoning effort", argSource: slashArgEffort, argArity: slashArityRest, run: slashEffort},
+		{name: "effort", usage: "/effort [off|low|medium|high|xhigh|max]", summary: "show or set reasoning effort (takes effect from the next round)", argSource: slashArgEffort, argArity: slashArityRest, midTurn: true, run: slashEffort},
 		{name: "skills", usage: "/skills [pending|approve|discard] [id|all]", summary: "list skills or review staged skill writes", midTurn: true, run: slashSkills},
 		{name: "memory", usage: "/memory [pending|approve|discard] [id|all]", summary: "show curated memory usage or review staged writes", midTurn: true, run: slashMemory},
 		{name: "agents", usage: "/agents [list|status <id>|cancel <id>|steer <id> <message>]", summary: "inspect or control background subagent jobs", noArgs: true, midTurn: true, run: slashAgents},
@@ -569,7 +569,7 @@ func slashEffort(_ context.Context, s *Session, args []string) (string, bool, er
 	if err := runner.SetReasoningEffort(level); err != nil {
 		return "", false, err
 	}
-	return "reasoning effort → " + effortLabel(level), false, nil
+	return "reasoning effort → " + effortLabel(level) + " (takes effect from the next round)", false, nil
 }
 
 // effortLabel renders a reasoning-effort value for display; the empty value is
