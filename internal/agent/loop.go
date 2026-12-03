@@ -150,6 +150,11 @@ type SessionRunner struct {
 	mu  sync.Mutex
 	cfg RunnerConfig
 
+	// settingsMu guards reasoningEffort on its own so a slash command can
+	// change it while a turn holds mu for its whole duration. Lock order is
+	// always mu (turn) → settingsMu; never the reverse.
+	settingsMu sync.Mutex
+
 	session      *store.Session
 	systemPrompt string
 	frozenTools  []llm.ToolDef
@@ -1431,7 +1436,7 @@ func (r *SessionRunner) callModelToolsEffort(ctx context.Context, msgs []llm.Mes
 		wire = append(wire, msgs...)
 		wire = append(wire, extra...)
 	}
-	effort := r.reasoningEffort
+	effort := r.currentEffort()
 	if effortOverride != "" {
 		effort = effortOverride
 	}
@@ -1915,14 +1920,22 @@ func errorText(err error) string {
 
 // ReasoningEffort returns the reasoning effort level forwarded to providers.
 func (r *SessionRunner) ReasoningEffort() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	return r.currentEffort()
+}
+
+// currentEffort reads the effort under settingsMu, never the turn mutex, so
+// callers may run while a turn is in flight.
+func (r *SessionRunner) currentEffort() string {
+	r.settingsMu.Lock()
+	defer r.settingsMu.Unlock()
 	return r.reasoningEffort
 }
 
 // SetReasoningEffort changes the reasoning effort for subsequent requests. It
 // accepts "", "off", "low", "medium", "high", "xhigh" and "max"
-// (case-insensitive).
+// (case-insensitive). It deliberately takes only settingsMu so the change can
+// be made from the UI while a turn is running; the running turn picks the new
+// value up on its next model request.
 func (r *SessionRunner) SetReasoningEffort(level string) error {
 	normalized := strings.ToLower(strings.TrimSpace(level))
 	switch normalized {
@@ -1930,8 +1943,8 @@ func (r *SessionRunner) SetReasoningEffort(level string) error {
 	default:
 		return fmt.Errorf("agent: invalid reasoning effort %q (want off, low, medium, high, xhigh or max)", level)
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.settingsMu.Lock()
+	defer r.settingsMu.Unlock()
 	r.reasoningEffort = normalized
 	return nil
 }
@@ -2285,7 +2298,7 @@ func (r *SessionRunner) maybeCompress(ctx context.Context, sink EventSink, resul
 	if err != nil {
 		return err
 	}
-	estimated := EstimateTokens(r.systemPromptForEffort(r.reasoningEffort), r.frozenTools, wire)
+	estimated := EstimateTokens(r.systemPromptForEffort(r.currentEffort()), r.frozenTools, wire)
 	// Trigger when either our heuristic or the provider's last reported prompt
 	// size crosses the threshold.
 	size := max(estimated, r.lastPromptTokens)
@@ -2436,7 +2449,7 @@ func (r *SessionRunner) refreshPromptEstimateLocked(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	r.lastPromptTokens = EstimateTokens(r.systemPromptForEffort(r.reasoningEffort), r.frozenTools, wire)
+	r.lastPromptTokens = EstimateTokens(r.systemPromptForEffort(r.currentEffort()), r.frozenTools, wire)
 }
 
 // announceCompression emits the turn-facing events and the outbound hook for

@@ -248,6 +248,10 @@ type Model struct {
 	pendingApproval *approvalRequest
 	approvalQueue   []approvalRequest
 	slashPending    bool
+	// queuedSlashes holds slash commands submitted while a turn was in
+	// flight; the turn's completion runs them in order once the runner is
+	// free, so a single Enter is enough. interrupt clears it.
+	queuedSlashes []string
 
 	// skillCmds caches the installed skills as slash commands; the loader
 	// scans the disk, so the completion menu cannot re-list per keystroke.
@@ -556,7 +560,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case turnDoneMsg:
 		m.finishTurn(msg)
 		m.rerender()
-		return m, nil
+		return m, m.drainQueuedSlashes()
 
 	case approvalMsg:
 		m.approvalQueue = append(m.approvalQueue, msg.req)
@@ -585,7 +589,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.quit {
 			return m, tea.Quit
 		}
-		return m, nil
+		return m, m.drainQueuedSlashes()
 
 	case toastExpireMsg:
 		if msg.seq == m.toastSeq {
@@ -1302,7 +1306,8 @@ func (m *Model) submit() tea.Cmd {
 // submitWhileBusy turns composer input into redirection for the running turn
 // instead of rejecting it: a plain message redirects the turn (cancelling only
 // the in-flight model request so the new guidance is applied immediately);
-// /steer works too; other slash commands need the turn to finish first.
+// /steer and the read-only listings run now; every other slash command is
+// queued and runs as soon as the turn finishes, so one Enter is enough.
 func (m *Model) submitWhileBusy(value string) tea.Cmd {
 	if strings.HasPrefix(value, "/") {
 		name := slashName(value)
@@ -1320,7 +1325,14 @@ func (m *Model) submitWhileBusy(value string) tea.Cmd {
 				m.resetRefCompletion()
 				return m.executeSlash(value)
 			}
-			m.appendNotice("a turn is running — /steer <guidance> redirects it; /help /skills /memory /sessions /agents work now, other commands wait for the turn to finish")
+			// Defer instead of rejecting: the command cannot touch the
+			// runner while the turn holds it, so park it and run it from
+			// finishTurn. Without this the user had to press Enter a second
+			// time after the turn ended for the command to execute.
+			m.queuedSlashes = append(m.queuedSlashes, value)
+			m.input.Reset()
+			m.resetRefCompletion()
+			m.appendNotice(strings.Fields(value)[0] + " is queued — it runs when the turn finishes (esc cancels)")
 			m.rerender()
 			return nil
 		}
@@ -1475,6 +1487,25 @@ func (m *Model) finishTurn(msg turnDoneMsg) {
 	m.menu = nil                // the ref index was just dropped; the menu is stale
 }
 
+// drainQueuedSlashes runs slash commands the user submitted while a turn was
+// in flight, now that the runner is free. Commands that finish synchronously
+// are followed by the next queued one in the same pass; asynchronous ones
+// (/compress, /goal) or a new turn leave the rest of the queue for their
+// completion handlers (slashResultMsg / turnDoneMsg) to drain.
+func (m *Model) drainQueuedSlashes() tea.Cmd {
+	var cmds []tea.Cmd
+	for len(m.queuedSlashes) > 0 && !m.busy && !m.slashPending {
+		line := m.queuedSlashes[0]
+		m.queuedSlashes = m.queuedSlashes[1:]
+		m.appendNotice("running queued " + line)
+		m.menu = nil
+		if cmd := m.executeSlash(line); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
 // settleRunningTools marks cards whose ToolEnd never arrived (for example a
 // canceled turn) as cancelled so no card is left spinning.
 func (m *Model) settleRunningTools() {
@@ -1518,6 +1549,10 @@ func (m *Model) interrupt() {
 	}
 	if m.pendingApproval != nil {
 		m.resolveApproval(tools.DecisionDeny)
+	}
+	if len(m.queuedSlashes) > 0 {
+		m.queuedSlashes = nil
+		m.appendNotice("queued commands cleared")
 	}
 	m.interrupted = true
 	m.appendNotice("interrupted — cancelling the turn")

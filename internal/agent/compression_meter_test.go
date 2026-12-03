@@ -19,7 +19,7 @@ func promptEstimate(t *testing.T, runner *SessionRunner) int {
 	if err != nil {
 		t.Fatalf("wireMessages: %v", err)
 	}
-	return EstimateTokens(runner.systemPromptForEffort(runner.reasoningEffort), runner.frozenTools, wire)
+	return EstimateTokens(runner.systemPromptForEffort(runner.currentEffort()), runner.frozenTools, wire)
 }
 
 // TestCompressRefreshesPromptTokens pins the context-meter fix: a successful
