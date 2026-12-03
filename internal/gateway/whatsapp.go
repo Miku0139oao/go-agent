@@ -81,6 +81,16 @@ func openWhatsAppStore(ctx context.Context, dbPath string, log waLog.Logger) (*s
 	return container, nil
 }
 
+// whatsappDebugLogger returns waLog.Noop unless GO_AGENT_WHATSAPP_DEBUG is
+// set, in which case whatsmeow's own DEBUG stream goes to stdout. Connection
+// failures (a server logout, a rejected session) are otherwise invisible.
+func whatsappDebugLogger() waLog.Logger {
+	if strings.TrimSpace(os.Getenv("GO_AGENT_WHATSAPP_DEBUG")) != "" {
+		return waLog.Stdout("wa", "DEBUG", true)
+	}
+	return waLog.Noop
+}
+
 // LoginWhatsAppQR pairs a new device via the terminal. It opens the session
 // store at dbPath, prints the pairing QR code through qrterminal to out, and
 // waits for the scan. When the database already holds a paired device it
@@ -94,8 +104,9 @@ func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
 		out = os.Stdout
 	}
 	// A pinned version from a previous 405 recovery applies to logins too.
-	ApplyWhatsAppVersionOverride(dbPath, waLog.Noop)
-	container, err := openWhatsAppStore(ctx, dbPath, waLog.Noop)
+	logger := whatsappDebugLogger()
+	ApplyWhatsAppVersionOverride(dbPath, logger)
+	container, err := openWhatsAppStore(ctx, dbPath, logger)
 	if err != nil {
 		return err
 	}
@@ -110,13 +121,24 @@ func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
 		return nil
 	}
 
-	client := whatsmeow.NewClient(device, waLog.Noop)
+	client := whatsmeow.NewClient(device, logger)
 	// Surface a 405 rejection immediately instead of waiting for the QR timeout.
 	outdated := make(chan struct{}, 1)
+	// PairSuccess only means the phone accepted the code; the session is not
+	// registered server-side until the post-pair handshake completes
+	// (events.Connected). Disconnecting at PairSuccess leaves a half-linked
+	// device that the server removes shortly after it starts being used.
+	connected := make(chan struct{}, 1)
 	client.AddEventHandler(func(evt any) {
-		if _, ok := evt.(*events.ClientOutdated); ok {
+		switch evt.(type) {
+		case *events.ClientOutdated:
 			select {
 			case outdated <- struct{}{}:
+			default:
+			}
+		case *events.Connected:
+			select {
+			case connected <- struct{}{}:
 			default:
 			}
 		}
@@ -165,6 +187,14 @@ func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
 					fmt.Fprintf(out, "Code expires in %s\n", item.Timeout.Round(time.Second))
 				}
 			case "success":
+				fmt.Fprintln(out, "WhatsApp pairing accepted; waiting for the session to come online...")
+				select {
+				case <-connected:
+				case <-time.After(30 * time.Second):
+					return errors.New("whatsapp: pairing accepted but the session did not come online; run the login again")
+				case <-loginCtx.Done():
+					return fmt.Errorf("whatsapp: QR login: %w", loginCtx.Err())
+				}
 				fmt.Fprintln(out, "WhatsApp pairing complete.")
 				return nil
 			case whatsmeow.QRChannelEventError:
@@ -268,9 +298,10 @@ func (a *WhatsAppAdapter) Start(ctx context.Context, onMessage func(context.Cont
 	}
 	// A version pinned by a previous 405 recovery (or by the operator) is
 	// process-wide and must be installed before the client is created.
-	ApplyWhatsAppVersionOverride(a.dbPath, a.logger)
+	logger := whatsappDebugLogger()
+	ApplyWhatsAppVersionOverride(a.dbPath, logger)
 
-	container, err := openWhatsAppStore(ctx, a.dbPath, a.logger)
+	container, err := openWhatsAppStore(ctx, a.dbPath, logger)
 	if err != nil {
 		return err
 	}
@@ -291,7 +322,7 @@ func (a *WhatsAppAdapter) Start(ctx context.Context, onMessage func(context.Cont
 		cancelRun()
 		return errors.New("whatsapp: already started")
 	}
-	client := whatsmeow.NewClient(device, a.logger)
+	client := whatsmeow.NewClient(device, logger)
 	client.EnableAutoReconnect = true
 	client.AutoTrustIdentity = true
 	stop := newStopSignal()
@@ -376,7 +407,9 @@ func (a *WhatsAppAdapter) handleEvent(ctx context.Context, evt any) {
 		// its own reconnect for this case, so recover explicitly.
 		go a.recoverOutdatedClient(ctx)
 	case *events.LoggedOut:
-		// The device was unlinked from the phone: let Start return.
+		// The device was unlinked from the phone: let Start return. Log the
+		// server's reason so a surprise logout is diagnosable.
+		log.Printf("whatsapp: logged out by server: %s", v.Reason)
 		a.mu.Lock()
 		stop := a.stop
 		a.mu.Unlock()
