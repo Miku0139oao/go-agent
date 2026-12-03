@@ -1096,10 +1096,20 @@ type WhatsAppConfig struct {
 
 // DiscordConfig controls the Discord gateway.
 type DiscordConfig struct {
-	Enabled           bool     `yaml:"enabled"`
-	TokenEnv          string   `yaml:"token_env"`
-	AllowedUserIDs    []string `yaml:"allowed_user_ids"`
+	Enabled        bool     `yaml:"enabled"`
+	TokenEnv       string   `yaml:"token_env"`
+	AllowedUserIDs []string `yaml:"allowed_user_ids"`
+	// AllowedChannelIDs restricts the bot to these guild channels: when the
+	// list is non-empty, messages from any other guild channel are ignored,
+	// even ones that mention the bot. Empty means no restriction. DMs are
+	// never restricted. Entries of FreeResponseChannelIDs are implicitly
+	// allowed.
 	AllowedChannelIDs []string `yaml:"allowed_channel_ids"`
+	// FreeResponseChannelIDs lists guild channels where a message from an
+	// allowed user is answered without being addressed. Everywhere else a
+	// guild message must @mention the bot or reply directly to one of its
+	// messages. DMs from allowed users are always answered.
+	FreeResponseChannelIDs []string `yaml:"free_response_channel_ids"`
 	// CatchUp makes the adapter fetch and answer the newest messages of each
 	// chat it has already seen that arrived while the bot was offline, so a
 	// disconnected or restarted gateway does not silently ignore them. It is

@@ -378,8 +378,8 @@ func printGatewaySummary(cmd *cobra.Command, cfg *config.Config, cronOnly, waEna
 	}
 	if discordEnabled {
 		dc := cfg.Gateway.Discord
-		fmt.Fprintf(out, "  discord:  enabled (allowlist: %d user(s), %d channel(s))\n",
-			len(dc.AllowedUserIDs), len(dc.AllowedChannelIDs))
+		fmt.Fprintf(out, "  discord:  enabled (allowlist: %d user(s), %d channel(s), %d free-response channel(s))\n",
+			len(dc.AllowedUserIDs), len(dc.AllowedChannelIDs), len(dc.FreeResponseChannelIDs))
 	} else {
 		fmt.Fprintln(out, "  discord:  disabled")
 	}
@@ -470,6 +470,7 @@ func runGatewayStatus(cmd *cobra.Command) error {
 	fmt.Fprintf(out, "Discord: %s\n", dcState)
 	fmt.Fprintf(out, "  allowlist users:    %d\n", len(dc.AllowedUserIDs))
 	fmt.Fprintf(out, "  allowlist channels: %d\n", len(dc.AllowedChannelIDs))
+	fmt.Fprintf(out, "  free-response:      %d\n", len(dc.FreeResponseChannelIDs))
 	fmt.Fprintf(out, "  token env:          %s (%s)\n", envName, tokenState)
 	fmt.Fprintf(out, "Cron jobs: %d enabled / %d total\n", len(enabledJobs), len(allJobs))
 	printGatewayRuntimeState(out, paths.Home)
