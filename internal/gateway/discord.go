@@ -479,7 +479,10 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 	if author.ID == 0 && author.Username == "" {
 		return
 	}
-	if !a.IsAllowed(author, channel, isDM, isMentioned) {
+	// A direct reply to one of the bot's messages is addressed to it even
+	// though the reply ping leaves no <@id> token in the content.
+	isAddressed := isMentioned || a.isReplyToBot(msg)
+	if !a.IsAllowed(author, channel, isDM, isAddressed) {
 		return
 	}
 	text := a.stripMention(msg.Content)
@@ -629,8 +632,12 @@ func (a *DiscordAdapter) interactionApprovalScope(channelID, actorID string) App
 //   - bots and the bot itself are always refused;
 //   - userID must be listed in AllowedUserIDs (empty rejects everyone);
 //   - DMs from allowed users are accepted;
-//   - guild messages need an allowed channel or an @mention of the bot.
-func (a *DiscordAdapter) IsAllowed(author discord.User, channelID string, isDM, isMentioned bool) bool {
+//   - a guild message must be addressed to the bot — an @mention or a direct
+//     reply to one of its messages — unless the channel is listed in
+//     FreeResponseChannelIDs, where every allowed user's message is answered;
+//   - when AllowedChannelIDs is non-empty it restricts guild messages to the
+//     listed channels (plus any FreeResponseChannelIDs).
+func (a *DiscordAdapter) IsAllowed(author discord.User, channelID string, isDM, isAddressed bool) bool {
 	if a == nil {
 		return false
 	}
@@ -647,10 +654,13 @@ func (a *DiscordAdapter) IsAllowed(author discord.User, channelID string, isDM, 
 	if isDM {
 		return true
 	}
-	if containsString(a.cfg.AllowedChannelIDs, channelID) {
+	if containsString(a.cfg.FreeResponseChannelIDs, channelID) {
 		return true
 	}
-	return isMentioned
+	if len(a.cfg.AllowedChannelIDs) > 0 && !containsString(a.cfg.AllowedChannelIDs, channelID) {
+		return false
+	}
+	return isAddressed
 }
 
 // isBotMentioned reports whether content mentions the bot. Until the bot's own
@@ -663,6 +673,18 @@ func (a *DiscordAdapter) isBotMentioned(content string) bool {
 	}
 	return strings.Contains(content, "<@"+botID+">") ||
 		strings.Contains(content, "<@!"+botID+">")
+}
+
+// isReplyToBot reports whether the message is a Discord reply to one of the
+// bot's own messages. A reply ping adds the bot to the message's mentions but
+// leaves no <@id> token in the content, so mention-only detection would drop
+// a reply that was clearly directed at the bot.
+func (a *DiscordAdapter) isReplyToBot(msg discord.Message) bool {
+	botID := a.BotUserID()
+	if botID == "" || msg.ReferencedMessage == nil {
+		return false
+	}
+	return msg.ReferencedMessage.Author.ID.String() == botID
 }
 
 // stripMention removes a leading mention of the bot, keeping the rest intact.

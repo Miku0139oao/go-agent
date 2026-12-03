@@ -1027,8 +1027,9 @@ func TestDiscordIsAllowedDenyByDefault(t *testing.T) {
 
 func TestDiscordIsAllowedDMAndGuild(t *testing.T) {
 	a := NewDiscordAdapter(config.DiscordConfig{
-		AllowedUserIDs:    []string{"42"},
-		AllowedChannelIDs: []string{"chan-allowed"},
+		AllowedUserIDs:         []string{"42"},
+		AllowedChannelIDs:      []string{"chan-allowed"},
+		FreeResponseChannelIDs: []string{"chan-free"},
 	}, "token")
 	a.botUserID = "999"
 	user := discord.User{ID: 42, Username: "alice"}
@@ -1037,21 +1038,67 @@ func TestDiscordIsAllowedDMAndGuild(t *testing.T) {
 	if !a.IsAllowed(user, "dm-1", true, false) {
 		t.Fatal("DM from allowed user must pass")
 	}
-	// Guild channel in the allowlist passes.
-	if !a.IsAllowed(user, "chan-allowed", false, false) {
-		t.Fatal("allowed channel must pass")
+	// An allowed guild channel still requires the message to address the bot.
+	if !a.IsAllowed(user, "chan-allowed", false, true) {
+		t.Fatal("addressed message in an allowed channel must pass")
 	}
-	// Guild channel outside the allowlist passes when the bot is mentioned.
-	if !a.IsAllowed(user, "chan-other", false, true) {
-		t.Fatal("mention in a guild channel must pass")
+	if a.IsAllowed(user, "chan-allowed", false, false) {
+		t.Fatal("an allowed channel alone must not answer an unaddressed message")
 	}
-	// Otherwise it is refused.
-	if a.IsAllowed(user, "chan-other", false, false) {
-		t.Fatal("unlisted channel without a mention must be refused")
+	// Free-response channels answer every message from an allowed user, even
+	// when the channel allowlist does not list them.
+	if !a.IsAllowed(user, "chan-free", false, false) {
+		t.Fatal("free-response channel must answer without a mention")
 	}
-	// Allowed user on a wrong channel is still refused when not mentioned.
-	if a.IsAllowed(discord.User{ID: 77}, "chan-allowed", false, false) {
+	// With a channel allowlist set, other guild channels are refused even
+	// when the bot is mentioned.
+	if a.IsAllowed(user, "chan-other", false, true) {
+		t.Fatal("channel outside the allowlist must be refused even when mentioned")
+	}
+	// Unlisted users are refused even in an allowed channel.
+	if a.IsAllowed(discord.User{ID: 77}, "chan-allowed", false, true) {
 		t.Fatal("unlisted user must be refused even in an allowed channel")
+	}
+
+	// Without a channel allowlist a mention anywhere in the guild passes, but
+	// an unaddressed message still does not.
+	b := NewDiscordAdapter(config.DiscordConfig{AllowedUserIDs: []string{"42"}}, "token")
+	b.botUserID = "999"
+	if !b.IsAllowed(user, "chan-any", false, true) {
+		t.Fatal("mention in any guild channel must pass when no allowlist is set")
+	}
+	if b.IsAllowed(user, "chan-any", false, false) {
+		t.Fatal("unaddressed guild message must be refused")
+	}
+}
+
+func TestDiscordReplyToBotCountsAsAddressed(t *testing.T) {
+	a := NewDiscordAdapter(config.DiscordConfig{AllowedUserIDs: []string{"42"}}, "token")
+	a.botUserID = "999"
+
+	reply := discord.Message{
+		Content:           "what did you mean?",
+		ReferencedMessage: &discord.Message{Author: discord.User{ID: 999, Username: "bot"}},
+	}
+	if !a.isReplyToBot(reply) {
+		t.Fatal("a reply to the bot's own message must count as addressed")
+	}
+	// The reply ping leaves no <@id> token, so the mention check alone misses it.
+	if a.isBotMentioned(reply.Content) {
+		t.Fatal("test premise: the reply text carries no mention token")
+	}
+
+	other := discord.Message{ReferencedMessage: &discord.Message{Author: discord.User{ID: 7}}}
+	if a.isReplyToBot(other) {
+		t.Fatal("a reply to someone else must not count")
+	}
+	if a.isReplyToBot(discord.Message{Content: "plain text"}) {
+		t.Fatal("a message with no reference must not count")
+	}
+	// Before the bot's own ID is known, no reply can be attributed to it.
+	b := NewDiscordAdapter(config.DiscordConfig{}, "")
+	if b.isReplyToBot(reply) {
+		t.Fatal("unknown bot ID must not count any reply as addressed")
 	}
 }
 

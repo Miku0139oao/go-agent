@@ -381,6 +381,8 @@ gateway:
   discord:
     enabled: true
     allowed_user_ids: ["123"]
+    allowed_channel_ids: ["456"]
+    free_response_channel_ids: ["789"]
 `)
 
 	cfg, _, err := Load(home)
@@ -448,6 +450,12 @@ gateway:
 	}
 	if !cfg.Gateway.Discord.Enabled || len(cfg.Gateway.Discord.AllowedUserIDs) != 1 {
 		t.Fatalf("gateway = %+v", cfg.Gateway)
+	}
+	if got := cfg.Gateway.Discord.AllowedChannelIDs; len(got) != 1 || got[0] != "456" {
+		t.Fatalf("allowed_channel_ids = %v", got)
+	}
+	if got := cfg.Gateway.Discord.FreeResponseChannelIDs; len(got) != 1 || got[0] != "789" {
+		t.Fatalf("free_response_channel_ids = %v", got)
 	}
 	if cfg.Gateway.Discord.TokenEnv != DefaultDiscordTokenEnv {
 		t.Fatalf("token env = %q", cfg.Gateway.Discord.TokenEnv)
