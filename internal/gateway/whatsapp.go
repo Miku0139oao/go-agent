@@ -16,6 +16,7 @@ import (
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	waStore "go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -34,9 +35,6 @@ const WhatsAppDialect = "sqlite"
 
 // whatsappChunkRunes bounds one WhatsApp text message.
 const whatsappChunkRunes = 4000
-
-// qrLoginTimeout bounds LoginWhatsAppQR when ctx carries no deadline.
-const qrLoginTimeout = 3 * time.Minute
 
 // sentIDCacheSize bounds the recently-sent message IDs remembered for
 // self-echo suppression.
@@ -93,9 +91,10 @@ func whatsappDebugLogger() waLog.Logger {
 
 // LoginWhatsAppQR pairs a new device via the terminal. It opens the session
 // store at dbPath, prints the pairing QR code through qrterminal to out, and
-// waits for the scan. When the database already holds a paired device it
-// prints the connected JID and returns immediately. Login gives up when ctx is
-// cancelled, or after qrLoginTimeout when ctx has no deadline.
+// keeps offering fresh codes — reconnecting when WhatsApp expires the current
+// batch — until the phone scans one or ctx is cancelled. When the database
+// already holds a paired device it prints the connected JID and returns
+// immediately.
 func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -112,15 +111,56 @@ func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
 	}
 	defer func() { _ = container.Close() }()
 
-	device, err := container.GetFirstDevice(ctx)
-	if err != nil {
-		return fmt.Errorf("whatsapp: load device: %w", err)
+	fmt.Fprintln(out, "Scan with WhatsApp > Linked devices > Link a device:")
+	for attempt := 1; ; attempt++ {
+		device, err := container.GetFirstDevice(ctx)
+		if err != nil {
+			return fmt.Errorf("whatsapp: load device: %w", err)
+		}
+		if device.ID != nil && !device.ID.IsEmpty() {
+			fmt.Fprintf(out, "WhatsApp already paired as %s\n", device.ID.String())
+			return nil
+		}
+		if attempt > 1 {
+			fmt.Fprintln(out, "Previous QR codes expired; requesting a new one...")
+		}
+		result, err := whatsAppQRRound(ctx, dbPath, device, logger, out)
+		if err != nil {
+			return err
+		}
+		if result == qrRoundPaired {
+			return nil
+		}
+		// Brief pause so a server that keeps dropping the socket does not turn
+		// the login into a hot reconnect loop.
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("whatsapp: QR login: %w", ctx.Err())
+		case <-time.After(2 * time.Second):
+		}
 	}
-	if device.ID != nil && !device.ID.IsEmpty() {
-		fmt.Fprintf(out, "WhatsApp already paired as %s\n", device.ID.String())
-		return nil
-	}
+}
 
+// qrRoundResult reports how one QR session ended.
+type qrRoundResult int
+
+const (
+	// qrRoundRetry means the codes expired or the socket dropped before a
+	// scan; a fresh QR session should be requested.
+	qrRoundRetry qrRoundResult = iota
+	// qrRoundPaired means the phone completed pairing and the session came
+	// online.
+	qrRoundPaired
+)
+
+// whatsappConnectedWait bounds the wait for events.Connected after the phone
+// accepts the code; a variable so tests can shorten it.
+var whatsappConnectedWait = 30 * time.Second
+
+// whatsAppQRRound runs one QR session: connect, print codes until one is
+// scanned, and report whether pairing finished, fresh codes should be
+// requested, or the login should fail (405, pairing errors).
+func whatsAppQRRound(ctx context.Context, dbPath string, device *waStore.Device, logger waLog.Logger, out io.Writer) (qrRoundResult, error) {
 	client := whatsmeow.NewClient(device, logger)
 	// Surface a 405 rejection immediately instead of waiting for the QR timeout.
 	outdated := make(chan struct{}, 1)
@@ -146,7 +186,7 @@ func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
 	// GetQRChannel must be subscribed before Connect.
 	qrChan, err := client.GetQRChannel(ctx)
 	if err != nil {
-		return fmt.Errorf("whatsapp: subscribe QR channel: %w", err)
+		return qrRoundRetry, fmt.Errorf("whatsapp: subscribe QR channel: %w", err)
 	}
 	if err := client.Connect(); err != nil {
 		if isWhatsAppClientOutdatedError(err) {
@@ -155,30 +195,38 @@ func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
 			}
 		}
 		if err != nil {
-			return fmt.Errorf("whatsapp: connect: %w", err)
+			return qrRoundRetry, fmt.Errorf("whatsapp: connect: %w", err)
 		}
 	}
 	defer client.Disconnect()
 
-	loginCtx, cancel := ctx, func() {}
-	if _, ok := ctx.Deadline(); !ok {
-		loginCtx, cancel = context.WithTimeout(ctx, qrLoginTimeout)
-	}
-	defer cancel()
+	return consumeWhatsAppQR(ctx, qrChan, outdated, connected, out)
+}
 
-	fmt.Fprintln(out, "Scan with WhatsApp > Linked devices > Link a device:")
+// consumeWhatsAppQR drives one QR channel until pairing succeeds, the channel
+// ends, or a terminal error arrives. A closed channel or a "timeout" event
+// means the server dropped the socket or the code batch ran out; the caller
+// requests a new batch instead of exiting.
+func consumeWhatsAppQR(ctx context.Context, qrChan <-chan whatsmeow.QRChannelItem, outdated, connected <-chan struct{}, out io.Writer) (qrRoundResult, error) {
 	for {
 		select {
-		case <-loginCtx.Done():
-			return fmt.Errorf("whatsapp: QR login: %w", loginCtx.Err())
+		case <-ctx.Done():
+			return qrRoundRetry, fmt.Errorf("whatsapp: QR login: %w", ctx.Err())
 		case <-outdated:
-			return errors.New(whatsAppOutdatedLoginHint)
+			return qrRoundRetry, errors.New(whatsAppOutdatedLoginHint)
 		case item, ok := <-qrChan:
 			if !ok {
-				return errors.New("whatsapp: QR channel closed before pairing finished")
+				return qrRoundRetry, nil
 			}
-			if item == whatsmeow.QRChannelClientOutdated {
-				return errors.New(whatsAppOutdatedLoginHint)
+			switch {
+			case item == whatsmeow.QRChannelClientOutdated:
+				return qrRoundRetry, errors.New(whatsAppOutdatedLoginHint)
+			case item == whatsmeow.QRChannelErrUnexpectedEvent:
+				// Pairing may have completed before the channel was ready; the
+				// caller reloads the device and reports the outcome.
+				return qrRoundRetry, nil
+			case item == whatsmeow.QRChannelScannedWithoutMultidevice:
+				return qrRoundRetry, errors.New("whatsapp: the phone scanned the code but linked devices are not enabled on it; enable multi-device in WhatsApp and try again")
 			}
 			switch item.Event {
 			case whatsmeow.QRChannelEventCode:
@@ -190,17 +238,17 @@ func LoginWhatsAppQR(ctx context.Context, dbPath string, out io.Writer) error {
 				fmt.Fprintln(out, "WhatsApp pairing accepted; waiting for the session to come online...")
 				select {
 				case <-connected:
-				case <-time.After(30 * time.Second):
-					return errors.New("whatsapp: pairing accepted but the session did not come online; run the login again")
-				case <-loginCtx.Done():
-					return fmt.Errorf("whatsapp: QR login: %w", loginCtx.Err())
+				case <-time.After(whatsappConnectedWait):
+					return qrRoundRetry, errors.New("whatsapp: pairing accepted but the session did not come online; run the login again")
+				case <-ctx.Done():
+					return qrRoundRetry, fmt.Errorf("whatsapp: QR login: %w", ctx.Err())
 				}
 				fmt.Fprintln(out, "WhatsApp pairing complete.")
-				return nil
+				return qrRoundPaired, nil
 			case whatsmeow.QRChannelEventError:
-				return fmt.Errorf("whatsapp: pairing failed: %w", item.Error)
+				return qrRoundRetry, fmt.Errorf("whatsapp: pairing failed: %w", item.Error)
 			case "timeout":
-				return errors.New("whatsapp: pairing timed out")
+				return qrRoundRetry, nil
 			default:
 				// Passkey events and future informational events: keep waiting.
 			}
