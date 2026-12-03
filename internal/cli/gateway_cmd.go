@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -63,6 +64,12 @@ func newGatewayCmd() *cobra.Command {
 	cmd.AddCommand(startCmd, loginCmd, statusCmd)
 	return cmd
 }
+
+// gatewayShutdownBudget bounds the whole graceful shutdown: the router drain,
+// the scheduler wait, the webhook shutdown/drain, profile CloseAll and the
+// primary runtime close all share it (§13.4). systemd's TimeoutStopSec=60
+// leaves headroom.
+const gatewayShutdownBudget = 45 * time.Second
 
 // runGatewayStart starts the messaging adapters, the inbound webhook endpoint
 // and the cron scheduler, then blocks until SIGINT/SIGTERM.
@@ -280,21 +287,39 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		router.StartOutbox(schedCtx)
 		<-ctx.Done()
 	}
+
+	// One shutdown deadline covers the scheduler drain, the webhook, the
+	// profile runtimes and the primary runtime (§13.4).
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), gatewayShutdownBudget)
+	defer cancelShutdown()
 	cancelSched()
-	scheduler.Wait()
+	schedDone := make(chan struct{})
+	go func() {
+		scheduler.Wait()
+		close(schedDone)
+	}()
+	select {
+	case <-schedDone:
+	case <-shutdownCtx.Done():
+		fmt.Fprintln(cmd.ErrOrStderr(), "warning: cron jobs did not finish within the shutdown budget")
+	}
 
 	if webhookServer != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_ = webhookServer.Shutdown(shutdownCtx)
+		whCtx, cancel := context.WithTimeout(shutdownCtx, 10*time.Second)
+		_ = webhookServer.Shutdown(whCtx)
 		cancel()
 		webhookHandler.Close()
-		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		drainCtx, cancel := context.WithTimeout(shutdownCtx, 5*time.Second)
 		_ = webhookHandler.Drain(drainCtx)
 		cancel()
 		if err := <-webhookErrCh; err != nil && runErr == nil {
 			runErr = err
 		}
 	}
+	if profileCache != nil {
+		profileCache.CloseAll(shutdownCtx)
+	}
+	_ = rt.CloseWithContext(shutdownCtx)
 
 	if err := <-schedErrCh; err != nil && runErr == nil {
 		runErr = err
@@ -445,7 +470,39 @@ func runGatewayStatus(cmd *cobra.Command) error {
 	fmt.Fprintf(out, "  allowlist channels: %d\n", len(dc.AllowedChannelIDs))
 	fmt.Fprintf(out, "  token env:          %s (%s)\n", envName, tokenState)
 	fmt.Fprintf(out, "Cron jobs: %d enabled / %d total\n", len(enabledJobs), len(allJobs))
+	printGatewayRuntimeState(out, paths.Home)
 	return nil
+}
+
+// printGatewayRuntimeState renders gateway-state.json — the profile
+// lifecycle state a running gateway writes in the base home (§4.8). The file
+// is absent when profile routing never ran here, and it is reported stale
+// when the recorded process is gone or the file stopped refreshing.
+func printGatewayRuntimeState(out io.Writer, baseHome string) {
+	state, modTime, err := readGatewayState(baseHome)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintf(out, "Gateway runtime: unreadable (%v)\n", err)
+		return
+	}
+	status := "live"
+	switch {
+	case !processAlive(state.PID):
+		status = "stale (the recorded process is not running)"
+	case time.Since(modTime) > gatewayStateStaleAfter:
+		status = "stale (the state file has not been refreshed)"
+	}
+	fmt.Fprintf(out, "Gateway runtime: %s\n", status)
+	fmt.Fprintf(out, "  pid: %d, started: %s, routes: %d, idle timeout: %dm\n",
+		state.PID, state.StartedAt.Format(time.RFC3339), state.Routes, state.IdleTimeoutMinutes)
+	for _, p := range state.Loaded {
+		fmt.Fprintf(out, "  profile %s: %s (%s)\n", p.Name, p.State, p.Home)
+	}
+	for _, p := range state.Failed {
+		fmt.Fprintf(out, "  profile %s: failed (%s)\n", p.Name, p.Error)
+	}
 }
 
 // buildTranscriber builds the gateway speech-to-text client when stt.enabled

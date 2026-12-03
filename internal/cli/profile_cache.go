@@ -154,6 +154,11 @@ type ProfileCache struct {
 	reaperCancel context.CancelFunc
 	reaperDone   chan struct{}
 
+	// statePath is <base>/gateway-state.json; lifecycle events and the
+	// maintenance tick rewrite it atomically for `gateway status`.
+	statePath string
+	startedAt time.Time
+
 	load         func(context.Context, RuntimeOptions) (*Runtime, error)
 	now          func() time.Time
 	reapInterval time.Duration
@@ -189,6 +194,8 @@ func NewProfileCache(opts ProfileCacheOptions) *ProfileCache {
 		sem:          make(chan struct{}, profileLoadConcurrency),
 		logger:       logger,
 		refsChanged:  make(chan struct{}, 1),
+		statePath:    filepath.Join(base, gatewayStateFileName),
+		startedAt:    now(),
 		load:         opts.load,
 		now:          now,
 		reapInterval: reapInterval,
@@ -199,11 +206,14 @@ func NewProfileCache(opts ProfileCacheOptions) *ProfileCache {
 	if opts.Primary != nil && opts.Primary.Paths.StateDB != "" {
 		c.primaryStateDB = canonicalPath(opts.Primary.Paths.StateDB)
 	}
-	if c.table.HasEnabled() {
+	if len(opts.Gateway.ProfileRoutes) > 0 {
+		// The maintenance loop both reaps idle profiles and refreshes the
+		// state file's mtime; `gateway status` treats an old file as stale.
 		reaperCtx, cancel := context.WithCancel(context.Background())
 		c.reaperCancel = cancel
 		c.reaperDone = make(chan struct{})
 		go c.reapLoop(reaperCtx)
+		c.writeState()
 	}
 	return c
 }
@@ -457,6 +467,7 @@ func (c *ProfileCache) loadEntry(entry *profileEntry) {
 	c.mu.Unlock()
 	c.logger.Info("profile loaded", "profile", entry.name, "home", entry.dir)
 	close(entry.loadDone)
+	c.writeState()
 }
 
 // settleLoadFailure marks the entry failed and wakes waiters.
@@ -468,6 +479,7 @@ func (c *ProfileCache) settleLoadFailure(entry *profileEntry, err error) {
 	c.mu.Unlock()
 	c.logger.Warn("profile load failed", "profile", entry.name, "home", entry.dir, "error", err)
 	close(entry.loadDone)
+	c.writeState()
 }
 
 // profileResources assembles the gateway resources of a loaded profile
@@ -528,7 +540,64 @@ func (c *ProfileCache) reapLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			c.reapOnce()
+			// Heartbeat: a state file that stops refreshing is how
+			// `gateway status` detects a wedged or dead gateway.
+			c.writeState()
 		}
+	}
+}
+
+// writeState atomically rewrites <base>/gateway-state.json with the current
+// profile lifecycle state (§4.8), keeping `gateway status` truthful in a
+// separate process.
+func (c *ProfileCache) writeState() {
+	if c == nil || c.statePath == "" {
+		return
+	}
+	c.mu.Lock()
+	state := gatewayStateFile{
+		PID:                os.Getpid(),
+		StartedAt:          c.startedAt,
+		Routes:             c.table.RouteCount(),
+		IdleTimeoutMinutes: int(c.idleTimeout / time.Minute),
+	}
+	for _, entry := range c.entries {
+		info := gatewayProfileState{
+			Name:     entry.name,
+			Home:     entry.dir,
+			State:    entryStateName(entry.state),
+			LastUsed: entry.lastUsed,
+		}
+		if entry.state == entryFailed {
+			if entry.err != nil {
+				info.Error = entry.err.Error()
+			}
+			state.Failed = append(state.Failed, info)
+			continue
+		}
+		state.Loaded = append(state.Loaded, info)
+	}
+	c.mu.Unlock()
+	sortedProfileStates(state.Loaded)
+	sortedProfileStates(state.Failed)
+	if err := writeGatewayState(c.statePath, state); err != nil {
+		c.logger.Warn("gateway state file write failed", "path", c.statePath, "error", err)
+	}
+}
+
+// entryStateName renders an entry state for the state file.
+func entryStateName(s entryState) string {
+	switch s {
+	case entryLoading:
+		return "loading"
+	case entryReady:
+		return "ready"
+	case entryClosing:
+		return "closing"
+	case entryFailed:
+		return "failed"
+	default:
+		return "unknown"
 	}
 }
 
@@ -602,13 +671,16 @@ func (c *ProfileCache) closeEntry(entry *profileEntry, force bool) closeOutcome 
 				c.finishCloseLocked(entry)
 			}
 			c.mu.Unlock()
+			c.writeState()
 			return closeBusy
 		}
 	}
 
 	var closeErr error
 	if rt != nil {
-		closeErr = rt.Close()
+		closeCtx, cancel := context.WithTimeout(context.Background(), profileCloseTimeout)
+		closeErr = rt.CloseWithContext(closeCtx)
+		cancel()
 	}
 
 	c.mu.Lock()
@@ -623,12 +695,14 @@ func (c *ProfileCache) closeEntry(entry *profileEntry, force bool) closeOutcome 
 		c.mu.Unlock()
 		c.logger.Error("profile runtime failed to close; poisoning until restart",
 			"profile", entry.name, "error", closeErr)
+		c.writeState()
 		return closePoisoned
 	}
 	delete(c.entries, entry.home)
 	c.finishCloseLocked(entry)
 	c.mu.Unlock()
 	c.logger.Info("profile unloaded", "profile", entry.name)
+	c.writeState()
 	return closeDone
 }
 
@@ -739,7 +813,7 @@ func (c *ProfileCache) CloseAll(ctx context.Context) {
 			c.mu.Unlock()
 			var closeErr error
 			if rt != nil {
-				closeErr = rt.Close()
+				closeErr = rt.CloseWithContext(ctx)
 			}
 			c.mu.Lock()
 			if closeErr != nil {
@@ -758,6 +832,9 @@ func (c *ProfileCache) CloseAll(ctx context.Context) {
 		}(entry)
 	}
 	wg.Wait()
+	// Final state: every profile closed; the pid going away is what marks the
+	// file stale for `gateway status`.
+	c.writeState()
 }
 
 // unavailable wraps a profile-serving failure for the router. Both the

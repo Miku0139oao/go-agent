@@ -71,7 +71,7 @@ func TestSystemdUnitQuotesPaths(t *testing.T) {
 		`WorkingDirectory="/srv/my work"`,
 		`Environment="GO_AGENT_HOME=/home/Ada Lovelace/.go-agent"`,
 		"Restart=on-failure",
-		"TimeoutStopSec=25",
+		"TimeoutStopSec=60",
 		"WantedBy=default.target",
 	} {
 		if !strings.Contains(unit, want) {

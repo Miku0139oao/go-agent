@@ -87,6 +87,9 @@ func TestHandleMessageBindsResolvedProfile(t *testing.T) {
 	if len(texts) != 1 || !strings.Contains(texts[0], "No active session yet") {
 		t.Fatalf("status reply = %q", texts)
 	}
+	if !strings.Contains(texts[0], "Profile: guest") {
+		t.Fatalf("status reply is missing the profile line: %q", texts[0])
+	}
 
 	// Retirement returns the chat to the primary resources without deleting
 	// the chatState or its FIFO.

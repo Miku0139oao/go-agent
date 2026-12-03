@@ -150,6 +150,124 @@ container requires a non-loopback listen address, which the binary refuses
 unless `server.bearer_token_env` names an environment variable holding a
 token; pass `--listen 0.0.0.0:8069`, set that variable, and publish port 8069.
 
+## Profiles and per-chat routing
+
+One gateway process can serve several profile homes: the base home
+(`~/.go-agent`, or `GO_AGENT_HOME`) plus any `profiles/<name>` created with
+`go-agent profile create`. Which chat runs on which profile is decided by
+`gateway.profile_routes` in the **base home's** `config.yaml`. A routed chat's
+sessions, messages, memory, skills, SOUL prompt, tools, MCP servers, workspace
+and usage records live entirely in that profile's home; the base home keeps
+the adapters, outbox, inbound cursors, cron scheduler and webhook.
+
+```yaml
+# ~/.go-agent/config.yaml (the BASE home)
+gateway:
+  multiplex_profiles: true            # default; false ignores every route
+  profile_routing:
+    on_unmatched: deny                # deny (default) or primary
+    allow_local_unsandboxed_profiles: false   # see "Sandbox requirement"
+  profile_routes:
+    - name: whatsapp-guest
+      platform: whatsapp
+      profile: guest
+      chat_id: "19048263893154@lid"   # LID-addressed chat
+    - name: whatsapp-owner
+      platform: whatsapp
+      profile: default                # "default" means the base home
+      user_id: "886912345678@s.whatsapp.net"
+    - name: discord-guest
+      platform: discord
+      profile: guest
+      chat_id: "858610110002888724"
+  scale_to_zero:
+    idle_timeout_minutes: 15          # absent = 15; explicit 0 = never unload
+    max_resident_profiles: 4          # 1..16
+```
+
+Matching rules:
+
+- Each route has exactly one discriminator: `chat_id` **or** `user_id`.
+- WhatsApp `chat_id`: bare digits or `123@s.whatsapp.net` match the phone (PN)
+  identity only — LID digits never count as a phone number. `123@lid` matches
+  the LID identity. Groups (`...@g.us`), `status@broadcast` and newsletters
+  match exactly. A chat known only by LID must be routed with an `@lid` route.
+- WhatsApp `user_id` matches the sender the same way; a sender route outranks
+  a chat route (specificity), and it applies in every chat that sender writes
+  in, including groups.
+- Discord IDs match the exact channel/user snowflake. Thread messages carry
+  the **thread's own** channel ID; a route naming the parent channel will not
+  match them (v1 has no parent fallback).
+- `enabled: false` keeps a route in the file but skips it.
+- Routes select a runtime, not authorization: the adapter allowlists still
+  run first, and an unauthorized message never loads a profile.
+- The table is static for the process; restart the gateway after editing it.
+- `on_unmatched: deny` drops chats that match no route (no reply, no session).
+  `primary` sends them to the base home instead (Hermes-style; operator's
+  choice).
+- A route whose profile cannot be served (missing home, home lock, sandbox
+  violation, load failure, capacity) **fails closed**: no session, no
+  fallback to the base home, one short "temporarily unavailable" notice per
+  chat per 30 minutes, and the cause in the gateway log.
+
+Sandbox requirement:
+
+- A routed profile shares the gateway process, so the local exec backend
+  would let its terminal and process tools read the base home's credentials
+  and databases. Profiles therefore require `sandbox.backend: docker` or
+  `ssh` in their own config. Setting
+  `profile_routing.allow_local_unsandboxed_profiles: true` disables that gate
+  and is only appropriate on a host where the profile's participants are
+  trusted with the gateway user's whole session.
+
+Lifecycle and operations:
+
+- Profiles load lazily on the first routed message (config, store, MCP; MCP
+  is bounded at 10 s so the first reply already sees the profile's tools).
+  Up to `max_resident_profiles` stay loaded; a newly needed profile evicts
+  the least-recently-used idle one, and if every resident profile is busy the
+  message fails closed with a capacity error.
+- Idle profiles unload after `idle_timeout_minutes` (default 15; explicit 0
+  never unloads). Running background work (`/bg`, reviews) defers an unload.
+  The next message after an unload is a cold start and takes noticeably
+  longer; the profile's MCP connections and caches are rebuilt.
+- One process per profile home: every non-base home is locked with
+  `<profileHome>/.gateway-runtime.lock` (released by the OS even after a
+  crash). While the gateway serves a profile home, running
+  `go-agent --profile <name> ...` (TUI, chat, webhook) on the same home
+  fails with a lock error — that is intentional. The base home is never
+  locked; CLI and gateway keep sharing it.
+- Profile cron and the profile webhook are **not executed** in this version.
+  Cron jobs found in a profile's database are reported as a warning at load;
+  keep scheduled work on the base home. A profile's `retention` policy does
+  run one bounded sweep when the profile loads.
+- In a chat, `/status` shows `Profile: <name>`. The gateway also maintains
+  `<base>/gateway-state.json` (0600, refreshed on every profile lifecycle
+  event and every minute); `go-agent gateway status` prints it and marks it
+  stale when the recorded process is gone or the file stopped refreshing.
+- Graceful shutdown has a single 45-second budget (router drain, scheduler,
+  webhook, profile runtimes, store close). `go-agent service install` writes
+  `TimeoutStopSec=60` for systemd; on launchd allow the equivalent before the
+  job is killed, and on Windows give the Scheduled Task's "stop the task
+  if it runs longer than" setting at least 60 seconds.
+- Delete or rename a profile home only after disabling its route and
+  restarting the gateway; removing it while routed makes that route fail
+  closed until the route is fixed.
+
+Migrating from `active_profile` / Hermes:
+
+- Earlier builds started the gateway in whatever home `go-agent profile use`
+  (or `GO_AGENT_PROFILE`) selected. The gateway now always runs from the base
+  home: `--profile`, `GO_AGENT_PROFILE` and `active_profile` no longer select
+  its home (`gateway start` and `service install` refuse them), and
+  `profile use guest` can no longer crash-loop a gateway with no adapters.
+  Profile selection for the CLI/TUI is unchanged.
+- To reproduce the Hermes routing on this host, list its routes in the base
+  config (values from the old Hermes `profile_routes`): LID chat IDs keep the
+  `@lid` suffix, disabled Discord routes keep `enabled: false`.
+- After switching, check `go-agent gateway status` (routes and resident
+  profiles) and send `/status` in a routed chat.
+
 ## Upgrading
 
 - Script and manual installs: `go-agent upgrade` replaces the binary with the

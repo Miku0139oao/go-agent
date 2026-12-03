@@ -457,6 +457,123 @@ func TestProfileCacheCloseAll(t *testing.T) {
 	}
 }
 
+// readCacheState loads gateway-state.json from a base home for assertions.
+func readCacheState(t *testing.T, base string) gatewayStateFile {
+	t.Helper()
+	state, _, err := readGatewayState(base)
+	if err != nil {
+		t.Fatalf("read gateway state: %v", err)
+	}
+	return state
+}
+
+// TestProfileCacheStateFile pins §4.8: the cache keeps <base>/gateway-state.json
+// truthful across load, evict and shutdown so `gateway status` in another
+// process sees the runtime.
+func TestProfileCacheStateFile(t *testing.T) {
+	base := t.TempDir()
+	makeProfileHome(t, base, "guest")
+	loader := &cacheLoader{}
+	gw := decodeCacheGateway(t, `
+gateway:
+  scale_to_zero:
+    idle_timeout_minutes: 1
+  profile_routes:
+    - {name: r1, platform: discord, profile: guest, chat_id: "c1"}
+`)
+	now := time.Now()
+	cache := newTestCache(t, base, nil, gw, loader)
+	cache.allowLocal = true
+	cache.now = func() time.Time { return now }
+
+	state := readCacheState(t, base)
+	if state.PID != os.Getpid() || state.Routes != 1 || state.IdleTimeoutMinutes != 1 {
+		t.Fatalf("initial state = %+v", state)
+	}
+	if len(state.Loaded) != 0 || len(state.Failed) != 0 {
+		t.Fatalf("initial state lists profiles: %+v", state)
+	}
+
+	_, release, err := cache.ForChat(context.Background(), chatIdentity("c1"))
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	release()
+	state = readCacheState(t, base)
+	if len(state.Loaded) != 1 || state.Loaded[0].Name != "guest" || state.Loaded[0].State != "ready" {
+		t.Fatalf("loaded state = %+v", state.Loaded)
+	}
+
+	now = now.Add(2 * time.Minute)
+	cache.reapOnce()
+	state = readCacheState(t, base)
+	if len(state.Loaded) != 0 {
+		t.Fatalf("state after eviction = %+v", state.Loaded)
+	}
+
+	// A failed profile shows up under failed with its cause.
+	makeProfileHome(t, base, "ghost")
+	loader.mu.Lock()
+	loader.loadErr = errors.New("boom")
+	loader.block = nil
+	loader.mu.Unlock()
+	ghostCfg := gw
+	ghostCfg.ProfileRoutes = []config.ProfileRoute{discordChatRoute("r2", "ghost", "c2")}
+	ghostCache := newTestCache(t, base, nil, ghostCfg, loader)
+	ghostCache.allowLocal = true
+	if _, _, err := ghostCache.ForChat(context.Background(), chatIdentity("c2")); err == nil {
+		t.Fatal("ghost acquire succeeded")
+	}
+	state = readCacheState(t, base)
+	if len(state.Failed) != 1 || state.Failed[0].Name != "ghost" || !strings.Contains(state.Failed[0].Error, "boom") {
+		t.Fatalf("failed state = %+v", state.Failed)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cache.CloseAll(ctx)
+	ghostCache.CloseAll(ctx)
+}
+
+// TestPrintGatewayRuntimeState pins the `gateway status` runtime section and
+// its staleness rules (§4.8).
+func TestPrintGatewayRuntimeState(t *testing.T) {
+	base := t.TempDir()
+	var buf strings.Builder
+	printGatewayRuntimeState(&buf, base)
+	if buf.Len() != 0 {
+		t.Fatalf("absent state file printed %q", buf.String())
+	}
+
+	// A live state (this process) with a fresh mtime reads live.
+	state := gatewayStateFile{
+		PID:                os.Getpid(),
+		StartedAt:          time.Now().Add(-time.Hour),
+		Routes:             2,
+		IdleTimeoutMinutes: 15,
+		Loaded:             []gatewayProfileState{{Name: "guest", Home: "/h/guest", State: "ready"}},
+	}
+	if err := writeGatewayState(filepath.Join(base, gatewayStateFileName), state); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+	buf.Reset()
+	printGatewayRuntimeState(&buf, base)
+	out := buf.String()
+	if !strings.Contains(out, "Gateway runtime: live") || !strings.Contains(out, "profile guest: ready") {
+		t.Fatalf("live output = %q", out)
+	}
+
+	// A dead pid reads stale.
+	state.PID = 0
+	if err := writeGatewayState(filepath.Join(base, gatewayStateFileName), state); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+	buf.Reset()
+	printGatewayRuntimeState(&buf, base)
+	if out := buf.String(); !strings.Contains(out, "stale") {
+		t.Fatalf("dead-pid output = %q", out)
+	}
+}
+
 // TestLoadRuntimeRoleProfile pins §4.3/§4.5 with the real loader: a profile
 // runtime works in <home>/workspace, holds the home lock until Close, and a
 // second process-load of the same home is refused.

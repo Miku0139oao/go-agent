@@ -291,6 +291,14 @@ func (t *ProfileRouteTable) HasEnabled() bool {
 	return t != nil && len(t.entries) > 0
 }
 
+// RouteCount returns the number of enabled compiled routes.
+func (t *ProfileRouteTable) RouteCount() int {
+	if t == nil {
+		return 0
+	}
+	return len(t.entries)
+}
+
 // OnUnmatched returns the unmatched-chat policy ("deny" or "primary").
 func (t *ProfileRouteTable) OnUnmatched() string {
 	if t == nil || t.onUnmatched == "" {
