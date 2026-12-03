@@ -122,13 +122,15 @@ func TestSessionNewAdvertisesConfigOptions(t *testing.T) {
 	}
 }
 
-// TestConfigOptionsEmitLegacyAndCurrentIDs pins the dual id/configId wire
-// shape. ACP drafts moved the option identifier from "id" to "configId", and
-// T3 Code straddles both: session/new accepts either generation, but its
-// session/load result is decoded with the strict legacy schema, which requires
-// "id". A load response missing it fails the whole resume, which is how a
-// thread becomes unable to start turns after the app restarts.
-func TestConfigOptionsEmitLegacyAndCurrentIDs(t *testing.T) {
+// TestConfigOptionsUseV1FieldName pins the wire shape of session config
+// options to the published ACP v1 field name, "id". The v2 draft renamed the
+// field to "configId"; T3 Code's v1 generation decodes that name too but then
+// stores the payload raw and indexes it by ".id", so a configId-named option
+// is id-less downstream and every later turn start dies with
+// "Cannot read properties of undefined (reading 'trim')". Both session/new
+// and session/load must therefore speak v1. A "configId" key in the payload
+// re-triggers that failure path.
+func TestConfigOptionsUseV1FieldName(t *testing.T) {
 	session := newConfigSession("sess-ids")
 	backend := &fakeBackend{
 		newFn: func(context.Context, string, []MCPServerSpec, PermissionFunc) (Session, error) {
@@ -143,16 +145,16 @@ func TestConfigOptionsEmitLegacyAndCurrentIDs(t *testing.T) {
 
 	res, rpcErr := p.call("session/new", SessionNewParams{Cwd: "/tmp"})
 	requireOK(t, rpcErr)
-	assertDualOptionIDs(t, res, "session/new")
+	assertV1OptionIDs(t, res, "session/new")
 
 	loadRes, rpcErr := p.call("session/load", SessionLoadParams{SessionID: "sess-ids", Cwd: "/tmp"})
 	requireOK(t, rpcErr)
-	assertDualOptionIDs(t, loadRes, "session/load")
+	assertV1OptionIDs(t, loadRes, "session/load")
 }
 
-// assertDualOptionIDs checks every config option in a response carries both
-// "id" and "configId" with the same non-empty value.
-func assertDualOptionIDs(t *testing.T, raw []byte, label string) {
+// assertV1OptionIDs checks every config option in a response carries the v1
+// "id" key and no v2 "configId" key.
+func assertV1OptionIDs(t *testing.T, raw []byte, label string) {
 	t.Helper()
 	var shape struct {
 		ConfigOptions []map[string]any `json:"configOptions"`
@@ -163,9 +165,11 @@ func assertDualOptionIDs(t *testing.T, raw []byte, label string) {
 	}
 	for _, option := range shape.ConfigOptions {
 		id, _ := option["id"].(string)
-		configID, _ := option["configId"].(string)
-		if id == "" || configID == "" || id != configID {
-			t.Fatalf("%s option id=%q configId=%q, want both equal and non-empty: %v", label, id, configID, option)
+		if id == "" {
+			t.Fatalf("%s option has no v1 id: %v", label, option)
+		}
+		if _, present := option["configId"]; present {
+			t.Fatalf("%s option carries the v2 configId key, which breaks v1 clients downstream: %v", label, option)
 		}
 	}
 }

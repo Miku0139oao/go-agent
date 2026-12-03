@@ -335,42 +335,21 @@ type SessionConfigOptionValue struct {
 // SessionConfigOption describes one session configuration selector. Category
 // tells capable clients what the option controls (model, thought_level, mode);
 // clients also match on well-known ConfigID values.
+//
+// The wire field is "id", the published ACP v1 name. The v2 draft renamed it
+// to "configId"; T3 Code accepts that name at the schema level but then stores
+// the payload raw and indexes it by ".id", so a configId-named option becomes
+// id-less and crashes its next turn start ("Cannot read properties of
+// undefined (reading 'trim')"). This server negotiates protocol v1, where the
+// spec name is "id"; keep it.
 type SessionConfigOption struct {
-	ConfigID     string                     `json:"configId"`
+	ConfigID     string                     `json:"id"`
 	Name         string                     `json:"name"`
 	Description  string                     `json:"description,omitempty"`
 	Category     string                     `json:"category,omitempty"`
 	Type         string                     `json:"type"`
 	CurrentValue string                     `json:"currentValue"`
 	Options      []SessionConfigOptionValue `json:"options"`
-}
-
-// MarshalJSON emits the option under both the current "configId" key and the
-// legacy "id" key. ACP drafts moved from id to configId, and clients straddle
-// both generations: T3 Code decodes session/new with either shape but decodes
-// the session/load result with the strict legacy schema, which requires "id".
-// Emitting both keeps one response valid for both generations.
-func (o SessionConfigOption) MarshalJSON() ([]byte, error) {
-	type wireOption struct {
-		ID           string                     `json:"id"`
-		ConfigID     string                     `json:"configId"`
-		Name         string                     `json:"name"`
-		Description  string                     `json:"description,omitempty"`
-		Category     string                     `json:"category,omitempty"`
-		Type         string                     `json:"type"`
-		CurrentValue string                     `json:"currentValue"`
-		Options      []SessionConfigOptionValue `json:"options"`
-	}
-	return json.Marshal(wireOption{
-		ID:           o.ConfigID,
-		ConfigID:     o.ConfigID,
-		Name:         o.Name,
-		Description:  o.Description,
-		Category:     o.Category,
-		Type:         o.Type,
-		CurrentValue: o.CurrentValue,
-		Options:      o.Options,
-	})
 }
 
 // SessionSetConfigOptionParams is the session/set_config_option request
