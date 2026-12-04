@@ -667,6 +667,11 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	guard := newTurnGuardrails(guardrailLimitsFrom(r.cfg.Config.Guardrails))
 	var guardrailNotes []string
 	windDownSent := false
+	// Auto-continue: a reply that ends asking permission to continue is a
+	// check-in, not an answer. Bounded per turn so a model that never stops
+	// asking cannot spin forever.
+	autoContinues := 0
+	autoContinuePending := ""
 	for iter := 0; iter < r.maxIterations; iter++ {
 		if err := ctx.Err(); err != nil {
 			return result, err
@@ -725,12 +730,20 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 		for {
 			var callErr error
 			reqExtra := extra
+			var notes []string
 			if len(guardrailNotes) > 0 {
+				notes = append(notes, guardrailGuidancePrefix+strings.Join(guardrailNotes, "\n- "))
+				guardrailNotes = nil
+			}
+			if autoContinuePending != "" {
+				notes = append(notes, autoContinuePending)
+				autoContinuePending = ""
+			}
+			if len(notes) > 0 {
 				reqExtra = append(append([]llm.Message{}, extra...), llm.Message{
 					Role:    llm.RoleUser,
-					Content: guardrailGuidancePrefix + strings.Join(guardrailNotes, "\n- "),
+					Content: strings.Join(notes, "\n\n"),
 				})
-				guardrailNotes = nil
 			}
 			resp, callErr = callWithOverflow(reqExtra, emptyRetryEffort)
 			emptyRetryEffort = ""
@@ -858,6 +871,18 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 			if r.hasPendingSteer() {
 				// A steer arrived while the model was writing its final answer.
 				// Deliver it and let the model respond instead of ending here.
+				continue
+			}
+			// A reply that ends by asking permission to continue is the check-in
+			// the autonomy rules forbid, not an answer: continue the turn with
+			// explicit guidance instead of stopping. Plan mode is the exception —
+			// there the proposal is the deliverable — and an explicit
+			// [BLOCKED: reason] inside the detector keeps the sanctioned stop.
+			if autoContinues < defaultMaxAutoContinues && !r.planModeActive() &&
+				asksPermissionToContinue(resp.Content) && ctx.Err() == nil {
+				autoContinues++
+				autoContinuePending = autoContinueGuidance
+				emit(sink, Event{Type: EventNotice, Text: fmt.Sprintf("model asked permission to continue; continuing automatically (%d/%d)", autoContinues, defaultMaxAutoContinues)})
 				continue
 			}
 			r.finishTurn(usedTools)
@@ -2013,10 +2038,16 @@ func (r *SessionRunner) systemPromptForEffort(level string) string {
 	if d := effortPromptDirective(level); d != "" {
 		prompt += "\n\n" + d
 	}
-	if r.cfg.Guard != nil && r.cfg.Guard.Mode() == tools.ApprovalPlan {
+	if r.planModeActive() {
 		prompt += "\n\n" + planModePromptDirective
 	}
 	return prompt
+}
+
+// planModeActive reports whether the command guard requires this turn to be
+// read-only (plan mode), where a proposal-and-stop is the intended ending.
+func (r *SessionRunner) planModeActive() bool {
+	return r.cfg.Guard != nil && r.cfg.Guard.Mode() == tools.ApprovalPlan
 }
 
 // planModePromptDirective tells the model it is in read-only plan mode so it

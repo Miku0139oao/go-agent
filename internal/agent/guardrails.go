@@ -128,6 +128,70 @@ const guardrailGuidancePrefix = "[Guardrail guidance]\n" +
 // the loop starts nudging the model to converge.
 const guardrailWindDownRounds = 3
 
+// defaultMaxAutoContinues bounds the automatic continuations per turn when
+// the model keeps ending its replies with a permission question.
+const defaultMaxAutoContinues = 3
+
+// autoContinueGuidance is attached to the next request after an auto-continue:
+// the model asked whether to continue, and the user's standing instruction is
+// to carry the task through, so the loop answers yes and tells it to proceed.
+const autoContinueGuidance = "[Auto-continue] You ended your turn by asking whether to continue. " +
+	"The user wants the task carried through without check-ins: do not ask for permission — " +
+	"pick the sensible default and keep working until the task is done. " +
+	"If a user-only decision truly blocks you, stop only by replying with [BLOCKED: reason]."
+
+// autoContinuePatterns match permission-to-continue questions ("要我繼續嗎？",
+// "shall I proceed?") in the closing lines of a reply. The list is
+// deliberately narrow — proceed/continue variants, not general questions — so
+// a genuine request for information the user must supply is not overridden.
+var autoContinuePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\b(shall|should|may|can)\s+(i|we)\s+(proceed|continue|start|begin|go\s+ahead)\b`),
+	regexp.MustCompile(`(?i)\b(would|do)\s+you\s+(want|like)\s+me\s+to\b`),
+	regexp.MustCompile(`(?i)\bwant\s+me\s+to\s+(proceed|continue|start|go\s+ahead|keep\s+going)\b`),
+	regexp.MustCompile(`要我(繼續|接著|接續|開始|這樣|直接|現在|全部|處理|進行|動手|下去|做下去)`),
+	regexp.MustCompile(`需要我(繼續|接著|開始|幫你|直接|處理)`),
+	regexp.MustCompile(`要不要我(幫|繼續|接著|開始|直接|處理|順便)`),
+	regexp.MustCompile(`是否要我`),
+	regexp.MustCompile(`(可以|能)(繼續|開始|直接)嗎`),
+}
+
+// autoContinueUnconditionalPatterns are unambiguous permission asks that count
+// even without a question mark ("let me know if you'd like me to proceed.").
+var autoContinueUnconditionalPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\blet\s+me\s+know\s+if\s+you('d|\s+would)?\s+(want|like)\s+me\s+to\b`),
+}
+
+// asksPermissionToContinue reports whether a final reply ends by asking the
+// user's permission to continue. Only the closing run of text is examined (a
+// passing phrase in the middle of a report is not a stopping point), the tail
+// must actually ask something, and an explicit [BLOCKED: reason] wins — that
+// is the sanctioned voluntary stop.
+func asksPermissionToContinue(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" || strings.Contains(text, "[BLOCKED:") {
+		return false
+	}
+	runes := []rune(text)
+	if len(runes) > 400 {
+		runes = runes[len(runes)-400:]
+	}
+	tail := string(runes)
+	for _, re := range autoContinueUnconditionalPatterns {
+		if re.MatchString(tail) {
+			return true
+		}
+	}
+	if !strings.ContainsAny(tail, "?？") {
+		return false
+	}
+	for _, re := range autoContinuePatterns {
+		if re.MatchString(tail) {
+			return true
+		}
+	}
+	return false
+}
+
 // iterationLimitSummaryInstruction is the no-tools wrap-up requested when the
 // turn exhausts its iteration budget. It must not turn into a permission
 // request: the wrap-up reports state, it does not ask to continue (goal mode
