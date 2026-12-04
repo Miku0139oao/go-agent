@@ -129,11 +129,13 @@ const guardrailGuidancePrefix = "[Guardrail guidance]\n" +
 const guardrailWindDownRounds = 3
 
 // iterationLimitSummaryInstruction is the no-tools wrap-up requested when the
-// turn exhausts its iteration budget.
+// turn exhausts its iteration budget. It must not turn into a permission
+// request: the wrap-up reports state, it does not ask to continue (goal mode
+// continues on its own, and interactive clients decide when to prompt again).
 const iterationLimitSummaryInstruction = `The iteration budget for this turn is exhausted. Do not call any tools. ` +
 	`Reply in the language of the user's request with a concise wrap-up: ` +
 	`(1) what was completed, (2) what remains unfinished — prefix every unfinished item with [partial], ` +
-	`and (3) the single next concrete step. Do not start new work.`
+	`and (3) the single next concrete step. Do not start new work and do not ask the user whether to continue.`
 
 // guardrailCall is one model-requested call in controller-friendly form.
 type guardrailCall struct {

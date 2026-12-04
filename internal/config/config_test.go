@@ -253,7 +253,7 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.CompressThreshold != 0.65 {
 		t.Fatalf("compress threshold = %v", cfg.CompressThreshold)
 	}
-	if cfg.ApprovalMode != "ask" || cfg.MaxIterations != 100 {
+	if cfg.ApprovalMode != "ask" || cfg.MaxIterations != DefaultMaxIterations {
 		t.Fatalf("approval/max iterations = %q/%d", cfg.ApprovalMode, cfg.MaxIterations)
 	}
 	if cfg.IdleTimeoutSeconds != 120 {
@@ -271,7 +271,7 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Memory.MemoryCharLimit != 2200 || cfg.Memory.UserCharLimit != 1375 || cfg.Memory.NudgeTurns != 10 {
 		t.Fatalf("memory defaults = %+v", cfg.Memory)
 	}
-	if cfg.Subagent.MaxConcurrent != 3 || cfg.Subagent.MaxDepth != 1 || cfg.Subagent.MaxIterations != 40 {
+	if cfg.Subagent.MaxConcurrent != 3 || cfg.Subagent.MaxDepth != 1 || cfg.Subagent.MaxIterations != DefaultSubagentMaxIterations {
 		t.Fatalf("subagent defaults = %+v", cfg.Subagent)
 	}
 	if cfg.Web.SearchProvider != "auto" || cfg.Web.MaxExtractChars != 16000 {

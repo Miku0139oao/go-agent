@@ -182,7 +182,7 @@ func slashRegistry() []slashSpec {
 		{name: "skills", usage: "/skills [pending|approve|discard] [id|all]", summary: "list skills or review staged skill writes", midTurn: true, run: slashSkills},
 		{name: "memory", usage: "/memory [pending|approve|discard] [id|all]", summary: "show curated memory usage or review staged writes", midTurn: true, run: slashMemory},
 		{name: "agents", usage: "/agents [list|status <id>|cancel <id>|steer <id> <message>]", summary: "inspect or control background subagent jobs", noArgs: true, midTurn: true, run: slashAgents},
-		{name: "goal", usage: `/goal "<goal>" --verify "<cmd>" [--max-cycles N]`, summary: "run agent/verification cycles until a command passes", run: slashGoal},
+		{name: "goal", usage: `/goal "<goal>" [--verify "<cmd>"] [--max-cycles N]`, summary: "keep working toward a goal across cycles until [DONE] (or a verifier passes)", run: slashGoal},
 		{name: "yolo", usage: "/yolo [ask|yolo|deny]", summary: "toggle command approval mode", run: slashYolo},
 		{name: "sessions", usage: "/sessions", summary: "list recent sessions", noArgs: true, midTurn: true, run: slashSessions},
 		{name: "fork", usage: "/fork [seq]", summary: "branch this session at a message seq", noArgs: true, run: slashFork},

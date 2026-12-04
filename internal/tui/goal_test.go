@@ -50,8 +50,16 @@ func TestParseGoalSlashArgs(t *testing.T) {
 		t.Fatalf("inline opts = %+v", opts)
 	}
 
+	// Without --verify the goal runs autonomously; that is a valid form now.
+	opts, err = parseGoalSlashArgs([]string{"do", "it"})
+	if err != nil {
+		t.Fatalf("autonomous goal rejected: %v", err)
+	}
+	if opts.Goal != "do it" || strings.TrimSpace(opts.Verify) != "" {
+		t.Fatalf("autonomous opts = %+v", opts)
+	}
+
 	cases := [][]string{
-		{"do", "it"},       // missing --verify
 		{"do", "--verify"}, // missing value
 		{"do", "--verify", "true", "--bogus"},
 		{"do", "--verify", "true", "--max-cycles", "zero"},
@@ -85,13 +93,33 @@ func TestGoalSlashCommandRunsVerificationLoop(t *testing.T) {
 	}
 }
 
+func TestGoalSlashCommandRunsAutonomousLoop(t *testing.T) {
+	env := newTestEnv(t, &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply("Everything is implemented and verified. [DONE]"),
+	}})
+	session := NewSession(env.opts)
+
+	handled, output, quit, err := HandleSlashCommand(context.Background(), session, `/goal "finish the remaining work"`)
+	if !handled || quit {
+		t.Fatalf("handled=%v quit=%v", handled, quit)
+	}
+	if err != nil {
+		t.Fatalf("HandleSlashCommand: %v", err)
+	}
+	if !strings.Contains(output, "goal achieved after 1 cycle(s)") {
+		t.Fatalf("output missing achieved line:\n%s", output)
+	}
+	if strings.Contains(output, "verify:") {
+		t.Fatalf("autonomous summary should not print a verify line:\n%s", output)
+	}
+}
+
 func TestGoalSlashCommandUsageErrors(t *testing.T) {
 	env := newTestEnv(t, &mockProvider{})
 	session := NewSession(env.opts)
 
 	for _, line := range []string{
 		"/goal",
-		`/goal "no verifier"`,
 		`/goal "unterminated --verify "true"`,
 	} {
 		if _, _, _, err := HandleSlashCommand(context.Background(), session, line); err == nil {

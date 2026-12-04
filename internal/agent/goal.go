@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -161,6 +162,74 @@ func runGoal(ctx context.Context, r *SessionRunner, opts GoalOptions, sink Event
 	return res, nil
 }
 
+// RunAutonomousGoal runs agent turns toward a goal with no external verifier.
+// It keeps starting fresh turns until one ends with [DONE] (achieved),
+// [BLOCKED: reason] (blocked), or the cycle budget is spent. Each cycle gets
+// the session's normal per-turn iteration budget, so a per-turn budget stop
+// does not end the goal — the next cycle picks the work back up. This is the
+// "keep going until it is finished" mode behind /goal without --verify.
+func RunAutonomousGoal(ctx context.Context, r *SessionRunner, opts GoalOptions, sink EventSink) (*GoalResult, error) {
+	if r == nil {
+		return nil, errors.New("agent: goal requires a session runner")
+	}
+	goal := strings.TrimSpace(opts.Goal)
+	if goal == "" {
+		return nil, errors.New("agent: goal description is required")
+	}
+	maxCycles := goalCycleLimit(opts.MaxCycles)
+
+	res := &GoalResult{Goal: goal, MaxCycles: maxCycles}
+	prompt := autonomousGoalPrompt(goal)
+	for cycle := 1; cycle <= maxCycles; cycle++ {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		emit(sink, Event{Type: EventNotice, Text: fmt.Sprintf("goal: cycle %d/%d", cycle, maxCycles)})
+		turn, turnErr := r.RunTurn(ctx, prompt, sink)
+		if turnErr != nil && ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		res.Cycles = cycle
+		cycleRes := GoalCycleResult{Index: cycle, VerifyExitCode: -1}
+		if turn != nil {
+			cycleRes.FinalText = turn.FinalText
+		}
+		if turnErr != nil && !recoverableGoalTurnError(turnErr) {
+			cycleRes.TurnError = turnErr.Error()
+			res.CycleResults = append(res.CycleResults, cycleRes)
+			return res, fmt.Errorf("goal: cycle %d: %w", cycle, turnErr)
+		}
+		if turnErr != nil {
+			// Max iterations, stall detection and similar loop-level stops are
+			// recoverable: the next cycle continues from where this one ended.
+			cycleRes.TurnError = turnErr.Error()
+			emit(sink, Event{Type: EventNotice, Text: "goal: agent loop ended early: " + turnErr.Error()})
+		} else if turn != nil && turn.Truncated {
+			// The iteration budget ran out and a partial summary closed the
+			// cycle; the goal itself is not finished, so keep going.
+			cycleRes.TurnError = "iteration budget exhausted; partial summary returned"
+			emit(sink, Event{Type: EventNotice, Text: "goal: " + cycleRes.TurnError})
+		}
+		if reason, blocked := extractGoalBlocked(cycleRes.FinalText); blocked {
+			res.Blocked = reason
+			res.CycleResults = append(res.CycleResults, cycleRes)
+			emit(sink, Event{Type: EventNotice, Text: "goal: agent reported [BLOCKED]: " + reason})
+			return res, nil
+		}
+		if extractGoalDone(cycleRes.FinalText) {
+			res.Achieved = true
+			res.CycleResults = append(res.CycleResults, cycleRes)
+			emit(sink, Event{Type: EventNotice, Text: "goal: agent reported [DONE] — goal achieved"})
+			return res, nil
+		}
+		res.CycleResults = append(res.CycleResults, cycleRes)
+		prompt = autonomousContinuePrompt(cycle, maxCycles)
+	}
+
+	emit(sink, Event{Type: EventNotice, Text: fmt.Sprintf("goal: stopped after %d cycles without [DONE]", maxCycles)})
+	return res, nil
+}
+
 // goalCycleLimit normalizes a requested cycle budget.
 func goalCycleLimit(maxCycles int) int {
 	if maxCycles <= 0 {
@@ -211,6 +280,10 @@ func recoverableGoalTurnError(err error) bool {
 		strings.Contains(msg, "possible stall")
 }
 
+// extractGoalDone reports whether text carries the autonomous goal's
+// completion marker.
+func extractGoalDone(text string) bool { return strings.Contains(text, "[DONE]") }
+
 // extractGoalBlocked finds the first [BLOCKED: reason] marker in text.
 func extractGoalBlocked(text string) (string, bool) {
 	const marker = "[BLOCKED:"
@@ -234,6 +307,30 @@ func goalInitialPrompt(goal, verify string) string {
 		"```\n" + verify + "\n```\n\n" +
 		"The goal is complete when the command exits 0. If you cannot make progress,\n" +
 		"reply with [BLOCKED: reason]."
+}
+
+// autonomousGoalPrompt opens a goal run that has no verification command: the
+// agent itself decides when the goal is complete and says so with [DONE].
+func autonomousGoalPrompt(goal string) string {
+	return "# Goal\n\n" + goal + "\n\n" +
+		"Work toward this goal now, using the available tools, and carry it through\n" +
+		"to completion — do not stop to ask whether to continue. Each of your replies\n" +
+		"ends one cycle, and a new cycle starts automatically until you report the\n" +
+		"goal complete, so keep going.\n\n" +
+		"When the goal is fully complete, end your reply with [DONE].\n" +
+		"If you truly cannot proceed, reply with [BLOCKED: reason]."
+}
+
+// autonomousContinuePrompt re-opens the next cycle after one that ended before
+// [DONE] or [BLOCKED] — including a cycle cut short by the per-turn iteration
+// budget, whose wrap-up summary reads like a stop but is not one.
+func autonomousContinuePrompt(cycle, maxCycles int) string {
+	return fmt.Sprintf("[Goal cycle %d/%d — continue]\n\n", cycle+1, maxCycles) +
+		"The previous cycle ended before the goal was complete; a per-turn iteration\n" +
+		"budget stop does not mean the task is done. Pick the work back up exactly\n" +
+		"where it stopped and keep going. Do not ask the user whether to continue.\n" +
+		"End your reply with [DONE] once the goal is complete, or [BLOCKED: reason]\n" +
+		"if you cannot proceed."
 }
 
 func goalFeedbackPrompt(cycle int, verify string, exitCode int, output string) string {
@@ -278,7 +375,9 @@ func FormatGoalResult(res *GoalResult, verbose bool) string {
 	default:
 		fmt.Fprintf(&b, "goal not achieved after %d cycle(s)\n", res.Cycles)
 	}
-	fmt.Fprintf(&b, "verify: %s\n", res.Verify)
+	if strings.TrimSpace(res.Verify) != "" {
+		fmt.Fprintf(&b, "verify: %s\n", res.Verify)
+	}
 	if res.Verifications > 0 {
 		fmt.Fprintf(&b, "last verification exit code: %d\n", res.LastVerificationExitCode)
 	}
@@ -303,4 +402,122 @@ func FormatGoalResult(res *GoalResult, verbose bool) string {
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// ---------------------------------------------------------------------------
+// /goal directive parsing
+// ---------------------------------------------------------------------------
+
+// SplitCommandArgs splits a command line into arguments, honoring double
+// quotes so /goal "fix the tests" --verify "go test ./..." works. Backslashes
+// are literal (Windows paths survive); a double quote cannot be escaped.
+func SplitCommandArgs(line string) ([]string, error) {
+	var (
+		args    []string
+		cur     strings.Builder
+		inQuote bool
+		started bool
+	)
+	flush := func() {
+		if started {
+			args = append(args, cur.String())
+			cur.Reset()
+			started = false
+		}
+	}
+	for _, r := range line {
+		switch {
+		case r == '"':
+			inQuote = !inQuote
+			started = true
+		case (r == ' ' || r == '\t' || r == '\n' || r == '\r') && !inQuote:
+			flush()
+		default:
+			cur.WriteRune(r)
+			started = true
+		}
+	}
+	if inQuote {
+		return nil, errors.New("unclosed double quote")
+	}
+	flush()
+	return args, nil
+}
+
+// ParseGoalArgs parses the argument list of a /goal command: the goal text
+// plus optional --verify CMD and --max-cycles N, accepting both "--flag value"
+// and "--flag=value". --verify is optional; without it the goal runs
+// autonomously until the agent reports [DONE] or [BLOCKED: reason].
+func ParseGoalArgs(args []string) (GoalOptions, error) {
+	var opts GoalOptions
+	var goalParts []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		name, inline, hasInline := strings.Cut(arg, "=")
+		takeValue := func() (string, bool) {
+			if hasInline {
+				return inline, true
+			}
+			if i+1 >= len(args) {
+				return "", false
+			}
+			i++
+			return args[i], true
+		}
+		switch name {
+		case "--verify":
+			value, ok := takeValue()
+			if !ok {
+				return opts, errors.New("--verify needs a command, e.g. /goal \"fix tests\" --verify \"go test ./...\"")
+			}
+			opts.Verify = value
+		case "--max-cycles":
+			value, ok := takeValue()
+			if !ok {
+				return opts, errors.New("--max-cycles needs a number")
+			}
+			n, err := strconv.Atoi(value)
+			if err != nil || n <= 0 {
+				return opts, fmt.Errorf("--max-cycles must be a positive integer, got %q", value)
+			}
+			opts.MaxCycles = n
+		default:
+			if strings.HasPrefix(arg, "--") {
+				return opts, fmt.Errorf("unknown option %q", arg)
+			}
+			goalParts = append(goalParts, arg)
+		}
+	}
+	opts.Goal = strings.TrimSpace(strings.Join(goalParts, " "))
+	if opts.Goal == "" {
+		return opts, errors.New(`usage: /goal "<goal>" [--verify "<shell command>"] [--max-cycles N]`)
+	}
+	return opts, nil
+}
+
+// ParseGoalDirective parses a prompt whose first word is /goal, as typed into
+// clients that have no slash-command layer of their own (the ACP server, for
+// one). ok is false when the text is not a goal directive; err reports a
+// malformed one.
+func ParseGoalDirective(text string) (opts GoalOptions, ok bool, err error) {
+	trimmed := strings.TrimSpace(text)
+	const cmd = "/goal"
+	if !strings.HasPrefix(trimmed, cmd) {
+		return GoalOptions{}, false, nil
+	}
+	rest := trimmed[len(cmd):]
+	if rest != "" {
+		switch rest[0] {
+		case ' ', '\t', '\n', '\r':
+		default:
+			// "/goalish" is not the command.
+			return GoalOptions{}, false, nil
+		}
+	}
+	args, splitErr := SplitCommandArgs(rest)
+	if splitErr != nil {
+		return GoalOptions{}, true, splitErr
+	}
+	opts, err = ParseGoalArgs(args)
+	return opts, true, err
 }
