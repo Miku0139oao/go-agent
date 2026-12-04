@@ -1462,6 +1462,9 @@ type RunnerOptions struct {
 	AllowDangerous bool
 	// MaxIterations overrides config.MaxIterations for this session when > 0.
 	MaxIterations int
+	// DeferPersist mints the session id now but stores the row only on the
+	// first turn; ACP uses it so session/new probes leave no empty rows.
+	DeferPersist bool
 }
 
 // NewSessionRunner opens a new (or resumed) session wired with the full tool
@@ -1553,6 +1556,7 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		WorkingDir:          workDir,
 		Source:              source,
 		ExternalChatID:      opts.ExternalChatID,
+		DeferPersist:        opts.DeferPersist,
 		Guard:               guard,
 		Backend:             rt.ExecBackend,
 		AgentJobs:           agentJobs,
