@@ -71,8 +71,6 @@ type PromptInputs struct {
 	Memory *memory.Store
 	// Skills provides the progressive-disclosure index.
 	Skills *skills.Loader
-	// Now optionally overrides the clock used for the current date (tests).
-	Now func() time.Time
 	// NetworkOff injects the "no network" operating rule into the prompt.
 	NetworkOff bool
 	// LoadCursorRules appends the nearest .cursorrules after the project
@@ -86,11 +84,6 @@ type PromptInputs struct {
 //
 // Layout: soul → memory snapshot → skills index → runtime context → AGENTS.md.
 func BuildSystemPrompt(in PromptInputs) (string, error) {
-	now := time.Now
-	if in.Now != nil {
-		now = in.Now
-	}
-
 	soul, err := loadSoul(in.SoulPath)
 	if err != nil {
 		return "", err
@@ -119,7 +112,7 @@ func BuildSystemPrompt(in PromptInputs) (string, error) {
 		}
 	}
 
-	sections = append(sections, runtimeContext(in.WorkingDir, now()))
+	sections = append(sections, runtimeContext(in.WorkingDir))
 
 	if in.NetworkOff {
 		sections = append(sections, "# Network\n\n"+
@@ -169,8 +162,15 @@ func loadSoul(soulPath string) (string, error) {
 	return content, nil
 }
 
-// runtimeContext renders OS/arch/working directory/date facts.
-func runtimeContext(workingDir string, now time.Time) string {
+// runtimeContext renders OS/arch/working directory facts.
+//
+// The current date is deliberately absent. It used to be here, and that one
+// line invalidated the provider's cached prefix at every UTC midnight: the
+// system prompt is the first thing hashed, so a moved date re-billed the whole
+// large head (soul, memory, skills, project instructions) on the first turn
+// after a rollover. The date now travels with each turn instead (see
+// dateNote), keeping this block byte-identical for the life of a profile.
+func runtimeContext(workingDir string) string {
 	dir := strings.TrimSpace(workingDir)
 	if dir == "" {
 		if wd, err := os.Getwd(); err == nil {
@@ -182,10 +182,15 @@ func runtimeContext(workingDir string, now time.Time) string {
 	fmt.Fprintf(&b, "- OS: %s\n", runtime.GOOS)
 	fmt.Fprintf(&b, "- Architecture: %s\n", runtime.GOARCH)
 	if dir != "" {
-		fmt.Fprintf(&b, "- Working directory: %s\n", dir)
+		fmt.Fprintf(&b, "- Working directory: %s", dir)
 	}
-	fmt.Fprintf(&b, "- Current date: %s", now.UTC().Format(dateLayout))
 	return b.String()
+}
+
+// dateNote renders the current-date line that rides with a turn instead of
+// living in the frozen system prompt.
+func dateNote(now time.Time) string {
+	return "[current date: " + now.UTC().Format(dateLayout) + "]"
 }
 
 // discoverContextFile finds the project instruction file that applies to

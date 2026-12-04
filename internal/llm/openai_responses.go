@@ -298,7 +298,8 @@ func (p *OpenAIResponsesProvider) Stream(ctx context.Context, req ChatRequest) (
 	}
 	if req.PromptCacheKey != "" {
 		// Same sticky-routing contract as the Chat Completions adapter: both
-		// wires carry X-Session-Id when cache routing is enabled.
+		// wires carry X-Session-Id when cache routing is enabled, and its
+		// value is the stable profile-level key, not the conversation id.
 		httpReq.Header.Set("X-Session-Id", req.PromptCacheKey)
 	}
 

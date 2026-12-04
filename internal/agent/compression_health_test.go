@@ -440,7 +440,8 @@ func TestWireMessagesSummaryReferenceFraming(t *testing.T) {
 		t.Fatalf("wireMessages: %v", err)
 	}
 	last = wire[len(wire)-1]
-	if last.Content != "latest ask" {
+	// The newest user turn also carries the date note on its wire copy.
+	if !strings.HasPrefix(last.Content, "latest ask") {
 		t.Fatalf("last wire message = %q, want the real user message", last.Content)
 	}
 }

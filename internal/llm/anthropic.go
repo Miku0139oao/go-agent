@@ -490,8 +490,11 @@ func (p *AnthropicProvider) Stream(ctx context.Context, req ChatRequest) (<-chan
 		httpReq.Header.Set(k, v)
 	}
 	if req.PromptCacheKey != "" {
-		// Under cache_key: auto the runner sets PromptCacheKey to the session
-		// UUID; relays can use the same value for sticky routing.
+		// Under cache_key: auto the runner sets PromptCacheKey to a stable
+		// profile+provider+model key (not the session id), so every session of
+		// the same configuration routes to the same cache; relays can use the
+		// same value for sticky routing. Anthropic takes it as a header only —
+		// a prompt_cache_key body field 400s there.
 		httpReq.Header.Set("X-Session-Id", req.PromptCacheKey)
 	}
 

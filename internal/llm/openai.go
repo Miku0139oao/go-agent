@@ -327,9 +327,10 @@ func (p *OpenAIProvider) Stream(ctx context.Context, req ChatRequest) (<-chan St
 		httpReq.Header.Set(k, v)
 	}
 	if req.PromptCacheKey != "" {
-		// Under cache_key: auto the runner sets PromptCacheKey to the session
-		// UUID. Relays that route stickily key on this header, so send it
-		// alongside the body field for the same session.
+		// Under cache_key: auto the runner sets PromptCacheKey to a stable
+		// profile+provider+model key, not the session id, so a new session
+		// reuses the cache the previous one wrote. Relays that route stickily
+		// key on this header, so send it alongside the body field.
 		httpReq.Header.Set("X-Session-Id", req.PromptCacheKey)
 	}
 

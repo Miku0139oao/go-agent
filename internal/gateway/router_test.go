@@ -631,10 +631,17 @@ func textReply(text string) func(context.Context, llm.ChatRequest) (*llm.Complet
 	}
 }
 
+// lastUserText returns the newest user message's content with the ephemeral
+// date note stripped, so assertions compare the prompt itself rather than a
+// per-request wire decoration.
 func lastUserText(req llm.ChatRequest) string {
 	for i := len(req.Messages) - 1; i >= 0; i-- {
 		if req.Messages[i].Role == llm.RoleUser {
-			return req.Messages[i].Content
+			content := req.Messages[i].Content
+			if j := strings.Index(content, "\n\n[current date: "); j >= 0 {
+				content = content[:j]
+			}
+			return content
 		}
 	}
 	return ""

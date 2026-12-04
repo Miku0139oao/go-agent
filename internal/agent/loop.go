@@ -2,9 +2,12 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -322,7 +325,6 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 		WorkingDir:      cfg.WorkingDir,
 		Memory:          cfg.Memory,
 		Skills:          cfg.SkillsLoader,
-		Now:             cfg.Now,
 		NetworkOff:      cfg.Config.Security.NetworkOff(),
 		LoadCursorRules: cfg.Config.Context.LoadCursorRules,
 	})
@@ -1377,6 +1379,14 @@ func idleTimeoutFrom(cfg RunnerConfig) time.Duration {
 // callModel streams one completion and records usage.
 // promptCacheKey is the value sent as prompt_cache_key when the user opted
 // into cache-aware routing (cache_key: auto). Empty keeps the field off.
+//
+// The key must NOT be the session id: that is unique per conversation, so every
+// new session declares a brand-new prefix and the provider never reuses the
+// large shared head (system prompt, memory, skills) that is identical across
+// sessions of the same profile and model. Keying on those stable inputs instead
+// lets a fresh session hit the cache written by the previous one, which is the
+// difference between paying for the whole system prompt on every first message
+// and paying for it once.
 func (r *SessionRunner) promptCacheKey() string {
 	if r.cfg.Config == nil || r.session == nil {
 		return ""
@@ -1384,7 +1394,24 @@ func (r *SessionRunner) promptCacheKey() string {
 	if !strings.EqualFold(strings.TrimSpace(r.cfg.Config.CacheKey), "auto") {
 		return ""
 	}
-	return r.session.ID
+	return r.stableCacheKey()
+}
+
+// stableCacheKey derives the routing key from the inputs that actually decide
+// the request prefix: the home (profile), the provider and the model. Anything
+// session-specific in here would defeat the purpose.
+func (r *SessionRunner) stableCacheKey() string {
+	parts := make([]string, 0, 3)
+	if r.cfg.Paths.Home != "" {
+		parts = append(parts, filepath.Base(filepath.Clean(r.cfg.Paths.Home)))
+	}
+	parts = append(parts, firstNonEmpty(r.providerName, "provider"))
+	parts = append(parts, firstNonEmpty(r.modelName, "model"))
+	key := strings.Join(parts, ":")
+	// prompt_cache_key is a short opaque token on the wire; hash it so a long
+	// home path and any unusual characters cannot upset a strict provider.
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:8])
 }
 
 // cacheTTL resolves the prompt-cache retention for interactive requests:
@@ -1716,6 +1743,15 @@ func (r *SessionRunner) wireMessages(
 	// model's cue to answer the summary; tell it to continue the task instead.
 	if summaryAt >= 0 && !realUserAfter {
 		out = append(out, llm.Message{Role: llm.RoleUser, Content: compressionContinuation})
+	}
+
+	// The date rides on the wire copy of the newest user message on every
+	// request, never on the stored message: the full history keeps the wire
+	// form it was cached under, while the model still knows today's date on
+	// every call — including tool-loop continuations, which rebuild the wire
+	// from the store and would otherwise lose the note mid-turn.
+	if lastUser >= 0 {
+		out[lastUser].Content += "\n\n" + dateNote(r.now())
 	}
 
 	if nudge && lastUser >= 0 {

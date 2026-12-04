@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/Miku0139oao/go-agent/internal/llm"
@@ -275,7 +276,13 @@ func TestWireMessagesPairsReusedCallIDsByPosition(t *testing.T) {
 		case llm.RoleTool:
 			got = append(got, "tool:"+m.ToolCallID+"="+m.Content)
 		case llm.RoleUser:
-			got = append(got, "user:"+m.Content)
+			// The newest user turn carries an ephemeral date note; the
+			// pairing assertions below care only about the stored text.
+			content := m.Content
+			if i := strings.Index(content, "\n\n[current date: "); i >= 0 {
+				content = content[:i]
+			}
+			got = append(got, "user:"+content)
 		}
 	}
 	want := []string{
