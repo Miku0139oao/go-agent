@@ -1861,7 +1861,7 @@ func TestCurrentDateRidesWithTurn(t *testing.T) {
 	registry := tools.NewRegistry()
 	registry.Register(&echoTool{name: "echo", saw: new(atomic.Int32)})
 	cfg := h.cfg(provider, registry)
-	cfg.Now = func() time.Time { return time.Date(2026, 12, 1, 23, 30, 0, 0, time.UTC) }
+	cfg.Now = func() time.Time { return time.Date(2026, 12, 1, 23, 30, 0, 0, time.Local) }
 	runner, err := NewSessionRunner(context.Background(), cfg, "")
 	if err != nil {
 		t.Fatalf("NewSessionRunner: %v", err)
@@ -1879,8 +1879,10 @@ func TestCurrentDateRidesWithTurn(t *testing.T) {
 		return ""
 	}
 	firstUser := lastUserContent(provider.requestAt(t, 0).Messages)
-	if !strings.Contains(firstUser, "[current date: 2026-12-01]") {
-		t.Fatalf("first request's newest user turn = %q, want the date note", firstUser)
+	// The note carries the host's local date plus its offset: a UTC-only date
+	// reads as yesterday for every UTC+ user between midnight and their offset.
+	if !strings.Contains(firstUser, "[current date: 2026-12-01 (UTC") {
+		t.Fatalf("first request's newest user turn = %q, want the local-date note with an offset", firstUser)
 	}
 	// Every later request of the turn re-sends the identical dated form, so
 	// the prefix cached by the first request keeps matching (the tool-loop
