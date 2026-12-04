@@ -15,6 +15,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
+
 	"github.com/Miku0139oao/go-agent/internal/config"
 	"github.com/Miku0139oao/go-agent/internal/hooks"
 	"github.com/Miku0139oao/go-agent/internal/llm"
@@ -27,7 +29,7 @@ import (
 
 // Defaults used when RunnerConfig leaves a field unset.
 const (
-	defaultMaxIterations = 100
+	defaultMaxIterations = config.DefaultMaxIterations
 	defaultCompressAt    = 0.65
 	// maxTitleRunes bounds the auto-generated session title.
 	maxTitleRunes = 60
@@ -119,6 +121,11 @@ type RunnerConfig struct {
 	WorkingDir          string
 	Source              string
 	ExternalChatID      string
+	// DeferPersist mints the session id immediately but inserts the store row
+	// only when the first turn runs. Clients that create sessions
+	// speculatively (health probes, IDE tabs) avoid accumulating empty
+	// session rows this way.
+	DeferPersist bool
 	// AgentJobs, when non-nil, exposes background subagent jobs (agent_manage
 	// and the /agents view) for this session's registry.
 	AgentJobs *AsyncAgentManager
@@ -162,6 +169,13 @@ type SessionRunner struct {
 	systemPrompt string
 	frozenTools  []llm.ToolDef
 	registry     *tools.Registry
+
+	// persisted records whether the session row exists in the store yet.
+	// Sessions created with DeferPersist mint their id up front but reach
+	// the store only on the first turn that actually runs, so a client that
+	// opens sessions speculatively leaves no empty rows behind. Guarded by
+	// mu (turns hold it for their whole duration).
+	persisted bool
 
 	provider      llm.Provider
 	providerName  string
@@ -298,6 +312,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 			return nil, fmt.Errorf("agent: resume session %s: %w", resumeSessionID, err)
 		}
 		r.session = sess
+		r.persisted = true
 		r.providerName = firstNonEmpty(sess.Provider, r.providerName)
 		r.modelName = firstNonEmpty(sess.Model, r.modelName)
 		// History may already carry injected local instructions; rebuilding the
@@ -311,10 +326,18 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 			Model:          r.modelName,
 			WorkingDir:     cfg.WorkingDir,
 		}
-		if err := cfg.Store.CreateSession(ctx, sess); err != nil {
-			return nil, fmt.Errorf("agent: create session: %w", err)
+		if cfg.DeferPersist {
+			// The id must exist now — registries, checkpoints and tool results
+			// key on it — but the row is inserted on the first turn.
+			sess.ID = uuid.NewString()
+			r.session = sess
+		} else {
+			if err := cfg.Store.CreateSession(ctx, sess); err != nil {
+				return nil, fmt.Errorf("agent: create session: %w", err)
+			}
+			r.session = sess
+			r.persisted = true
 		}
-		r.session = sess
 	}
 
 	// Snapshot files before edits so /rollback can undo them per turn.
@@ -504,8 +527,13 @@ func (r *SessionRunner) SetModel(ctx context.Context, providerName, modelName st
 	if model == "" {
 		return errors.New("agent: SetModel: model name is required")
 	}
-	if err := r.cfg.Store.UpdateSession(ctx, r.session.ID, "", name, model); err != nil {
-		return fmt.Errorf("agent: SetModel: %w", err)
+	// A deferred session (RunnerConfig.DeferPersist) has no store row yet, so
+	// there is nothing to update; the first turn inserts the row from
+	// r.session, which carries the provider/model set below.
+	if r.persisted {
+		if err := r.cfg.Store.UpdateSession(ctx, r.session.ID, "", name, model); err != nil {
+			return fmt.Errorf("agent: SetModel: %w", err)
+		}
 	}
 	r.provider = newProvider
 	r.providerName = name
@@ -571,6 +599,11 @@ func (r *SessionRunner) RunTurnWithMedia(ctx context.Context, userMessage string
 func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images []llm.ImagePart, sink EventSink) (*TurnResult, error) {
 	if strings.TrimSpace(userMessage) == "" && len(images) == 0 {
 		return nil, errors.New("agent: empty user message")
+	}
+	// A deferred session row reaches the store here, before the first write of
+	// the turn (title, messages, usage).
+	if err := r.ensureSessionPersisted(ctx); err != nil {
+		return nil, err
 	}
 
 	// Title from the first user message.
@@ -1022,6 +1055,20 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	}
 	emit(sink, Event{Type: EventError, Err: limitErr})
 	return result, limitErr
+}
+
+// ensureSessionPersisted inserts a session row that NewSessionRunner deferred
+// (RunnerConfig.DeferPersist). Called from runTurn with r.mu held, so it is
+// idempotent and safe across turns without further locking.
+func (r *SessionRunner) ensureSessionPersisted(ctx context.Context) error {
+	if r.persisted {
+		return nil
+	}
+	if err := r.cfg.Store.CreateSession(ctx, r.session); err != nil {
+		return fmt.Errorf("agent: persist session: %w", err)
+	}
+	r.persisted = true
+	return nil
 }
 
 // iterationLimitSummary asks for the no-tools wrap-up that closes a turn which

@@ -140,11 +140,16 @@ func (b *acpBackend) openSession(ctx context.Context, resumeID, cwd string, serv
 	}
 
 	runner, err := b.rt.NewSessionRunner(ctx, RunnerOptions{
-		Source:     "acp",
-		ResumeID:   resumeID,
-		WorkDir:    strings.TrimSpace(cwd),
-		Guard:      guard,
-		ExtraTools: extras,
+		Source: "acp",
+		// A fresh ACP session mints its id now but only reaches the store on
+		// the first prompt: clients like T3 Code re-probe the provider every
+		// few minutes with session/new, and eagerly persisted rows left
+		// hundreds of empty sessions behind.
+		DeferPersist: strings.TrimSpace(resumeID) == "",
+		ResumeID:     resumeID,
+		WorkDir:      strings.TrimSpace(cwd),
+		Guard:        guard,
+		ExtraTools:   extras,
 	})
 	if err != nil {
 		if mgr != nil {
