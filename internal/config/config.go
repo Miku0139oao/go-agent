@@ -31,9 +31,13 @@ const (
 	DefaultCompressThreshold = 0.65
 	DefaultApprovalMode      = "ask"
 	// DefaultMaxIterations bounds one turn's ReAct iterations. It is deliberately
-	// generous: stalling is detected separately (see agent.defaultStallRepeats),
-	// so a low cap would truncate legitimate multi-file work mid-way.
-	DefaultMaxIterations = 100
+	// generous, matching interactive coding agents (Claude Code et al.) where a
+	// single request routinely runs dozens of tool calls: stalling is detected
+	// separately (see agent.defaultStallRepeats and the tool-loop guardrails),
+	// so a low cap only truncates legitimate multi-file work mid-way and forces
+	// the model to stop and ask to continue. The cap is a runaway backstop, not
+	// a work budget.
+	DefaultMaxIterations = 300
 	// DefaultIdleTimeoutSeconds aborts a model stream that produces no events
 	// for this long.
 	DefaultIdleTimeoutSeconds = 120
@@ -45,7 +49,7 @@ const (
 	DefaultNudgeTurns            = 10
 	DefaultMaxConcurrentSubagent = 3
 	DefaultMaxSubagentDepth      = 1
-	DefaultSubagentMaxIterations = 40
+	DefaultSubagentMaxIterations = 80
 	DefaultSearchProvider        = "auto"
 	DefaultMaxExtractChars       = 16000
 	// DefaultCronRawOutputLimit caps the output of a raw-delivered cron run

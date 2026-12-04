@@ -321,3 +321,112 @@ func TestFormatGoalResult(t *testing.T) {
 		t.Fatal("nil result summary empty")
 	}
 }
+
+func TestRunAutonomousGoalContinuesUntilDone(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply("Still wiring the handler; more to do."),
+		textReply("All done and verified.\n[DONE]"),
+	}}
+	runner := h.newRunner(provider, nil)
+
+	res, err := RunAutonomousGoal(context.Background(), runner, GoalOptions{
+		Goal:      "finish the handler",
+		MaxCycles: 5,
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunAutonomousGoal: %v", err)
+	}
+	if !res.Achieved || res.Cycles != 2 {
+		t.Fatalf("result = %+v, want achieved in 2 cycles", res)
+	}
+	if res.Blocked != "" {
+		t.Fatalf("blocked = %q", res.Blocked)
+	}
+	if provider.requestCount() != 2 {
+		t.Fatalf("model calls = %d, want 2", provider.requestCount())
+	}
+
+	first := provider.requestAt(t, 0)
+	firstPrompt := first.Messages[len(first.Messages)-1]
+	if !strings.Contains(firstPrompt.Content, "# Goal") || !strings.Contains(firstPrompt.Content, "finish the handler") {
+		t.Fatalf("first prompt missing goal:\n%s", firstPrompt.Content)
+	}
+	second := provider.requestAt(t, 1)
+	secondPrompt := second.Messages[len(second.Messages)-1]
+	if secondPrompt.Role != "user" || !strings.Contains(secondPrompt.Content, "[Goal cycle 2/5") {
+		t.Fatalf("continuation prompt = %q (%s)", secondPrompt.Content, secondPrompt.Role)
+	}
+	if !strings.Contains(secondPrompt.Content, "Do not ask the user whether to continue") {
+		t.Fatalf("continuation prompt lacks the no-asking rule:\n%s", secondPrompt.Content)
+	}
+}
+
+func TestRunAutonomousGoalStopsOnBlocked(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply("I need credentials.\n[BLOCKED: missing API token]"),
+	}}
+	runner := h.newRunner(provider, nil)
+
+	res, err := RunAutonomousGoal(context.Background(), runner, GoalOptions{Goal: "deploy"}, nil)
+	if err != nil {
+		t.Fatalf("RunAutonomousGoal: %v", err)
+	}
+	if res.Blocked != "missing API token" || res.Achieved {
+		t.Fatalf("result = %+v, want blocked", res)
+	}
+}
+
+func TestRunAutonomousGoalStopsAtMaxCycles(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply("made some progress"),
+	}}
+	runner := h.newRunner(provider, nil)
+
+	res, err := RunAutonomousGoal(context.Background(), runner, GoalOptions{
+		Goal:      "never finished",
+		MaxCycles: 1,
+	}, nil)
+	if err != nil {
+		t.Fatalf("RunAutonomousGoal: %v", err)
+	}
+	if res.Achieved || res.Blocked != "" || res.Cycles != 1 {
+		t.Fatalf("result = %+v, want one unfinished cycle", res)
+	}
+	if provider.requestCount() != 1 {
+		t.Fatalf("model calls = %d, want 1", provider.requestCount())
+	}
+}
+
+func TestParseGoalDirective(t *testing.T) {
+	opts, ok, err := ParseGoalDirective("/goal 請直接實現，需要分批 commit + push。")
+	if !ok || err != nil {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if opts.Goal != "請直接實現，需要分批 commit + push。" || opts.Verify != "" || opts.MaxCycles != 0 {
+		t.Fatalf("opts = %+v", opts)
+	}
+
+	opts, ok, err = ParseGoalDirective(`/goal "make tests pass" --verify "go test ./..." --max-cycles 4`)
+	if !ok || err != nil {
+		t.Fatalf("ok=%v err=%v", ok, err)
+	}
+	if opts.Goal != "make tests pass" || opts.Verify != "go test ./..." || opts.MaxCycles != 4 {
+		t.Fatalf("opts = %+v", opts)
+	}
+
+	for _, text := range []string{"hello /goal world", "/goalish is a word", "goal: run", ""} {
+		if _, ok, _ := ParseGoalDirective(text); ok {
+			t.Fatalf("%q treated as a goal directive", text)
+		}
+	}
+
+	if _, ok, err := ParseGoalDirective(`/goal "unterminated`); !ok || err == nil {
+		t.Fatalf("unterminated quote: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := ParseGoalDirective("/goal"); !ok || err == nil {
+		t.Fatalf("bare /goal: ok=%v err=%v", ok, err)
+	}
+}

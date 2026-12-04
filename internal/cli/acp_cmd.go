@@ -272,7 +272,10 @@ func (s *acpSession) Steer(text string) bool {
 	return s.runner.Steer(text)
 }
 
-// RunPrompt runs one turn, forwarding streaming events to sink.
+// RunPrompt runs one turn, forwarding streaming events to sink. A prompt that
+// starts with /goal runs the goal loop instead of a single turn: with
+// --verify it repeats until the command passes, without one until the agent
+// reports [DONE] or [BLOCKED: reason].
 func (s *acpSession) RunPrompt(ctx context.Context, in acp.PromptInput, sink func(acp.TurnEvent)) error {
 	images := make([]llm.ImagePart, 0, len(in.Images))
 	for _, img := range in.Images {
@@ -286,10 +289,58 @@ func (s *acpSession) RunPrompt(ctx context.Context, in acp.PromptInput, sink fun
 		return errors.New("acp: empty prompt")
 	}
 
-	_, err := s.runner.RunTurnWithMedia(ctx, in.Text, images, func(ev agent.Event) {
-		if sink == nil {
-			return
+	if opts, isGoal, perr := agent.ParseGoalDirective(in.Text); isGoal {
+		return s.runGoalPrompt(ctx, opts, perr, len(images) > 0, sink)
+	}
+
+	_, err := s.runner.RunTurnWithMedia(ctx, in.Text, images, acpEventSink(sink, false))
+	if errors.Is(err, context.Canceled) {
+		return acp.ErrTurnCancelled
+	}
+	return err
+}
+
+// runGoalPrompt runs a /goal directive to completion. Goal notices (cycle
+// progress, verification results) surface as assistant text so the client
+// shows what the loop is doing; a malformed directive becomes the turn's
+// reply instead of a provider failure.
+func (s *acpSession) runGoalPrompt(ctx context.Context, opts agent.GoalOptions, parseErr error, hadImages bool, sink func(acp.TurnEvent)) error {
+	reply := func(text string) {
+		if sink != nil && text != "" {
+			sink(acp.TurnEvent{Type: acp.EventTextDelta, Text: text})
 		}
+	}
+	if parseErr != nil {
+		reply(parseErr.Error())
+		return nil
+	}
+	if hadImages {
+		reply("goal mode works on the text directive; the attached images were ignored.\n\n")
+	}
+	var res *agent.GoalResult
+	var err error
+	if strings.TrimSpace(opts.Verify) != "" {
+		res, err = agent.RunGoal(ctx, s.runner, opts, acpEventSink(sink, true))
+	} else {
+		res, err = agent.RunAutonomousGoal(ctx, s.runner, opts, acpEventSink(sink, true))
+	}
+	if res != nil {
+		reply("\n\n" + agent.FormatGoalResult(res, false) + "\n")
+	}
+	if errors.Is(err, context.Canceled) {
+		return acp.ErrTurnCancelled
+	}
+	return err
+}
+
+// acpEventSink maps agent events onto ACP turn events. Goal runs also turn
+// notices into assistant text so cycle markers stay visible; ordinary turns
+// drop them, as before.
+func acpEventSink(sink func(acp.TurnEvent), notices bool) agent.EventSink {
+	if sink == nil {
+		return nil
+	}
+	return func(ev agent.Event) {
 		switch ev.Type {
 		case agent.EventTextDelta:
 			sink(acp.TurnEvent{Type: acp.EventTextDelta, Text: ev.Text})
@@ -310,12 +361,12 @@ func (s *acpSession) RunPrompt(ctx context.Context, in acp.PromptInput, sink fun
 				Output:     ev.ToolOutput,
 				Err:        ev.ToolErr,
 			})
+		case agent.EventNotice:
+			if notices && strings.TrimSpace(ev.Text) != "" {
+				sink(acp.TurnEvent{Type: acp.EventTextDelta, Text: "\n\n_" + ev.Text + "_\n\n"})
+			}
 		}
-	})
-	if errors.Is(err, context.Canceled) {
-		return acp.ErrTurnCancelled
 	}
-	return err
 }
 
 // SetMode switches the session's approval policy.
