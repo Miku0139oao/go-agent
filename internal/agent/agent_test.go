@@ -117,6 +117,16 @@ func (p *mockProvider) lastRequest(t *testing.T) llm.ChatRequest {
 	return p.requests[len(p.requests)-1]
 }
 
+func (p *mockProvider) requestAt(t *testing.T, i int) llm.ChatRequest {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i >= len(p.requests) {
+		t.Fatalf("mock provider received %d requests, want at least %d", len(p.requests), i+1)
+	}
+	return p.requests[i]
+}
+
 func textReply(content string) func(llm.ChatRequest) *llm.CompletionResponse {
 	return func(llm.ChatRequest) *llm.CompletionResponse {
 		return &llm.CompletionResponse{
@@ -266,7 +276,6 @@ func TestBuildSystemPromptSections(t *testing.T) {
 		WorkingDir: h.workDir,
 		Memory:     h.mem,
 		Skills:     h.skills,
-		Now:        func() time.Time { return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC) },
 	})
 	if err != nil {
 		t.Fatalf("BuildSystemPrompt: %v", err)
@@ -278,13 +287,18 @@ func TestBuildSystemPromptSections(t *testing.T) {
 		"<available_skills>",
 		"demo-skill [docs]",
 		"# Runtime",
-		"Current date: 2026-12-01",
 		"# Project instructions (AGENTS.md)",
 		"Always run tests.",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
 		}
+	}
+	// The date must not live in the system prompt: the head is the first thing
+	// the provider hashes, so a dated line re-bills the whole cached prefix at
+	// every midnight. It rides with the newest user turn instead (dateNote).
+	if strings.Contains(prompt, "urrent date") {
+		t.Fatalf("system prompt carries a date, which breaks the cached prefix:\n%s", prompt)
 	}
 
 	// Custom soul + AGENTS.md cap.
@@ -1798,13 +1812,91 @@ func TestPromptCacheKeyFollowsConfig(t *testing.T) {
 				t.Fatalf("RunTurn: %v", err)
 			}
 			got := provider.lastRequest(t).PromptCacheKey
-			if tc.wantKey {
-				if got != runner.SessionID() {
-					t.Fatalf("prompt_cache_key = %q, want session id %q", got, runner.SessionID())
+			if !tc.wantKey {
+				if got != "" {
+					t.Fatalf("prompt_cache_key = %q, want empty", got)
 				}
-			} else if got != "" {
-				t.Fatalf("prompt_cache_key = %q, want empty", got)
+				return
+			}
+			if got == "" {
+				t.Fatal("prompt_cache_key is empty under cache_key: auto")
+			}
+			// The key routes the provider's cache, so it must identify the
+			// request prefix, not the conversation: a new session with the same
+			// profile, provider and model has to reuse the previous session's
+			// cached head instead of declaring a fresh prefix.
+			if got == runner.SessionID() {
+				t.Fatalf("prompt_cache_key = %q is the session id; a new session would never share the cache", got)
+			}
+			second := h.cfg(provider, tools.NewRegistry())
+			second.Config.CacheKey = tc.cacheKey
+			provider.replies = append(provider.replies, textReply("ok"))
+			other, err := NewSessionRunner(context.Background(), second, "")
+			if err != nil {
+				t.Fatalf("NewSessionRunner (second): %v", err)
+			}
+			if other.SessionID() == runner.SessionID() {
+				t.Fatal("test setup: sessions must differ")
+			}
+			if _, err := other.RunTurn(context.Background(), "hello again", nil); err != nil {
+				t.Fatalf("RunTurn (second): %v", err)
+			}
+			if again := provider.lastRequest(t).PromptCacheKey; again != got {
+				t.Fatalf("prompt_cache_key changed across sessions: %q then %q", got, again)
 			}
 		})
+	}
+}
+
+// TestCurrentDateRidesWithTurn pins the replacement for the dated system
+// prompt: the date note travels on the wire copy of the newest user message of
+// the turn's first request, never on the follow-up (tool loop) requests and
+// never into the stored transcript.
+func TestCurrentDateRidesWithTurn(t *testing.T) {
+	h := newHarness(t)
+	provider := &mockProvider{replies: []func(req llm.ChatRequest) *llm.CompletionResponse{
+		toolReply("calling", llm.ToolCall{ID: "c1", Name: "echo", Arguments: `{"value":"x"}`}),
+		textReply("done"),
+	}}
+	registry := tools.NewRegistry()
+	registry.Register(&echoTool{name: "echo", saw: new(atomic.Int32)})
+	cfg := h.cfg(provider, registry)
+	cfg.Now = func() time.Time { return time.Date(2026, 12, 1, 23, 30, 0, 0, time.UTC) }
+	runner, err := NewSessionRunner(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+	if _, err := runner.RunTurn(context.Background(), "hello", nil); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	lastUserContent := func(msgs []llm.Message) string {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == llm.RoleUser {
+				return msgs[i].Content
+			}
+		}
+		return ""
+	}
+	firstUser := lastUserContent(provider.requestAt(t, 0).Messages)
+	if !strings.Contains(firstUser, "[current date: 2026-12-01]") {
+		t.Fatalf("first request's newest user turn = %q, want the date note", firstUser)
+	}
+	// Every later request of the turn re-sends the identical dated form, so
+	// the prefix cached by the first request keeps matching (the tool-loop
+	// wire is rebuilt from the store, which stays dateless).
+	for i := 1; i < provider.requestCount(); i++ {
+		if got := lastUserContent(provider.requestAt(t, i).Messages); got != firstUser {
+			t.Fatalf("request %d's newest user turn = %q, want %q", i, got, firstUser)
+		}
+	}
+	stored, err := h.store.GetActiveMessages(context.Background(), runner.SessionID())
+	if err != nil {
+		t.Fatalf("GetActiveMessages: %v", err)
+	}
+	for _, m := range stored {
+		if strings.Contains(m.Content, "[current date:") {
+			t.Fatalf("stored message carries the date note: %q", m.Content)
+		}
 	}
 }

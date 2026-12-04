@@ -138,8 +138,10 @@ type Config struct {
 	// a local gateway, ...).
 	BaseURL string `yaml:"base_url"`
 	// CacheKey controls the OpenAI-compatible prompt_cache_key request field:
-	// "off" (the default, also "") omits it; "auto" sends the session id so
-	// providers can route consecutive turns of one session to the same cache.
+	// "off" (the default, also "") omits it; "auto" sends a stable
+	// profile+provider+model key so the provider routes every session of the
+	// same configuration to the same cache, letting a new session reuse the
+	// prefix the previous one wrote. The value is never the session id.
 	CacheKey string `yaml:"cache_key"`
 	// CacheTTL selects Anthropic prompt-cache retention: "auto" (the default,
 	// also "") keeps the provider's 5-minute ephemeral cache, "5m" is explicit,
