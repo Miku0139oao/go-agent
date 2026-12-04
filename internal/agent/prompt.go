@@ -196,8 +196,28 @@ func runtimeContext(workingDir string) string {
 
 // dateNote renders the current-date line that rides with a turn instead of
 // living in the frozen system prompt.
+//
+// The date is the host's local date, not UTC. Formatting UTC date-only told a
+// UTC+08 user "2026-12-04" throughout their 00:00-08:00 window, when their
+// calendar already said the 5th — an off-by-one day for a third of every day.
+// The offset travels with the date so the value is never ambiguous, even when
+// the host itself runs UTC.
 func dateNote(now time.Time) string {
-	return "[current date: " + now.UTC().Format(dateLayout) + "]"
+	if now.IsZero() {
+		now = time.Now()
+	}
+	_, offset := now.Zone()
+	return "[current date: " + now.Format(dateLayout) + " (UTC" + formatZoneOffset(offset) + ")]"
+}
+
+// formatZoneOffset renders a seconds-east offset as ±HH:MM.
+func formatZoneOffset(seconds int) string {
+	sign := "+"
+	if seconds < 0 {
+		sign = "-"
+		seconds = -seconds
+	}
+	return fmt.Sprintf("%s%02d:%02d", sign, seconds/3600, (seconds%3600)/60)
 }
 
 // discoverContextFile finds the project instruction file that applies to
