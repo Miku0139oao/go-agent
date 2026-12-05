@@ -102,6 +102,8 @@ func (b *acpBackend) openSession(ctx context.Context, resumeID, cwd string, serv
 	guard := tools.NewCommandGuard(toolsApprovalMode(b.rt.Cfg.ApprovalMode), acpApprovalHandler{ask: ask})
 	guard.SetDenyNetwork(b.rt.Cfg.Security.NetworkOff())
 	guard.SetDenyCommands(b.rt.Cfg.Security.DenyCommands)
+	guard.SetAllowCommands(b.rt.Cfg.Security.AllowCommands)
+	guard.SetAllowGoCode(b.rt.Cfg.Security.AllowGoCode)
 
 	var (
 		mgr    *mcp.Manager

@@ -477,6 +477,38 @@ subagents (same guard), and to gateway chats (per-chat `/yolo` overrides the
 config for that chat). Cron and webhook sessions have their own guards: they
 run `deny-dangerous` unless explicitly allowed.
 
+#### Approval allowlist (`security.allow_commands`, `security.allow_go_code`)
+
+A narrow alternative to `yolo` for unattended or routine work: keep
+`approval_mode: deny-dangerous` (or `ask`) and pre-approve specific actions.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `security.allow_commands` | list of globs | `[]` | Whole-command match after whitespace normalization, case-insensitive, `*` (any run) and `?` (one character) — the same semantics as `security.deny_commands` |
+| `security.allow_go_code` | list of `sha256:<64 hex>` | `[]` | Exact `run_go` source digests, no globs. Sign a file with `go-agent security allow-code <file.go>` |
+
+A command match runs without asking in `ask` (even when classified dangerous)
+and in `deny-dangerous` (instead of being refused). A signed Go source runs
+through `run_go` the same way; the digest covers the exact source (CRLF
+normalized to LF, outer whitespace trimmed, any other edit changes it), so an
+edited script asks again. The allowlist is consulted only after the
+unconditional floor, `security.network: off`, `security.deny_commands` and plan
+mode: it can skip an approval but never a policy refusal. `ask-all` keeps
+asking about every action, and `yolo` already runs everything. Every grant is
+logged with the matched pattern (`go-agent: approval allowlist: allowed …`),
+and a non-empty allowlist prints one startup summary line.
+
+Values are plain string lists, so `config set` can edit them
+(`go-agent config set security.allow_commands "systemctl --user restart
+go-agent,rm -rf /tmp/*"`); `security allow-code` appends a digest to
+`security.allow_go_code` without touching the rest of the file.
+
+Security warning: the allowlist is authorization you sign yourself. A pattern
+like `*` — or signing a Go script that shells out — is equivalent to `yolo`
+for that action. Prefer the narrowest possible patterns
+(`systemctl --user restart go-agent`, `rm -rf /tmp/*`) and re-sign Go files
+after every edit.
+
 ### 3.4 `compression`
 
 | Key | Type | Default | Notes |

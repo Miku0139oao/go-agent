@@ -585,6 +585,23 @@ type SecurityConfig struct {
 	// whole command after whitespace normalization, case-insensitively, with
 	// * (any run) and ? (one character). A match means "never run this".
 	DenyCommands []string `yaml:"deny_commands,omitempty"`
+	// AllowCommands are command globs that run without approval: in "ask"
+	// mode a match skips the prompt even when the command is classified
+	// dangerous, and in "deny-dangerous" a match runs instead of being
+	// refused. Matching is identical to deny_commands (whole command,
+	// whitespace-normalized, case-insensitive, * and ?). An entry can never
+	// lift the hardline floor, security.network=off, security.deny_commands
+	// or plan mode, and ask-all still asks about every command. Every grant
+	// is logged with the matched pattern; "*" is equivalent to yolo. Sign
+	// exact Go sources for run_go with security.allow_go_code.
+	AllowCommands []string `yaml:"allow_commands,omitempty"`
+	// AllowGoCode are exact run_go source digests ("sha256:<64 hex>", as
+	// printed by `go-agent security allow-code <file.go>`) that run without
+	// approval in ask and deny-dangerous modes. No globs: the digest pins the
+	// exact source (CRLF normalized to LF, outer whitespace trimmed). ask-all
+	// still asks, plan mode still refuses, and security.network=off still
+	// withholds the script bridge's web tools.
+	AllowGoCode []string `yaml:"allow_go_code,omitempty"`
 	// ProtectedInstructionFiles gates agent writes to files that steer future
 	// turns (AGENTS.md, CLAUDE.md, .go-agent.md, SOUL.md, .cursorrules): when
 	// not disabled, the write always requires human approval, even in yolo
@@ -605,6 +622,27 @@ func (c SecurityConfig) ProtectInstructionFilesEnabled() bool {
 // NetworkOff reports whether the session must treat the network as denied.
 func (s SecurityConfig) NetworkOff() bool {
 	return strings.EqualFold(strings.TrimSpace(s.Network), NetworkOff)
+}
+
+// SecurityAllowlistSummary describes the configured approval allowlist in one
+// line, or "" when both lists are empty. Entry points log it once at startup
+// so an armed allowlist is never silent.
+func (c *Config) SecurityAllowlistSummary() string {
+	if c == nil {
+		return ""
+	}
+	counts := make([]string, 0, 2)
+	if n := len(c.Security.AllowCommands); n > 0 {
+		counts = append(counts, fmt.Sprintf("%d command pattern(s)", n))
+	}
+	if n := len(c.Security.AllowGoCode); n > 0 {
+		counts = append(counts, fmt.Sprintf("%d signed Go source hash(es)", n))
+	}
+	if len(counts) == 0 {
+		return ""
+	}
+	return "approval allowlist active: " + strings.Join(counts, " and ") +
+		"; matching actions run without approval (security.allow_commands / security.allow_go_code)"
 }
 
 // RetryConfig controls retry/backoff for LLM requests.
@@ -1610,6 +1648,8 @@ func (c *Config) applyDefaults() {
 		c.Retry.MaxBackoffMs = d.Retry.MaxBackoffMs
 	}
 	c.Security.DenyCommands = trimList(c.Security.DenyCommands)
+	c.Security.AllowCommands = trimList(c.Security.AllowCommands)
+	c.Security.AllowGoCode = normalizeGoCodeHashes(c.Security.AllowGoCode)
 	c.Security.ProtectedInstructionExtraPatterns = trimList(c.Security.ProtectedInstructionExtraPatterns)
 	c.Tools.Enabled = trimList(c.Tools.Enabled)
 	c.Tools.Disabled = trimList(c.Tools.Disabled)
@@ -1823,6 +1863,19 @@ func (c *Config) Validate() error {
 	for _, glob := range c.Security.DenyCommands {
 		if strings.TrimSpace(glob) == "" {
 			return errors.New("config: security.deny_commands contains an empty pattern")
+		}
+	}
+	for _, glob := range c.Security.AllowCommands {
+		if strings.TrimSpace(glob) == "" {
+			return errors.New("config: security.allow_commands contains an empty pattern")
+		}
+		if strings.ContainsRune(glob, '\x00') {
+			return errors.New("config: security.allow_commands contains a NUL byte")
+		}
+	}
+	for _, hash := range c.Security.AllowGoCode {
+		if !goCodeHashPattern.MatchString(strings.ToLower(strings.TrimSpace(hash))) {
+			return fmt.Errorf("config: security.allow_go_code entry %q is not a sha256:<64 hex> digest (sign a file with `go-agent security allow-code <file.go>`)", hash)
 		}
 	}
 	if c.Retry.MaxRetries < 0 {
@@ -2165,6 +2218,12 @@ func DefaultYAML() string {
 	b.WriteString("#   deny-dangerous safe commands run; dangerous commands are refused\n")
 	b.WriteString("#   yolo           every command runs without prompting\n")
 	b.WriteString("#   plan           read-only planning: writes and side effects are refused\n\n")
+	b.WriteString("# security.allow_commands lets specific commands run without approval (in\n")
+	b.WriteString("# ask and deny-dangerous modes): the same globs as deny_commands (* and ?),\n")
+	b.WriteString("# matched against the whole command. It never lifts the hardline floor, the\n")
+	b.WriteString("# network policy, deny_commands or plan mode, and ask-all still asks. Every\n")
+	b.WriteString("# grant is logged; \"*\" is equivalent to yolo. Sign exact Go sources for\n")
+	b.WriteString("# run_go with `go-agent security allow-code <file.go>` (security.allow_go_code).\n\n")
 	b.WriteString("# retry controls backoff for transient LLM request failures.\n")
 	b.WriteString("#   max_retries         retries after the first attempt (0 disables retries)\n")
 	b.WriteString("#   initial_backoff_ms  first retry delay in milliseconds\n")
@@ -2376,6 +2435,12 @@ func SetField(cfg *Config, dotPath, value string) error {
 	case "security.deny_commands", "security.deny-commands", "deny_commands", "deny-commands":
 		cfg.Security.DenyCommands = splitList(value)
 		return nil
+	case "security.allow_commands", "security.allow-commands", "allow_commands", "allow-commands":
+		cfg.Security.AllowCommands = splitList(value)
+		return cfg.Validate()
+	case "security.allow_go_code", "security.allow-go-code", "allow_go_code", "allow-go-code":
+		cfg.Security.AllowGoCode = normalizeGoCodeHashes(splitList(value))
+		return cfg.Validate()
 	case "tools.script_bridge.network", "tools.script-bridge.network", "tools.scriptbridge.network":
 		// A plain bool sub-key; the leaf "network" normalizer must not treat
 		// it as the security policy.
@@ -2647,6 +2712,33 @@ func trimList(names []string) []string {
 		if name = strings.TrimSpace(name); name != "" {
 			out = append(out, name)
 		}
+	}
+	return out
+}
+
+// goCodeHashPattern is the exact digest form security.allow_go_code accepts.
+// Globs are deliberately unsupported: a digest pins one exact source.
+var goCodeHashPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// normalizeGoCodeHashes lower-cases and de-duplicates security.allow_go_code
+// entries so lookups match regardless of case; Validate rejects malformed
+// entries.
+func normalizeGoCodeHashes(hashes []string) []string {
+	if hashes == nil {
+		return nil
+	}
+	out := make([]string, 0, len(hashes))
+	seen := make(map[string]struct{}, len(hashes))
+	for _, hash := range hashes {
+		hash = strings.ToLower(strings.TrimSpace(hash))
+		if hash == "" {
+			continue
+		}
+		if _, dup := seen[hash]; dup {
+			continue
+		}
+		seen[hash] = struct{}{}
+		out = append(out, hash)
 	}
 	return out
 }

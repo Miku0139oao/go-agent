@@ -50,6 +50,11 @@ type RunnerConfig struct {
 	// does not lift the floor.
 	DenyCommands []string
 	DenyNetwork  bool
+	// AllowCommands and AllowGoCode carry the global approval allowlist onto
+	// the per-hook guard, so allowlisted actions skip approval inside webhook
+	// sessions exactly as they do in interactive ones.
+	AllowCommands []string
+	AllowGoCode   []string
 }
 
 // NewRunner builds the default Runner.
@@ -73,27 +78,31 @@ func NewRunner(cfg RunnerConfig) (Runner, error) {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &runner{
-		store:        cfg.Store,
-		newSession:   cfg.NewSession,
-		deliver:      cfg.Deliver,
-		turnTimeout:  timeout,
-		now:          now,
-		logger:       logger,
-		denyCommands: cfg.DenyCommands,
-		denyNetwork:  cfg.DenyNetwork,
+		store:         cfg.Store,
+		newSession:    cfg.NewSession,
+		deliver:       cfg.Deliver,
+		turnTimeout:   timeout,
+		now:           now,
+		logger:        logger,
+		denyCommands:  cfg.DenyCommands,
+		denyNetwork:   cfg.DenyNetwork,
+		allowCommands: cfg.AllowCommands,
+		allowGoCode:   cfg.AllowGoCode,
 	}, nil
 }
 
 // runner is the default Runner implementation.
 type runner struct {
-	store        *store.Store
-	newSession   SessionFactory
-	deliver      DeliveryFunc
-	turnTimeout  time.Duration
-	now          func() time.Time
-	logger       *slog.Logger
-	denyCommands []string
-	denyNetwork  bool
+	store         *store.Store
+	newSession    SessionFactory
+	deliver       DeliveryFunc
+	turnTimeout   time.Duration
+	now           func() time.Time
+	logger        *slog.Logger
+	denyCommands  []string
+	denyNetwork   bool
+	allowCommands []string
+	allowGoCode   []string
 }
 
 // Run executes one event. It always leaves the run record in a terminal state
@@ -137,6 +146,8 @@ func (r *runner) Run(ctx context.Context, hook Hook, ev Event) (res Result) {
 	guard := tools.NewCommandGuard(hook.ApprovalMode, nil)
 	guard.SetDenyCommands(r.denyCommands)
 	guard.SetDenyNetwork(r.denyNetwork)
+	guard.SetAllowCommands(r.allowCommands)
+	guard.SetAllowGoCode(r.allowGoCode)
 	if hook.ApprovalMode == tools.ApprovalYOLO {
 		r.logger.Warn("webhook: hook runs with approval_mode yolo", "hook", hook.Name)
 	}

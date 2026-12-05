@@ -96,6 +96,7 @@ skills, scheduled jobs, MCP tool servers, and WhatsApp/Discord gateways.`,
 
 	cmd.AddCommand(
 		newConfigCmd(),
+		newSecurityCmd(),
 		newModelCmd(),
 		newSessionsCmd(),
 		newSkillsCmd(),
