@@ -449,16 +449,17 @@ func compileDenyGlob(pattern string) denyGlob {
 // CommandGuard applies an ApprovalMode to commands before execution.
 // It is safe for concurrent use.
 type CommandGuard struct {
-	mu          sync.RWMutex
-	mode        ApprovalMode
-	modeCeiling ApprovalMode // widest mode SetMode may reach; empty = no ceiling
-	handler     ApprovalHandler
-	allowed     map[string]struct{} // session allowlist for DecisionAllowSession
-	denyNetwork bool                // security.network=off: network commands are dangerous
-	denyGlobs   []denyGlob          // security.deny_commands: unconditional refusals
-	allowGlobs  []denyGlob          // security.allow_commands: skip approval on a match
-	allowGoCode map[string]struct{} // security.allow_go_code: signed run_go source digests
-	nextID      uint64
+	mu           sync.RWMutex
+	mode         ApprovalMode
+	modeCeiling  ApprovalMode // widest mode SetMode may reach; empty = no ceiling
+	handler      ApprovalHandler
+	allowed      map[string]struct{} // session allowlist for DecisionAllowSession
+	denyNetwork  bool                // security.network=off: network commands are dangerous
+	denyGlobs    []denyGlob          // security.deny_commands: unconditional refusals
+	allowGlobs   []denyGlob          // security.allow_commands: skip approval on a match
+	allowGoCode  map[string]struct{} // security.allow_go_code: signed run_go source digests
+	allowGoRisks map[string]struct{} // security.allow_go_risks: run_go risk categories
+	nextID       uint64
 }
 
 // NewCommandGuard creates a guard with the given mode and handler. A nil
@@ -466,10 +467,11 @@ type CommandGuard struct {
 // ApprovalAskAll mode every command are refused rather than silently allowed.
 func NewCommandGuard(mode ApprovalMode, handler ApprovalHandler) *CommandGuard {
 	return &CommandGuard{
-		mode:        mode,
-		handler:     handler,
-		allowed:     make(map[string]struct{}),
-		allowGoCode: make(map[string]struct{}),
+		mode:         mode,
+		handler:      handler,
+		allowed:      make(map[string]struct{}),
+		allowGoCode:  make(map[string]struct{}),
+		allowGoRisks: make(map[string]struct{}),
 	}
 }
 
@@ -716,6 +718,23 @@ func normalizeCommand(cmd string) string {
 	return strings.ToLower(whitespaceRun.ReplaceAllString(strings.TrimSpace(cmd), " "))
 }
 
+// SetAllowGoRisks installs the operator's security.allow_go_risks categories
+// (file-write, file-delete, process-exec, network, unsafe). A dangerous run_go
+// source runs without approval only when every risk category it contains is
+// listed here. The network category is never honored while
+// security.network=off. Unknown categories never match a real risk.
+func (g *CommandGuard) SetAllowGoRisks(categories []string) {
+	set := make(map[string]struct{}, len(categories))
+	for _, category := range categories {
+		if category = strings.ToLower(strings.TrimSpace(category)); category != "" {
+			set[category] = struct{}{}
+		}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.allowGoRisks = set
+}
+
 // matchAllowGlob reports the first security.allow_commands pattern matching
 // cmd, if any. Patterns are compiled from normalized text, so the command is
 // normalized the same way before matching.
@@ -737,6 +756,37 @@ func (g *CommandGuard) goCodeAllowed(sourceHash string) bool {
 	defer g.mu.RUnlock()
 	_, ok := g.allowGoCode[sourceHash]
 	return ok
+}
+
+// sourceRisksAllowed reports whether every risk category present in a run_go
+// source is covered by security.allow_go_risks. The network category is never
+// allowed while the network policy is off, and an empty risk set is never
+// "allowed" (it would mean the source was not dangerous in the first place).
+func (g *CommandGuard) sourceRisksAllowed(risks []string, denyNetwork bool) bool {
+	if len(risks) == 0 {
+		return false
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	for _, risk := range risks {
+		if denyNetwork && risk == GoRiskNetwork {
+			return false
+		}
+		if _, ok := g.allowGoRisks[risk]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// SourceApproval carries run_go's source-level approval inputs.
+type SourceApproval struct {
+	// Hash is the canonical security.allow_go_code digest ("" when the caller
+	// does not hash its source).
+	Hash string
+	// Risks are the run_go risk categories present in the source
+	// (security.allow_go_risks vocabulary); empty for non-dangerous sources.
+	Risks []string
 }
 
 // logAllowlistGrant records one allowlist grant together with the matched
@@ -985,26 +1035,28 @@ func (g *CommandGuard) CheckClassified(ctx context.Context, cmd, workingDir stri
 // (for example a SHA-256 of full script source + workingDir) for session
 // allowlist lookups/inserts, keeping displayCmd concise for user prompts.
 func (g *CommandGuard) CheckClassifiedKeyed(ctx context.Context, cacheKey, displayCmd, workingDir string, dangerous bool, reason string) error {
-	return g.checkClassified(ctx, cacheKey, displayCmd, "", workingDir, dangerous, reason, "")
+	return g.checkClassified(ctx, cacheKey, displayCmd, "", workingDir, dangerous, reason, SourceApproval{})
 }
 
 // CheckClassifiedKeyedDetail behaves like CheckClassifiedKeyed and carries
 // detail (display-only, e.g. the full script behind a summary) into the
 // approval request.
 func (g *CommandGuard) CheckClassifiedKeyedDetail(ctx context.Context, cacheKey, displayCmd, detail, workingDir string, dangerous bool, reason string) error {
-	return g.checkClassified(ctx, cacheKey, displayCmd, detail, workingDir, dangerous, reason, "")
+	return g.checkClassified(ctx, cacheKey, displayCmd, detail, workingDir, dangerous, reason, SourceApproval{})
 }
 
 // CheckClassifiedKeyedSource behaves like CheckClassifiedKeyedDetail and also
-// honors security.allow_go_code: when sourceHash (a canonical digest from
-// GoCodeHash) is signed, the action runs without approval in ask and
-// deny-dangerous modes. ask-all still asks, plan mode still refuses, and the
-// hardline floor and deny globs still win.
-func (g *CommandGuard) CheckClassifiedKeyedSource(ctx context.Context, cacheKey, displayCmd, detail, workingDir string, dangerous bool, reason, sourceHash string) error {
-	return g.checkClassified(ctx, cacheKey, displayCmd, detail, workingDir, dangerous, reason, sourceHash)
+// honors the run_go source allowlists: a source signed by
+// security.allow_go_code, or whose every risk category is covered by
+// security.allow_go_risks, runs without approval in ask and deny-dangerous
+// modes. ask-all still asks, plan mode still refuses, the hardline floor and
+// deny globs still win, and the network risk category is never honored while
+// security.network=off.
+func (g *CommandGuard) CheckClassifiedKeyedSource(ctx context.Context, cacheKey, displayCmd, detail, workingDir string, dangerous bool, reason string, source SourceApproval) error {
+	return g.checkClassified(ctx, cacheKey, displayCmd, detail, workingDir, dangerous, reason, source)
 }
 
-func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd, detail, workingDir string, dangerous bool, reason, sourceHash string) error {
+func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd, detail, workingDir string, dangerous bool, reason string, source SourceApproval) error {
 	if strings.TrimSpace(displayCmd) == "" {
 		return errors.New("refusing to run an empty command")
 	}
@@ -1058,7 +1110,8 @@ func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd
 	if !networkBlocked {
 		allowPattern, _ = g.matchAllowGlob(displayCmd)
 	}
-	goAllowed := sourceHash != "" && !networkBlocked && g.goCodeAllowed(sourceHash)
+	hashAllowed := source.Hash != "" && !networkBlocked && g.goCodeAllowed(source.Hash)
+	risksAllowed := !networkBlocked && g.sourceRisksAllowed(source.Risks, denyNetwork)
 
 	switch mode {
 	case ApprovalPlan:
@@ -1078,8 +1131,12 @@ func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd
 			logAllowlistGrant(displayCmd, "security.allow_commands", allowPattern)
 			return nil
 		}
-		if goAllowed {
-			logAllowlistGrant(displayCmd, "security.allow_go_code", sourceHash)
+		if hashAllowed {
+			logAllowlistGrant(displayCmd, "security.allow_go_code", source.Hash)
+			return nil
+		}
+		if risksAllowed {
+			logAllowlistGrant(displayCmd, "security.allow_go_risks", strings.Join(source.Risks, ","))
 			return nil
 		}
 		return fmt.Errorf("command refused: %s is classified as dangerous (%s) and approval mode is %q", displayCmd, reason, mode)
@@ -1091,8 +1148,12 @@ func (g *CommandGuard) checkClassified(ctx context.Context, cacheKey, displayCmd
 			logAllowlistGrant(displayCmd, "security.allow_commands", allowPattern)
 			return nil
 		}
-		if goAllowed {
-			logAllowlistGrant(displayCmd, "security.allow_go_code", sourceHash)
+		if hashAllowed {
+			logAllowlistGrant(displayCmd, "security.allow_go_code", source.Hash)
+			return nil
+		}
+		if risksAllowed {
+			logAllowlistGrant(displayCmd, "security.allow_go_risks", strings.Join(source.Risks, ","))
 			return nil
 		}
 		if handler == nil {

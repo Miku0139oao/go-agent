@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -185,70 +186,130 @@ type runGoArgs struct {
 	TimeoutSeconds int      `json:"timeout_seconds"`
 }
 
-var dangerousGoImports = map[string]string{
-	"os/exec":                  "external process execution (os/exec)",
-	"syscall":                  "raw system calls (syscall)",
-	"unsafe":                   "unsafe memory manipulation (unsafe)",
-	"C":                        "cgo native execution (import \"C\")",
-	"plugin":                   "dynamic plugin loading (plugin)",
-	"net":                      "direct network access (net)",
-	"net/http":                 "HTTP network access (net/http)",
-	"net/netip":                "network access (net/netip)",
-	"os/signal":                "signal manipulation (os/signal)",
-	"golang.org/x/sys/unix":    "raw system calls (x/sys/unix)",
-	"golang.org/x/sys/windows": "raw system calls (x/sys/windows)",
+// Go risk categories understood by security.allow_go_risks. A category is
+// only ever consulted for sources the classifier already marks dangerous.
+const (
+	// GoRiskFileWrite covers file creation, mutation, rename, permission and
+	// link changes (os.WriteFile, os.OpenFile, os.Create, os.Rename, ...).
+	GoRiskFileWrite = "file-write"
+	// GoRiskFileDelete covers deletions (os.Remove, os.RemoveAll).
+	GoRiskFileDelete = "file-delete"
+	// GoRiskProcessExec covers spawning processes (os/exec, os.StartProcess,
+	// Command, Kill).
+	GoRiskProcessExec = "process-exec"
+	// GoRiskNetwork covers network imports (net, net/http, net/netip) and the
+	// network-enabled script bridge.
+	GoRiskNetwork = "network"
+	// GoRiskUnsafe covers raw system access and scan obfuscation: syscall,
+	// unsafe, cgo, plugin, os/signal, x/sys and dot imports.
+	GoRiskUnsafe = "unsafe"
+)
+
+// goRiskRule names the risk category and reason for one dangerous import or
+// selector.
+type goRiskRule struct {
+	risk   string
+	reason string
 }
 
-var dangerousGoSelectors = map[string]string{
-	"StartProcess":   "external process execution (StartProcess)",
-	"RemoveAll":      "recursive file deletion (RemoveAll)",
-	"Remove":         "file deletion (Remove)",
-	"WriteFile":      "file write (WriteFile)",
-	"OpenFile":       "file mutation (OpenFile)",
-	"Create":         "file creation/truncation (Create)",
-	"CreateTemp":     "file creation (CreateTemp)",
-	"Truncate":       "file truncation (Truncate)",
-	"Rename":         "file rename/overwrite (Rename)",
-	"Chmod":          "permission change (Chmod)",
-	"Chown":          "ownership change (Chown)",
-	"Symlink":        "symlink creation (Symlink)",
-	"Link":           "hardlink creation (Link)",
-	"Command":        "external process execution (Command)",
-	"CommandContext": "external process execution (CommandContext)",
-	"Kill":           "process kill (Kill)",
+var dangerousGoImports = map[string]goRiskRule{
+	"os/exec":                  {GoRiskProcessExec, "external process execution (os/exec)"},
+	"syscall":                  {GoRiskUnsafe, "raw system calls (syscall)"},
+	"unsafe":                   {GoRiskUnsafe, "unsafe memory manipulation (unsafe)"},
+	"C":                        {GoRiskUnsafe, "cgo native execution (import \"C\")"},
+	"plugin":                   {GoRiskUnsafe, "dynamic plugin loading (plugin)"},
+	"net":                      {GoRiskNetwork, "direct network access (net)"},
+	"net/http":                 {GoRiskNetwork, "HTTP network access (net/http)"},
+	"net/netip":                {GoRiskNetwork, "network access (net/netip)"},
+	"os/signal":                {GoRiskUnsafe, "signal manipulation (os/signal)"},
+	"golang.org/x/sys/unix":    {GoRiskUnsafe, "raw system calls (x/sys/unix)"},
+	"golang.org/x/sys/windows": {GoRiskUnsafe, "raw system calls (x/sys/windows)"},
 }
+
+var dangerousGoSelectors = map[string]goRiskRule{
+	"StartProcess":   {GoRiskProcessExec, "external process execution (StartProcess)"},
+	"RemoveAll":      {GoRiskFileDelete, "recursive file deletion (RemoveAll)"},
+	"Remove":         {GoRiskFileDelete, "file deletion (Remove)"},
+	"WriteFile":      {GoRiskFileWrite, "file write (WriteFile)"},
+	"OpenFile":       {GoRiskFileWrite, "file mutation (OpenFile)"},
+	"Create":         {GoRiskFileWrite, "file creation/truncation (Create)"},
+	"CreateTemp":     {GoRiskFileWrite, "file creation (CreateTemp)"},
+	"Truncate":       {GoRiskFileWrite, "file truncation (Truncate)"},
+	"Rename":         {GoRiskFileWrite, "file rename/overwrite (Rename)"},
+	"Chmod":          {GoRiskFileWrite, "permission change (Chmod)"},
+	"Chown":          {GoRiskFileWrite, "ownership change (Chown)"},
+	"Symlink":        {GoRiskFileWrite, "symlink creation (Symlink)"},
+	"Link":           {GoRiskFileWrite, "hardlink creation (Link)"},
+	"Command":        {GoRiskProcessExec, "external process execution (Command)"},
+	"CommandContext": {GoRiskProcessExec, "external process execution (CommandContext)"},
+	"Kill":           {GoRiskProcessExec, "process kill (Kill)"},
+}
+
+// goRiskOrder fixes the emission order of risk categories so approval logs,
+// tests and config comparisons are deterministic.
+var goRiskOrder = []string{GoRiskFileWrite, GoRiskFileDelete, GoRiskProcessExec, GoRiskNetwork, GoRiskUnsafe}
 
 // ClassifyGoCode inspects Go source using go/parser + go/ast (with directive
 // and string fallback on unparseable fragments) to detect high-risk operations
 // regardless of package aliases, dot imports, or raw-string imports.
 func ClassifyGoCode(code string) (dangerous bool, reason string) {
+	dangerous, reason, _ = classifyGoCodeRisks(code)
+	return dangerous, reason
+}
+
+// classifyGoCodeRisks is ClassifyGoCode plus the full set of risk categories
+// present in the source, in goRiskOrder. The set is complete rather than
+// first-match: a script that both writes and deletes a file reports both, so
+// security.allow_go_risks can never approve the write while the deletion
+// rides along. reason keeps the old first-match wording for prompts.
+func classifyGoCodeRisks(code string) (dangerous bool, reason string, risks []string) {
+	riskSet := make(map[string]struct{}, len(goRiskOrder))
+	add := func(risk, why string) {
+		if _, seen := riskSet[risk]; seen {
+			return
+		}
+		riskSet[risk] = struct{}{}
+		if reason == "" {
+			reason = why
+		}
+	}
+
 	if strings.Contains(code, "//go:linkname") || strings.Contains(code, "#cgo") {
-		return true, "compiler/cgo directive"
+		add(GoRiskUnsafe, "compiler/cgo directive")
 	}
 	src := wrapGoSource(code)
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "main.go", src, parser.ParseComments)
 	if err != nil {
-		// Unparseable code: fall back to conservative substring scan on imports/calls.
-		for pkg, r := range dangerousGoImports {
+		// Unparseable code: fall back to a conservative substring scan.
+		for pkg, rule := range dangerousGoImports {
 			if strings.Contains(code, pkg) {
-				return true, r
+				add(rule.risk, rule.reason)
 			}
 		}
 		if strings.Contains(code, "import .") {
-			return true, "dot import hides package calls from the safety scan"
+			add(GoRiskUnsafe, "dot import hides package calls from the safety scan")
 		}
-		for _, sel := range []string{"StartProcess", "RemoveAll", "Remove", "Command", "syscall."} {
-			if strings.Contains(code, sel) {
-				return true, "potentially dangerous Go operation (" + sel + ")"
-			}
+		if strings.Contains(code, "StartProcess") {
+			add(GoRiskProcessExec, "potentially dangerous Go operation (StartProcess)")
 		}
-		return false, ""
+		if strings.Contains(code, "RemoveAll") {
+			add(GoRiskFileDelete, "potentially dangerous Go operation (RemoveAll)")
+		} else if strings.Contains(code, "Remove") {
+			add(GoRiskFileDelete, "potentially dangerous Go operation (Remove)")
+		}
+		if strings.Contains(code, "Command") {
+			add(GoRiskProcessExec, "potentially dangerous Go operation (Command)")
+		}
+		if strings.Contains(code, "syscall.") {
+			add(GoRiskUnsafe, "potentially dangerous Go operation (syscall)")
+		}
+		return reportRisks(riskSet, reason)
 	}
 	for _, cg := range file.Comments {
 		for _, c := range cg.List {
 			if strings.HasPrefix(c.Text, "//go:linkname") || strings.Contains(c.Text, "#cgo") {
-				return true, "compiler/cgo directive"
+				add(GoRiskUnsafe, "compiler/cgo directive")
 			}
 		}
 	}
@@ -262,18 +323,13 @@ func ClassifyGoCode(code string) (dangerous bool, reason string) {
 		// selector scan cannot see. There is no legitimate reason for a
 		// one-off snippet to obfuscate its calls; refuse them all.
 		if imp.Name != nil && imp.Name.Name == "." {
-			return true, "dot import (" + pkgPath + ") hides package calls from the safety scan"
+			add(GoRiskUnsafe, "dot import ("+pkgPath+") hides package calls from the safety scan")
 		}
-		if r, bad := dangerousGoImports[pkgPath]; bad {
-			return true, r
+		if rule, bad := dangerousGoImports[pkgPath]; bad {
+			add(rule.risk, rule.reason)
 		}
 	}
-	var found bool
-	var foundReason string
 	ast.Inspect(file, func(n ast.Node) bool {
-		if found {
-			return false
-		}
 		sel, ok := n.(*ast.SelectorExpr)
 		if !ok || sel.Sel == nil {
 			return true
@@ -281,22 +337,51 @@ func ClassifyGoCode(code string) (dangerous bool, reason string) {
 		if ident, ok := sel.X.(*ast.Ident); ok {
 			switch ident.Name {
 			case "syscall", "unsafe", "C":
-				found = true
-				foundReason = fmt.Sprintf("raw system/unsafe call (%s.%s)", ident.Name, sel.Sel.Name)
-				return false
+				add(GoRiskUnsafe, fmt.Sprintf("raw system/unsafe call (%s.%s)", ident.Name, sel.Sel.Name))
+				return true
 			}
 		}
-		if r, bad := dangerousGoSelectors[sel.Sel.Name]; bad {
-			found = true
-			foundReason = r
-			return false
+		if rule, bad := dangerousGoSelectors[sel.Sel.Name]; bad {
+			add(rule.risk, rule.reason)
 		}
 		return true
 	})
-	if found {
-		return true, foundReason
+	return reportRisks(riskSet, reason)
+}
+
+// reportRisks renders the collected set in goRiskOrder.
+func reportRisks(riskSet map[string]struct{}, reason string) (bool, string, []string) {
+	if len(riskSet) == 0 {
+		return false, "", nil
 	}
-	return false, ""
+	risks := make([]string, 0, len(riskSet))
+	for _, risk := range goRiskOrder {
+		if _, ok := riskSet[risk]; ok {
+			risks = append(risks, risk)
+		}
+	}
+	return true, reason, risks
+}
+
+// appendRisk adds risk to risks (kept in goRiskOrder) when absent.
+func appendRisk(risks []string, risk string) []string {
+	for _, existing := range risks {
+		if existing == risk {
+			return risks
+		}
+	}
+	out := append(risks, risk)
+	slices.SortFunc(out, func(a, b string) int { return riskRank(a) - riskRank(b) })
+	return out
+}
+
+func riskRank(risk string) int {
+	for i, known := range goRiskOrder {
+		if known == risk {
+			return i
+		}
+	}
+	return len(goRiskOrder)
 }
 
 // wrapGoSource normalizes code into a compilable package main file.
@@ -418,14 +503,17 @@ func (t *RunGoTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 	wrapped := wrapGoSource(args.Code)
 	bridgeScript, surface, bridgeToolNames := t.bridgePlan(wrapped)
 
-	dangerous, reason := ClassifyGoCode(args.Code)
+	dangerous, reason, risks := classifyGoCodeRisks(args.Code)
 	// The classifier only ever sees the model's source. The generated stub
 	// imports net/http, so scanning it would mark every bridge script
 	// dangerous. A network-enabled bridge is dangerous on its own: the script
 	// gains a network channel the classifier cannot inspect.
-	if bridgeScript && t.bridgeNetwork && !dangerous {
-		dangerous = true
-		reason = "script bridge exposes web_search/web_extract (network access)"
+	if bridgeScript && t.bridgeNetwork {
+		if !dangerous {
+			dangerous = true
+			reason = "script bridge exposes web_search/web_extract (network access)"
+		}
+		risks = appendRisk(risks, GoRiskNetwork)
 	}
 	if t.guard != nil {
 		// Key session allowlist by SHA-256 of full source + dir so two scripts
@@ -442,7 +530,7 @@ func (t *RunGoTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 		if bridgeScript {
 			detail = bridgeApprovalLine(bridgeToolNames, t.bridgeNetwork) + "\n\n" + detail
 		}
-		if err := t.guard.CheckClassifiedKeyedSource(ctx, cacheKey, "run_go: "+codeSummary(args.Code), detail, dir, dangerous, reason, GoCodeHash(args.Code)); err != nil {
+		if err := t.guard.CheckClassifiedKeyedSource(ctx, cacheKey, "run_go: "+codeSummary(args.Code), detail, dir, dangerous, reason, SourceApproval{Hash: GoCodeHash(args.Code), Risks: risks}); err != nil {
 			return "", err
 		}
 	}

@@ -66,6 +66,7 @@ func newWebhookServer(rt *Runtime, deliver webhook.DeliveryFunc, logger *slog.Lo
 		DenyNetwork:   rt.Cfg.Security.NetworkOff(),
 		AllowCommands: rt.Cfg.Security.AllowCommands,
 		AllowGoCode:   rt.Cfg.Security.AllowGoCode,
+		AllowGoRisks:  rt.Cfg.Security.AllowGoRisks,
 	})
 	if err != nil {
 		return nil, nil, 0, err
