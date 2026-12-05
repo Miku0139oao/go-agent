@@ -180,6 +180,7 @@ func (r *Router) bindResources(ch *chatState, res *Resources) {
 	guard.SetDenyCommands(cfg.Security.DenyCommands)
 	guard.SetAllowCommands(cfg.Security.AllowCommands)
 	guard.SetAllowGoCode(cfg.Security.AllowGoCode)
+	guard.SetAllowGoRisks(cfg.Security.AllowGoRisks)
 	ch.guard = guard
 	ch.procMgr = tools.NewProcessManager(res.WorkingDir, guard)
 }

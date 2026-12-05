@@ -50,11 +50,12 @@ type RunnerConfig struct {
 	// does not lift the floor.
 	DenyCommands []string
 	DenyNetwork  bool
-	// AllowCommands and AllowGoCode carry the global approval allowlist onto
-	// the per-hook guard, so allowlisted actions skip approval inside webhook
-	// sessions exactly as they do in interactive ones.
+	// AllowCommands, AllowGoCode and AllowGoRisks carry the global approval
+	// allowlist onto the per-hook guard, so allowlisted actions skip approval
+	// inside webhook sessions exactly as they do in interactive ones.
 	AllowCommands []string
 	AllowGoCode   []string
+	AllowGoRisks  []string
 }
 
 // NewRunner builds the default Runner.
@@ -88,6 +89,7 @@ func NewRunner(cfg RunnerConfig) (Runner, error) {
 		denyNetwork:   cfg.DenyNetwork,
 		allowCommands: cfg.AllowCommands,
 		allowGoCode:   cfg.AllowGoCode,
+		allowGoRisks:  cfg.AllowGoRisks,
 	}, nil
 }
 
@@ -103,6 +105,7 @@ type runner struct {
 	denyNetwork   bool
 	allowCommands []string
 	allowGoCode   []string
+	allowGoRisks  []string
 }
 
 // Run executes one event. It always leaves the run record in a terminal state
@@ -148,6 +151,7 @@ func (r *runner) Run(ctx context.Context, hook Hook, ev Event) (res Result) {
 	guard.SetDenyNetwork(r.denyNetwork)
 	guard.SetAllowCommands(r.allowCommands)
 	guard.SetAllowGoCode(r.allowGoCode)
+	guard.SetAllowGoRisks(r.allowGoRisks)
 	if hook.ApprovalMode == tools.ApprovalYOLO {
 		r.logger.Warn("webhook: hook runs with approval_mode yolo", "hook", hook.Name)
 	}

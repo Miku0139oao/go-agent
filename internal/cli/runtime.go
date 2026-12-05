@@ -1049,6 +1049,7 @@ func (rt *Runtime) ApprovalGuard(mode string) *tools.CommandGuard {
 		guard.SetDenyCommands(rt.Cfg.Security.DenyCommands)
 		guard.SetAllowCommands(rt.Cfg.Security.AllowCommands)
 		guard.SetAllowGoCode(rt.Cfg.Security.AllowGoCode)
+		guard.SetAllowGoRisks(rt.Cfg.Security.AllowGoRisks)
 	}
 	return guard
 }

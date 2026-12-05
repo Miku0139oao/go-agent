@@ -104,6 +104,7 @@ func (b *acpBackend) openSession(ctx context.Context, resumeID, cwd string, serv
 	guard.SetDenyCommands(b.rt.Cfg.Security.DenyCommands)
 	guard.SetAllowCommands(b.rt.Cfg.Security.AllowCommands)
 	guard.SetAllowGoCode(b.rt.Cfg.Security.AllowGoCode)
+	guard.SetAllowGoRisks(b.rt.Cfg.Security.AllowGoRisks)
 
 	var (
 		mgr    *mcp.Manager

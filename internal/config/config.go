@@ -602,6 +602,14 @@ type SecurityConfig struct {
 	// still asks, plan mode still refuses, and security.network=off still
 	// withholds the script bridge's web tools.
 	AllowGoCode []string `yaml:"allow_go_code,omitempty"`
+	// AllowGoRisks pre-approves run_go risk categories (see
+	// ValidGoRiskCategories) for agent-written sources that the classifier
+	// marks dangerous. Every category present in the source must be listed,
+	// so a script that writes and deletes still needs file-delete approval.
+	// The network category is never honored while security.network=off.
+	// file-write has no path confinement: an approved script can write
+	// anywhere the agent's user can, including configuration files.
+	AllowGoRisks []string `yaml:"allow_go_risks,omitempty"`
 	// ProtectedInstructionFiles gates agent writes to files that steer future
 	// turns (AGENTS.md, CLAUDE.md, .go-agent.md, SOUL.md, .cursorrules): when
 	// not disabled, the write always requires human approval, even in yolo
@@ -625,24 +633,27 @@ func (s SecurityConfig) NetworkOff() bool {
 }
 
 // SecurityAllowlistSummary describes the configured approval allowlist in one
-// line, or "" when both lists are empty. Entry points log it once at startup
+// line, or "" when every list is empty. Entry points log it once at startup
 // so an armed allowlist is never silent.
 func (c *Config) SecurityAllowlistSummary() string {
 	if c == nil {
 		return ""
 	}
-	counts := make([]string, 0, 2)
+	counts := make([]string, 0, 3)
 	if n := len(c.Security.AllowCommands); n > 0 {
 		counts = append(counts, fmt.Sprintf("%d command pattern(s)", n))
 	}
 	if n := len(c.Security.AllowGoCode); n > 0 {
 		counts = append(counts, fmt.Sprintf("%d signed Go source hash(es)", n))
 	}
+	if n := len(c.Security.AllowGoRisks); n > 0 {
+		counts = append(counts, fmt.Sprintf("%d Go risk category(ies): %s", n, strings.Join(c.Security.AllowGoRisks, ", ")))
+	}
 	if len(counts) == 0 {
 		return ""
 	}
-	return "approval allowlist active: " + strings.Join(counts, " and ") +
-		"; matching actions run without approval (security.allow_commands / security.allow_go_code)"
+	return "approval allowlist active: " + strings.Join(counts, "; ") +
+		"; matching actions run without approval (security.allow_commands / security.allow_go_code / security.allow_go_risks)"
 }
 
 // RetryConfig controls retry/backoff for LLM requests.
@@ -1650,6 +1661,7 @@ func (c *Config) applyDefaults() {
 	c.Security.DenyCommands = trimList(c.Security.DenyCommands)
 	c.Security.AllowCommands = trimList(c.Security.AllowCommands)
 	c.Security.AllowGoCode = normalizeGoCodeHashes(c.Security.AllowGoCode)
+	c.Security.AllowGoRisks = normalizeGoRisks(c.Security.AllowGoRisks)
 	c.Security.ProtectedInstructionExtraPatterns = trimList(c.Security.ProtectedInstructionExtraPatterns)
 	c.Tools.Enabled = trimList(c.Tools.Enabled)
 	c.Tools.Disabled = trimList(c.Tools.Disabled)
@@ -1876,6 +1888,11 @@ func (c *Config) Validate() error {
 	for _, hash := range c.Security.AllowGoCode {
 		if !goCodeHashPattern.MatchString(strings.ToLower(strings.TrimSpace(hash))) {
 			return fmt.Errorf("config: security.allow_go_code entry %q is not a sha256:<64 hex> digest (sign a file with `go-agent security allow-code <file.go>`)", hash)
+		}
+	}
+	for _, category := range c.Security.AllowGoRisks {
+		if !validGoRiskCategory(category) {
+			return fmt.Errorf("config: security.allow_go_risks entry %q is not a risk category (want one of: %s)", category, strings.Join(ValidGoRiskCategories, ", "))
 		}
 	}
 	if c.Retry.MaxRetries < 0 {
@@ -2223,7 +2240,12 @@ func DefaultYAML() string {
 	b.WriteString("# matched against the whole command. It never lifts the hardline floor, the\n")
 	b.WriteString("# network policy, deny_commands or plan mode, and ask-all still asks. Every\n")
 	b.WriteString("# grant is logged; \"*\" is equivalent to yolo. Sign exact Go sources for\n")
-	b.WriteString("# run_go with `go-agent security allow-code <file.go>` (security.allow_go_code).\n\n")
+	b.WriteString("# run_go with `go-agent security allow-code <file.go>` (security.allow_go_code).\n")
+	b.WriteString("# security.allow_go_risks pre-approves risk categories of agent-written\n")
+	b.WriteString("# run_go sources: file-write, file-delete, process-exec, network, unsafe.\n")
+	b.WriteString("# Every category the source contains must be listed. The network category\n")
+	b.WriteString("# is never honored while security.network=off. file-write has no path\n")
+	b.WriteString("# confinement: an approved script can write anywhere your user can.\n\n")
 	b.WriteString("# retry controls backoff for transient LLM request failures.\n")
 	b.WriteString("#   max_retries         retries after the first attempt (0 disables retries)\n")
 	b.WriteString("#   initial_backoff_ms  first retry delay in milliseconds\n")
@@ -2440,6 +2462,9 @@ func SetField(cfg *Config, dotPath, value string) error {
 		return cfg.Validate()
 	case "security.allow_go_code", "security.allow-go-code", "allow_go_code", "allow-go-code":
 		cfg.Security.AllowGoCode = normalizeGoCodeHashes(splitList(value))
+		return cfg.Validate()
+	case "security.allow_go_risks", "security.allow-go-risks", "allow_go_risks", "allow-go-risks":
+		cfg.Security.AllowGoRisks = normalizeGoRisks(splitList(value))
 		return cfg.Validate()
 	case "tools.script_bridge.network", "tools.script-bridge.network", "tools.scriptbridge.network":
 		// A plain bool sub-key; the leaf "network" normalizer must not treat
@@ -2719,6 +2744,44 @@ func trimList(names []string) []string {
 // goCodeHashPattern is the exact digest form security.allow_go_code accepts.
 // Globs are deliberately unsupported: a digest pins one exact source.
 var goCodeHashPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// ValidGoRiskCategories are the accepted security.allow_go_risks values. They
+// mirror the tools.GoRisk* constants in internal/tools (run_go.go); a test
+// pins the two lists together.
+var ValidGoRiskCategories = []string{"file-write", "file-delete", "process-exec", "network", "unsafe"}
+
+// validGoRiskCategory reports whether category names a known run_go risk.
+func validGoRiskCategory(category string) bool {
+	category = strings.ToLower(strings.TrimSpace(category))
+	for _, valid := range ValidGoRiskCategories {
+		if category == valid {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeGoRisks lower-cases and de-duplicates security.allow_go_risks
+// entries; Validate rejects unknown categories.
+func normalizeGoRisks(risks []string) []string {
+	if risks == nil {
+		return nil
+	}
+	out := make([]string, 0, len(risks))
+	seen := make(map[string]struct{}, len(risks))
+	for _, risk := range risks {
+		risk = strings.ToLower(strings.TrimSpace(risk))
+		if risk == "" {
+			continue
+		}
+		if _, dup := seen[risk]; dup {
+			continue
+		}
+		seen[risk] = struct{}{}
+		out = append(out, risk)
+	}
+	return out
+}
 
 // normalizeGoCodeHashes lower-cases and de-duplicates security.allow_go_code
 // entries so lookups match regardless of case; Validate rejects malformed

@@ -240,12 +240,18 @@ security:
     - "rm -rf /tmp/*"
   allow_go_code:                  # exact run_go source digests, no globs
     - "sha256:…"                  # from `go-agent security allow-code cleanup.go`
+  allow_go_risks:                 # pre-approve run_go by risk category instead
+    - file-write                  # file-write has no path confinement — see guide
+    - file-delete
 ```
 
 Allowlisted commands run without asking in `ask`/`deny-dangerous` modes; the
 list can never lift the hardline floor, `security.network: off`,
 `security.deny_commands` or plan mode, `ask-all` still asks about everything,
-and every grant is logged. `"*"` is equivalent to yolo.
+and every grant is logged. `"*"` is equivalent to yolo. A `run_go` source
+runs under `allow_go_risks` only when every category the classifier finds in
+it (`file-write`, `file-delete`, `process-exec`, `network`, `unsafe`) is
+listed; `network` is never honored while `security.network: off`.
 
 
 Effort is `off`/`low`/`medium`/`high`/`xhigh` via `reasoning_effort`,

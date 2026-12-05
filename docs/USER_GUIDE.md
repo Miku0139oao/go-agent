@@ -477,7 +477,7 @@ subagents (same guard), and to gateway chats (per-chat `/yolo` overrides the
 config for that chat). Cron and webhook sessions have their own guards: they
 run `deny-dangerous` unless explicitly allowed.
 
-#### Approval allowlist (`security.allow_commands`, `security.allow_go_code`)
+#### Approval allowlist (`security.allow_commands`, `security.allow_go_code`, `security.allow_go_risks`)
 
 A narrow alternative to `yolo` for unattended or routine work: keep
 `approval_mode: deny-dangerous` (or `ask`) and pre-approve specific actions.
@@ -486,28 +486,55 @@ A narrow alternative to `yolo` for unattended or routine work: keep
 |---|---|---|---|
 | `security.allow_commands` | list of globs | `[]` | Whole-command match after whitespace normalization, case-insensitive, `*` (any run) and `?` (one character) — the same semantics as `security.deny_commands` |
 | `security.allow_go_code` | list of `sha256:<64 hex>` | `[]` | Exact `run_go` source digests, no globs. Sign a file with `go-agent security allow-code <file.go>` |
+| `security.allow_go_risks` | list of risk categories | `[]` | Pre-approves `run_go` sources by the categories the classifier finds. Valid values: `file-write`, `file-delete`, `process-exec`, `network`, `unsafe` |
 
 A command match runs without asking in `ask` (even when classified dangerous)
 and in `deny-dangerous` (instead of being refused). A signed Go source runs
 through `run_go` the same way; the digest covers the exact source (CRLF
 normalized to LF, outer whitespace trimmed, any other edit changes it), so an
-edited script asks again. The allowlist is consulted only after the
-unconditional floor, `security.network: off`, `security.deny_commands` and plan
-mode: it can skip an approval but never a policy refusal. `ask-all` keeps
-asking about every action, and `yolo` already runs everything. Every grant is
-logged with the matched pattern (`go-agent: approval allowlist: allowed …`),
-and a non-empty allowlist prints one startup summary line.
+edited script asks again.
+
+`security.allow_go_risks` is for agent-written scripts that never repeat
+verbatim, where an exact digest rarely matches. Every time `run_go` classifies
+a source as dangerous it collects the complete set of risk categories the
+source contains (imports and calls, not just the first hit), and the script
+runs without approval only when **every** category in that set is listed —
+a script that writes a file and deletes another still needs both `file-write`
+and `file-delete` listed. Categories:
+
+| Category | Covers |
+|---|---|
+| `file-write` | File creation, mutation, rename, permission/ownership changes (`os.WriteFile`, `OpenFile`, `Create`, `CreateTemp`, `Truncate`, `Rename`, `Chmod`, `Chown`, `Symlink`, `Link`) |
+| `file-delete` | `os.Remove`, `os.RemoveAll` |
+| `process-exec` | `os/exec`, `os.StartProcess`, `exec.Command`, `exec.CommandContext`, process kill |
+| `network` | `net`, `net/http`, `net/netip` imports, and the script bridge's web tools |
+| `unsafe` | `syscall`, `unsafe`, cgo (`import "C"`), `plugin`, `os/signal`, `x/sys/...`, dot imports |
+
+The `network` category is never honored while `security.network: off`. The
+allowlist is consulted only after the unconditional floor, `security.network:
+off`, `security.deny_commands` and plan mode: it can skip an approval but
+never a policy refusal. `ask-all` keeps asking about every action, and `yolo`
+already runs everything. Every grant is logged with the matched pattern
+(`go-agent: approval allowlist: allowed …`), and a non-empty allowlist prints
+one startup summary line.
 
 Values are plain string lists, so `config set` can edit them
 (`go-agent config set security.allow_commands "systemctl --user restart
-go-agent,rm -rf /tmp/*"`); `security allow-code` appends a digest to
+go-agent,rm -rf /tmp/*"`, `go-agent config set security.allow_go_risks
+file-write,file-delete`); `security allow-code` appends a digest to
 `security.allow_go_code` without touching the rest of the file.
 
 Security warning: the allowlist is authorization you sign yourself. A pattern
 like `*` — or signing a Go script that shells out — is equivalent to `yolo`
 for that action. Prefer the narrowest possible patterns
 (`systemctl --user restart go-agent`, `rm -rf /tmp/*`) and re-sign Go files
-after every edit.
+after every edit. `security.allow_go_risks` is coarser than a digest: it
+approves *any* agent-written script whose risks stay within the listed
+categories. In particular **`file-write` has no path confinement** — an
+approved script can write anywhere your user can, including
+`~/.go-agent/config.yaml`, shell profiles or the agent's own binary. List it
+only when the agent's write targets are acceptable without review, and prefer
+`file-delete`/`process-exec` alone where they suffice.
 
 ### 3.4 `compression`
 
