@@ -323,6 +323,40 @@ func runGoApprovalKey(dir, surface, code string) string {
 	return "run_go:" + hex.EncodeToString(sum[:])
 }
 
+// normalizeGoSource canonicalizes script source for security.allow_go_code
+// hashing: CRLF/CR become LF and outer whitespace is trimmed, so a file signed
+// on Windows and the same source pasted by the model hash identically. Any
+// other edit changes the digest.
+func normalizeGoSource(source string) string {
+	source = strings.ReplaceAll(source, "\r\n", "\n")
+	source = strings.ReplaceAll(source, "\r", "\n")
+	return strings.TrimSpace(source)
+}
+
+// GoCodeHash returns the canonical security.allow_go_code digest of source:
+// "sha256:<lowercase hex>" over the normalized source. `go-agent security
+// allow-code` prints the same value for a file.
+func GoCodeHash(source string) string {
+	sum := sha256.Sum256([]byte(normalizeGoSource(source)))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// CanonicalGoCodeHash normalizes one security.allow_go_code entry: case-
+// insensitive, the "sha256:" prefix is required, and the rest must be 64 hex
+// characters. Globs are deliberately unsupported — a digest pins one exact
+// source. It returns "" for anything else.
+func CanonicalGoCodeHash(entry string) string {
+	entry = strings.ToLower(strings.TrimSpace(entry))
+	hexPart, ok := strings.CutPrefix(entry, "sha256:")
+	if !ok || len(hexPart) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(hexPart); err != nil {
+		return ""
+	}
+	return "sha256:" + hexPart
+}
+
 // codeSummary renders a compact one-line description of code for approval
 // prompts.
 func codeSummary(code string) string {
@@ -408,7 +442,7 @@ func (t *RunGoTool) Execute(ctx context.Context, raw json.RawMessage) (string, e
 		if bridgeScript {
 			detail = bridgeApprovalLine(bridgeToolNames, t.bridgeNetwork) + "\n\n" + detail
 		}
-		if err := t.guard.CheckClassifiedKeyedDetail(ctx, cacheKey, "run_go: "+codeSummary(args.Code), detail, dir, dangerous, reason); err != nil {
+		if err := t.guard.CheckClassifiedKeyedSource(ctx, cacheKey, "run_go: "+codeSummary(args.Code), detail, dir, dangerous, reason, GoCodeHash(args.Code)); err != nil {
 			return "", err
 		}
 	}

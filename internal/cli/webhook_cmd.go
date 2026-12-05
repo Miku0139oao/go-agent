@@ -58,12 +58,14 @@ func newWebhookServer(rt *Runtime, deliver webhook.DeliveryFunc, logger *slog.Lo
 		return nil, nil, 0, err
 	}
 	runner, err := webhook.NewRunner(webhook.RunnerConfig{
-		Store:        rt.Store,
-		NewSession:   webhookSessionFactory(rt),
-		Deliver:      deliver,
-		Logger:       logger,
-		DenyCommands: rt.Cfg.Security.DenyCommands,
-		DenyNetwork:  rt.Cfg.Security.NetworkOff(),
+		Store:         rt.Store,
+		NewSession:    webhookSessionFactory(rt),
+		Deliver:       deliver,
+		Logger:        logger,
+		DenyCommands:  rt.Cfg.Security.DenyCommands,
+		DenyNetwork:   rt.Cfg.Security.NetworkOff(),
+		AllowCommands: rt.Cfg.Security.AllowCommands,
+		AllowGoCode:   rt.Cfg.Security.AllowGoCode,
 	})
 	if err != nil {
 		return nil, nil, 0, err

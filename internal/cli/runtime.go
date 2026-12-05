@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -276,6 +277,11 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 	if err := cfg.Validate(); err != nil {
 		releaseLock()
 		return nil, err
+	}
+	// An armed approval allowlist must never be silent: print one startup
+	// summary (log goes to stderr, so the ACP stdout protocol is untouched).
+	if summary := cfg.SecurityAllowlistSummary(); summary != "" {
+		log.Printf("go-agent: %s", summary)
 	}
 
 	execBackend, err := buildExecBackend(cfg)
@@ -1041,6 +1047,8 @@ func (rt *Runtime) ApprovalGuard(mode string) *tools.CommandGuard {
 	if rt.Cfg != nil {
 		guard.SetDenyNetwork(rt.Cfg.Security.NetworkOff())
 		guard.SetDenyCommands(rt.Cfg.Security.DenyCommands)
+		guard.SetAllowCommands(rt.Cfg.Security.AllowCommands)
+		guard.SetAllowGoCode(rt.Cfg.Security.AllowGoCode)
 	}
 	return guard
 }

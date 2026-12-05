@@ -229,6 +229,25 @@ Approval modes: `ask` (ordinary commands run, dangerous ones prompt), `ask-all`
 anthropic:claude-sonnet-4-5` or `/model`. The full field-by-field reference —
 every section of `config.yaml` — is in the [user guide](docs/USER_GUIDE.md#3-configuration-reference).
 
+A narrower alternative to `yolo` for routine work: keep `deny-dangerous` and
+pre-approve specific actions.
+
+```yaml
+approval_mode: deny-dangerous
+security:
+  allow_commands:                 # whole-command globs, like deny_commands
+    - "systemctl --user restart go-agent"
+    - "rm -rf /tmp/*"
+  allow_go_code:                  # exact run_go source digests, no globs
+    - "sha256:…"                  # from `go-agent security allow-code cleanup.go`
+```
+
+Allowlisted commands run without asking in `ask`/`deny-dangerous` modes; the
+list can never lift the hardline floor, `security.network: off`,
+`security.deny_commands` or plan mode, `ask-all` still asks about everything,
+and every grant is logged. `"*"` is equivalent to yolo.
+
+
 Effort is `off`/`low`/`medium`/`high`/`xhigh` via `reasoning_effort`,
 `--effort` or `/effort`. OpenAI Chat Completions receives `reasoning_effort`;
 the Responses API receives `reasoning.effort`; Anthropic receives matching
