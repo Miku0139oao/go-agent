@@ -1013,7 +1013,7 @@ func (r *Router) trySteerActiveTurn(ctx context.Context, adapter Adapter, msg In
 	if active.UserID == "" || msg.Target.UserID == "" || active.UserID != msg.Target.UserID {
 		return false
 	}
-	if !ch.steerActive(text) {
+	if !ch.steerActive(turnTextWithQuote(text, msg.Quoted)) {
 		return false
 	}
 	if live := ch.currentLive(); live != nil {
@@ -1031,6 +1031,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 	if ctx.Err() != nil {
 		return
 	}
+	text = turnTextWithQuote(text, msg.Quoted)
 
 	runner, err := r.ensureRunner(ctx, ch, msg.Target, true)
 	if err != nil {
@@ -1117,6 +1118,30 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		return
 	}
 	r.replyFinal(ctx, adapter, msg.Target, replyText, msg.ID)
+}
+
+// turnTextWithQuote prepends the message being replied to, so the agent can
+// resolve what the user's "this" or "it" points at even in a fresh session
+// with no conversation history. The adapter already truncated the quote.
+func turnTextWithQuote(text string, quoted *QuotedMessage) string {
+	if quoted == nil {
+		return text
+	}
+	var b strings.Builder
+	b.WriteString("[replying to ")
+	b.WriteString(quoted.Author)
+	if quoted.Bot {
+		b.WriteString(" (bot)")
+	}
+	if !quoted.Timestamp.IsZero() {
+		b.WriteString(" at ")
+		b.WriteString(quoted.Timestamp.UTC().Format("2006-01-02 15:04 UTC"))
+	}
+	b.WriteString("]\n")
+	b.WriteString(quoted.Text)
+	b.WriteString("\n\n[my reply]\n")
+	b.WriteString(text)
+	return b.String()
 }
 
 // runTurnWithRecovery runs one turn, converting a panic in the agent loop

@@ -243,11 +243,15 @@ func (a *DiscordAdapter) catchUpChat(ctx context.Context, chat string) {
 	cutoff := now.Add(-catchUpMaxAge)
 	guildCutoff := now.Add(-catchUpGuildMaxAge)
 	dispatch := func(cb func(context.Context, IncomingMessage), in IncomingMessage) {
-		if a.alreadyProcessed(chat, in.ID) {
+		if a.alreadyProcessed(chat, in.ackID()) {
 			return
 		}
+		a.prepareThread(ctx, &in)
 		cb(ctx, in)
-		a.advanceCursor(ctx, chat, in.ID)
+		a.advanceCursor(ctx, chat, in.ackID())
+		if in.Target.ChatID != "" && in.Target.ChatID != chat {
+			a.advanceCursor(ctx, in.Target.ChatID, in.ackID())
+		}
 	}
 	for i := range msgs {
 		m := &msgs[i]
@@ -265,7 +269,7 @@ func (a *DiscordAdapter) catchUpChat(ctx context.Context, chat string) {
 				continue
 			}
 		}
-		a.processMessage(ctx, *m, isDM, a.isBotMentioned(m.Content), chat, dispatch)
+		a.processMessage(ctx, *m, isDM, a.isBotMentioned(m.Content), chat, false, dispatch)
 	}
 	// Move the cursor past everything just fetched — other users' messages,
 	// the bot's own replies and anything skipped as too old included — so the

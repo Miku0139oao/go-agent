@@ -262,7 +262,7 @@ func (a *DiscordAdapter) handleApplicationCommand(ctx context.Context, e *events
 	isDM := e.GuildID() == nil
 	user := e.User()
 
-	if !a.IsAllowed(user, channel, isDM, true) {
+	if !a.allowedForCommand(ctx, user, channel, isDM) {
 		// Still answer the interaction, or Discord shows "This interaction
 		// failed" to the invoker.
 		_ = e.CreateMessage(discord.MessageCreate{
@@ -377,7 +377,7 @@ func (a *DiscordAdapter) onAutocompleteInteraction(e *events.AutocompleteInterac
 			channel = ch.ID().String()
 		}
 		var choices []discord.AutocompleteChoice
-		if lister != nil && a.IsAllowed(e.User(), channel, e.GuildID() == nil, true) {
+		if lister != nil && a.allowedForCommand(reqCtx, e.User(), channel, e.GuildID() == nil) {
 			query := strings.ToLower(strings.TrimSpace(focused.String()))
 			for _, cmd := range skills.Commands(lister(), gatewayReservedCommands()) {
 				if len(choices) >= maxAutocompleteChoices {

@@ -103,6 +103,12 @@ type DiscordAdapter struct {
 	// adapter run: Ready can fire again across reconnects, and the command
 	// set only changes when the process restarts. Guarded by mu.
 	commandsRegistered bool
+
+	// metaMu guards channelInfos, the channel-shape cache: thread parent and
+	// owner lookups cost one REST call per channel, and every guild message
+	// in a thread needs the parent for the allowlist check.
+	metaMu       sync.Mutex
+	channelInfos map[string]discordChannelMeta
 }
 
 // NewDiscordAdapter creates the adapter. It does not connect; Start does. The
@@ -113,6 +119,7 @@ func NewDiscordAdapter(cfg config.DiscordConfig, token string) *DiscordAdapter {
 		token:              strings.TrimSpace(token),
 		broker:             NewApprovalBroker(DefaultApprovalTimeout),
 		registerRetryDelay: time.Second,
+		channelInfos:       make(map[string]discordChannelMeta),
 	}
 	a.httpClient = a.newImageHTTPClient()
 	return a
@@ -464,29 +471,62 @@ func (a *DiscordAdapter) handleMessageOrdered(ctx context.Context, e *events.Mes
 		// cursor makes that duplicate a no-op. The reverse order cannot
 		// happen: catch-up reserves the chat's queue before any live message
 		// of this session can take a ticket.
-		if a.alreadyProcessed(channel, in.ID) {
+		if a.alreadyProcessed(channel, in.ackID()) {
 			return
 		}
+		// Side effects (opening a message thread) run only after the queue
+		// and the duplicate check, so a dropped duplicate leaves no orphan
+		// thread and thread follow-ups cannot outrun this message.
+		a.prepareThread(ctx, &in)
 		cb(ctx, in)
-		a.advanceCursor(ctx, channel, in.ID)
+		a.advanceCursor(ctx, channel, in.ackID())
+		if in.Target.ChatID != "" && in.Target.ChatID != channel {
+			// The conversation moved into a fresh thread: track its own
+			// cursor so catch-up replays replies sent there while offline.
+			a.advanceCursor(ctx, in.Target.ChatID, in.ackID())
+		}
 	}
 	// DMs and group DMs carry no guild ID; guild messages do.
-	a.processMessage(ctx, msg, e.GuildID == nil, a.isBotMentioned(msg.Content), channel, dispatch)
+	a.processMessage(ctx, msg, e.GuildID == nil, a.isBotMentioned(msg.Content), channel, true, dispatch)
 }
 
 // processMessage applies the allowlist to one message and, when it passes and
 // carries content, hands it to dispatch. The live gateway path and the offline
-// catch-up share it; they differ only in where the message came from and how
-// dispatch orders and deduplicates it.
-func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message, isDM, isMentioned bool, channel string, dispatch func(func(context.Context, IncomingMessage), IncomingMessage)) {
+// catch-up share it; they differ in where the message came from, how dispatch
+// orders and deduplicates it, and whether side effects like opening a thread
+// are allowed (live only).
+func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message, isDM, isMentioned bool, channel string, live bool, dispatch func(func(context.Context, IncomingMessage), IncomingMessage)) {
 	author := msg.Author
 	if author.ID == 0 && author.Username == "" {
 		return
 	}
+	// Cheap user gate before any channel-shape REST call: unlisted users and
+	// bots never earn a GetChannel lookup or a cache entry.
+	userID := author.ID.String()
+	if author.Bot || !containsString(a.cfg.AllowedUserIDs, userID) || userID == a.BotUserID() {
+		return
+	}
 	// A direct reply to one of the bot's messages is addressed to it even
 	// though the reply ping leaves no <@id> token in the content.
-	isAddressed := isMentioned || a.isReplyToBot(msg)
-	if !a.IsAllowed(author, channel, isDM, isAddressed) {
+	explicitlyAddressed := isMentioned || a.isReplyToBot(msg)
+	isAddressed := explicitlyAddressed
+	// Thread shape decides three things: whether a message in a thread the
+	// bot opened counts as addressed without a mention, whether the parent
+	// channel's allowlist covers the thread, and whether a live mention
+	// should open a thread at all.
+	var (
+		meta   discordChannelMeta
+		metaOK bool
+	)
+	if !isDM {
+		if id, err := parseChannelID(channel); err == nil {
+			meta, metaOK = a.channelMeta(ctx, id)
+		}
+	}
+	if metaOK && meta.isThread() && meta.ownerID != 0 && meta.ownerID.String() == a.BotUserID() {
+		isAddressed = true
+	}
+	if !a.isAllowedIn(author, channel, isDM, isAddressed, meta, metaOK) {
 		return
 	}
 	text := a.stripMention(msg.Content)
@@ -498,7 +538,6 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 		return
 	}
 
-	userID := author.ID.String()
 	target := Target{Platform: "discord", ChatID: channel, UserID: userID, DisplayName: displayName(author)}
 
 	// Attachments are fetched before dispatch so the agent sees the image and
@@ -538,13 +577,29 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 		}
 	}
 
+	// thread_mentions: answer an addressed guild message in a thread opened
+	// on that message, so busy channels stay clean and the conversation (and
+	// its session) lives in one place. The thread itself is opened by the
+	// dispatch closure (prepareThread) after the parent channel's queue and
+	// duplicate check; a dropped duplicate never leaves an orphan thread, and
+	// follow-ups cannot start before this message is queued. Commands and
+	// replays never open threads, and failures fall back to the channel.
+	sourceID := msg.ID.String()
+	var thread *threadRequest
+	if live && explicitlyAddressed && a.cfg.ThreadMentions && !strings.HasPrefix(strings.TrimSpace(text), "/") &&
+		metaOK && (meta.channelType == discord.ChannelTypeGuildText || meta.channelType == discord.ChannelTypeGuildNews) {
+		thread = &threadRequest{open: func(ctx context.Context) string {
+			return a.openThreadForMention(ctx, msg, channel, text)
+		}}
+	}
+
 	timestamp := msg.CreatedAt
 	if timestamp.IsZero() {
 		timestamp = time.Now()
 	}
 
 	dispatch(cb, IncomingMessage{
-		ID:           msg.ID.String(),
+		ID:           sourceID,
 		Target:       target,
 		Text:         text,
 		IsDM:         isDM,
@@ -552,9 +607,39 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 		IsMentioned:  isMentioned,
 		Timestamp:    timestamp,
 		Images:       images,
+		Quoted:       a.quotedMessage(ctx, msg),
 		RouteChatIDs: []string{channel},
 		RouteUserIDs: []string{userID},
+		sourceID:     sourceID,
+		thread:       thread,
 	})
+}
+
+// threadRequest defers opening a message thread until the dispatch closure
+// holds the parent channel's queue and has ruled the message a duplicate.
+type threadRequest struct {
+	open func(context.Context) string
+}
+
+// prepareThread opens the requested thread, when any, and rewrites the
+// message to live in it: the chat becomes the thread, RouteChatIDs gains the
+// thread as its primary identity with the parent channel as an alias (chat-ID
+// profile routes written against the parent keep matching), and ID is cleared
+// because Discord cannot message-reference across channels — sourceID keeps
+// the dedupe/cursor identity (see ackID).
+func (a *DiscordAdapter) prepareThread(ctx context.Context, in *IncomingMessage) {
+	if in.thread == nil {
+		return
+	}
+	req := in.thread
+	in.thread = nil
+	threadID := req.open(ctx)
+	if threadID == "" {
+		return
+	}
+	in.Target.ChatID = threadID
+	in.ID = ""
+	in.RouteChatIDs = append([]string{threadID}, in.RouteChatIDs...)
 }
 
 // onComponentInteractionCreate answers approval button clicks without blocking
@@ -680,15 +765,227 @@ func (a *DiscordAdapter) isBotMentioned(content string) bool {
 }
 
 // isReplyToBot reports whether the message is a Discord reply to one of the
-// bot's own messages. A reply ping adds the bot to the message's mentions but
-// leaves no <@id> token in the content, so mention-only detection would drop
-// a reply that was clearly directed at the bot.
+// bot's own messages, or otherwise pings it through the reply mechanism. A
+// reply ping adds the bot to the message's mentions but leaves no <@id> token
+// in the content, so mention-only detection would drop a reply that was
+// clearly directed at the bot. Discord can also elide the embedded
+// referenced_message on old replies; the mentions list still carries the bot.
 func (a *DiscordAdapter) isReplyToBot(msg discord.Message) bool {
 	botID := a.BotUserID()
-	if botID == "" || msg.ReferencedMessage == nil {
+	if botID == "" {
 		return false
 	}
-	return msg.ReferencedMessage.Author.ID.String() == botID
+	if msg.ReferencedMessage != nil && msg.ReferencedMessage.Author.ID.String() == botID {
+		return true
+	}
+	for _, u := range msg.Mentions {
+		if u.ID.String() == botID {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllowedIn is IsAllowed plus thread inheritance: a thread under a
+// free_response_channel_ids parent behaves like a free-response channel
+// (every message answered), and a thread under an allowed_channel_ids parent
+// is allowed — but still only when the message addresses the bot. The
+// bot-owned-thread relaxation (messages in threads the bot opened count as
+// addressed without a mention) already applied to isAddressed before this
+// check, in processMessage.
+func (a *DiscordAdapter) isAllowedIn(author discord.User, channelID string, isDM, isAddressed bool, meta discordChannelMeta, metaOK bool) bool {
+	if a.IsAllowed(author, channelID, isDM, isAddressed) {
+		return true
+	}
+	if isDM || !metaOK || !meta.isThread() || meta.parentID == 0 {
+		return false
+	}
+	if author.Bot || !containsString(a.cfg.AllowedUserIDs, author.ID.String()) {
+		return false
+	}
+	parent := meta.parentID.String()
+	if containsString(a.cfg.FreeResponseChannelIDs, parent) {
+		return true
+	}
+	return containsString(a.cfg.AllowedChannelIDs, parent) && isAddressed
+}
+
+// allowedForCommand is the interaction (slash command) version of the
+// message allowlist: commands are always "addressed", and a command typed in
+// a thread gets the same parent-channel inheritance as a message.
+func (a *DiscordAdapter) allowedForCommand(ctx context.Context, user discord.User, channel string, isDM bool) bool {
+	if a.IsAllowed(user, channel, isDM, true) {
+		return true
+	}
+	if isDM || strings.TrimSpace(channel) == "" {
+		return false
+	}
+	id, err := parseChannelID(channel)
+	if err != nil {
+		return false
+	}
+	meta, ok := a.channelMeta(ctx, id)
+	return a.isAllowedIn(user, channel, false, true, meta, ok)
+}
+
+// discordChannelMeta is the slice of a channel's shape the message path
+// needs: its type, and for threads the parent channel and the owner (the
+// user a thread was created for — the bot for threads it opened).
+type discordChannelMeta struct {
+	channelType discord.ChannelType
+	parentID    snowflake.ID
+	ownerID     snowflake.ID
+}
+
+// isThread reports whether the channel is any kind of thread.
+func (m discordChannelMeta) isThread() bool {
+	switch m.channelType {
+	case discord.ChannelTypeGuildNewsThread, discord.ChannelTypeGuildPublicThread, discord.ChannelTypeGuildPrivateThread:
+		return true
+	}
+	return false
+}
+
+// maxChannelMetaEntries bounds the channel-shape cache. Thread churn in busy
+// guilds would otherwise grow it for the lifetime of the process; clearing
+// (rather than an LRU) is fine because entries rebuild lazily with one REST
+// lookup.
+const maxChannelMetaEntries = 4096
+
+// cacheChannelMeta stores one channel-shape entry, resetting the cache when
+// it has grown past its bound.
+func (a *DiscordAdapter) cacheChannelMeta(key string, meta discordChannelMeta) {
+	a.metaMu.Lock()
+	if len(a.channelInfos) >= maxChannelMetaEntries {
+		a.channelInfos = make(map[string]discordChannelMeta, 64)
+	}
+	a.channelInfos[key] = meta
+	a.metaMu.Unlock()
+}
+
+// channelMeta resolves a channel's shape, caching successful lookups: a
+// channel's type, parent and owner never change for its lifetime, and every
+// guild message in a thread needs its parent for the allowlist check.
+func (a *DiscordAdapter) channelMeta(ctx context.Context, channelID snowflake.ID) (discordChannelMeta, bool) {
+	key := channelID.String()
+	a.metaMu.Lock()
+	meta, cached := a.channelInfos[key]
+	a.metaMu.Unlock()
+	if cached {
+		return meta, true
+	}
+	client := a.client()
+	if client == nil {
+		return discordChannelMeta{}, false
+	}
+	ch, err := client.Rest.GetChannel(channelID, rest.WithCtx(nonNilCtx(ctx)))
+	if err != nil {
+		a.logf("discord: channel lookup %s: %v", channelID, err)
+		return discordChannelMeta{}, false
+	}
+	meta = discordChannelMeta{channelType: ch.Type()}
+	if thread, ok := ch.(discord.GuildThread); ok {
+		if parent := thread.ParentID(); parent != nil {
+			meta.parentID = *parent
+		}
+		meta.ownerID = thread.OwnerID
+	}
+	a.cacheChannelMeta(key, meta)
+	return meta, true
+}
+
+// openThreadForMention creates a public thread on the message and returns the
+// thread's channel ID, or "" when no thread was opened. Failures (missing
+// Create Public Threads permission, channel cannot host threads) are logged
+// and fall back to answering in the channel itself.
+func (a *DiscordAdapter) openThreadForMention(ctx context.Context, msg discord.Message, channel string, text string) string {
+	client := a.client()
+	if client == nil || msg.ID == 0 || msg.ChannelID == 0 {
+		return ""
+	}
+	thread, err := client.Rest.CreateThreadFromMessage(msg.ChannelID, msg.ID, discord.ThreadCreateFromMessage{
+		Name:                threadName(text),
+		AutoArchiveDuration: discord.AutoArchiveDuration24h,
+	}, rest.WithCtx(nonNilCtx(ctx)))
+	if err != nil {
+		a.logf("discord: open thread on message %s in %s: %v", msg.ID, channel, err)
+		return ""
+	}
+	threadID := thread.ID().String()
+	a.cacheChannelMeta(threadID, discordChannelMeta{
+		channelType: thread.Type(),
+		parentID:    msg.ChannelID,
+		ownerID:     thread.OwnerID,
+	})
+	a.logf("discord: opened thread %s under %s", threadID, channel)
+	return threadID
+}
+
+// threadName derives a thread name from the message text: the first line,
+// at most 80 runes. Discord requires 1-100 characters.
+func threadName(text string) string {
+	name := strings.TrimSpace(text)
+	if i := strings.IndexByte(name, '\n'); i >= 0 {
+		name = strings.TrimSpace(name[:i])
+	}
+	if runes := []rune(name); len(runes) > 80 {
+		name = strings.TrimSpace(string(runes[:80]))
+	}
+	if name == "" {
+		return "go-agent"
+	}
+	return name
+}
+
+// quotedMessageLimit bounds the reply-context text added to one turn.
+const quotedMessageLimit = 1200
+
+// quotedMessage renders the message msg replies to, if any. Discord usually
+// embeds the referenced message; when it does not (older messages, crosspost
+// references), the reference ID is fetched over REST as a fallback. Quoting is
+// cosmetic context: failures return nil and the turn proceeds without it.
+func (a *DiscordAdapter) quotedMessage(ctx context.Context, msg discord.Message) *QuotedMessage {
+	ref := msg.ReferencedMessage
+	if ref == nil && msg.MessageReference != nil && msg.MessageReference.MessageID != nil {
+		if client := a.client(); client != nil {
+			if fetched, err := client.Rest.GetMessage(msg.ChannelID, *msg.MessageReference.MessageID, rest.WithCtx(nonNilCtx(ctx))); err == nil {
+				ref = fetched
+			}
+		}
+	}
+	if ref == nil {
+		return nil
+	}
+	author := ref.Author
+	quoted := &QuotedMessage{
+		AuthorID:  author.ID.String(),
+		Author:    displayName(author),
+		Bot:       author.Bot || (a.BotUserID() != "" && author.ID.String() == a.BotUserID()),
+		Timestamp: ref.CreatedAt,
+	}
+	if quoted.Author == "" {
+		quoted.Author = "unknown user"
+	}
+	text := strings.TrimSpace(ref.Content)
+	if len(ref.Attachments) > 0 {
+		names := make([]string, 0, len(ref.Attachments))
+		for _, att := range ref.Attachments {
+			if name := strings.TrimSpace(att.Filename); name != "" {
+				names = append(names, name)
+			}
+		}
+		if len(names) > 0 {
+			text = strings.TrimSpace(text + "\n[attachments: " + strings.Join(names, ", ") + "]")
+		}
+	}
+	if text == "" {
+		text = "(empty message)"
+	}
+	if runes := []rune(text); len(runes) > quotedMessageLimit {
+		text = string(runes[:quotedMessageLimit]) + "…"
+	}
+	quoted.Text = text
+	return quoted
 }
 
 // stripMention removes a leading mention of the bot, keeping the rest intact.
