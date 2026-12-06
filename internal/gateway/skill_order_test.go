@@ -16,6 +16,12 @@ import (
 // skill instructions.
 func TestSkillTurnKeepsSendOrder(t *testing.T) {
 	f := newRouterFixture(t)
+	// Send order is the queue-mode contract; under the default steer mode a
+	// second message sent while the skill turn runs is intentionally folded
+	// into it (TestRouterMidTurnSteerByMessage), which is a scheduling race
+	// this test does not try to pin.
+	f.cfg.Gateway.MidTurn = "queue"
+	f.router = f.makeRouter(f.adapter)
 	var mu sync.Mutex
 	var prompts []string
 	f.provider.setFn(func(_ context.Context, req llm.ChatRequest) (*llm.CompletionResponse, error) {
