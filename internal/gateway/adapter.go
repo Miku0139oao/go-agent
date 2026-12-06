@@ -59,6 +59,23 @@ type AudioAttachment struct {
 	Filename string
 }
 
+// QuotedMessage is the message an incoming reply references (Discord's
+// message_reference), reduced to what the agent needs to understand what
+// "this" or "it" points at.
+type QuotedMessage struct {
+	// Author is the quoted message's display name; AuthorID its user ID.
+	Author   string
+	AuthorID string
+	// Bot reports whether the quoted message was written by a bot (usually
+	// the gateway's own earlier answer).
+	Bot bool
+	// Text is the quoted content, already truncated for the prompt, plus an
+	// attachment summary when the message carried only or extra attachments.
+	Text string
+	// Timestamp is when the quoted message was sent, when known.
+	Timestamp time.Time
+}
+
 // IncomingMessage is one message that passed the adapter's allowlist.
 type IncomingMessage struct {
 	ID          string
@@ -71,6 +88,20 @@ type IncomingMessage struct {
 	// Images holds the downloaded image attachments of the message, at most
 	// MaxImagesPerMessage, each at most MaxImageBytesPerFile.
 	Images []ImageAttachment
+
+	// Quoted carries the message this one directly replies to, when the
+	// platform provides it. The router prepends it to the turn text so even
+	// a fresh session sees what the user was referring to.
+	Quoted *QuotedMessage
+
+	// sourceID keeps the adapter's dedupe/cursor identity when ID was
+	// deliberately cleared (a threaded reply must not message-reference a
+	// message from another channel). See ackID.
+	sourceID string
+	// thread, when set, asks the dispatch closure to open a message thread
+	// after the parent channel's queue and duplicate check, and to rewrite
+	// the message to live in it. See prepareThread.
+	thread *threadRequest
 
 	// RouteChatIDs and RouteUserIDs are the normalized profile-route
 	// candidates the adapter collected at event time: the actual chat and
@@ -87,6 +118,15 @@ type IncomingMessage struct {
 	// first.
 	arrival    uint64
 	hasArrival bool
+}
+
+// ackID is the message ID the adapter uses for dedupe and cursor bookkeeping:
+// sourceID when the router-facing ID was deliberately cleared, ID otherwise.
+func (m IncomingMessage) ackID() string {
+	if m.sourceID != "" {
+		return m.sourceID
+	}
+	return m.ID
 }
 
 // EditableAdapter is an optional adapter capability: sending a message that can

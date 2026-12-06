@@ -669,6 +669,8 @@ See chapter 11 for pricing semantics and the built-in table.
 | `gateway.discord.token_env` | string | `DISCORD_BOT_TOKEN` | Environment variable holding the bot token |
 | `gateway.discord.allowed_user_ids` | []string | `[]` | Deny by default; every interaction needs an allowlisted author |
 | `gateway.discord.allowed_channel_ids` | []string | `[]` | Guild channels where an `@mention` is not required |
+| `gateway.discord.free_response_channel_ids` | []string | `[]` | Guild channels where every message from an allowlisted user is answered |
+| `gateway.discord.thread_mentions` | bool | `false` | Answer an addressed guild message in a public thread opened on it |
 
 Details in chapter 15.
 
@@ -2497,7 +2499,8 @@ Developer Portal setup:
    (View Channels, Send Messages, Read Message History, Send Messages in
    Threads). Add **Attach Files** if the bot must upload files — the wizard's
    link does not include it, so `send_media` uploads in guild channels can be
-   refused until you add the permission.
+   refused until you add the permission. Add **Create Public Threads**
+   (`34359738368`) when `gateway.discord.thread_mentions` is on.
 
 ```sh
 ./go-agent config set gateway.discord.enabled true
@@ -2520,7 +2523,33 @@ Allowlist semantics:
 - Guild messages from allowlisted users are accepted when the channel is in
   `allowed_channel_ids` **or** the message contains a mention of the bot
   (`<@id>` / `<@!id>`). A leading mention is stripped from the text.
+- A Discord reply to one of the bot's messages (or any reply that lands the
+  bot in the message's mentions) counts as addressed even when the content
+  carries no `<@id>` token.
 - Non-allowlisted senders are silently ignored.
+
+Reply context: a message that replies to another message carries that
+message into the turn as a `[replying to <author> at <time>] … [my reply]`
+block — author, timestamp and content clipped to 1200 runes, plus attachment
+names. "Explain this" therefore works even in a fresh session with no
+conversation history. When Discord omits the embedded copy of the referenced
+message, the adapter fetches it over REST; failures are non-fatal and the
+turn proceeds without the quote.
+
+Threads (`gateway.discord.thread_mentions: true`): an addressed guild message
+in a text or announcement channel opens a public thread on that message
+(named after its first line, auto-archiving after 24h) and the answer — and
+the conversation's session — lives there, keeping busy channels clean. Later
+messages in a thread the bot created count as addressed without another
+mention. Threads inherit the parent channel's allowlist entry:
+`free_response_channel_ids` parents keep answering without a mention inside
+their threads, while `allowed_channel_ids` parents stay mention-only there
+too. Chat-ID profile routes written against the parent channel keep matching
+(threads are routed with the parent as an alias), and the thread gets its own
+catch-up cursor so replies sent while the gateway was offline are replayed.
+Commands and catch-up replays never open threads, and when creation fails
+(for example the bot lacks **Create Public Threads**, permission bit
+`34359738368`) the answer falls back to the channel itself.
 
 Inbound attachments: up to 4 images per message (PNG/JPEG/WebP/GIF, ≤ 5 MiB
 each, downloaded only from `cdn.discordapp.com` / `media.discordapp.net` with

@@ -1175,6 +1175,15 @@ type DiscordConfig struct {
 	// picker) and answer interaction events. It is a pointer so an absent key
 	// means "on", matching catch_up.
 	SlashCommands *bool `yaml:"slash_commands,omitempty"`
+	// ThreadMentions makes the adapter answer a guild mention (or a reply to
+	// one of its messages) by opening a public thread on the user's message
+	// and holding the conversation — and its session — there, keeping busy
+	// channels clean. Messages posted in a thread the bot created count as
+	// addressed without another @mention. When the bot lacks the Create
+	// Public Threads permission or the channel cannot host threads, the
+	// answer falls back to the channel itself. DMs, free-response channels
+	// and server commands are unaffected.
+	ThreadMentions bool `yaml:"thread_mentions,omitempty"`
 }
 
 // CatchUpEnabled reports whether offline catch-up is on. A nil pointer means
