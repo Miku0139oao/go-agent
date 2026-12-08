@@ -217,6 +217,11 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		router.RegisterAdapter(adapter)
 	}
 
+	// Agent-initiated sends: chat sessions get send_message from the router,
+	// and cron agent turns — which run in this process without a chat — get
+	// it through this provider, restricted to gateway.send_targets.
+	rt.SetGatewaySendToolProvider(router.GatewaySendTools)
+
 	scheduler := cron.NewScheduler(rt.Store, MakeCronJobExecutor(rt), router.Deliver, 0)
 	// MEDIA: attachments: the same loader interactive send_media uses,
 	// rooted at the workspace cron agent sessions run in.

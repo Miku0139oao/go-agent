@@ -671,6 +671,7 @@ See chapter 11 for pricing semantics and the built-in table.
 | `gateway.discord.allowed_channel_ids` | []string | `[]` | Guild channels where an `@mention` is not required |
 | `gateway.discord.free_response_channel_ids` | []string | `[]` | Guild channels where every message from an allowlisted user is answered |
 | `gateway.discord.thread_mentions` | bool | `false` | Answer an addressed guild message in a public thread opened on it |
+| `gateway.send_targets` | []target | `[]` | Destinations the agent's `send_message` tool may address beyond the current chat: a `platform:chat_id` string, or a mapping with `platform`, `chat_id`, optional `label` (addressable via `to`) and `use_for` hint; see §15.7 |
 
 Details in chapter 15.
 
@@ -1642,7 +1643,7 @@ context is cancelled, which aborts all children).
 | Aspect | Behavior |
 |---|---|
 | System prompt | The parent's full system prompt plus a fixed `# Subagent mode` suffix |
-| Tools | Parent registry clone minus `memory`, `cronjob_manage`, `process_manage`, `agent_manage`, `send_media`. `delegate_task` is present only while another depth level remains |
+| Tools | Parent registry clone minus `memory`, `cronjob_manage`, `process_manage`, `agent_manage`, `send_media`, `send_message`. `delegate_task` is present only while another depth level remains |
 | MCP tools | Inherited (lazy meta tools or the eager set, matching the parent) |
 | Working directory | `working_dir` per task, else the parent's default |
 | Checkpoint hook | Inherited through the context: child `write_file`/`patch` writes snapshot into the parent turn and are `/rollback`-able |
@@ -2256,6 +2257,14 @@ gateway process (through the standard library logger) and never fail the run.
 `cron run` passes a nil deliverer, so manual runs never push. Webhook-only
 processes have no adapters registered, so `deliver_to` fails there silently.
 
+Agent jobs execute inside the gateway process and therefore also receive the
+`send_message` tool (§15.7) when that process has at least one chat adapter
+running (Discord or WhatsApp enabled): a job can send messages and attachments
+to any `gateway.send_targets` destination while it runs, in addition to (or
+instead of) the final delivery above. A gateway started with `--cron-only`, a
+webhook-only gateway, and `go-agent cron run` have no adapters, so their agent
+jobs do not get the tool. Script/no-agent jobs never have tools.
+
 ### 13.9 `cronjob_manage`
 
 The model can manage jobs with the `cronjob_manage` tool (available in normal
@@ -2500,7 +2509,9 @@ breaks and closing/reopening Markdown code fences; whitespace-only chunks are
 skipped. The bot sends a composing presence during a turn (refreshed every
 5s). It does **not** mark messages read, and because WhatsApp has no editable
 message, there is no live progress message — only the final answer. The
-`send_media` tool can send an image (≤ 5 MiB) or a document (≤ 16 MiB). Outbound
+`send_media` tool can send an image (≤ 5 MiB) or a document (≤ 16 MiB);
+`send_message` (§15.7) adds multi-message batches and allow-listed cross-chat
+targets. Outbound
 message IDs are cached (512-entry FIFO) to suppress the self-chat echo of the
 bot's own replies.
 
@@ -2594,7 +2605,9 @@ back to plain sends if the live message failed). Text sends use the 1950-rune
 chunker; approval prompts are a single message (command/reason/dir clipped to
 1200/250/200 runes, then redacted) so the short ID footer is never truncated.
 `send_media` allows 8 MiB per attachment in both guilds and
-DMs (the model-supplied caption is clipped to 1000 runes).
+DMs (the model-supplied caption is clipped to 1000 runes);
+`send_message` (§15.7) adds multi-message batches and allow-listed cross-chat
+targets.
 
 Approvals: beside the text prompt, Discord sends native buttons **Approve
 Once** / **Allow Session** / **Deny**. A non-allowlisted click gets an
@@ -2714,6 +2727,67 @@ before reading. Kind is detected from content: PNG/JPEG/WebP become images in
 auto mode, everything else (including GIF) becomes a document. Platform limits:
 WhatsApp 5 MiB image / 16 MiB document; Discord 8 MiB for both. Captions are
 clipped to 1000 runes and redacted. Not subject to command approval.
+
+### 15.7 `send_message`
+
+The agent's own outbound messaging: one call sends one or more messages, each
+with optional attachments, to the chat it is talking in or to a destination
+the operator allow-listed. It is registered in gateway chat sessions and in
+cron agent runs when the gateway process has at least one chat adapter running
+(Discord or WhatsApp enabled); a `--cron-only` or webhook-only gateway and
+`go-agent cron run` have no adapters, so their agent jobs do not have the
+tool. TUI, REPL, headless and ACP sessions have no platform connection, so
+they do not have it either. `send_media` (§15.6) remains the chat-bound
+single-file variant. Subagents never receive either tool.
+
+Arguments: `messages` (required; 1–10 entries of `{text, files}`), and the
+destination as either `to` (a configured label) or `platform` + `chat_id`
+(both optional). Omitting the destination targets the current chat; naming
+only `chat_id` targets that chat on the current platform. Every other
+destination must be listed in `gateway.send_targets`, either as a plain
+`platform:chat_id` string or as a mapping with a `label` (address it with
+`to`) and a `use_for` hint that tells the model when to pick it:
+
+```yaml
+gateway:
+  send_targets:
+    - "discord:123456789012345678"
+    - platform: discord
+      chat_id: "987654321098765432"
+      label: 值班頻道
+      use_for: build alerts and ops handoffs
+    - platform: whatsapp
+      chat_id: 886912345678@s.whatsapp.net
+      label: 我自己
+      use_for: personal reminders and anything private
+```
+
+The tool description lists these destinations with their labels and hints,
+plus platform notes (Discord renders Markdown, WhatsApp renders plain text),
+so the model chooses the destination and formatting from what the user asked
+for — "傳到值班頻道" resolves through the label instead of an ID. Labels are
+matched case-insensitively and must be unique (`config.Validate` rejects
+duplicates); `to` cannot be combined with `platform`/`chat_id`. Unknown
+argument names are rejected, so a misspelled destination field fails the call
+instead of silently falling back to the current chat.
+
+Cron agent runs have no current chat: every send there must address an
+allow-listed destination (by `to` or by `platform` + `chat_id`), and with no
+configured targets the tool is not registered in cron sessions at all. A
+destination outside the policy is refused with advice naming the entry to
+add. The allow-list — not command approval — is the control; sends are not
+approval-gated.
+
+Per message: up to 4 workspace files, validated and loaded before anything is
+sent (same path denylist, size limit and redaction as §15.6); at most 8 files
+and 32 MiB per call. A file is a plain path or `{"path": …, "as": "image" |
+"file"}` — `as` overrides content-based classification, so an image over the
+platform's image cap can still be sent as a document. A text with exactly one
+file and at most 1000 runes is sent as that file's caption; otherwise the
+text is sent first (chunked per platform) and the files follow as bare
+attachments. Messages go out in order; a send error stops the batch and the
+tool result reports how many messages were delivered before the offending
+batch item.
 
 ## 16. Service installation
 

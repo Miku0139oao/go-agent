@@ -22,12 +22,16 @@ func (t staticTool) Execute(context.Context, json.RawMessage) (string, error) { 
 func TestSubagentRegistryExcludesSendMedia(t *testing.T) {
 	base := tools.NewRegistry()
 	base.Register(staticTool{name: tools.SendMediaToolName})
+	base.Register(staticTool{name: tools.SendMessageToolName})
 	base.Register(staticTool{name: "read_file"})
 
 	runner := NewSubagentRunner(SubagentConfig{BaseRegistry: base, MaxDepth: 3}, 0)
 	child := runner.childRegistry()
 	if _, ok := child.Get(tools.SendMediaToolName); ok {
 		t.Fatalf("child registry must exclude %s", tools.SendMediaToolName)
+	}
+	if _, ok := child.Get(tools.SendMessageToolName); ok {
+		t.Fatalf("child registry must exclude %s", tools.SendMessageToolName)
 	}
 	if _, ok := child.Get("read_file"); !ok {
 		t.Fatal("child registry lost an ordinary tool")

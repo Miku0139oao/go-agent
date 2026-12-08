@@ -368,6 +368,26 @@ func summarize(name string, args map[string]any) (string, Kind) {
 			summary += caption
 		}
 		return summary, Path
+	case "send_message":
+		// Never echo chat ids or JIDs here: this summary is rendered into the
+		// source chat's live progress message and stored with the process
+		// record, and a destination may be a private phone number. The label or
+		// platform alone identifies the call.
+		count := 0
+		if list, ok := args["messages"].([]any); ok {
+			count = len(list)
+		}
+		target := str(args, "to")
+		if target == "" {
+			target = str(args, "platform")
+		}
+		if target == "" {
+			target = "current chat"
+		}
+		if count == 0 {
+			return target, Text
+		}
+		return fmt.Sprintf("%d message(s) → %s", count, target), Text
 	case "mcp_search":
 		return quoteIf(str(args, "query")), Text
 	case "mcp_describe":
