@@ -2465,11 +2465,35 @@ Allowlist semantics (deny by default):
 Inbound content: text and extended text; images (PNG/JPEG/WebP/GIF, declared
 size ≤ 5 MiB, re-checked after download; the caption becomes the text even if
 the image is rejected); voice notes (supported audio MIME, ≤ 16 MiB,
-transcribed when STT is enabled). Stickers, documents, video, locations,
-contacts and reactions are ignored; a message with no text, no usable image and
-no audio is dropped. Message edits are not filtered: whatsmeow surfaces an
-edit as an ordinary message carrying the edited content, so an edit that passes
-the allowlist starts a turn like any new text.
+transcribed when STT is enabled); static WebP stickers (ride along as images;
+animated and oversized stickers only contribute their emojis in a
+`[sticker: …]` / `[animated sticker: …]` note). Documents, video, locations,
+contacts and reactions are otherwise ignored; a message with no text, no
+usable image and no audio is dropped. Message edits are not filtered:
+whatsmeow surfaces an edit as an ordinary message carrying the edited content,
+so an edit that passes the allowlist starts a turn like any new text.
+
+Quote replies carry the quoted message into the turn as a
+`[replying to "<author>"] … [my reply]` block, so "what about this?" has a
+referent even in a fresh session with no history. The author is resolved
+across the LID/PN mapping: a name saved in the account's address book first,
+then the participant's push name, then the phone number (an unnamed LID
+participant borrows its mapped phone number). Quoting one of the account's own
+messages renders as `the bot` — the owner's own messages sent from another
+linked device are indistinguishable and render the same way. Author names are
+collapsed to one line and stripped of brackets and quotes, so a
+remote-controlled push name cannot forge prompt structure. Disappearing-chat,
+view-once and document-with-caption envelopes around the quoted copy are
+unwrapped, so their content is still rendered. The quoted text or caption is
+collapsed to one line and clipped so the whole body stays within 400 runes,
+always keeping the kind marker (`[image]`, `[video]`, `[audio]`, `[sticker]`,
+`[video note]`, `[document: name]`, `[location]`, `[live location]`,
+`[contact]`, `[poll]`, `[event]`, `[deleted message]`); an embedded quote of a
+kind the adapter cannot render still says `[message]`. Only when WhatsApp
+elides the quoted body and the reply carries nothing but a stanza ID does the
+block say "(the quoted message was not included)" — WhatsApp offers no history
+API to fetch the original. Approval answers sent as quote replies still
+resolve (the quote is not part of the reply's text).
 
 Outbound: text is chunked at 4000 runes, preferring paragraph/line/word
 breaks and closing/reopening Markdown code fences; whitespace-only chunks are
@@ -2529,12 +2553,14 @@ Allowlist semantics:
 - Non-allowlisted senders are silently ignored.
 
 Reply context: a message that replies to another message carries that
-message into the turn as a `[replying to <author> at <time>] … [my reply]`
+message into the turn as a `[replying to "<author>" at <time>] … [my reply]`
 block — author, timestamp and content clipped to 1200 runes, plus attachment
-names. "Explain this" therefore works even in a fresh session with no
-conversation history. When Discord omits the embedded copy of the referenced
-message, the adapter fetches it over REST; failures are non-fatal and the
-turn proceeds without the quote.
+names. (Names render in quotes, collapsed to one line with brackets and
+quotes stripped; bot authors get a `(bot)` suffix. WhatsApp uses the same
+block shape, without the timestamp.) "Explain this" therefore works even in a
+fresh session with no conversation history. When Discord omits the embedded
+copy of the referenced message, the adapter fetches it over REST; failures
+are non-fatal and the turn proceeds without the quote.
 
 Threads (`gateway.discord.thread_mentions: true`): an addressed guild message
 in a text or announcement channel opens a public thread on that message

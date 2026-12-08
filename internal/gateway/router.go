@@ -1120,6 +1120,42 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 	r.replyFinal(ctx, adapter, msg.Target, replyText, msg.ID)
 }
 
+// collapseQuoteLine collapses every whitespace run (newlines included) to one
+// space, so sender-controlled quote text — captions, filenames, names — cannot
+// introduce line structure into the prompt.
+func collapseQuoteLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// quoteAuthorLabel renders the author part of the "[replying to ...]" line.
+// Named authors are wrapped in quotes so a display name can never be read as
+// one of the unquoted role phrases ("the bot", "someone") — a group member
+// whose WhatsApp push name is literally "the bot" still renders as a quoted
+// name. Brackets and quotes are stripped and the name is collapsed to one
+// line and clipped, so a remote-controlled name cannot inject prompt
+// structure into the block.
+func quoteAuthorLabel(quoted *QuotedMessage) string {
+	name := strings.Map(func(r rune) rune {
+		switch r {
+		case '[', ']', '"':
+			return -1
+		}
+		return r
+	}, quoted.Author)
+	name = clipRunes(collapseQuoteLine(name), 80)
+	if name == "" {
+		if quoted.Bot {
+			return "the bot"
+		}
+		return "someone"
+	}
+	label := `"` + name + `"`
+	if quoted.Bot {
+		label += " (bot)"
+	}
+	return label
+}
+
 // turnTextWithQuote prepends the message being replied to, so the agent can
 // resolve what the user's "this" or "it" points at even in a fresh session
 // with no conversation history. The adapter already truncated the quote.
@@ -1129,10 +1165,7 @@ func turnTextWithQuote(text string, quoted *QuotedMessage) string {
 	}
 	var b strings.Builder
 	b.WriteString("[replying to ")
-	b.WriteString(quoted.Author)
-	if quoted.Bot {
-		b.WriteString(" (bot)")
-	}
+	b.WriteString(quoteAuthorLabel(quoted))
 	if !quoted.Timestamp.IsZero() {
 		b.WriteString(" at ")
 		b.WriteString(quoted.Timestamp.UTC().Format("2006-01-02 15:04 UTC"))

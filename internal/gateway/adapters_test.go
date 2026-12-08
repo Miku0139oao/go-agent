@@ -998,6 +998,16 @@ func TestWhatsAppMentionDetection(t *testing.T) {
 		t.Fatal("own-LID mention metadata was not detected")
 	}
 
+	// Mention metadata rides on media messages' context info (captions), not
+	// only on extended text.
+	imageMeta := &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+		Caption:     proto.String("look at this"),
+		ContextInfo: &waE2E.ContextInfo{MentionedJID: []string{"886912345678@s.whatsapp.net"}},
+	}}
+	if !whatsAppMentioned(imageMeta, "look at this", own, ownLID) {
+		t.Fatal("image-caption mention metadata was not detected")
+	}
+
 	textOnly := conversationMessage("@886912345678 can you help?")
 	if !whatsAppMentioned(textOnly, "@886912345678 can you help?", own, ownLID) {
 		t.Fatal("textual @number was not detected")

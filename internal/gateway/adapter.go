@@ -60,10 +60,13 @@ type AudioAttachment struct {
 }
 
 // QuotedMessage is the message an incoming reply references (Discord's
-// message_reference), reduced to what the agent needs to understand what
-// "this" or "it" points at.
+// message_reference, WhatsApp's quote-reply context), reduced to what the
+// agent needs to understand what "this" or "it" points at.
 type QuotedMessage struct {
-	// Author is the quoted message's display name; AuthorID its user ID.
+	// Author is the quoted message's display name; AuthorID its user ID. The
+	// author may be empty when the platform cannot name it (an unresolvable
+	// WhatsApp participant, the account itself); the router then renders a
+	// role phrase instead of the name.
 	Author   string
 	AuthorID string
 	// Bot reports whether the quoted message was written by a bot (usually
@@ -72,7 +75,8 @@ type QuotedMessage struct {
 	// Text is the quoted content, already truncated for the prompt, plus an
 	// attachment summary when the message carried only or extra attachments.
 	Text string
-	// Timestamp is when the quoted message was sent, when known.
+	// Timestamp is when the quoted message was sent, when known. WhatsApp
+	// carries no timestamp for quoted messages, so it stays zero there.
 	Timestamp time.Time
 }
 
