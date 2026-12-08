@@ -401,6 +401,7 @@ var BuiltinToolNames = []string{
 	"skills_list", "skill_view", "skill_manage", "session_search",
 	"mcp_search", "mcp_describe", "mcp_call",
 	"vision_analyze", "delegate_task", "agent_manage", "cronjob_manage",
+	"send_message",
 }
 
 // KnownToolName reports whether name is a standard tool or an MCP tool name
@@ -1085,6 +1086,13 @@ type GatewayConfig struct {
 	// Outbox persists final answers and cron/webhook deliveries and retries
 	// them across restarts.
 	Outbox OutboxConfig `yaml:"outbox"`
+	// SendTargets lists the destinations the agent's send_message tool may
+	// address beyond the chat a session is talking in. Each entry is either a
+	// "platform:chat_id" scalar or a mapping with platform, chat_id and
+	// optional label/use_for hints (see SendTargetConfig). The current chat
+	// is always allowed; every other destination must appear here. Cron agent
+	// runs have no current chat, so they can send only to these targets.
+	SendTargets []SendTargetConfig `yaml:"send_targets,omitempty"`
 
 	// MultiplexProfiles enables profile routing: chats matched by
 	// profile_routes are served by that profile's own home. Unset means on;
@@ -1099,6 +1107,64 @@ type GatewayConfig struct {
 	ProfileRoutes []ProfileRoute `yaml:"profile_routes,omitempty"`
 	// ScaleToZero tunes lazy profile loading and idle unloading.
 	ScaleToZero ScaleToZeroConfig `yaml:"scale_to_zero,omitempty"`
+}
+
+// SendTargetConfig is one gateway.send_targets destination. In YAML it may be
+// written as a plain "platform:chat_id" scalar or as a mapping:
+//
+//	gateway:
+//	  send_targets:
+//	    - "discord:123456789012345678"
+//	    - platform: whatsapp
+//	      chat_id: 886912345678@s.whatsapp.net
+//	      label: 我自己
+//	      use_for: personal reminders and anything private
+//
+// Label is a short human name the model can address with the send_message
+// tool's "to" argument; UseFor tells the model when the destination is the
+// right one, so platform/chat choice is a semantic decision rather than an ID
+// lookup.
+type SendTargetConfig struct {
+	Platform string `yaml:"platform"`
+	ChatID   string `yaml:"chat_id"`
+	Label    string `yaml:"label,omitempty"`
+	UseFor   string `yaml:"use_for,omitempty"`
+}
+
+// UnmarshalYAML accepts the scalar form ("discord:123") as well as the mapping
+// form. The mapping is validated strictly here: yaml.Node.Decode builds a
+// fresh decoder without the config's KnownFields setting, so unknown keys are
+// rejected explicitly instead of being silently dropped.
+func (t *SendTargetConfig) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode {
+		var s string
+		if err := node.Decode(&s); err != nil {
+			return err
+		}
+		platform, chatID, ok := strings.Cut(strings.TrimSpace(s), ":")
+		if !ok || strings.TrimSpace(platform) == "" || strings.TrimSpace(chatID) == "" {
+			return fmt.Errorf("gateway.send_targets entry %q must be platform:chat_id", s)
+		}
+		t.Platform, t.ChatID = strings.TrimSpace(platform), strings.TrimSpace(chatID)
+		return nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return errors.New("gateway.send_targets entry must be a \"platform:chat_id\" string or a mapping with platform and chat_id")
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		switch node.Content[i].Value {
+		case "platform", "chat_id", "label", "use_for":
+		default:
+			return fmt.Errorf("gateway.send_targets entry: unknown key %q", node.Content[i].Value)
+		}
+	}
+	type plain SendTargetConfig
+	var p plain
+	if err := node.Decode(&p); err != nil {
+		return err
+	}
+	*t = SendTargetConfig(p)
+	return nil
 }
 
 // OutboxConfig controls the gateway delivery outbox. Zero values select the
@@ -1945,6 +2011,28 @@ func (c *Config) Validate() error {
 	if err := c.Gateway.Outbox.validate(); err != nil {
 		return err
 	}
+	labels := make(map[string]string, len(c.Gateway.SendTargets))
+	for _, target := range c.Gateway.SendTargets {
+		platform := strings.TrimSpace(target.Platform)
+		chatID := strings.TrimSpace(target.ChatID)
+		if platform == "" || chatID == "" {
+			return fmt.Errorf("config: gateway.send_targets entries need both a platform and a chat_id (got %q and %q)", target.Platform, target.ChatID)
+		}
+		switch strings.ToLower(platform) {
+		case "discord", "whatsapp":
+		default:
+			return fmt.Errorf("config: gateway.send_targets platform %q is unknown (want discord or whatsapp)", target.Platform)
+		}
+		label := strings.TrimSpace(target.Label)
+		if label == "" {
+			continue
+		}
+		lower := strings.ToLower(label)
+		if prev, ok := labels[lower]; ok {
+			return fmt.Errorf("config: gateway.send_targets label %q is used by both %s and %s:%s", label, prev, platform, chatID)
+		}
+		labels[lower] = platform + ":" + chatID
+	}
 	if c.Gateway.SessionResetSeconds < 0 {
 		return errors.New("config: gateway.session_reset_seconds must not be negative")
 	}
@@ -2321,6 +2409,17 @@ func DefaultYAML() string {
 	b.WriteString("#   max_backoff_secs cap for the exponential backoff (default 1800)\n")
 	b.WriteString("#   max_attempts     row becomes terminal after this many attempts (default 8)\n")
 	b.WriteString("#   max_age_hours    expiry and terminal-row retention (default 24)\n\n")
+	b.WriteString("# gateway.send_targets lists the destinations the agent's send_message\n")
+	b.WriteString("# tool may address beyond the chat it is talking in. Entries are either\n")
+	b.WriteString("# platform:chat_id strings or mappings with an optional label (which the\n")
+	b.WriteString("# model can address with to) and a use_for hint (when to pick it).\n")
+	b.WriteString("# The current chat is always allowed; cron agent runs have no current\n")
+	b.WriteString("# chat and can send only to these targets.\n")
+	b.WriteString("#   - \"discord:123456789012345678\"\n")
+	b.WriteString("#   - platform: whatsapp\n")
+	b.WriteString("#     chat_id: 886912345678@s.whatsapp.net\n")
+	b.WriteString("#     label: 我自己\n")
+	b.WriteString("#     use_for: personal reminders\n\n")
 	b.WriteString("# auxiliary.btw routes the /btw side-question command to another\n")
 	b.WriteString("# provider/model. Setting it sends recent chat text to that provider;\n")
 	b.WriteString("# empty fields fall back to the main provider/model.\n\n")

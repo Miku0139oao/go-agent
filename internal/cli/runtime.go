@@ -122,11 +122,25 @@ type Runtime struct {
 	runnerMu sync.Mutex
 	runners  []*agent.SessionRunner
 
+	// gatewaySendTools, when set, supplies per-session tools that need the
+	// gateway's live platform adapters (send_message). Only the gateway
+	// command installs it; standalone TUI/ACP processes have no adapters and
+	// leave it nil. It is set once at startup before any session runs.
+	gatewaySendTools func(workDir string) []tools.Tool
+
 	// closeMu guards closed, making Close idempotent: commands defer Close
 	// and the gateway's shutdown path also closes explicitly with its own
 	// deadline.
 	closeMu sync.Mutex
 	closed  bool
+}
+
+// SetGatewaySendToolProvider installs the provider for gateway-backed send
+// tools. The gateway command sets it after its adapters are registered; with
+// no provider, sessions simply lack the tool (a CLI session could not send
+// anyway).
+func (rt *Runtime) SetGatewaySendToolProvider(f func(workDir string) []tools.Tool) {
+	rt.gatewaySendTools = f
 }
 
 func (rt *Runtime) addWarning(msg string) {
@@ -335,9 +349,9 @@ func LoadRuntime(ctx context.Context, opts RuntimeOptions) (*Runtime, error) {
 		// Honest capability reporting: SSH ships terminal-only until file I/O
 		// runs through the backend (audit #9).
 		if cfg.Sandbox.SSH.AllowUnconfinedFileTools {
-			rt.addWarning("sandbox.backend=ssh: terminal commands run on " + cfg.Sandbox.SSH.Host + "; the file tools and vision_analyze operate on THIS host's workspace (NOT the remote files) and are not a confinement boundary; run_go and process_manage are unavailable; cron scripts, hooks, send_media and MCP servers still execute on this host")
+			rt.addWarning("sandbox.backend=ssh: terminal commands run on " + cfg.Sandbox.SSH.Host + "; the file tools and vision_analyze operate on THIS host's workspace (NOT the remote files) and are not a confinement boundary; run_go and process_manage are unavailable; cron scripts, hooks, send_media, send_message and MCP servers still execute on this host")
 		} else {
-			rt.addWarning("sandbox.backend=ssh: terminal commands run on " + cfg.Sandbox.SSH.Host + "; file tools and vision_analyze are disabled until file I/O runs through the backend (audit #9); run_go and process_manage are unavailable; cron scripts, hooks, send_media and MCP servers still execute on this host")
+			rt.addWarning("sandbox.backend=ssh: terminal commands run on " + cfg.Sandbox.SSH.Host + "; file tools and vision_analyze are disabled until file I/O runs through the backend (audit #9); run_go and process_manage are unavailable; cron scripts, hooks, send_media, send_message and MCP servers still execute on this host")
 		}
 	}
 	rt.SkillsManager = skills.NewManager(paths.SkillsDir, rt.SkillsLoader)
@@ -1537,7 +1551,19 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		return holder.SessionID()
 	}
 
-	registry, pm, agentJobs, err := rt.BuildRegistry(workDir, provider, model, guard, excludeSessionID, opts.ExtraTools, allowedTools, allowDangerous)
+	// Gateway-backed tools (send_message) need the live platform adapters,
+	// so only a process that installed the provider has them. They merge
+	// into the session extras and pass the same allow-list filter below, so
+	// restricted sessions (webhook, cron) only see them when their policy
+	// names the tool.
+	extra := opts.ExtraTools
+	if rt.gatewaySendTools != nil {
+		if gatewayTools := rt.gatewaySendTools(workDir); len(gatewayTools) > 0 {
+			extra = append(append([]tools.Tool(nil), opts.ExtraTools...), gatewayTools...)
+		}
+	}
+
+	registry, pm, agentJobs, err := rt.BuildRegistry(workDir, provider, model, guard, excludeSessionID, extra, allowedTools, allowDangerous)
 	if err != nil {
 		return nil, err
 	}

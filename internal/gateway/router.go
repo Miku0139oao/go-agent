@@ -368,6 +368,63 @@ func (r *Router) supportsMedia(platform string) bool {
 	return ok
 }
 
+// mediaLimitFor reports platform's per-kind attachment byte limit, falling
+// back to the hard cap when the adapter declares none.
+func (r *Router) mediaLimitFor(platform string, kind MediaKind) int64 {
+	if adapter, ok := r.Adapter(platform); ok {
+		if lim, ok := adapter.(MediaLimitAdapter); ok {
+			if n := lim.MaxMediaBytes(kind); n > 0 {
+				return n
+			}
+		}
+	}
+	return MaxOutboundMediaBytes
+}
+
+// sendMessageToolFor returns the send_message tool for a chat session: it may
+// send to the chat itself and to any gateway.send_targets destination.
+func (r *Router) sendMessageToolFor(ch *chatState, res *Resources) tools.Tool {
+	if len(r.adapterList()) == 0 {
+		return nil
+	}
+	var allowed []config.SendTargetConfig
+	if cfg := r.configFor(res); cfg != nil {
+		allowed = cfg.Gateway.SendTargets
+	}
+	return newSendMessageTool(sendMessageConfig{
+		workDir: res.WorkingDir,
+		current: &Target{Platform: ch.platform, ChatID: ch.chatID},
+		allowed: allowed,
+		adapter: r.Adapter,
+		limit:   r.mediaLimitFor,
+		logf:    r.logf,
+	})
+}
+
+// GatewaySendTools returns the send tools a session outside the chat router
+// (cron agent turns in this process) may use. Such a session has no current
+// chat, so every target must be a gateway.send_targets entry; with none
+// configured there is nothing the tool could do, so it is omitted entirely.
+func (r *Router) GatewaySendTools(workDir string) []tools.Tool {
+	if len(r.adapterList()) == 0 {
+		return nil
+	}
+	var allowed []config.SendTargetConfig
+	if cfg := r.configFor(&r.primary); cfg != nil {
+		allowed = cfg.Gateway.SendTargets
+	}
+	if len(allowed) == 0 {
+		return nil
+	}
+	return []tools.Tool{newSendMessageTool(sendMessageConfig{
+		workDir: workDir,
+		allowed: allowed,
+		adapter: r.Adapter,
+		limit:   r.mediaLimitFor,
+		logf:    r.logf,
+	})}
+}
+
 // mediaToolFor returns the chat-bound send_media tool, or nil when the
 // adapter cannot send media.
 func (r *Router) mediaToolFor(ch *chatState) tools.Tool {
@@ -382,12 +439,7 @@ func (r *Router) mediaToolFor(ch *chatState) tools.Tool {
 	return newSendMediaTool(sendMediaConfig{
 		workDir: r.resourcesFor(ch).WorkingDir,
 		limit: func(kind MediaKind) int64 {
-			if lim, ok := adapter.(MediaLimitAdapter); ok {
-				if n := lim.MaxMediaBytes(kind); n > 0 {
-					return n
-				}
-			}
-			return MaxOutboundMediaBytes
+			return r.mediaLimitFor(ch.platform, kind)
 		},
 		send: func(ctx context.Context, m OutboundMedia) error {
 			target := ch.currentTarget()
@@ -2230,6 +2282,11 @@ func (r *Router) buildRegistry(ch *chatState, res *Resources, provider llm.Provi
 	// The chat-bound media tool must be present even when subagents are
 	// disabled (MaxDepth <= 0 returns early below), so register it first.
 	if tool := r.mediaToolFor(ch); tool != nil {
+		registry.Register(tool)
+	}
+	// send_message widens that to multi-message, multi-attachment batches
+	// and to the operator-configured gateway.send_targets destinations.
+	if tool := r.sendMessageToolFor(ch, res); tool != nil {
 		registry.Register(tool)
 	}
 	// vision_analyze: analyze image files or URLs with this session's model.

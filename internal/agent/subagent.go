@@ -28,15 +28,16 @@ const (
 
 // Tools a subagent never receives: memory and cron management mutate shared,
 // long-lived state, delegate_task is re-added only while recursion budget
-// remains, and send_media is bound to the parent chat (a child's isolated
+// remains, and the send tools are bound to the parent chat (a child's isolated
 // worktree output could otherwise be pushed to the human behind the session).
 const (
-	excludedToolMemory    = "memory"
-	excludedToolCron      = "cronjob_manage"
-	excludedToolDelegate  = "delegate_task"
-	excludedToolProcess   = "process_manage"
-	excludedToolAgents    = "agent_manage"
-	excludedToolSendMedia = tools.SendMediaToolName
+	excludedToolMemory      = "memory"
+	excludedToolCron        = "cronjob_manage"
+	excludedToolDelegate    = "delegate_task"
+	excludedToolProcess     = "process_manage"
+	excludedToolAgents      = "agent_manage"
+	excludedToolSendMedia   = tools.SendMediaToolName
+	excludedToolSendMessage = tools.SendMessageToolName
 )
 
 // SubagentConfig configures delegation.
@@ -166,7 +167,7 @@ func (r *SubagentRunner) RunTasks(ctx context.Context, tasks []tools.DelegateTas
 // remains.
 func (r *SubagentRunner) childRegistry() *tools.Registry {
 	childDepth := r.currentDepth + 1
-	exclude := []string{excludedToolMemory, excludedToolCron, excludedToolProcess, excludedToolAgents, excludedToolSendMedia}
+	exclude := []string{excludedToolMemory, excludedToolCron, excludedToolProcess, excludedToolAgents, excludedToolSendMedia, excludedToolSendMessage}
 	recursionAllowed := childDepth < r.cfg.MaxDepth
 	if !recursionAllowed {
 		exclude = append(exclude, excludedToolDelegate)
