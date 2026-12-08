@@ -280,6 +280,10 @@ type WhatsAppAdapter struct {
 	audioDownload func(ctx context.Context, msg *waE2E.AudioMessage) ([]byte, error)
 	// lidAliases overrides client.Store.LIDs for tests.
 	lidAliases lidAliasStore
+	// contactDisplayName overrides the device contact-store lookup quoted
+	// authors are resolved through, for tests. It returns the saved
+	// (address-book) name and the remote (push) name.
+	contactDisplayName func(ctx context.Context, jid types.JID) (saved, remote string)
 
 	sentMu  sync.Mutex
 	sentIDs map[string]struct{}
@@ -652,15 +656,6 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 			images = append(images, a.downloadWhatsAppSticker(ctx, sticker, stickerMIME)...)
 		}
 	}
-	if quoted := whatsAppQuotedContext(evt.Message, ownJID, ownLID); quoted != "" {
-		// A quote-reply carries its target in contextInfo; without this the
-		// agent sees only "what about this?" with no referent.
-		if strings.TrimSpace(text) == "" {
-			text = quoted
-		} else {
-			text = quoted + "\n" + strings.TrimSpace(text)
-		}
-	}
 	if audioMIME, ok := eligibleWhatsAppAudio(evt.Message); ok {
 		if note := a.transcribeWhatsAppAudio(ctx, evt.Message.GetAudioMessage(), audioMIME); note != "" {
 			if strings.TrimSpace(text) == "" {
@@ -703,6 +698,11 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 	if timestamp.IsZero() {
 		timestamp = time.Now()
 	}
+	// Quote-reply context: the router frames the quoted message into the turn
+	// (author, body, "[my reply]") so "what about this?" has a referent even
+	// in a fresh session. Built after the approval check above, so a quoted
+	// "approve" still resolves instead of starting a turn.
+	quoted := a.whatsAppQuotedMessage(ctx, evt.Message, ownJID, ownLID)
 	cb(ctx, IncomingMessage{
 		ID:           msgID,
 		Target:       target,
@@ -712,6 +712,7 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 		IsMentioned:  whatsAppMentioned(evt.Message, text, ownJID, ownLID),
 		Timestamp:    timestamp,
 		Images:       images,
+		Quoted:       quoted,
 		RouteChatIDs: a.routeCandidates(ctx, info.Chat, chatAlias),
 		RouteUserIDs: a.routeCandidates(ctx, info.Sender, alt),
 	})
@@ -731,17 +732,18 @@ func whatsAppMentioned(msg *waE2E.Message, text string, ownPN, ownLID types.JID)
 	if len(users) == 0 {
 		return false
 	}
-	if ext := msg.GetExtendedTextMessage(); ext != nil {
-		if ci := ext.GetContextInfo(); ci != nil {
-			for _, raw := range ci.GetMentionedJID() {
-				jid, ok := normalizeWhatsAppJID(raw)
-				if !ok {
-					continue
-				}
-				for _, user := range users {
-					if jid.User == user {
-						return true
-					}
+	// Mention metadata rides on the context info of whatever message kind
+	// carries the caption — an image or document caption mentions the account
+	// exactly like plain text does.
+	if ci := whatsAppContextInfo(msg); ci != nil {
+		for _, raw := range ci.GetMentionedJID() {
+			jid, ok := normalizeWhatsAppJID(raw)
+			if !ok {
+				continue
+			}
+			for _, user := range users {
+				if jid.User == user {
+					return true
 				}
 			}
 		}
@@ -1087,72 +1089,213 @@ func whatsAppContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
 	return msg.GetDocumentMessage().GetContextInfo()
 }
 
-// whatsAppQuotedSnippet renders the interesting part of a quoted message:
-// its text, an image caption, or a bracketed placeholder for media.
-func whatsAppQuotedSnippet(msg *waE2E.Message) string {
-	if msg == nil {
-		return ""
-	}
-	if conv := strings.TrimSpace(msg.GetConversation()); conv != "" {
-		return conv
-	}
-	if ext := msg.GetExtendedTextMessage(); ext != nil {
-		if text := strings.TrimSpace(ext.GetText()); text != "" {
-			return text
+// whatsappQuotedRunes bounds the quoted body carried into the prompt. A quote
+// only has to resolve the reply's "this", so the block stays short.
+const whatsappQuotedRunes = 400
+
+// unwrapWhatsAppQuotedMessage strips the FutureProofMessage envelopes
+// (disappearing-chat, view-once, document-with-caption, edited, ...) around a
+// quoted message. whatsmeow unwraps the top-level event but not the quoted
+// copy nested in the context info, and envelopes can nest, so unwrap until
+// nothing changes.
+func unwrapWhatsAppQuotedMessage(msg *waE2E.Message) *waE2E.Message {
+	for i := 0; msg != nil && i < 8; i++ {
+		next := events.UnwrapMessage(msg)
+		if next == nil {
+			return nil
 		}
-	}
-	if img := msg.GetImageMessage(); img != nil {
-		if caption := strings.TrimSpace(img.GetCaption()); caption != "" {
-			return caption
+		if next == msg {
+			break
 		}
-		return "[image]"
+		msg = next
 	}
-	if msg.GetStickerMessage() != nil {
-		return "[sticker]"
-	}
-	if msg.GetAudioMessage() != nil {
-		return "[audio]"
-	}
-	if msg.GetVideoMessage() != nil {
-		return "[video]"
-	}
-	if doc := msg.GetDocumentMessage(); doc != nil {
-		if name := strings.TrimSpace(doc.GetFileName()); name != "" {
-			return "[document: " + name + "]"
-		}
-		return "[document]"
-	}
-	return ""
+	return msg
 }
 
-// whatsAppQuotedContext renders a quote-reply's target as a one-line note the
-// agent can interpret, so "this" and "that" in the reply have a referent.
-// WhatsApp usually embeds the quoted message; without it only the fact that
-// this is a reply is recorded.
-func whatsAppQuotedContext(msg *waE2E.Message, ownJID, ownLID types.JID) string {
+// whatsAppQuotedBody renders a quoted message: body is its text or caption,
+// marker a bracketed note naming the kind ("[image]", "[document: name]", ...)
+// so the agent knows the quote was not plain text. Both are empty when the
+// kind is not one this adapter renders; the caller distinguishes that from a
+// genuinely absent quoted message via the context info itself.
+func whatsAppQuotedBody(msg *waE2E.Message) (body, marker string) {
+	if msg == nil {
+		return "", ""
+	}
+	switch {
+	case strings.TrimSpace(msg.GetConversation()) != "":
+		return msg.GetConversation(), ""
+	case msg.GetExtendedTextMessage() != nil:
+		return msg.GetExtendedTextMessage().GetText(), ""
+	case msg.GetImageMessage() != nil:
+		return msg.GetImageMessage().GetCaption(), "[image]"
+	case msg.GetStickerMessage() != nil:
+		return "", "[sticker]"
+	case msg.GetAudioMessage() != nil:
+		return "", "[audio]"
+	case msg.GetVideoMessage() != nil:
+		return msg.GetVideoMessage().GetCaption(), "[video]"
+	case msg.GetPtvMessage() != nil:
+		return msg.GetPtvMessage().GetCaption(), "[video note]"
+	case msg.GetDocumentMessage() != nil:
+		doc := msg.GetDocumentMessage()
+		marker = "[document]"
+		if name := collapseQuoteLine(doc.GetFileName()); name != "" {
+			marker = "[document: " + clipRunes(name, 80) + "]"
+		}
+		return doc.GetCaption(), marker
+	case msg.GetLocationMessage() != nil:
+		return msg.GetLocationMessage().GetName(), "[location]"
+	case msg.GetLiveLocationMessage() != nil:
+		return msg.GetLiveLocationMessage().GetCaption(), "[live location]"
+	case msg.GetContactMessage() != nil:
+		return msg.GetContactMessage().GetDisplayName(), "[contact]"
+	case msg.GetContactsArrayMessage() != nil:
+		return "", "[contacts]"
+	case msg.GetPollCreationMessage() != nil || msg.GetPollCreationMessageV2() != nil || msg.GetPollCreationMessageV3() != nil:
+		name := msg.GetPollCreationMessage().GetName()
+		if name == "" {
+			name = msg.GetPollCreationMessageV2().GetName()
+		}
+		if name == "" {
+			name = msg.GetPollCreationMessageV3().GetName()
+		}
+		return name, "[poll]"
+	case msg.GetEventMessage() != nil:
+		return msg.GetEventMessage().GetName(), "[event]"
+	case msg.GetProtocolMessage() != nil:
+		return "", "[deleted message]"
+	}
+	return "", ""
+}
+
+// whatsAppQuotedText composes a quoted message into the one-line text the
+// prompt carries. The kind marker is appended after the body is clipped, so a
+// long caption can never truncate the media note away.
+func whatsAppQuotedText(msg *waE2E.Message) string {
+	body, marker := whatsAppQuotedBody(msg)
+	body = collapseQuoteLine(body)
+	if marker == "" {
+		return clipRunes(body, whatsappQuotedRunes)
+	}
+	body = clipRunes(body, whatsappQuotedRunes-len([]rune(marker))-2)
+	if body == "" {
+		return marker
+	}
+	return body + " " + marker
+}
+
+// whatsAppQuotedMessage extracts the message a quote-reply answers. WhatsApp
+// embeds the quoted message (or at least its author and stanza ID) in the
+// message's context info; when only the stanza ID survives — the body was
+// elided for an old or forwarded message — the block still records that this
+// is a reply, because WhatsApp offers no history API to fetch the original.
+// The author is resolved from the device's contact store, falling back to the
+// phone number (or LID number) so a group reply still says whom it answers.
+func (a *WhatsAppAdapter) whatsAppQuotedMessage(ctx context.Context, msg *waE2E.Message, ownPN, ownLID types.JID) *QuotedMessage {
 	info := whatsAppContextInfo(msg)
 	if info == nil {
-		return ""
+		return nil
 	}
-	snippet := strings.Join(strings.Fields(whatsAppQuotedSnippet(info.GetQuotedMessage())), " ")
-	if snippet == "" {
-		if strings.TrimSpace(info.GetStanzaID()) == "" {
-			return ""
+	raw := info.GetQuotedMessage()
+	body := whatsAppQuotedText(unwrapWhatsAppQuotedMessage(raw))
+	switch {
+	case body != "":
+	case raw != nil:
+		// Embedded, but of a kind this adapter does not render (an album, a
+		// future message type): say a message was quoted rather than claiming
+		// the quote did not arrive.
+		body = "[message]"
+	case strings.TrimSpace(info.GetStanzaID()) != "":
+		body = "(the quoted message was not included)"
+	default:
+		return nil
+	}
+	quoted := &QuotedMessage{Text: body}
+	if p, err := types.ParseJID(strings.TrimSpace(info.GetParticipant())); err == nil && p.User != "" {
+		if sameJID(p, ownPN) || sameJID(p, ownLID) {
+			// The account's own messages: the agent's earlier answers, or the
+			// owner's messages from another linked device — WhatsApp cannot
+			// tell those apart, and the account's push name is the owner's,
+			// not the bot's, so the router renders the role phrase instead.
+			quoted.Bot = true
+			return quoted
 		}
-		return "[replying to an earlier message]"
+		quoted.AuthorID, quoted.Author = a.whatsAppParticipant(ctx, p)
 	}
-	if r := []rune(snippet); len(r) > 400 {
-		snippet = string(r[:399]) + "…"
-	}
-	target := "a message"
-	if p, err := types.ParseJID(info.GetParticipant()); err == nil && p.User != "" {
-		if sameJID(p, ownJID) || sameJID(p, ownLID) {
-			target = "the bot's message"
-		} else {
-			target = "the user's message"
+	return quoted
+}
+
+// whatsAppParticipant resolves a quoted author to its canonical JID string and
+// the most recognizable name. A name the owner saved in their address book
+// wins over any push name and is looked up across the LID/PN mapping (the
+// saved name lives on the phone-number entry while group quotes often name the
+// LID). Without a saved name the push name is used; without any name, the
+// phone number — never the opaque LID number when the mapping is known.
+func (a *WhatsAppAdapter) whatsAppParticipant(ctx context.Context, p types.JID) (authorID, author string) {
+	p = p.ToNonAD()
+	authorID = p.String()
+	candidates := []types.JID{p}
+	if store := a.lidStoreNow(); store != nil {
+		switch p.Server {
+		case types.HiddenUserServer:
+			if pn, err := store.GetPNForLID(ctx, p); err == nil && pn.User != "" {
+				candidates = append(candidates, pn.ToNonAD())
+			}
+		case types.DefaultUserServer:
+			if lid, err := store.GetLIDForPN(ctx, p); err == nil && lid.User != "" {
+				candidates = append(candidates, lid.ToNonAD())
+			}
 		}
 	}
-	return "[replying to " + target + ": \"" + snippet + "\"]"
+	var remote string
+	for _, cand := range candidates {
+		saved, push := a.whatsAppContactNames(ctx, cand)
+		if saved != "" {
+			return authorID, saved
+		}
+		if remote == "" {
+			remote = push
+		}
+	}
+	if remote != "" {
+		return authorID, remote
+	}
+	for _, cand := range candidates {
+		if isPhoneJID(cand) {
+			return authorID, cand.User
+		}
+	}
+	return authorID, p.User
+}
+
+// whatsAppContactNames resolves one JID to the names the device store knows:
+// saved is the owner's address-book name (FullName, then FirstName), remote
+// the name the account presents to everyone (PushName, then BusinessName).
+// contactDisplayName overrides the lookup in tests.
+func (a *WhatsAppAdapter) whatsAppContactNames(ctx context.Context, jid types.JID) (saved, remote string) {
+	a.mu.Lock()
+	lookup := a.contactDisplayName
+	client := a.client
+	a.mu.Unlock()
+	if lookup != nil {
+		return lookup(ctx, jid)
+	}
+	if client == nil || client.Store == nil || client.Store.Contacts == nil {
+		return "", ""
+	}
+	info, err := client.Store.Contacts.GetContact(ctx, jid)
+	if err != nil || !info.Found {
+		return "", ""
+	}
+	saved = strings.TrimSpace(info.FullName)
+	if saved == "" {
+		saved = strings.TrimSpace(info.FirstName)
+	}
+	remote = strings.TrimSpace(info.PushName)
+	if remote == "" {
+		remote = strings.TrimSpace(info.BusinessName)
+	}
+	return saved, remote
 }
 
 // eligibleWhatsAppImage reports whether msg carries an image worth downloading:
