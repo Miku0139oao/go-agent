@@ -3,8 +3,11 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -103,5 +106,113 @@ func TestRouterDeliverFilesValidation(t *testing.T) {
 	}
 	if err := r.DeliverFiles(context.Background(), "discord", "", "m", []string{p}); err == nil {
 		t.Fatal("empty target accepted")
+	}
+}
+
+// flakyMediaAdapter fails a fixed number of leading SendMedia calls so tests
+// can pin what happens to the caption when the first attachment fails.
+type flakyMediaAdapter struct {
+	*mediaMockAdapter
+
+	mu     sync.Mutex
+	failAt int
+}
+
+func (a *flakyMediaAdapter) SendMedia(ctx context.Context, target Target, media OutboundMedia) error {
+	a.mu.Lock()
+	fail := a.failAt > 0
+	if fail {
+		a.failAt--
+	}
+	a.mu.Unlock()
+	if fail {
+		return errors.New("upload refused")
+	}
+	return a.mediaMockAdapter.SendMedia(ctx, target, media)
+}
+
+// deliverFilesFixture writes PNG files into a fresh router's working dir.
+func deliverFilesFixture(t *testing.T, adapter Adapter) (*Router, string) {
+	t.Helper()
+	f := newRouterFixture(t)
+	return f.makeRouterWith(adapter, 0), f.workingDir
+}
+
+func writeDeliverable(t *testing.T, dir, name string, data []byte) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	return p
+}
+
+// TestRouterDeliverFilesCaptionOnlyOnFirst pins the caption policy: the
+// message text rides on the first delivered attachment only. Stamping every
+// file delivered the same text once per file (a 2-file push arrived as three
+// copies of the message).
+func TestRouterDeliverFilesCaptionOnlyOnFirst(t *testing.T) {
+	media := newMediaMockAdapter("whatsapp")
+	r, dir := deliverFilesFixture(t, media)
+	png := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("c"), 256)...)
+	first := writeDeliverable(t, dir, "chart.png", png)
+	second := writeDeliverable(t, dir, "table.png", png)
+
+	if err := r.DeliverFiles(context.Background(), "whatsapp", "chat-caption", "Daily report", []string{first, second}); err != nil {
+		t.Fatalf("DeliverFiles: %v", err)
+	}
+	calls := media.mediaCalls()
+	if len(calls) != 2 {
+		t.Fatalf("sent %d attachments, want 2", len(calls))
+	}
+	if calls[0].media.Caption != "Daily report" {
+		t.Fatalf("first caption = %q, want the message text", calls[0].media.Caption)
+	}
+	if calls[1].media.Caption != "" {
+		t.Fatalf("second caption = %q, want empty (text must not repeat per file)", calls[1].media.Caption)
+	}
+}
+
+// TestRouterDeliverFilesCaptionMovesPastSkippedFile pins that a validation
+// skip before the first delivery does not lose the caption.
+func TestRouterDeliverFilesCaptionMovesPastSkippedFile(t *testing.T) {
+	media := newMediaMockAdapter("whatsapp")
+	r, dir := deliverFilesFixture(t, media)
+	env := writeDeliverable(t, dir, ".env", []byte("SECRET=1"))
+	png := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("s"), 256)...)
+	valid := writeDeliverable(t, dir, "ok.png", png)
+
+	if err := r.DeliverFiles(context.Background(), "whatsapp", "chat", "Report attached", []string{env, valid}); err != nil {
+		t.Fatalf("DeliverFiles: %v", err)
+	}
+	calls := media.mediaCalls()
+	if len(calls) != 1 {
+		t.Fatalf("sent %d attachments, want 1", len(calls))
+	}
+	if calls[0].media.Caption != "Report attached" {
+		t.Fatalf("caption = %q, want the message text on the first delivered file", calls[0].media.Caption)
+	}
+}
+
+// TestRouterDeliverFilesCaptionMovesPastFailedSend pins that a failed first
+// send keeps the caption for the next file, and the failure is still reported.
+func TestRouterDeliverFilesCaptionMovesPastFailedSend(t *testing.T) {
+	base := newMediaMockAdapter("whatsapp")
+	adapter := &flakyMediaAdapter{mediaMockAdapter: base, failAt: 1}
+	r, dir := deliverFilesFixture(t, adapter)
+	png := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("f"), 256)...)
+	first := writeDeliverable(t, dir, "a.png", png)
+	second := writeDeliverable(t, dir, "b.png", png)
+
+	err := r.DeliverFiles(context.Background(), "whatsapp", "chat", "Report attached", []string{first, second})
+	if err == nil || !strings.Contains(err.Error(), "upload refused") {
+		t.Fatalf("error = %v, want the failed upload reported", err)
+	}
+	calls := base.mediaCalls()
+	if len(calls) != 1 {
+		t.Fatalf("delivered %d attachments, want the one that succeeded", len(calls))
+	}
+	if calls[0].media.Caption != "Report attached" {
+		t.Fatalf("caption = %q, want the message text on the first delivered file", calls[0].media.Caption)
 	}
 }

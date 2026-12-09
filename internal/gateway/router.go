@@ -701,9 +701,11 @@ func (r *Router) Deliver(ctx context.Context, platform, targetChatID, message st
 // text message stays the scheduler's business (it was already delivered, with
 // outbox retries); files are sent directly, never persisted: an outbox row
 // cannot hold bytes, replaying an absolute path after a restart is unsafe, and
-// the spill/media retention sweeps delete old files anyway. Every validation
-// failure skips one file and logs; the caller treats the whole call as
-// best-effort.
+// the spill/media retention sweeps delete old files anyway. Only the first
+// successfully delivered attachment carries the message text as its caption;
+// repeating it on every file would deliver the same text once per file. Every
+// validation failure skips one file and logs; the caller treats the whole call
+// as best-effort.
 func (r *Router) DeliverFiles(ctx context.Context, platform, targetChatID, message string, files []string) error {
 	platform = strings.TrimSpace(platform)
 	if platform == "" {
@@ -747,7 +749,12 @@ func (r *Router) DeliverFiles(ctx context.Context, platform, targetChatID, messa
 			r.logf("gateway: deliver files: %s skipped: per-run attachment budget", m.Filename)
 			continue
 		}
-		m.Caption = caption
+		// The caption belongs to the first attachment that actually goes out:
+		// sent counts deliveries, so a skipped or failed earlier file leaves
+		// the caption for the next one, and later files go out bare.
+		if sent == 0 {
+			m.Caption = caption
+		}
 		sendCtx, cancel := context.WithTimeout(ctx, DefaultMediaSendTimeout)
 		err = media.SendMedia(sendCtx, target, m)
 		cancel()
