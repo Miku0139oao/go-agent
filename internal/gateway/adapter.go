@@ -82,13 +82,17 @@ type QuotedMessage struct {
 
 // IncomingMessage is one message that passed the adapter's allowlist.
 type IncomingMessage struct {
-	ID          string
-	Target      Target
-	Text        string
-	IsDM        bool
-	IsSelfChat  bool
-	IsMentioned bool
-	Timestamp   time.Time
+	ID     string
+	Target Target
+	// ParticipantJID is the platform-native author identity when it differs
+	// from Target.UserID (WhatsApp: the raw sender JID, a LID in LID-addressed
+	// groups, where UserID is canonicalized to the phone number).
+	ParticipantJID string
+	Text           string
+	IsDM           bool
+	IsSelfChat     bool
+	IsMentioned    bool
+	Timestamp      time.Time
 	// Images holds the downloaded image attachments of the message, at most
 	// MaxImagesPerMessage, each at most MaxImageBytesPerFile.
 	Images []ImageAttachment
@@ -149,6 +153,51 @@ type EditableAdapter interface {
 // message and do not split the text.
 type ReplyAdapter interface {
 	SendTextReply(ctx context.Context, target Target, replyTo, text string) error
+}
+
+// TextOptions carries the optional outbound decorations of one send_message
+// entry: a quoted reply and WhatsApp mention metadata.
+type TextOptions struct {
+	// ReplyTo is the platform message id to reply to. ReplyAuthor is the
+	// replied message's author JID, needed by WhatsApp to key the quote;
+	// Discord ignores it.
+	ReplyTo     string
+	ReplyAuthor string
+	// Mentions lists the WhatsApp user JIDs whose "@number" tokens in the text
+	// should render as real mentions. Discord ignores the list (it pings
+	// through inline <@id> tokens under the gateway mention policy).
+	Mentions []string
+}
+
+// OptionsTextAdapter is an optional adapter capability: sending text with a
+// quoted reply and/or mention metadata. Adapters without it only support plain
+// SendText; send_message rejects the decorated options there.
+type OptionsTextAdapter interface {
+	SendTextWithOptions(ctx context.Context, target Target, text string, opts TextOptions) error
+}
+
+// OutboundEmbedField is one field of an outbound rich embed.
+type OutboundEmbedField struct {
+	Name   string
+	Value  string
+	Inline bool
+}
+
+// OutboundEmbed is a platform-neutral rich embed. Discord renders it as an
+// embed card; the send_message tool validates the Discord size limits before
+// handing it to an EmbedAdapter.
+type OutboundEmbed struct {
+	Title       string
+	Description string
+	URL         string
+	Color       int
+	Footer      string
+	Fields      []OutboundEmbedField
+}
+
+// EmbedAdapter is an optional adapter capability: sending one rich embed card.
+type EmbedAdapter interface {
+	SendEmbed(ctx context.Context, target Target, embed OutboundEmbed) error
 }
 
 // DeleteAdapter is an optional adapter capability: removing a message the bot

@@ -907,6 +907,7 @@ func TestWhatsAppHandleMessageSelfChatViaOwnLID(t *testing.T) {
 
 func TestWhatsAppSentIDDedup(t *testing.T) {
 	a, _ := whatsAppFixture(config.WhatsAppConfig{AllowSelfChat: true})
+	chat := types.NewJID("85257309830", types.DefaultUserServer)
 	if a.isSentID("SENT1") {
 		t.Fatal("unknown ID reported as sent")
 	}
@@ -915,9 +916,15 @@ func TestWhatsAppSentIDDedup(t *testing.T) {
 	if !a.isSentID("SENT1") {
 		t.Fatal("recorded ID not found")
 	}
+	// The newest successfully sent message of the chat is what edit/revoke
+	// default to.
+	a.recordLastSent(chat, "SENT1")
+	if last, ok := a.lastSentMessage(chat); !ok || last != "SENT1" {
+		t.Fatalf("last sent = %q, %v; want SENT1", last, ok)
+	}
 	// The cache is bounded and evicts the oldest entries.
 	for i := 0; i < sentIDCacheSize+10; i++ {
-		a.recordSentID("id-" + string(rune('A'+i%26)) + string(rune('0'+i%10)) + "-" + itoa(i))
+		a.recordSentID("id-" + string(rune('A'+i%26)) + "0" + "-" + itoa(i))
 	}
 	a.sentMu.Lock()
 	size := len(a.sentIDs)

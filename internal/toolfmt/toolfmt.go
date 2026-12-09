@@ -393,21 +393,28 @@ func summarize(name string, args map[string]any) (string, Kind) {
 		// argument is enough to follow the progress line.
 		action := str(args, "action")
 		switch action {
-		case "avatar", "username", "nickname":
+		case "avatar", "banner", "username", "nickname", "member_nick":
 			return joinNonEmpty(" ", action, str(args, "name")), Text
 		case "status":
 			return joinNonEmpty(" ", action, firstNonEmpty(str(args, "activity"), str(args, "status"))), Text
-		case "react":
+		case "react", "unreact":
 			return joinNonEmpty(" ", action, str(args, "emoji")), Text
-		case "thread":
+		case "thread", "thread_update":
 			return joinNonEmpty(" ", action, str(args, "name")), Text
+		case "search":
+			return joinNonEmpty(" ", action, quoteIf(str(args, "query"))), Text
 		default:
 			return action, Text
 		}
 	case "whatsapp_manage":
 		// Group and chat arguments may be phone numbers; the action alone
-		// identifies the call without echoing them.
-		return joinNonEmpty(" ", str(args, "action"), str(args, "presence")), Text
+		// identifies the call without echoing them. A new group's name is safe
+		// to show.
+		action := str(args, "action")
+		if action == "group_create" {
+			return joinNonEmpty(" ", action, str(args, "name")), Text
+		}
+		return joinNonEmpty(" ", action, str(args, "presence")), Text
 	case "mcp_search":
 		return quoteIf(str(args, "query")), Text
 	case "mcp_describe":

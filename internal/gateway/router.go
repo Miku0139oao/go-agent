@@ -199,32 +199,36 @@ type chatState struct {
 	clearMu      sync.Mutex
 	clearPending map[string]time.Time
 
-	// inboundMu guards inbound: the last message the router admitted in this
-	// chat. It is deliberately independent of mu — manage tools run inside a
-	// turn, which holds mu for the turn's whole duration, and must still be
-	// able to read the triggering message.
+	// inboundMu guards inbound: the message pinned when this chat's current
+	// turn started. It is deliberately independent of mu — manage tools run
+	// inside a turn, which holds mu for the turn's whole duration, and must
+	// still be able to read the triggering message.
 	inboundMu sync.Mutex
 	inbound   InboundRef
 }
 
-// noteInbound records the message that just arrived, so a manage tool can
-// default the message of a reaction or thread to what triggered the turn.
-func (ch *chatState) noteInbound(msg IncomingMessage) {
+// pinInbound records the message that is starting a turn, so a manage tool
+// can default the message of a reaction, quote, edit, revoke or thread to
+// what triggered the turn. Only turn start calls this: a message that merely
+// arrives mid-turn (a steer, a slash command, another user's queued message)
+// must not displace the trigger.
+func (ch *chatState) pinInbound(msg IncomingMessage) {
 	if strings.TrimSpace(msg.ID) == "" {
 		return
 	}
 	ch.inboundMu.Lock()
 	ch.inbound = InboundRef{
-		Platform:  ch.platform,
-		ChatID:    ch.chatID,
-		MessageID: msg.ID,
-		UserID:    msg.Target.UserID,
-		At:        time.Now(),
+		Platform:       ch.platform,
+		ChatID:         ch.chatID,
+		MessageID:      msg.ID,
+		UserID:         msg.Target.UserID,
+		ParticipantJID: msg.ParticipantJID,
+		At:             time.Now(),
 	}
 	ch.inboundMu.Unlock()
 }
 
-// lastInbound returns the most recently admitted message of this chat.
+// lastInbound returns the message that triggered the chat's current turn.
 func (ch *chatState) lastInbound() (InboundRef, bool) {
 	ch.inboundMu.Lock()
 	defer ch.inboundMu.Unlock()
@@ -426,12 +430,13 @@ func (r *Router) sendMessageToolFor(ch *chatState, res *Resources) tools.Tool {
 		allowed = cfg.Gateway.SendTargets
 	}
 	return newSendMessageTool(sendMessageConfig{
-		workDir: res.WorkingDir,
-		current: &Target{Platform: ch.platform, ChatID: ch.chatID},
-		allowed: allowed,
-		adapter: r.Adapter,
-		limit:   r.mediaLimitFor,
-		logf:    r.logf,
+		workDir:     res.WorkingDir,
+		current:     &Target{Platform: ch.platform, ChatID: ch.chatID},
+		allowed:     allowed,
+		adapter:     r.Adapter,
+		limit:       r.mediaLimitFor,
+		lastInbound: ch.lastInbound,
+		logf:        r.logf,
 	})
 }
 
@@ -947,8 +952,10 @@ func (r *Router) HandleMessage(ctx context.Context, adapter Adapter, msg Incomin
 		return
 	}
 	// Remember the triggering message for manage-tool defaults (react/pin
-	// without an explicit message target the message that asked for it).
-	ch.noteInbound(msg)
+	// without an explicit message target the message that asked for it). The
+	// pin happens when this message's turn actually starts, not here: a
+	// message admitted mid-turn (a steer, a slash command, another user's
+	// queued message) must not displace the trigger of the running turn.
 	ticket := msg.arrival
 	if !msg.hasArrival {
 		ticket = ch.arrival.take()
@@ -1221,6 +1228,9 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 	if ctx.Err() != nil {
 		return
 	}
+	// This message is the turn's trigger from here on: manage-tool message
+	// defaults resolve to it, immune to messages arriving mid-turn.
+	ch.pinInbound(msg)
 	text = turnTextWithQuote(text, msg.Quoted)
 
 	runner, err := r.ensureRunner(ctx, ch, msg.Target, true)

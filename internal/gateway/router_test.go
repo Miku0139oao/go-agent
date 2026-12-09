@@ -2696,3 +2696,26 @@ func TestRouterNonEditableSendsFinalAnswerOnly(t *testing.T) {
 		t.Fatalf("sent texts = %q, want exactly the final answer", texts)
 	}
 }
+
+// TestChatPinInboundPinsTheTurnTrigger pins the manage-tool default: the
+// reference is the message that started the current turn (with its raw
+// participant identity), and turn-less activity cannot displace it.
+func TestChatPinInboundPinsTheTurnTrigger(t *testing.T) {
+	ch := &chatState{platform: "whatsapp", chatID: "120363000000000000@g.us"}
+	ch.pinInbound(IncomingMessage{
+		ID:             "M1",
+		Target:         Target{UserID: "85257309830@s.whatsapp.net"},
+		ParticipantJID: "999@lid",
+	})
+	ref, ok := ch.lastInbound()
+	if !ok || ref.MessageID != "M1" || ref.ParticipantJID != "999@lid" ||
+		ref.UserID != "85257309830@s.whatsapp.net" || ref.ChatID != ch.chatID || ref.Platform != "whatsapp" {
+		t.Fatalf("pinned ref = %+v, %v", ref, ok)
+	}
+	// A message without an id (cron retries and synthesized prompts) does not
+	// touch the pin.
+	ch.pinInbound(IncomingMessage{})
+	if ref, ok = ch.lastInbound(); !ok || ref.MessageID != "M1" {
+		t.Fatalf("pin after an id-less message = %+v, %v", ref, ok)
+	}
+}

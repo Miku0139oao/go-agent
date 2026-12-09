@@ -254,3 +254,7 @@ func (a *WhatsAppAdapter) WhatsAppAddReaction(ctx context.Context, chatJID, send
 	}
 	return nil
 }
+
+// The adapter is the production WhatsAppManager; fail the build if a method
+// drifts off the interface.
+var _ WhatsAppManager = (*WhatsAppAdapter)(nil)

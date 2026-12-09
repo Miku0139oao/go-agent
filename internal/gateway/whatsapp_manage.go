@@ -25,6 +25,14 @@ const (
 	whatsappActionGroupPhoto = "group_photo"
 	whatsappActionInviteLink = "invite_link"
 	whatsappActionReact      = "react"
+	whatsappActionEdit       = "edit"
+	whatsappActionRevoke     = "revoke"
+	whatsappActionGroupNew   = "group_create"
+	whatsappActionGroupUpd   = "group_update"
+	whatsappActionGroupMemb  = "group_members"
+	whatsappActionGroupLeave = "group_leave"
+	whatsappActionGroupJoin  = "group_join"
+	whatsappActionContact    = "contact"
 )
 
 // maxWhatsAppAboutRunes is WhatsApp's cap on the profile about text.
@@ -34,18 +42,41 @@ const maxWhatsAppAboutRunes = 139
 // groups would otherwise flood the model's context.
 const maxGroupParticipantsListed = 50
 
+// maxWhatsAppGroupNameRunes is WhatsApp's cap on a group name.
+const maxWhatsAppGroupNameRunes = 25
+
+// maxWhatsAppGroupTopicRunes is WhatsApp's practical cap on a group
+// description.
+const maxWhatsAppGroupTopicRunes = 512
+
+// maxWhatsAppEditRunes bounds one edited message's text.
+const maxWhatsAppEditRunes = 4000
+
 // whatsappManageArgs is the JSON payload of one whatsapp_manage call.
 type whatsappManageArgs struct {
-	Action   string `json:"action"`
-	Presence string `json:"presence"`
-	Text     string `json:"text"`
-	Group    string `json:"group"`
-	Path     string `json:"path"`
-	Clear    bool   `json:"clear"`
-	Reset    bool   `json:"reset"`
-	Emoji    string `json:"emoji"`
-	Message  string `json:"message"`
-	To       string `json:"to"`
+	Action        string   `json:"action"`
+	Presence      string   `json:"presence"`
+	Text          string   `json:"text"`
+	Group         string   `json:"group"`
+	Path          string   `json:"path"`
+	Clear         bool     `json:"clear"`
+	Reset         bool     `json:"reset"`
+	Emoji         string   `json:"emoji"`
+	Message       string   `json:"message"`
+	To            string   `json:"to"`
+	Remove        bool     `json:"remove"`
+	Author        string   `json:"author"`
+	Name          string   `json:"name"`
+	Topic         *string  `json:"topic"`
+	Announce      *bool    `json:"announce"`
+	Locked        *bool    `json:"locked"`
+	Add           []string `json:"add"`
+	RemoveMembers []string `json:"remove_members"`
+	Promote       []string `json:"promote"`
+	Demote        []string `json:"demote"`
+	Members       []string `json:"participants"`
+	Link          string   `json:"link"`
+	User          string   `json:"user"`
 }
 
 // whatsappManageConfig wires one whatsapp_manage tool.
@@ -84,28 +115,35 @@ func (t *whatsappManageTool) Name() string { return tools.WhatsAppManageToolName
 // Description implements tools.Tool.
 func (t *whatsappManageTool) Description() string {
 	var b strings.Builder
-	b.WriteString("Inspect and manage the bot's WhatsApp side. Actions: ")
+	b.WriteString("Inspect and manage the bot's WhatsApp side. Identity: ")
 	b.WriteString(`show (own JID, LID and push name); presence (available or unavailable); `)
-	fmt.Fprintf(&b, "about (profile about text, at most %d characters); ", maxWhatsAppAboutRunes)
+	fmt.Fprintf(&b, "about (profile about text, at most %d characters); contact (a user's push name, status and picture URL: user is a phone number or JID). ", maxWhatsAppAboutRunes)
+	b.WriteString("Groups: ")
 	b.WriteString(`groups (joined groups with participant counts, for finding a group's JID); `)
 	b.WriteString(`group_info (name, topic, announce/locked flags, participants — group is a JID or a group name (exact, or a unique substring)); `)
 	b.WriteString(`group_photo (set the group picture from path — JPEG or PNG inside the working directory, PNG is converted to JPEG — or clear=true to remove it; the bot must be a group admin); `)
 	b.WriteString(`invite_link (the group's invite URL; reset=true revokes the old link and issues a new one); `)
-	b.WriteString(`react (add an emoji reaction to the message that triggered this turn; WhatsApp needs the target message's author JID, so only that message can be reacted to). `)
+	b.WriteString(`group_create (name ≤25 characters, participants optional: phone numbers or JIDs); group_update (name and/or topic, announce, locked — the bot must be a group admin); `)
+	b.WriteString(`group_members (add / remove_members / promote / demote participant lists; the bot must be a group admin); group_leave; group_join (link: a chat.whatsapp.com invite URL). `)
+	b.WriteString("Messages: ")
+	b.WriteString(`react (add an emoji reaction to the message that triggered this turn, or remove=true to take it back; WhatsApp needs the target message's author JID, so only that message can be reacted to); `)
+	b.WriteString(`edit (replace the text of one of the bot's own messages: text, plus message — defaults to the bot's most recent message in the chat; WhatsApp enforces the edit window); `)
+	b.WriteString(`revoke (delete a message for everyone: message defaults to the bot's most recent message; to revoke a user's message as a group admin, message must name the triggering message, optionally with author). `)
 	if t.boundChat() != nil {
-		b.WriteString("to defaults to the current chat and message to the message that triggered this turn. ")
+		b.WriteString("to defaults to the current chat and react's message to the message that triggered this turn. ")
 	}
+	b.WriteString("group_create participants and group_members add are limited to allowed contacts (the bound chat's user or gateway.send_targets destinations); contact lookups are limited the same way. ")
 	b.WriteString("Unlike Discord, WhatsApp does not let a linked device change the account's own profile photo; bot identity pictures are only possible per group (group_photo). ")
 	return b.String()
 }
 
 // ParametersSchema implements tools.Tool.
 func (t *whatsappManageTool) ParametersSchema() map[string]any {
-	toDesc := "Reaction target chat JID. Defaults to the current chat; other chats must be configured in gateway.send_targets."
-	messageDesc := "Message ID to react to. Defaults to the message that triggered this turn; WhatsApp can only react to that message."
+	toDesc := "Target chat JID. Defaults to the current chat; other chats must be configured in gateway.send_targets (react/edit/revoke)."
+	messageDesc := "Message ID (react/edit/revoke). react defaults to — and can only address — the message that triggered this turn; edit and revoke default to the bot's most recent message in the chat."
 	if t.boundChat() == nil {
-		toDesc = "Reaction target chat JID (required: this session has no WhatsApp chat bound; must be configured in gateway.send_targets)."
-		messageDesc = "Message ID to react to (required, and it must be the tracked inbound message: this session has no WhatsApp chat bound)."
+		toDesc = "Target chat JID (required: this session has no WhatsApp chat bound; must be configured in gateway.send_targets)."
+		messageDesc = "Message ID (react/edit/revoke). react always requires it and it must be the tracked inbound message; edit and revoke default to the bot's most recent message in the target chat."
 	}
 	return map[string]any{
 		"type": "object",
@@ -115,6 +153,8 @@ func (t *whatsappManageTool) ParametersSchema() map[string]any {
 				"enum": []string{
 					whatsappActionShow, whatsappActionPresence, whatsappActionAbout, whatsappActionGroups,
 					whatsappActionGroupInfo, whatsappActionGroupPhoto, whatsappActionInviteLink, whatsappActionReact,
+					whatsappActionEdit, whatsappActionRevoke, whatsappActionGroupNew, whatsappActionGroupUpd,
+					whatsappActionGroupMemb, whatsappActionGroupLeave, whatsappActionGroupJoin, whatsappActionContact,
 				},
 			},
 			"presence": map[string]any{
@@ -124,11 +164,11 @@ func (t *whatsappManageTool) ParametersSchema() map[string]any {
 			},
 			"text": map[string]any{
 				"type":        "string",
-				"description": "about: the new about text.",
+				"description": "about: the new about text. edit: the replacement message text (≤4000 characters).",
 			},
 			"group": map[string]any{
 				"type":        "string",
-				"description": "group_info/group_photo/invite_link: a WhatsApp group JID (…@g.us) or a group name (exact, or a unique substring); group actions only reach groups the bot has joined.",
+				"description": "group_info/group_photo/invite_link/group_update/group_members/group_leave: a WhatsApp group JID (…@g.us) or a group name (exact, or a unique substring); group actions only reach groups the bot has joined, and group_photo/group_update/group_members/group_leave (plus invite_link with reset=true) additionally require the group to be the current chat or a gateway.send_targets destination.",
 			},
 			"path": map[string]any{
 				"type":        "string",
@@ -140,11 +180,15 @@ func (t *whatsappManageTool) ParametersSchema() map[string]any {
 			},
 			"reset": map[string]any{
 				"type":        "boolean",
-				"description": "invite_link: revoke the current invite link and issue a new one.",
+				"description": "invite_link: revoke the current invite link and issue a new one (reset counts as a mutation, so the group must be the current chat or a gateway.send_targets destination).",
 			},
 			"emoji": map[string]any{
 				"type":        "string",
-				"description": "react: the reaction emoji.",
+				"description": "react: the reaction emoji (omit with remove=true).",
+			},
+			"remove": map[string]any{
+				"type":        "boolean",
+				"description": "react: remove the bot's reaction instead of adding one.",
 			},
 			"message": map[string]any{
 				"type":        "string",
@@ -153,6 +197,59 @@ func (t *whatsappManageTool) ParametersSchema() map[string]any {
 			"to": map[string]any{
 				"type":        "string",
 				"description": toDesc,
+			},
+			"author": map[string]any{
+				"type":        "string",
+				"description": "revoke: the target message's author JID when revoking someone else's message (group admins only); requires message (naming the tracked inbound message defaults the author to its sender).",
+			},
+			"name": map[string]any{
+				"type":        "string",
+				"description": fmt.Sprintf("group_create: the new group name (≤%d characters). group_update: the new name.", maxWhatsAppGroupNameRunes),
+			},
+			"topic": map[string]any{
+				"type":        "string",
+				"description": "group_update: the new description; an empty string removes it.",
+			},
+			"announce": map[string]any{
+				"type":        "boolean",
+				"description": "group_update: announce-only mode (only admins may send messages).",
+			},
+			"locked": map[string]any{
+				"type":        "boolean",
+				"description": "group_update: locked mode (only admins may edit group info).",
+			},
+			"add": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "group_members: phone numbers or user JIDs to add.",
+			},
+			"remove_members": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "group_members: phone numbers or user JIDs to remove.",
+			},
+			"promote": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "group_members: phone numbers or user JIDs to promote to admin.",
+			},
+			"demote": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "group_members: phone numbers or user JIDs to demote from admin.",
+			},
+			"participants": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "group_create: phone numbers or user JIDs to include.",
+			},
+			"link": map[string]any{
+				"type":        "string",
+				"description": "group_join: a chat.whatsapp.com invite URL (or its bare code).",
+			},
+			"user": map[string]any{
+				"type":        "string",
+				"description": "contact: the user's phone number or JID.",
 			},
 		},
 		"required":             []string{"action"},
@@ -195,6 +292,22 @@ func (t *whatsappManageTool) Execute(ctx context.Context, args json.RawMessage) 
 		return t.inviteLink(ctx, in)
 	case whatsappActionReact:
 		return t.react(ctx, in)
+	case whatsappActionEdit:
+		return t.edit(ctx, in)
+	case whatsappActionRevoke:
+		return t.revoke(ctx, in)
+	case whatsappActionGroupNew:
+		return t.groupCreate(ctx, in)
+	case whatsappActionGroupUpd:
+		return t.groupUpdate(ctx, in)
+	case whatsappActionGroupMemb:
+		return t.groupMembers(ctx, in)
+	case whatsappActionGroupLeave:
+		return t.groupLeave(ctx, in)
+	case whatsappActionGroupJoin:
+		return t.groupJoin(ctx, in)
+	case whatsappActionContact:
+		return t.contact(ctx, in)
 	case "":
 		return "", errors.New("whatsapp_manage: action is required")
 	default:
@@ -296,7 +409,13 @@ func (t *whatsappManageTool) groupInfo(ctx context.Context, in whatsappManageArg
 		case participant.Admin:
 			role = " (admin)"
 		}
-		fmt.Fprintf(&b, "\n- %s%s", participant.JID, role)
+		// LID-addressed groups list opaque LIDs; the phone number makes the
+		// list actionable.
+		phone := ""
+		if participant.PhoneNumber != "" && participant.PhoneNumber != participant.JID {
+			phone = " [" + participant.PhoneNumber + "]"
+		}
+		fmt.Fprintf(&b, "\n- %s%s%s", participant.JID, phone, role)
 	}
 	if omitted := len(detail.Participants) - len(listed); omitted > 0 {
 		fmt.Fprintf(&b, "\n… and %d more participant(s)", omitted)
@@ -309,6 +428,9 @@ func (t *whatsappManageTool) groupPhoto(ctx context.Context, in whatsappManageAr
 	group := strings.TrimSpace(in.Group)
 	if group == "" {
 		return "", errors.New("whatsapp_manage: group_photo requires group")
+	}
+	if err := t.checkGroupMutation(ctx, group); err != nil {
+		return "", fmt.Errorf("whatsapp_manage: %w", err)
 	}
 	if in.Clear {
 		if strings.TrimSpace(in.Path) != "" {
@@ -350,6 +472,14 @@ func (t *whatsappManageTool) inviteLink(ctx context.Context, in whatsappManageAr
 	if group == "" {
 		return "", errors.New("whatsapp_manage: invite_link requires group")
 	}
+	if in.Reset {
+		// Resetting revokes the current link, so it is a mutation and follows
+		// the same destination policy as the other group mutations. Reading
+		// the existing link stays available for any joined group.
+		if err := t.checkGroupMutation(ctx, group); err != nil {
+			return "", fmt.Errorf("whatsapp_manage: %w", err)
+		}
+	}
 	link, err := t.cfg.manager.WhatsAppGroupInviteLink(ctx, group, in.Reset)
 	if err != nil {
 		return "", fmt.Errorf("whatsapp_manage: %w", err)
@@ -360,14 +490,18 @@ func (t *whatsappManageTool) inviteLink(ctx context.Context, in whatsappManageAr
 	return fmt.Sprintf("Invite link: %s", link), nil
 }
 
-// react adds an emoji reaction to the message that triggered the turn.
-// WhatsApp reactions are keyed by the target message's author JID, so the
-// only message the tool can address is the tracked inbound message; naming
-// any other message is refused rather than sending a mis-keyed reaction.
+// react adds (or, with remove, takes back) an emoji reaction on the message
+// that triggered the turn. WhatsApp reactions are keyed by the target
+// message's author JID, so the only message the tool can address is the
+// tracked inbound message; naming any other message is refused rather than
+// sending a mis-keyed reaction.
 func (t *whatsappManageTool) react(ctx context.Context, in whatsappManageArgs) (string, error) {
 	emoji := strings.TrimSpace(in.Emoji)
-	if emoji == "" {
-		return "", errors.New("whatsapp_manage: react requires emoji")
+	if !in.Remove && emoji == "" {
+		return "", errors.New("whatsapp_manage: react requires emoji (or remove=true)")
+	}
+	if in.Remove && emoji != "" {
+		return "", errors.New("whatsapp_manage: react takes either emoji or remove=true, not both")
 	}
 	chat, err := t.resolveChat(in.To)
 	if err != nil {
@@ -375,12 +509,16 @@ func (t *whatsappManageTool) react(ctx context.Context, in whatsappManageArgs) (
 	}
 	message := strings.TrimSpace(in.Message)
 	sender := ""
-	if t.cfg.lastInbound != nil {
-		if ref, ok := t.cfg.lastInbound(); ok && ref.Platform == "whatsapp" && ref.ChatID == chat {
-			if message == "" {
-				message = ref.MessageID
-			}
-			if message == ref.MessageID {
+	if ref, ok := t.trackedInbound(chat); ok {
+		if message == "" {
+			message = ref.MessageID
+		}
+		if message == ref.MessageID {
+			// The message key must name the participant identity the original
+			// message carries (a LID in LID-addressed groups); UserID is the
+			// policy-canonicalized phone number and may not match.
+			sender = ref.ParticipantJID
+			if sender == "" {
 				sender = ref.UserID
 			}
 		}
@@ -393,6 +531,9 @@ func (t *whatsappManageTool) react(ctx context.Context, in whatsappManageArgs) (
 	}
 	if err := t.cfg.manager.WhatsAppAddReaction(ctx, chat, sender, message, emoji); err != nil {
 		return "", fmt.Errorf("whatsapp_manage: %w", err)
+	}
+	if in.Remove {
+		return fmt.Sprintf("Removed the reaction from message %s.", message), nil
 	}
 	return fmt.Sprintf("Reacted with %s to message %s.", emoji, message), nil
 }

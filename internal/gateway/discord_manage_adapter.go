@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
@@ -21,8 +22,10 @@ import (
 // manageSnowflake parses a Discord snowflake ID from a manage argument.
 func manageSnowflake(kind, raw string) (snowflake.ID, error) {
 	raw = strings.TrimSpace(raw)
+	// snowflake.Parse accepts "0" and "null" as the zero id; neither names a
+	// real Discord object.
 	id, err := snowflake.Parse(raw)
-	if err != nil {
+	if err != nil || id == 0 {
 		return 0, fmt.Errorf("invalid %s %q", kind, raw)
 	}
 	return id, nil
@@ -126,12 +129,21 @@ func (a *DiscordAdapter) resolveGuild(guildRef string) (snowflake.ID, error) {
 		}
 		return 0, fmt.Errorf("the bot is not in guild %s", guildRef)
 	}
+	// Guild names are not unique: resolve only an unambiguous match instead
+	// of whichever map-ordered guild happens to come first.
+	var matches []discord.CacheGuild
 	for _, guild := range guilds {
 		if strings.EqualFold(guild.Name, guildRef) {
-			return guild.ID, nil
+			matches = append(matches, guild)
 		}
 	}
-	return 0, fmt.Errorf("no guild named %q", guildRef)
+	switch len(matches) {
+	case 0:
+		return 0, fmt.Errorf("no guild named %q", guildRef)
+	case 1:
+		return matches[0].ID, nil
+	}
+	return 0, fmt.Errorf("guild name %q matches %d guilds; use the guild ID", guildRef, len(matches))
 }
 
 // DiscordSetAvatar sets the bot avatar, or removes it when data is nil.
@@ -152,6 +164,56 @@ func (a *DiscordAdapter) DiscordSetAvatar(ctx context.Context, data []byte, mime
 	}
 	if _, err := client.Rest.UpdateCurrentUser(update, rest.WithCtx(ctx)); err != nil {
 		return fmt.Errorf("update the bot avatar: %w", err)
+	}
+	return nil
+}
+
+// DiscordSetGuildAvatar sets the bot's per-guild avatar, or removes it when
+// data is nil.
+func (a *DiscordAdapter) DiscordSetGuildAvatar(ctx context.Context, guild string, data []byte, mime string) error {
+	client := a.client()
+	if client == nil {
+		return errors.New("discord adapter is not running")
+	}
+	guildID, err := a.resolveGuild(guild)
+	if err != nil {
+		return err
+	}
+	var update discord.CurrentMemberUpdate
+	if data == nil {
+		update.Avatar = omit.NewNilPtr[discord.Icon]()
+	} else {
+		iconType, ok := discordIconType(mime)
+		if !ok {
+			return fmt.Errorf("unsupported avatar format %q", mime)
+		}
+		update.Avatar = omit.NewPtr(*discord.NewIconRaw(iconType, data))
+	}
+	if _, err := client.Rest.UpdateCurrentMember(guildID, update, rest.WithCtx(ctx)); err != nil {
+		return fmt.Errorf("update the guild avatar: %w", err)
+	}
+	return nil
+}
+
+// DiscordSetBanner sets the bot's global banner, or removes it when data is
+// nil.
+func (a *DiscordAdapter) DiscordSetBanner(ctx context.Context, data []byte, mime string) error {
+	client := a.client()
+	if client == nil {
+		return errors.New("discord adapter is not running")
+	}
+	var update discord.UserUpdate
+	if data == nil {
+		update.Banner = omit.NewNilPtr[discord.Icon]()
+	} else {
+		iconType, ok := discordIconType(mime)
+		if !ok {
+			return fmt.Errorf("unsupported banner format %q", mime)
+		}
+		update.Banner = omit.NewPtr(*discord.NewIconRaw(iconType, data))
+	}
+	if _, err := client.Rest.UpdateCurrentUser(update, rest.WithCtx(ctx)); err != nil {
+		return fmt.Errorf("update the bot banner: %w", err)
 	}
 	return nil
 }
@@ -295,8 +357,21 @@ func summarizeDiscordMessage(message discord.Message) string {
 	return text
 }
 
-// DiscordRecentMessages returns the latest messages of a channel.
-func (a *DiscordAdapter) DiscordRecentMessages(ctx context.Context, channelID string, limit int) ([]DiscordRecentMessage, error) {
+// discordRecentFromMessage reduces one Discord message for a listing line.
+func discordRecentFromMessage(message discord.Message) DiscordRecentMessage {
+	return DiscordRecentMessage{
+		ID:        message.ID.String(),
+		ChannelID: message.ChannelID.String(),
+		Author:    message.Author.EffectiveName(),
+		Content:   summarizeDiscordMessage(message),
+		At:        message.CreatedAt,
+	}
+}
+
+// DiscordRecentMessages returns one page of a channel's messages. beforeID and
+// afterID are message-id cursors: before pages backwards from an id, after
+// pages forwards; both empty reads the latest page.
+func (a *DiscordAdapter) DiscordRecentMessages(ctx context.Context, channelID, beforeID, afterID string, limit int) ([]DiscordRecentMessage, error) {
 	client := a.client()
 	if client == nil {
 		return nil, errors.New("discord adapter is not running")
@@ -305,18 +380,107 @@ func (a *DiscordAdapter) DiscordRecentMessages(ctx context.Context, channelID st
 	if err != nil {
 		return nil, err
 	}
-	messages, err := client.Rest.GetMessages(channel, 0, 0, 0, limit, rest.WithCtx(ctx))
+	var before, after snowflake.ID
+	if strings.TrimSpace(beforeID) != "" {
+		if before, err = manageSnowflake("before message id", beforeID); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(afterID) != "" {
+		if after, err = manageSnowflake("after message id", afterID); err != nil {
+			return nil, err
+		}
+	}
+	messages, err := client.Rest.GetMessages(channel, 0, before, after, limit, rest.WithCtx(ctx))
 	if err != nil {
 		return nil, fmt.Errorf("read channel %s: %w", channelID, err)
 	}
 	out := make([]DiscordRecentMessage, 0, len(messages))
 	for _, message := range messages {
-		out = append(out, DiscordRecentMessage{
-			ID:      message.ID.String(),
-			Author:  message.Author.EffectiveName(),
-			Content: summarizeDiscordMessage(message),
-			At:      message.CreatedAt,
-		})
+		out = append(out, discordRecentFromMessage(message))
+	}
+	return out, nil
+}
+
+// DiscordGetMessage reads one message of a channel.
+func (a *DiscordAdapter) DiscordGetMessage(ctx context.Context, channelID, messageID string) (DiscordRecentMessage, error) {
+	client := a.client()
+	if client == nil {
+		return DiscordRecentMessage{}, errors.New("discord adapter is not running")
+	}
+	channel, err := manageSnowflake("channel id", channelID)
+	if err != nil {
+		return DiscordRecentMessage{}, err
+	}
+	message, err := manageSnowflake("message id", messageID)
+	if err != nil {
+		return DiscordRecentMessage{}, err
+	}
+	got, err := client.Rest.GetMessage(channel, message, rest.WithCtx(ctx))
+	if err != nil {
+		return DiscordRecentMessage{}, fmt.Errorf("read message %s in channel %s: %w", messageID, channelID, err)
+	}
+	item := discordRecentFromMessage(*got)
+	// The listing form clips; a single fetch returns the full text (with the
+	// placeholder summary only when the message has no text at all).
+	if got.Content != "" {
+		item.Content = got.Content
+	}
+	return item, nil
+}
+
+// DiscordPinnedMessages lists the pinned messages of a channel, newest pin
+// first (Discord returns the pins in that order).
+func (a *DiscordAdapter) DiscordPinnedMessages(ctx context.Context, channelID string) ([]DiscordRecentMessage, error) {
+	client := a.client()
+	if client == nil {
+		return nil, errors.New("discord adapter is not running")
+	}
+	channel, err := manageSnowflake("channel id", channelID)
+	if err != nil {
+		return nil, err
+	}
+	// Discord pages pins (50 per request); follow the cursor so a channel
+	// with more than one page is not silently truncated. The 200-pin cap
+	// keeps the model's context bounded, and a truncation is stated instead
+	// of hidden.
+	const maxPins = 200
+	out := make([]DiscordRecentMessage, 0, 50)
+	seen := make(map[snowflake.ID]struct{}, 64)
+	before := time.Time{}
+	for {
+		pins, err := client.Rest.GetChannelPins(channel, before, 50, rest.WithCtx(ctx))
+		if err != nil {
+			return nil, fmt.Errorf("list pins of channel %s: %w", channelID, err)
+		}
+		added := 0
+		for _, pin := range pins.Items {
+			// The before cursor is a timestamp, so a page boundary inside one
+			// second can repeat pins; dedupe by message id, and stop when a
+			// page brings nothing new (also the guard against the cursor
+			// standing still).
+			if _, ok := seen[pin.Message.ID]; ok {
+				continue
+			}
+			seen[pin.Message.ID] = struct{}{}
+			out = append(out, discordRecentFromMessage(pin.Message))
+			added++
+		}
+		// The cap applies to whatever the last page brought too: a final page
+		// can push the result past maxPins after the has-more break below.
+		if len(out) > maxPins || (len(out) == maxPins && pins.HasMore) {
+			out = out[:maxPins]
+			out = append(out, DiscordRecentMessage{Author: "—", Content: fmt.Sprintf("[list truncated: more than %d pins]", maxPins)})
+			break
+		}
+		if !pins.HasMore || len(pins.Items) == 0 {
+			break
+		}
+		if added == 0 {
+			out = append(out, DiscordRecentMessage{Author: "—", Content: "[list truncated: pin pagination stopped making progress]"})
+			break
+		}
+		before = pins.Items[len(pins.Items)-1].PinnedAt
 	}
 	return out, nil
 }
@@ -337,6 +501,26 @@ func (a *DiscordAdapter) DiscordAddReaction(ctx context.Context, channelID, mess
 	}
 	if err := client.Rest.AddReaction(channel, message, emoji, rest.WithCtx(ctx)); err != nil {
 		return fmt.Errorf("react to message %s: %w", messageID, err)
+	}
+	return nil
+}
+
+// DiscordRemoveReaction removes the bot's own emoji reaction from a message.
+func (a *DiscordAdapter) DiscordRemoveReaction(ctx context.Context, channelID, messageID, emoji string) error {
+	client := a.client()
+	if client == nil {
+		return errors.New("discord adapter is not running")
+	}
+	channel, err := manageSnowflake("channel id", channelID)
+	if err != nil {
+		return err
+	}
+	message, err := manageSnowflake("message id", messageID)
+	if err != nil {
+		return err
+	}
+	if err := client.Rest.RemoveOwnReaction(channel, message, emoji, rest.WithCtx(ctx)); err != nil {
+		return fmt.Errorf("remove the reaction from message %s: %w", messageID, err)
 	}
 	return nil
 }
@@ -449,3 +633,7 @@ func (a *DiscordAdapter) DiscordRequireGuildChannel(ctx context.Context, channel
 	}
 	return nil
 }
+
+// The adapter is the production DiscordManager; fail the build if a method
+// drifts off the interface.
+var _ DiscordManager = (*DiscordAdapter)(nil)

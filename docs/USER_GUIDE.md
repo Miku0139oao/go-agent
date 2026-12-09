@@ -2476,9 +2476,11 @@ size ≤ 5 MiB, re-checked after download; the caption becomes the text even if
 the image is rejected); voice notes (supported audio MIME, ≤ 16 MiB,
 transcribed when STT is enabled); static WebP stickers (ride along as images;
 animated and oversized stickers only contribute their emojis in a
-`[sticker: …]` / `[animated sticker: …]` note). Documents, video, locations,
-contacts and reactions are otherwise ignored; a message with no text, no
-usable image and no audio is dropped. Message edits are not filtered:
+`[sticker: …]` / `[animated sticker: …]` note). Videos, documents, locations,
+live locations, contacts, polls, video notes and events render into the
+prompt as text notes (below); reactions are only consumed as approval
+answers. A message with no renderable content is dropped. Message edits are
+not filtered:
 whatsmeow surfaces an edit as an ordinary message carrying the edited content,
 so an edit that passes the allowlist starts a turn like any new text.
 
@@ -2511,10 +2513,19 @@ skipped. The bot sends a composing presence during a turn (refreshed every
 message, there is no live progress message — only the final answer. The
 `send_media` tool can send an image (≤ 5 MiB) or a document (≤ 16 MiB);
 `send_message` (§15.7) adds multi-message batches and allow-listed cross-chat
-targets; `whatsapp_manage` (§15.8) covers presence, about, groups and
-reactions. Outbound
+targets; `whatsapp_manage` (§15.8) covers presence, about, contacts, group
+metadata/photo/invite links/membership, reactions, and message edit/revoke. Outbound
 message IDs are cached (512-entry FIFO) to suppress the self-chat echo of the
 bot's own replies.
+
+Non-text inbound messages are rendered into the prompt instead of dropped:
+videos contribute their caption plus a `[video: …]` metadata note and the
+JPEG preview WhatsApp embeds in the message as a still image; text-like
+documents (`text/*`, JSON, CSV,
+XML, YAML, Markdown, logs — ≤ 256 KiB) contribute a metadata note plus up to
+12000 characters of their content, other documents a metadata note; locations,
+live locations, contacts, polls, video notes and events become bracketed
+notes.
 
 405 handling is described in §20.1.
 
@@ -2608,9 +2619,10 @@ chunker; approval prompts are a single message (command/reason/dir clipped to
 `send_media` allows 8 MiB per attachment in both guilds and
 DMs (the model-supplied caption is clipped to 1000 runes);
 `send_message` (§15.7) adds multi-message batches and allow-listed cross-chat
-targets; `discord_manage` (§15.8) covers the bot identity (avatar, username,
-nickname, status), channel listing, recent messages, reactions, pins, threads
-and allow-listed DMs. Every message the bot creates carries
+targets; `discord_manage` (§15.8) covers the bot identity (avatar/banner,
+username, nickname, status), channels and messages (history with cursors,
+single fetch, pins, search, delete/edit/purge), threads, moderation
+(timeout/kick/ban), roles, member lookup and the audit log. Every message the bot creates carries
 `allowed_mentions: {"parse": ["users"], "replied_user": true}`: a `<@id>` the
 model writes pings that user (replies still ping the replied author), while
 `@everyone` and role mentions are never parsed, so generated text cannot
@@ -2796,6 +2808,19 @@ attachments. Messages go out in order; a send error stops the batch and the
 tool result reports how many messages were delivered before the offending
 batch item.
 
+Per-message decorations (all optional, never folded into a caption):
+`reply_to` quotes a message — any message ID on Discord, but on WhatsApp only
+the message that triggered the current turn, named as `"this"` (its author
+JID keys the quote; the same constraint as reactions); `mentions` lists
+WhatsApp user JIDs whose `@number` tokens in the text become real mentions (a
+decorated message must fit one WhatsApp message, so it cannot be chunked);
+`embed` sends a Discord embed card with `title`, `description`, `url`,
+`color` (decimal RGB), `footer` and up to 25 `fields` (`name`, `value`,
+`inline`), validated against Discord's size limits — including the
+6000-character total across title, description, footer and fields — before
+anything in the batch is sent. Platform mismatches (embed on WhatsApp,
+mentions on Discord) fail the call.
+
 ### 15.8 `discord_manage` and `whatsapp_manage`
 
 Platform management beside messaging. Both tools are registered in gateway
@@ -2810,30 +2835,79 @@ are rejected like §15.7.
 | Action | Does | Arguments |
 |---|---|---|
 | `show` | bot identity, avatar URL, guilds with nicknames | — |
-| `avatar` | change the bot's own avatar | `path` (PNG/JPEG/GIF ≤ 8 MiB inside the workspace) or `clear` |
+| `avatar` | change the bot's own avatar, or its per-guild avatar | `path` (PNG/JPEG/GIF ≤ 8 MiB inside the workspace) or `clear`; optional `guild` for the guild avatar |
+| `banner` | change the bot's global profile banner | `path` (PNG/JPEG/GIF ≤ 8 MiB) or `clear` |
 | `username` | rename the bot globally (Discord rate-limits this) | `name` (2–32 chars) |
 | `nickname` | the bot's nickname in one guild | `guild` (ID or exact name; defaults to the only guild), `name` (1–32 chars) or `clear` |
 | `status` | presence + activity line | `status` online/idle/dnd/invisible, `activity_type` playing/watching/listening/streaming/competing/custom/none, `activity`, `activity_url` (streaming) |
 | `channels` | list guild channels | optional `guild` filter |
-| `recent` | last messages of a channel | `channel` (default: current chat), `limit` ≤ 50 |
-| `react` | add an emoji reaction | `emoji`, `message` (default: the triggering message), `channel` |
+| `recent` | one page of a channel's history | `channel` (default: current chat), `limit` ≤ 50, optional `before`/`after` message-ID cursors |
+| `message` | fetch one message (unclipped text) | `message`, `channel` |
+| `pins` | list pinned messages | `channel` |
+| `react` / `unreact` | add or remove the bot's emoji reaction | `emoji`, `message` (default: the triggering message), `channel` |
 | `pin` / `unpin` | pin or unpin a message | `message`, `channel` |
-| `thread` | create a public thread (from a message when `message` is given) | `name`, `message`, `channel` |
+| `thread` | create a public thread (from a message when `message` is given) | `name` (1–100), `message`, `channel` |
+| `threads` | list a guild's active threads | optional `guild` |
+| `thread_update` | rename/archive/lock a thread (the target is verified to be a thread) | `channel` = thread ID (defaults to the current chat only when that chat is a thread), `name`, `archived`, `locked` |
+| `delete` | delete one message | `message`, `channel` |
+| `purge` | delete the newest messages of a channel | `channel`, `limit` ≤ 100 (default 50) |
+| `edit` | replace the text of the bot's own message | `message` (required: only the bot's own messages can be edited), `text` (≤ 2000 chars), `channel` |
 | `dm` | send a DM | `user` (must be in `gateway.discord.allowed_user_ids`), `text` |
+| `timeout` | time out a member | `user`, `minutes` 1–40320 required (0 explicitly clears), optional `guild` |
+| `kick` | remove a member | `user`, optional `reason` (≤ 512 chars), `guild` |
+| `ban` / `unban` | ban or unban a user | `user`, `delete_messages` seconds 0–604800, optional `reason`, `guild` |
+| `bans` | list a guild's bans | optional `guild`, `limit` ≤ 100 |
+| `member` | member info (nick, roles, join date, timeout) | `user`, `guild` |
+| `member_nick` | set or clear another member's nickname | `user`, `name` (1–32) or `clear`, `guild` |
+| `roles` | list a guild's roles | optional `guild` |
+| `role_add` / `role_remove` | grant or revoke a role | `user`, `role` (ID from `roles`), `guild` |
+| `search` | search the guild's message index | `query` (≤ 1024 chars), optional `channel`, `author`, `guild`, `limit` ≤ 25 |
+| `audit` | recent audit-log entries | optional `guild`, `limit` ≤ 100 |
 
-`whatsapp_manage` actions: `show` (own JID/LID/push name); `presence`
-(`available` or `unavailable`); `about` (profile about text, ≤ 139 chars);
-`groups`; `group_info` (topic, announce/locked flags, participants — `group`
-is a JID or a group name — exact, or a unique substring; group actions only reach groups the bot has joined); `group_photo` (`path` JPEG/PNG ≤ 8 MiB,
-PNG is re-encoded as JPEG, or `clear`; the bot must be a group admin);
-`invite_link` (`reset: true` revokes the old link); `react` (`emoji`,
-`message`, `to`). WhatsApp reactions are keyed by the target message's
-author JID, which only the tracked inbound message carries, so a reaction
-can only be added to the message that triggered the current turn; naming any
-other message is refused instead of sending a mis-keyed reaction. WhatsApp
-has no API for a linked device to change the account's own profile photo —
-group pictures (`group_photo`) are the only identity pictures available
-there.
+Guild-scoped actions default to the bot's only guild; with several guilds a
+`guild` argument (ID or exact name) is required (a name matching more than
+one guild is refused — use the ID). Moderation actions need the
+matching bot permissions; Discord's own errors are surfaced. `delete` and
+`purge` act through the same delete machinery as `/clear`
+(bulk-delete pages with a per-message fallback); `edit` patches the message
+in place, and every created or edited
+message keeps the gateway mention policy (§15.3).
+
+`whatsapp_manage` actions:
+
+| Action | Does | Arguments |
+|---|---|---|
+| `show` | own JID, LID and push name | — |
+| `presence` | broadcast availability | `available` or `unavailable` |
+| `about` | profile about text | `text` (≤ 139 chars) |
+| `contact` | a user's push name, status and picture URL (allow-listed users only) | `user` (phone number or JID) |
+| `groups` | joined groups with participant counts | — |
+| `group_info` | topic, flags and participants | `group` (JID, or exact/unique name) |
+| `group_photo` | set/clear the group picture (PNG re-encoded as JPEG; bot must be admin) | `group`, `path` (≤ 8 MiB) or `clear` |
+| `invite_link` | the group's invite URL (`reset` revokes the old link and counts as a mutation, so the group must be the current chat or a `gateway.send_targets` destination) | `group`, `reset` |
+| `group_create` | create a group (participants must be allow-listed contacts) | `name` (≤ 25 chars), optional `participants` (phone numbers or JIDs) |
+| `group_update` | rename / retopic / announce / lock (bot must be admin) | `group`, `name`, `topic` (empty string removes it), `announce`, `locked` |
+| `group_members` | add/remove/promote/demote participants (bot must be admin; added users must be allow-listed contacts) | `group`, `add`, `remove_members`, `promote`, `demote` (each a list of phone numbers or JIDs) |
+| `group_leave` | leave a group | `group` |
+| `group_join` | join through an invite link (reports a pending request when the group requires admin approval) | `link` (chat.whatsapp.com URL or bare code) |
+| `react` | add an emoji reaction, or take it back | `emoji` or `remove: true`, `message`, `to` |
+| `edit` | replace the text of one of the bot's own messages | `message` (default: the bot's newest message in the chat), `text` (≤ 4000 chars), `to` |
+| `revoke` | delete a message for everyone | `message` (default: the bot's newest message in the chat); optional `author` — requires `message` — when an admin revokes someone else's message |
+
+WhatsApp reactions and quotes are keyed by the target message's author JID —
+carried as the participant identity of the tracked inbound message, so a LID
+in LID-addressed groups stays a LID — which means a reaction — and a
+`reply_to` in `send_message` — can only address the message that triggered
+the current turn (a mid-turn steer, slash command or another user's queued
+message never displaces it); naming any other message is refused instead of
+sending a mis-keyed reaction or quote. `react` defaults to that triggering
+message; `edit` and `revoke` default to the bot's own newest message in the
+chat (a bare revoke never deletes the user's message), and naming the
+tracked inbound message keys the operation with its author — revoking
+another user's message needs the `author` JID and group-admin rights, editing
+one is always refused. WhatsApp has no API for a linked device to change the
+account's own profile photo — group pictures (`group_photo`) are the only
+identity pictures available there.
 
 Targeting policy: channel/chat arguments default to the current chat.
 Anything else is permitted only when it is a `gateway.send_targets`
@@ -2841,9 +2915,21 @@ destination, or (Discord) a guild channel of a server the bot is already in —
 the adapter verifies that through the API, so a prompt-injected channel ID
 cannot reach DMs or unknown servers. WhatsApp chat IDs address real phone
 numbers, so there only the current chat and configured destinations are ever
-allowed. `react`/`pin`/`thread` default `message` to the message that
-triggered the current turn (tracked per chat by the router), so "react to
-this" needs no IDs.
+allowed; the same allow-list gates the operations that initiate contact with
+a number — `group_create` participants, `group_members` adds and `contact`
+lookups accept only the bound chat's user or a `gateway.send_targets`
+destination — and the group-changing actions (`group_update`, `group_photo`,
+`group_members`, `group_leave`, and `invite_link` with `reset`) reach only the
+bound chat or a configured destination, so injected chat content cannot make
+the bot publish workspace content into, or change the membership of, an
+arbitrary joined group.
+`group_join` is the one account-level
+exception: an invite link's group JID cannot be pre-authorized, so join only
+groups the operator trusts — the joined group still cannot receive manage
+output until it is allowed as above. `react`/`unreact`/`delete`/`pin`/`unpin`/`thread` default `message`
+to the message that triggered the current turn (pinned when the turn starts,
+tracked per chat by the router), so "react to this" needs no IDs; `edit`
+always requires an explicit message.
 
 ## 16. Service installation
 
