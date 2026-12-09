@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,7 +22,9 @@ type fakeDiscordREST struct {
 	msgs      []discord.Message
 	bulk      [][]snowflake.ID
 	singles   []snowflake.ID
+	attempts  int
 	gone      map[snowflake.ID]bool
+	failIDs   map[snowflake.ID]error
 	bulkErr   error
 	singleErr error
 	fetchErr  error
@@ -53,6 +56,10 @@ func (f *fakeDiscordREST) BulkDeleteMessages(_ snowflake.ID, ids []snowflake.ID,
 }
 
 func (f *fakeDiscordREST) DeleteMessage(_ snowflake.ID, id snowflake.ID, _ ...rest.RequestOpt) error {
+	f.attempts++
+	if err := f.failIDs[id]; err != nil {
+		return err
+	}
 	if f.gone[id] {
 		return &rest.Error{Code: rest.JSONErrorCodeUnknownMessage, Message: "Unknown Message"}
 	}
@@ -224,5 +231,49 @@ func TestDiscordPurgeHistoryToleratesAlreadyDeleted(t *testing.T) {
 	}
 	if len(fake.singles) != 3 {
 		t.Fatalf("single deletes = %v, want the other 3", fake.singles)
+	}
+}
+
+// TestDiscordPurgeHistorySkipsAnUndeletableMessage pins the skip behavior: a
+// single stubborn message (e.g. a system notice) no longer strands the rest
+// of the purge — later messages are still deleted, the count covers what went
+// through, and the error names how many were skipped.
+func TestDiscordPurgeHistorySkipsAnUndeletableMessage(t *testing.T) {
+	fake := &fakeDiscordREST{
+		msgs:    purgeTestMessages(time.Now(), 4, 0),
+		bulkErr: errors.New("bulk refused"),
+		failIDs: map[snowflake.ID]error{99999: errors.New("cannot delete system message")},
+	}
+	adapter, target := newPurgeTestAdapter(fake)
+
+	deleted, capped, err := adapter.PurgeHistory(context.Background(), target, "", 100)
+	if err == nil || deleted != 3 || capped {
+		t.Fatalf("PurgeHistory = %d/%v, %v; want 3 deleted and an error", deleted, capped, err)
+	}
+	if !strings.Contains(err.Error(), "1 message(s) could not be deleted") {
+		t.Fatalf("error = %v", err)
+	}
+	if len(fake.singles) != 3 {
+		t.Fatalf("single deletes = %v, want the other 3", fake.singles)
+	}
+}
+
+// TestDiscordPurgeHistoryStopsOnChannelWideFailure pins the futile-error
+// guard: when the bot lacks permission, the purge stops after the first
+// failed single delete instead of retrying every remaining id.
+func TestDiscordPurgeHistoryStopsOnChannelWideFailure(t *testing.T) {
+	fake := &fakeDiscordREST{
+		msgs:      purgeTestMessages(time.Now(), 4, 0),
+		bulkErr:   errors.New("bulk refused"),
+		singleErr: &rest.Error{Code: rest.JSONErrorCodeLackPermissionsToPerformAction, Message: "Missing Permissions"},
+	}
+	adapter, target := newPurgeTestAdapter(fake)
+
+	deleted, _, err := adapter.PurgeHistory(context.Background(), target, "", 100)
+	if err == nil || deleted != 0 {
+		t.Fatalf("PurgeHistory = %d, %v; want 0 and an error", deleted, err)
+	}
+	if fake.attempts != 1 {
+		t.Fatalf("single-delete attempts = %d, want 1", fake.attempts)
 	}
 }

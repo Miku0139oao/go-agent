@@ -343,6 +343,9 @@ type WhatsAppManager interface {
 	// the target message's author: the bot's own JID for its messages, the
 	// participant's JID when a group admin revokes someone else's.
 	WhatsAppRevokeMessage(ctx context.Context, chatJID, authorJID, messageID string) error
+	// WhatsAppSendPoll creates a poll (question plus 2–12 options, of which
+	// each voter may pick selectable) in the target chat.
+	WhatsAppSendPoll(ctx context.Context, chatJID, question string, options []string, selectable int) error
 	WhatsAppCreateGroup(ctx context.Context, name string, participants []string) (WhatsAppGroup, error)
 	WhatsAppUpdateGroup(ctx context.Context, group string, update WhatsAppGroupUpdate) error
 	// WhatsAppUpdateGroupMembers applies one participant change batch,

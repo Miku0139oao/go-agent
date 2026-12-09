@@ -2893,6 +2893,7 @@ message keeps the gateway mention policy (§15.3).
 | `react` | add an emoji reaction, or take it back | `emoji` or `remove: true`, `message`, `to` |
 | `edit` | replace the text of one of the bot's own messages | `message` (default: the bot's newest message in the chat), `text` (≤ 4000 chars), `to` |
 | `revoke` | delete a message for everyone | `message` (default: the bot's newest message in the chat); optional `author` — requires `message` — when an admin revokes someone else's message |
+| `poll` | create a poll (question ≤ 255 chars; 2–12 option labels, each ≤ 100 chars and unique; `selectable` is how many options one voter may pick — 1 to the number of options, default 1) | `text`, `options`, `selectable`, `to` |
 
 WhatsApp reactions and quotes are keyed by the target message's author JID —
 carried as the participant identity of the tracked inbound message, so a LID

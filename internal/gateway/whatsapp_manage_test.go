@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/redact"
 )
 
 // fakeWhatsAppManager records the management calls the whatsapp_manage tool
@@ -40,6 +43,12 @@ type fakeWhatsAppManager struct {
 
 	edits         []string
 	revokes       []string
+	pollCalls     int
+	pollRef       string
+	pollQuestion  string
+	pollOptions   []string
+	pollSelect    int
+	pollErr       error
 	createName    string
 	createMembers []string
 	createdGroup  WhatsAppGroup
@@ -115,6 +124,15 @@ func (f *fakeWhatsAppManager) WhatsAppEditMessage(ctx context.Context, chatJID, 
 func (f *fakeWhatsAppManager) WhatsAppRevokeMessage(ctx context.Context, chatJID, authorJID, messageID string) error {
 	f.revokes = append(f.revokes, chatJID+"|"+authorJID+"|"+messageID)
 	return nil
+}
+
+func (f *fakeWhatsAppManager) WhatsAppSendPoll(ctx context.Context, chatJID, question string, options []string, selectable int) error {
+	f.pollCalls++
+	f.pollRef = chatJID
+	f.pollQuestion = question
+	f.pollOptions = append([]string(nil), options...)
+	f.pollSelect = selectable
+	return f.pollErr
 }
 
 func (f *fakeWhatsAppManager) WhatsAppCreateGroup(ctx context.Context, name string, participants []string) (WhatsAppGroup, error) {
@@ -407,5 +425,92 @@ func TestWhatsAppManageReact(t *testing.T) {
 	h := newWhatsAppManageFixture(t, &Target{Platform: "whatsapp", ChatID: bound}, nil, nil)
 	if _, err := h.exec(`{"action":"react","emoji":"👍"}`); err == nil || !strings.Contains(err.Error(), "message is required") {
 		t.Fatalf("react without message: err = %v", err)
+	}
+}
+
+// TestWhatsAppManagePoll pins the poll action: the destination policy, the
+// question/option/selectable validation, and the errors coming back wrapped.
+func TestWhatsAppManagePoll(t *testing.T) {
+	const bound = "886912345678@s.whatsapp.net"
+	f := newWhatsAppManageFixture(t, &Target{Platform: "whatsapp", ChatID: bound},
+		allowedWhatsAppChats("85253191668@s.whatsapp.net"), nil)
+
+	out, err := f.exec(`{"action":"poll","text":"午餐吃什麼？","options":["麵","飯","水餃"]}`)
+	if err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	if f.mgr.pollRef != bound || f.mgr.pollQuestion != "午餐吃什麼？" || len(f.mgr.pollOptions) != 3 || f.mgr.pollSelect != 1 {
+		t.Fatalf("poll call = %q %q %v select=%d", f.mgr.pollRef, f.mgr.pollQuestion, f.mgr.pollOptions, f.mgr.pollSelect)
+	}
+	if !strings.Contains(out, "午餐吃什麼？") || !strings.Contains(out, "3 options") || !strings.Contains(out, "pick 1") {
+		t.Fatalf("poll output = %q", out)
+	}
+
+	// A send_targets destination is allowed and selectable rides through.
+	if _, err := f.exec(`{"action":"poll","text":"週五？","options":["a","b"],"selectable":2,"to":"85253191668@s.whatsapp.net"}`); err != nil {
+		t.Fatalf("poll to send target: %v", err)
+	}
+	if f.mgr.pollRef != "85253191668@s.whatsapp.net" || f.mgr.pollSelect != 2 {
+		t.Fatalf("send-target poll = %q select=%d", f.mgr.pollRef, f.mgr.pollSelect)
+	}
+
+	// Any chat outside the bound chat + send_targets is refused.
+	if _, err := f.exec(`{"action":"poll","text":"x","options":["a","b"],"to":"999000@s.whatsapp.net"}`); err == nil || !strings.Contains(err.Error(), "not permitted") {
+		t.Fatalf("unlisted poll chat: err = %v", err)
+	}
+
+	// Exactly-at-the-limit values are accepted. The limits count runes: 255
+	// CJK characters are 765 bytes and must pass, which a byte-based check
+	// would reject.
+	if _, err := f.exec(fmt.Sprintf(`{"action":"poll","text":%q,"options":[%q,"b"],"selectable":1}`,
+		strings.Repeat("題", maxWhatsAppPollQuestionRunes),
+		strings.Repeat("選", maxWhatsAppPollOptionRunes))); err != nil {
+		t.Fatalf("at-limit poll: %v", err)
+	}
+	// The maximum option count is accepted too.
+	if _, err := f.exec(`{"action":"poll","text":"q","options":["1","2","3","4","5","6","7","8","9","10","11","12"]}`); err != nil {
+		t.Fatalf("12-option poll: %v", err)
+	}
+
+	calls := f.mgr.pollCalls
+	for name, tc := range map[string]struct{ args, want string }{
+		"no question":         {`{"action":"poll","options":["a","b"]}`, "requires text"},
+		"one option":          {`{"action":"poll","text":"q","options":["a"]}`, "2 to 12 options"},
+		"too many options":    {`{"action":"poll","text":"q","options":["1","2","3","4","5","6","7","8","9","10","11","12","13"]}`, "2 to 12 options"},
+		"empty option":        {`{"action":"poll","text":"q","options":["a","  "]}`, "non-empty"},
+		"duplicate option":    {`{"action":"poll","text":"q","options":["a","a"]}`, "appears twice"},
+		"selectable too high": {`{"action":"poll","text":"q","options":["a","b"],"selectable":3}`, "selectable must be between 1 and the number of options (2)"},
+		"selectable negative": {`{"action":"poll","text":"q","options":["a","b"],"selectable":-1}`, "selectable must be between 1"},
+		"long question":       {fmt.Sprintf(`{"action":"poll","text":%q,"options":["a","b"]}`, strings.Repeat("題", maxWhatsAppPollQuestionRunes+1)), "allows at most 255"},
+		"long option":         {fmt.Sprintf(`{"action":"poll","text":"q","options":["a",%q]}`, strings.Repeat("x", maxWhatsAppPollOptionRunes+1)), "allows at most 100"},
+	} {
+		_, err := f.exec(tc.args)
+		if err == nil || !strings.Contains(err.Error(), "whatsapp_manage:") || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+	}
+	if f.mgr.pollCalls != calls {
+		t.Fatalf("invalid polls reached the manager (%d calls, want %d)", f.mgr.pollCalls, calls)
+	}
+
+	// A manager failure surfaces with the tool's prefix.
+	f.mgr.pollErr = errors.New("send the poll: transport down")
+	if _, err := f.exec(`{"action":"poll","text":"q","options":["a","b"]}`); err == nil || !strings.Contains(err.Error(), "whatsapp_manage:") || !strings.Contains(err.Error(), "transport down") {
+		t.Fatalf("manager error = %v", err)
+	}
+
+	// The question and option labels pass through the gateway redactor like
+	// every other outbound text path.
+	f.mgr.pollErr = nil
+	secret := "poll-secret-9f2c1d"
+	redact.RegisterSecret(secret)
+	if _, err := f.exec(fmt.Sprintf(`{"action":"poll","text":"is %s live?","options":["keep %s","drop"]}`, secret, secret)); err != nil {
+		t.Fatalf("poll with secret: %v", err)
+	}
+	if strings.Contains(f.mgr.pollQuestion, secret) || strings.Contains(strings.Join(f.mgr.pollOptions, " "), secret) {
+		t.Fatalf("secret reached the manager: %q %v", f.mgr.pollQuestion, f.mgr.pollOptions)
+	}
+	if !strings.Contains(f.mgr.pollQuestion, "[REDACTED]") {
+		t.Fatalf("redacted question = %q", f.mgr.pollQuestion)
 	}
 }
