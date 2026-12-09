@@ -1011,6 +1011,31 @@ func nonNilCtx(ctx context.Context) context.Context {
 	return ctx
 }
 
+// agentAllowedMentions is the mention policy of every message the gateway
+// creates: <@id> user mentions notify (the model emits them only when someone
+// must be pinged), while @everyone and role mentions are never parsed, so a
+// stray token in generated text cannot mass-ping a server. RepliedUser keeps
+// the reply ping that an absent policy would give.
+var agentAllowedMentions = &discord.AllowedMentions{
+	Parse:       []discord.AllowedMentionType{discord.AllowedMentionTypeUsers},
+	RepliedUser: true,
+}
+
+// newAgentMessage starts a text message with the gateway's mention policy.
+func newAgentMessage(content string) discord.MessageCreate {
+	return discord.NewMessageCreate().WithContent(content).WithAllowedMentions(agentAllowedMentions)
+}
+
+// newAgentReply starts a reply with the gateway's mention policy.
+func newAgentReply(content string, replyTo snowflake.ID) discord.MessageCreate {
+	return newAgentMessage(content).WithMessageReferenceByID(replyTo)
+}
+
+// newAgentUpdate starts an edit with the gateway's mention policy.
+func newAgentUpdate(content string) discord.MessageUpdate {
+	return discord.NewMessageUpdate().WithContent(content).WithAllowedMentions(agentAllowedMentions)
+}
+
 // SendText chunks text and sends each part.
 func (a *DiscordAdapter) SendText(ctx context.Context, target Target, text string) error {
 	client := a.client()
@@ -1026,7 +1051,7 @@ func (a *DiscordAdapter) SendText(ctx context.Context, target Target, text strin
 		if strings.TrimSpace(chunk) == "" {
 			continue
 		}
-		if _, err := client.Rest.CreateMessage(channelID, discord.NewMessageCreate().WithContent(chunk), ctxOpt); err != nil {
+		if _, err := client.Rest.CreateMessage(channelID, newAgentMessage(chunk), ctxOpt); err != nil {
 			return fmt.Errorf("discord: send to %s: %w", target.ChatID, err)
 		}
 	}
@@ -1083,8 +1108,7 @@ func (a *DiscordAdapter) SendMedia(ctx context.Context, target Target, media Out
 // buildDiscordMediaMessage builds the upload carrying one attachment. The
 // caption is clipped to fit one Discord message; an empty caption is fine.
 func buildDiscordMediaMessage(media OutboundMedia) discord.MessageCreate {
-	return discord.NewMessageCreate().
-		WithContent(clipMediaCaption(media.Caption, 1900)).
+	return newAgentMessage(clipMediaCaption(media.Caption, 1900)).
 		WithFiles(&discord.File{Name: media.Filename, Reader: bytes.NewReader(media.Data)})
 }
 
@@ -1116,7 +1140,7 @@ func (a *DiscordAdapter) SendTextReturningID(ctx context.Context, target Target,
 	if strings.TrimSpace(content) == "" {
 		return "", errors.New("discord: empty message")
 	}
-	msg, err := client.Rest.CreateMessage(channelID, discord.NewMessageCreate().WithContent(content), rest.WithCtx(nonNilCtx(ctx)))
+	msg, err := client.Rest.CreateMessage(channelID, newAgentMessage(content), rest.WithCtx(nonNilCtx(ctx)))
 	if err != nil {
 		return "", fmt.Errorf("discord: send to %s: %w", target.ChatID, err)
 	}
@@ -1144,7 +1168,7 @@ func (a *DiscordAdapter) EditText(ctx context.Context, target Target, messageID,
 	if strings.TrimSpace(content) == "" {
 		return errors.New("discord: empty message")
 	}
-	if _, err := client.Rest.UpdateMessage(channelID, msgID, discord.NewMessageUpdate().WithContent(content), rest.WithCtx(nonNilCtx(ctx))); err != nil {
+	if _, err := client.Rest.UpdateMessage(channelID, msgID, newAgentUpdate(content), rest.WithCtx(nonNilCtx(ctx))); err != nil {
 		return fmt.Errorf("discord: edit %s in %s: %w", messageID, target.ChatID, err)
 	}
 	return nil
@@ -1176,7 +1200,7 @@ func (a *DiscordAdapter) SendTextReply(ctx context.Context, target Target, reply
 	if strings.TrimSpace(content) == "" {
 		return errors.New("discord: empty message")
 	}
-	create := discord.NewMessageCreate().WithContent(content).WithMessageReferenceByID(msgID)
+	create := newAgentReply(content, msgID)
 	if _, err := client.Rest.CreateMessage(channelID, create, rest.WithCtx(nonNilCtx(ctx))); err != nil {
 		return fmt.Errorf("discord: reply to %s in %s: %w", replyTo, target.ChatID, err)
 	}
@@ -1638,8 +1662,7 @@ func (a *DiscordAdapter) client() *bot.Client {
 
 // approvalMessage builds the approval prompt with its interactive button row.
 func approvalMessage(req tools.ApprovalRequest, shortID string) discord.MessageCreate {
-	return discord.NewMessageCreate().
-		WithContent(formatApprovalPrompt(req, shortID, false)).
+	return newAgentMessage(formatApprovalPrompt(req, shortID, false)).
 		AddActionRow(approvalButtons(shortID)...)
 }
 

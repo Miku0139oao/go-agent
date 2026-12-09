@@ -145,7 +145,8 @@ func (t *sendMessageTool) Description() string {
 		b.WriteString(" No destinations are configured; the operator must add gateway.send_targets.")
 	}
 	b.WriteString(" Choose the destination that fits what the user asked for, and format the text for that platform: " +
-		"Discord renders Markdown (chunked at 1950 runes); WhatsApp renders plain text (chunked at 4000 runes). ")
+		"Discord renders Markdown (chunked at 1950 runes) and turns <@user-id> into a real ping (user mentions only; @everyone and role mentions never ping); " +
+		"WhatsApp renders plain text (chunked at 4000 runes). ")
 	fmt.Fprintf(&b, "Limits: %d messages per call, %d files per message, %d files and %s in total. ",
 		maxSendMessages, maxSendFilesPerMessage, maxSendFilesTotal, humanBytes(maxSendBytesTotal))
 	b.WriteString("A message with a single file and a short text sends the text as that file's caption; longer text is sent as its own message first. " +
