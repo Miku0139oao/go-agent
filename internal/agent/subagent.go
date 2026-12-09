@@ -38,6 +38,11 @@ const (
 	excludedToolAgents      = "agent_manage"
 	excludedToolSendMedia   = tools.SendMediaToolName
 	excludedToolSendMessage = tools.SendMessageToolName
+	// The manage tools change the bot's public identity and its platform
+	// state (avatar, groups, channels); a delegated child doing isolated
+	// work must not rewrite what the human sees.
+	excludedToolDiscordManage  = tools.DiscordManageToolName
+	excludedToolWhatsAppManage = tools.WhatsAppManageToolName
 )
 
 // SubagentConfig configures delegation.
@@ -167,7 +172,7 @@ func (r *SubagentRunner) RunTasks(ctx context.Context, tasks []tools.DelegateTas
 // remains.
 func (r *SubagentRunner) childRegistry() *tools.Registry {
 	childDepth := r.currentDepth + 1
-	exclude := []string{excludedToolMemory, excludedToolCron, excludedToolProcess, excludedToolAgents, excludedToolSendMedia, excludedToolSendMessage}
+	exclude := []string{excludedToolMemory, excludedToolCron, excludedToolProcess, excludedToolAgents, excludedToolSendMedia, excludedToolSendMessage, excludedToolDiscordManage, excludedToolWhatsAppManage}
 	recursionAllowed := childDepth < r.cfg.MaxDepth
 	if !recursionAllowed {
 		exclude = append(exclude, excludedToolDelegate)

@@ -1643,7 +1643,7 @@ context is cancelled, which aborts all children).
 | Aspect | Behavior |
 |---|---|
 | System prompt | The parent's full system prompt plus a fixed `# Subagent mode` suffix |
-| Tools | Parent registry clone minus `memory`, `cronjob_manage`, `process_manage`, `agent_manage`, `send_media`, `send_message`. `delegate_task` is present only while another depth level remains |
+| Tools | Parent registry clone minus `memory`, `cronjob_manage`, `process_manage`, `agent_manage`, `send_media`, `send_message`, `discord_manage`, `whatsapp_manage`. `delegate_task` is present only while another depth level remains |
 | MCP tools | Inherited (lazy meta tools or the eager set, matching the parent) |
 | Working directory | `working_dir` per task, else the parent's default |
 | Checkpoint hook | Inherited through the context: child `write_file`/`patch` writes snapshot into the parent turn and are `/rollback`-able |
@@ -2511,7 +2511,8 @@ skipped. The bot sends a composing presence during a turn (refreshed every
 message, there is no live progress message — only the final answer. The
 `send_media` tool can send an image (≤ 5 MiB) or a document (≤ 16 MiB);
 `send_message` (§15.7) adds multi-message batches and allow-listed cross-chat
-targets. Outbound
+targets; `whatsapp_manage` (§15.8) covers presence, about, groups and
+reactions. Outbound
 message IDs are cached (512-entry FIFO) to suppress the self-chat echo of the
 bot's own replies.
 
@@ -2607,7 +2608,9 @@ chunker; approval prompts are a single message (command/reason/dir clipped to
 `send_media` allows 8 MiB per attachment in both guilds and
 DMs (the model-supplied caption is clipped to 1000 runes);
 `send_message` (§15.7) adds multi-message batches and allow-listed cross-chat
-targets. Every message the bot creates carries
+targets; `discord_manage` (§15.8) covers the bot identity (avatar, username,
+nickname, status), channel listing, recent messages, reactions, pins, threads
+and allow-listed DMs. Every message the bot creates carries
 `allowed_mentions: {"parse": ["users"], "replied_user": true}`: a `<@id>` the
 model writes pings that user (replies still ping the replied author), while
 `@everyone` and role mentions are never parsed, so generated text cannot
@@ -2792,6 +2795,55 @@ text is sent first (chunked per platform) and the files follow as bare
 attachments. Messages go out in order; a send error stops the batch and the
 tool result reports how many messages were delivered before the offending
 batch item.
+
+### 15.8 `discord_manage` and `whatsapp_manage`
+
+Platform management beside messaging. Both tools are registered in gateway
+chat sessions whenever their platform gateway is enabled for the session's
+profile (guest profiles with the gateway disabled never see them), and in cron
+agent runs while that adapter is running — independent of
+`gateway.send_targets`. Subagents never receive them. Unknown argument names
+are rejected like §15.7.
+
+`discord_manage` actions:
+
+| Action | Does | Arguments |
+|---|---|---|
+| `show` | bot identity, avatar URL, guilds with nicknames | — |
+| `avatar` | change the bot's own avatar | `path` (PNG/JPEG/GIF ≤ 8 MiB inside the workspace) or `clear` |
+| `username` | rename the bot globally (Discord rate-limits this) | `name` (2–32 chars) |
+| `nickname` | the bot's nickname in one guild | `guild` (ID or exact name; defaults to the only guild), `name` (1–32 chars) or `clear` |
+| `status` | presence + activity line | `status` online/idle/dnd/invisible, `activity_type` playing/watching/listening/streaming/competing/custom/none, `activity`, `activity_url` (streaming) |
+| `channels` | list guild channels | optional `guild` filter |
+| `recent` | last messages of a channel | `channel` (default: current chat), `limit` ≤ 50 |
+| `react` | add an emoji reaction | `emoji`, `message` (default: the triggering message), `channel` |
+| `pin` / `unpin` | pin or unpin a message | `message`, `channel` |
+| `thread` | create a public thread (from a message when `message` is given) | `name`, `message`, `channel` |
+| `dm` | send a DM | `user` (must be in `gateway.discord.allowed_user_ids`), `text` |
+
+`whatsapp_manage` actions: `show` (own JID/LID/push name); `presence`
+(`available` or `unavailable`); `about` (profile about text, ≤ 139 chars);
+`groups`; `group_info` (topic, announce/locked flags, participants — `group`
+is a JID or a group name — exact, or a unique substring; group actions only reach groups the bot has joined); `group_photo` (`path` JPEG/PNG ≤ 8 MiB,
+PNG is re-encoded as JPEG, or `clear`; the bot must be a group admin);
+`invite_link` (`reset: true` revokes the old link); `react` (`emoji`,
+`message`, `to`). WhatsApp reactions are keyed by the target message's
+author JID, which only the tracked inbound message carries, so a reaction
+can only be added to the message that triggered the current turn; naming any
+other message is refused instead of sending a mis-keyed reaction. WhatsApp
+has no API for a linked device to change the account's own profile photo —
+group pictures (`group_photo`) are the only identity pictures available
+there.
+
+Targeting policy: channel/chat arguments default to the current chat.
+Anything else is permitted only when it is a `gateway.send_targets`
+destination, or (Discord) a guild channel of a server the bot is already in —
+the adapter verifies that through the API, so a prompt-injected channel ID
+cannot reach DMs or unknown servers. WhatsApp chat IDs address real phone
+numbers, so there only the current chat and configured destinations are ever
+allowed. `react`/`pin`/`thread` default `message` to the message that
+triggered the current turn (tracked per chat by the router), so "react to
+this" needs no IDs.
 
 ## 16. Service installation
 

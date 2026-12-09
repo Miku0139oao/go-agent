@@ -16,6 +16,7 @@ import (
 
 	"github.com/disgoorg/disgo"
 	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/cache"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/gateway"
@@ -193,8 +194,15 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 	fatalErrCh := make(chan error, 1)
 	client, err := disgo.New(a.token,
 		bot.WithDefaultGateway(),
+		// The manage tools (discord_manage) read the guild list, and the
+		// guild check for their channel policy reads it too. disgo caches
+		// nothing unless flags are enabled, so enable the guild cache and
+		// subscribe GUILDS: without the intent no GUILD_CREATE arrives to
+		// populate it.
+		bot.WithCacheConfigOpts(cache.WithCaches(cache.FlagGuilds)),
 		bot.WithGatewayConfigOpts(
 			gateway.WithIntents(
+				gateway.IntentGuilds,
 				gateway.IntentGuildMessages,
 				gateway.IntentDirectMessages,
 				gateway.IntentMessageContent,

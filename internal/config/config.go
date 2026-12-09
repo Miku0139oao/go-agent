@@ -401,7 +401,7 @@ var BuiltinToolNames = []string{
 	"skills_list", "skill_view", "skill_manage", "session_search",
 	"mcp_search", "mcp_describe", "mcp_call",
 	"vision_analyze", "delegate_task", "agent_manage", "cronjob_manage",
-	"send_message",
+	"send_message", "discord_manage", "whatsapp_manage",
 }
 
 // KnownToolName reports whether name is a standard tool or an MCP tool name

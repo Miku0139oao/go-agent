@@ -198,6 +198,40 @@ type chatState struct {
 	// independent of mu so arming and confirming never wait behind a turn.
 	clearMu      sync.Mutex
 	clearPending map[string]time.Time
+
+	// inboundMu guards inbound: the last message the router admitted in this
+	// chat. It is deliberately independent of mu — manage tools run inside a
+	// turn, which holds mu for the turn's whole duration, and must still be
+	// able to read the triggering message.
+	inboundMu sync.Mutex
+	inbound   InboundRef
+}
+
+// noteInbound records the message that just arrived, so a manage tool can
+// default the message of a reaction or thread to what triggered the turn.
+func (ch *chatState) noteInbound(msg IncomingMessage) {
+	if strings.TrimSpace(msg.ID) == "" {
+		return
+	}
+	ch.inboundMu.Lock()
+	ch.inbound = InboundRef{
+		Platform:  ch.platform,
+		ChatID:    ch.chatID,
+		MessageID: msg.ID,
+		UserID:    msg.Target.UserID,
+		At:        time.Now(),
+	}
+	ch.inboundMu.Unlock()
+}
+
+// lastInbound returns the most recently admitted message of this chat.
+func (ch *chatState) lastInbound() (InboundRef, bool) {
+	ch.inboundMu.Lock()
+	defer ch.inboundMu.Unlock()
+	if ch.inbound.MessageID == "" {
+		return InboundRef{}, false
+	}
+	return ch.inbound, true
 }
 
 // chatFIFO hands out arrival-ordered tickets for one chat. A message that
@@ -401,28 +435,122 @@ func (r *Router) sendMessageToolFor(ch *chatState, res *Resources) tools.Tool {
 	})
 }
 
-// GatewaySendTools returns the send tools a session outside the chat router
-// (cron agent turns in this process) may use. Such a session has no current
-// chat, so every target must be a gateway.send_targets entry; with none
-// configured there is nothing the tool could do, so it is omitted entirely.
+// discordManager resolves the live Discord management surface, or nil when
+// this session's profile disables the Discord gateway or the adapter is not
+// running.
+func (r *Router) discordManager(res *Resources) (DiscordManager, bool) {
+	if cfg := r.configFor(res); cfg == nil || !cfg.Gateway.Discord.Enabled {
+		return nil, false
+	}
+	adapter, ok := r.Adapter("discord")
+	if !ok {
+		return nil, false
+	}
+	manager, ok := adapter.(DiscordManager)
+	return manager, ok
+}
+
+// whatsappManager resolves the live WhatsApp management surface, or nil when
+// this session's profile disables the WhatsApp gateway or the adapter is not
+// running.
+func (r *Router) whatsappManager(res *Resources) (WhatsAppManager, bool) {
+	if cfg := r.configFor(res); cfg == nil || !cfg.Gateway.WhatsApp.Enabled {
+		return nil, false
+	}
+	adapter, ok := r.Adapter("whatsapp")
+	if !ok {
+		return nil, false
+	}
+	manager, ok := adapter.(WhatsAppManager)
+	return manager, ok
+}
+
+// discordManageToolFor returns the discord_manage tool for a chat session.
+func (r *Router) discordManageToolFor(ch *chatState, res *Resources) tools.Tool {
+	manager, ok := r.discordManager(res)
+	if !ok {
+		return nil
+	}
+	var allowedChats []config.SendTargetConfig
+	var allowedUsers []string
+	if cfg := r.configFor(res); cfg != nil {
+		allowedChats = cfg.Gateway.SendTargets
+		allowedUsers = cfg.Gateway.Discord.AllowedUserIDs
+	}
+	return newDiscordManageTool(discordManageConfig{
+		manager:      manager,
+		workDir:      res.WorkingDir,
+		current:      &Target{Platform: ch.platform, ChatID: ch.chatID},
+		allowedChats: allowedChats,
+		allowedUsers: allowedUsers,
+		lastInbound:  ch.lastInbound,
+		logf:         r.logf,
+	})
+}
+
+// whatsappManageToolFor returns the whatsapp_manage tool for a chat session.
+func (r *Router) whatsappManageToolFor(ch *chatState, res *Resources) tools.Tool {
+	manager, ok := r.whatsappManager(res)
+	if !ok {
+		return nil
+	}
+	var allowedChats []config.SendTargetConfig
+	if cfg := r.configFor(res); cfg != nil {
+		allowedChats = cfg.Gateway.SendTargets
+	}
+	return newWhatsAppManageTool(whatsappManageConfig{
+		manager:      manager,
+		workDir:      res.WorkingDir,
+		current:      &Target{Platform: ch.platform, ChatID: ch.chatID},
+		allowedChats: allowedChats,
+		lastInbound:  ch.lastInbound,
+		logf:         r.logf,
+	})
+}
+
+// GatewaySendTools returns the gateway tools a session outside the chat
+// router (cron agent turns in this process) may use: send_message when
+// gateway.send_targets names destinations, plus the platform manage tools
+// whenever their gateway is enabled. Such a session has no current chat, so
+// every send target and reaction channel must be named explicitly.
 func (r *Router) GatewaySendTools(workDir string) []tools.Tool {
 	if len(r.adapterList()) == 0 {
 		return nil
 	}
 	var allowed []config.SendTargetConfig
+	var allowedUsers []string
 	if cfg := r.configFor(&r.primary); cfg != nil {
 		allowed = cfg.Gateway.SendTargets
+		allowedUsers = cfg.Gateway.Discord.AllowedUserIDs
 	}
-	if len(allowed) == 0 {
-		return nil
+	var out []tools.Tool
+	if len(allowed) > 0 {
+		out = append(out, newSendMessageTool(sendMessageConfig{
+			workDir: workDir,
+			allowed: allowed,
+			adapter: r.Adapter,
+			limit:   r.mediaLimitFor,
+			logf:    r.logf,
+		}))
 	}
-	return []tools.Tool{newSendMessageTool(sendMessageConfig{
-		workDir: workDir,
-		allowed: allowed,
-		adapter: r.Adapter,
-		limit:   r.mediaLimitFor,
-		logf:    r.logf,
-	})}
+	if manager, ok := r.discordManager(&r.primary); ok {
+		out = append(out, newDiscordManageTool(discordManageConfig{
+			manager:      manager,
+			workDir:      workDir,
+			allowedChats: allowed,
+			allowedUsers: allowedUsers,
+			logf:         r.logf,
+		}))
+	}
+	if manager, ok := r.whatsappManager(&r.primary); ok {
+		out = append(out, newWhatsAppManageTool(whatsappManageConfig{
+			manager:      manager,
+			workDir:      workDir,
+			allowedChats: allowed,
+			logf:         r.logf,
+		}))
+	}
+	return out
 }
 
 // mediaToolFor returns the chat-bound send_media tool, or nil when the
@@ -818,6 +946,9 @@ func (r *Router) HandleMessage(ctx context.Context, adapter Adapter, msg Incomin
 		}
 		return
 	}
+	// Remember the triggering message for manage-tool defaults (react/pin
+	// without an explicit message target the message that asked for it).
+	ch.noteInbound(msg)
 	ticket := msg.arrival
 	if !msg.hasArrival {
 		ticket = ch.arrival.take()
@@ -2294,6 +2425,15 @@ func (r *Router) buildRegistry(ch *chatState, res *Resources, provider llm.Provi
 	// send_message widens that to multi-message, multi-attachment batches
 	// and to the operator-configured gateway.send_targets destinations.
 	if tool := r.sendMessageToolFor(ch, res); tool != nil {
+		registry.Register(tool)
+	}
+	// The manage tools change the bot's public platform state (identity,
+	// presence, channels, groups). They are gated on the session profile
+	// enabling the platform gateway, so guest profiles never get them.
+	if tool := r.discordManageToolFor(ch, res); tool != nil {
+		registry.Register(tool)
+	}
+	if tool := r.whatsappManageToolFor(ch, res); tool != nil {
 		registry.Register(tool)
 	}
 	// vision_analyze: analyze image files or URLs with this session's model.

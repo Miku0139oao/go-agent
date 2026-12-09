@@ -388,6 +388,26 @@ func summarize(name string, args map[string]any) (string, Kind) {
 			return target, Text
 		}
 		return fmt.Sprintf("%d message(s) → %s", count, target), Text
+	case "discord_manage":
+		// Like send_message, keep ids out: the action plus a human-meaningful
+		// argument is enough to follow the progress line.
+		action := str(args, "action")
+		switch action {
+		case "avatar", "username", "nickname":
+			return joinNonEmpty(" ", action, str(args, "name")), Text
+		case "status":
+			return joinNonEmpty(" ", action, firstNonEmpty(str(args, "activity"), str(args, "status"))), Text
+		case "react":
+			return joinNonEmpty(" ", action, str(args, "emoji")), Text
+		case "thread":
+			return joinNonEmpty(" ", action, str(args, "name")), Text
+		default:
+			return action, Text
+		}
+	case "whatsapp_manage":
+		// Group and chat arguments may be phone numbers; the action alone
+		// identifies the call without echoing them.
+		return joinNonEmpty(" ", str(args, "action"), str(args, "presence")), Text
 	case "mcp_search":
 		return quoteIf(str(args, "query")), Text
 	case "mcp_describe":
