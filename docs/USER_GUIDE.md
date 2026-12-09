@@ -2607,7 +2607,11 @@ chunker; approval prompts are a single message (command/reason/dir clipped to
 `send_media` allows 8 MiB per attachment in both guilds and
 DMs (the model-supplied caption is clipped to 1000 runes);
 `send_message` (§15.7) adds multi-message batches and allow-listed cross-chat
-targets.
+targets. Every message the bot creates carries
+`allowed_mentions: {"parse": ["users"], "replied_user": true}`: a `<@id>` the
+model writes pings that user (replies still ping the replied author), while
+`@everyone` and role mentions are never parsed, so generated text cannot
+mass-ping a server.
 
 Approvals: beside the text prompt, Discord sends native buttons **Approve
 Once** / **Allow Session** / **Deny**. A non-allowlisted click gets an
