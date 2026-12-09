@@ -19,37 +19,68 @@ import (
 const (
 	discordActionShow     = "show"
 	discordActionAvatar   = "avatar"
+	discordActionBanner   = "banner"
 	discordActionUsername = "username"
 	discordActionNickname = "nickname"
 	discordActionStatus   = "status"
 	discordActionChannels = "channels"
 	discordActionRecent   = "recent"
 	discordActionReact    = "react"
+	discordActionUnreact  = "unreact"
 	discordActionPin      = "pin"
 	discordActionUnpin    = "unpin"
+	discordActionPins     = "pins"
 	discordActionThread   = "thread"
+	discordActionThreads  = "threads"
+	discordActionThreadUp = "thread_update"
 	discordActionDM       = "dm"
+	discordActionDelete   = "delete"
+	discordActionPurge    = "purge"
+	discordActionEdit     = "edit"
+	discordActionMessage  = "message"
+	discordActionTimeout  = "timeout"
+	discordActionKick     = "kick"
+	discordActionBan      = "ban"
+	discordActionUnban    = "unban"
+	discordActionBans     = "bans"
+	discordActionMember   = "member"
+	discordActionMemNick  = "member_nick"
+	discordActionRoles    = "roles"
+	discordActionRoleAdd  = "role_add"
+	discordActionRoleDel  = "role_remove"
+	discordActionSearch   = "search"
+	discordActionAudit    = "audit"
 )
 
 // discordManageArgs is the JSON payload of one discord_manage call. Exactly
 // which fields each action reads is documented in the tool description and
 // enforced in Execute.
 type discordManageArgs struct {
-	Action       string `json:"action"`
-	Path         string `json:"path"`
-	Clear        bool   `json:"clear"`
-	Name         string `json:"name"`
-	Guild        string `json:"guild"`
-	Status       string `json:"status"`
-	Activity     string `json:"activity"`
-	ActivityType string `json:"activity_type"`
-	ActivityURL  string `json:"activity_url"`
-	Channel      string `json:"channel"`
-	Message      string `json:"message"`
-	Emoji        string `json:"emoji"`
-	Limit        int    `json:"limit"`
-	User         string `json:"user"`
-	Text         string `json:"text"`
+	Action         string `json:"action"`
+	Path           string `json:"path"`
+	Clear          bool   `json:"clear"`
+	Name           string `json:"name"`
+	Guild          string `json:"guild"`
+	Status         string `json:"status"`
+	Activity       string `json:"activity"`
+	ActivityType   string `json:"activity_type"`
+	ActivityURL    string `json:"activity_url"`
+	Channel        string `json:"channel"`
+	Message        string `json:"message"`
+	Emoji          string `json:"emoji"`
+	Limit          int    `json:"limit"`
+	User           string `json:"user"`
+	Text           string `json:"text"`
+	Before         string `json:"before"`
+	After          string `json:"after"`
+	Minutes        *int   `json:"minutes"`
+	Reason         string `json:"reason"`
+	DeleteMessages int    `json:"delete_messages"`
+	Role           string `json:"role"`
+	Query          string `json:"query"`
+	Author         string `json:"author"`
+	Archived       *bool  `json:"archived"`
+	Locked         *bool  `json:"locked"`
 }
 
 // discordManageConfig wires one discord_manage tool.
@@ -92,28 +123,32 @@ func (t *discordManageTool) Name() string { return tools.DiscordManageToolName }
 // Description implements tools.Tool.
 func (t *discordManageTool) Description() string {
 	var b strings.Builder
-	b.WriteString("Inspect and manage the bot's Discord side. Actions: ")
-	b.WriteString(`show (bot identity and guilds); avatar (path to a PNG/JPEG/GIF inside the working directory, or clear=true to remove it); `)
-	b.WriteString(`username (global bot username, 2-32 characters); nickname (the bot's nickname in one guild: guild + name, or clear=true); `)
-	b.WriteString(`status (presence: status online/idle/dnd/invisible, plus activity_type playing/watching/listening/streaming/competing/custom/none with activity text — streaming also needs activity_url); `)
-	b.WriteString(`channels (list guild channels, optional guild filter); recent (last messages of a channel: channel, limit ≤50); `)
-	b.WriteString(`react (add an emoji reaction to a message); pin / unpin (pin or unpin a message); `)
-	b.WriteString(`thread (create a thread named name, under a message when message is given); dm (send text to a user, user must be in the operator's allowed user IDs). `)
+	b.WriteString("Inspect and manage the bot's Discord side. Identity: ")
+	b.WriteString(`show (bot identity and guilds); avatar (path to a PNG/JPEG/GIF inside the working directory, or clear=true; add guild to set the bot's per-guild avatar there); `)
+	b.WriteString(`banner (global profile banner, same path/clear form); username (global bot username, 2-32 characters); nickname (the bot's nickname in one guild: guild + name, or clear=true); `)
+	b.WriteString(`status (presence: status online/idle/dnd/invisible, plus activity_type playing/watching/listening/streaming/competing/custom/none with activity text — streaming also needs activity_url). `)
+	b.WriteString("Channels and messages: ")
+	b.WriteString(`channels (list guild channels); recent (a channel page: limit ≤50, optional before/after message-id cursors); message (one message by id); pins (pinned messages); `)
+	b.WriteString(`react / unreact (add or remove the bot's emoji reaction); pin / unpin; delete (one message); purge (delete the newest limit messages of a channel, limit ≤100); edit (replace the text of the bot's own message: message is required, ≤2000 characters); `)
+	b.WriteString(`thread (create a thread named name, under a message when message is given); threads (active threads of a guild); thread_update (rename with name, archive with archived, lock with locked; channel is the thread id and must resolve to a thread); dm (send text to an allow-listed user). `)
+	b.WriteString("Moderation: ")
+	b.WriteString(`timeout (user, minutes 1-40320 in guild, required — 0 clears the timeout); kick (user, optional reason); ban (user, optional reason and delete_messages seconds 0-604800); unban; bans (ban list); `)
+	b.WriteString(`member (member info with roles and timeout state); member_nick (set another member's nickname, or clear=true); roles (role list); role_add / role_remove (user + role); `)
+	b.WriteString(`search (guild message search: query, optional channel and author filters, limit ≤25); audit (recent audit-log entries, limit ≤100). `)
 	if t.boundChat() != nil {
-		b.WriteString("channel defaults to the current chat; message defaults to the message that triggered this turn (react/pin/unpin/thread). ")
+		b.WriteString("channel defaults to the current chat, except for thread_update where it is the thread id; message defaults to the message that triggered this turn (react/unreact/delete/pin/unpin/thread) — edit always requires an explicit message, since only the bot's own messages can be edited. ")
 	}
-	b.WriteString("Channels other than the current chat are allowed only when they are guild channels of a server the bot is in, or destinations configured in gateway.send_targets. ")
-	b.WriteString("Reactions use a unicode emoji (or Discord's name:id form). ")
-	b.WriteString("Discord rate-limits identity changes: usernames can change about twice per hour, avatars likewise.")
+	b.WriteString("Channels other than the current chat are allowed only when they are guild channels of a server the bot is in, or destinations configured in gateway.send_targets. Guild-scoped actions default to the only guild when the bot is in one. ")
+	b.WriteString("Reactions use a unicode emoji (or Discord's name:id form). Discord rate-limits identity changes: usernames can change about twice per hour, avatars likewise. Moderation actions require the matching bot permissions.")
 	return b.String()
 }
 
 // ParametersSchema implements tools.Tool.
 func (t *discordManageTool) ParametersSchema() map[string]any {
-	channelDesc := "Discord channel ID. Defaults to the current chat."
-	messageDesc := "Message ID. Defaults to the message that triggered this turn."
+	channelDesc := "Discord channel ID. Defaults to the current chat. thread_update: the thread id (validated to be a thread; defaults to the current chat only when that chat is one)."
+	messageDesc := "Message ID. Defaults to the message that triggered this turn (edit requires it explicitly: only the bot's own messages can be edited)."
 	if t.boundChat() == nil {
-		channelDesc = "Discord channel ID: required (this session has no Discord chat bound), unless it is a gateway.send_targets destination."
+		channelDesc = "Discord channel ID: required (this session has no Discord chat bound), unless it is a gateway.send_targets destination. thread_update: the thread id (validated to be a thread)."
 		messageDesc = "Message ID (required: this session has no Discord chat bound)."
 	}
 	return map[string]any{
@@ -122,26 +157,32 @@ func (t *discordManageTool) ParametersSchema() map[string]any {
 			"action": map[string]any{
 				"type": "string",
 				"enum": []string{
-					discordActionShow, discordActionAvatar, discordActionUsername, discordActionNickname,
-					discordActionStatus, discordActionChannels, discordActionRecent, discordActionReact,
-					discordActionPin, discordActionUnpin, discordActionThread, discordActionDM,
+					discordActionShow, discordActionAvatar, discordActionBanner, discordActionUsername,
+					discordActionNickname, discordActionStatus, discordActionChannels, discordActionRecent,
+					discordActionReact, discordActionUnreact, discordActionPin, discordActionUnpin,
+					discordActionPins, discordActionThread, discordActionThreads, discordActionThreadUp,
+					discordActionDM, discordActionDelete, discordActionPurge, discordActionEdit,
+					discordActionMessage, discordActionTimeout, discordActionKick, discordActionBan,
+					discordActionUnban, discordActionBans, discordActionMember, discordActionMemNick,
+					discordActionRoles, discordActionRoleAdd, discordActionRoleDel, discordActionSearch,
+					discordActionAudit,
 				},
 			},
 			"path": map[string]any{
 				"type":        "string",
-				"description": "avatar: image file inside the working directory (PNG, JPEG or GIF, ≤8 MiB).",
+				"description": "avatar/banner: image file inside the working directory (PNG, JPEG or GIF, ≤8 MiB).",
 			},
 			"clear": map[string]any{
 				"type":        "boolean",
-				"description": "avatar/nickname: remove the current avatar or nickname instead of setting one.",
+				"description": "avatar/banner/nickname/member_nick: remove the current picture or name instead of setting one.",
 			},
 			"name": map[string]any{
 				"type":        "string",
-				"description": "username: the new bot username (2-32 characters). nickname: the new nickname (1-32 characters). thread: the thread title (1-100 characters).",
+				"description": "username: the new bot username (2-32 characters). nickname: the new bot nickname (1-32). member_nick: the new member nickname (1-32). thread: the thread title (1-100). thread_update: the new thread title.",
 			},
 			"guild": map[string]any{
 				"type":        "string",
-				"description": "nickname: guild ID or exact name (defaults to the only guild when the bot is in one). channels: optional guild ID or name filter.",
+				"description": "guild ID or exact name (defaults to the only guild when the bot is in one) for nickname, avatar (guild avatar), channels, timeout, kick, ban, unban, bans, member, member_nick, roles, search and audit. channels/threads/search/audit/list actions also accept it as an optional filter.",
 			},
 			"status": map[string]any{
 				"type":        "string",
@@ -171,21 +212,65 @@ func (t *discordManageTool) ParametersSchema() map[string]any {
 			},
 			"emoji": map[string]any{
 				"type":        "string",
-				"description": "react: the reaction emoji (unicode, or name:id for custom emojis).",
+				"description": "react/unreact: the reaction emoji (unicode, or name:id for custom emojis).",
 			},
 			"limit": map[string]any{
 				"type":        "integer",
 				"minimum":     1,
-				"maximum":     maxDiscordRecentLimit,
-				"description": fmt.Sprintf("recent: how many messages to return (default %d, maximum %d).", defaultDiscordRecentLimit, maxDiscordRecentLimit),
+				"maximum":     maxDiscordPurgeLimit,
+				"description": fmt.Sprintf("recent: page size (default %d, max %d). purge: messages to delete (default 50, max %d). bans/audit: entries to return (max %d). search: results (default 10, max %d).", defaultDiscordRecentLimit, maxDiscordRecentLimit, maxDiscordPurgeLimit, maxDiscordAuditLimit, maxDiscordSearchLimit),
 			},
 			"user": map[string]any{
 				"type":        "string",
-				"description": "dm: Discord user ID of the recipient.",
+				"description": "Discord user ID for dm (allow-listed users only), timeout, kick, ban, unban, member, member_nick, role_add and role_remove.",
 			},
 			"text": map[string]any{
 				"type":        "string",
-				"description": "dm: the DM text.",
+				"description": "dm: the DM text. edit: the new message text (≤2000 characters).",
+			},
+			"before": map[string]any{
+				"type":        "string",
+				"description": "recent: page backwards from this message id.",
+			},
+			"after": map[string]any{
+				"type":        "string",
+				"description": "recent: page forwards from this message id.",
+			},
+			"minutes": map[string]any{
+				"type":        "integer",
+				"minimum":     0,
+				"maximum":     maxDiscordTimeoutMinutes,
+				"description": "timeout: how long to time the member out (1-40320 minutes, max 28 days); 0 clears an active timeout. Required: omitting it must not silently clear a timeout.",
+			},
+			"reason": map[string]any{
+				"type":        "string",
+				"description": "kick/ban: the audit-log reason (≤512 characters).",
+			},
+			"delete_messages": map[string]any{
+				"type":        "integer",
+				"minimum":     0,
+				"maximum":     maxDiscordBanDeleteSeconds,
+				"description": "ban: seconds of the member's recent messages to delete (0-604800).",
+			},
+			"role": map[string]any{
+				"type":        "string",
+				"description": "role_add/role_remove: the role ID (see the roles action).",
+			},
+			"query": map[string]any{
+				"type":        "string",
+				"description": "search: the text to search for in the guild's message index.",
+			},
+			"author": map[string]any{
+				"type":        "string",
+				"description": "search: optional author user ID filter.",
+			},
+			"archived": map[string]any{
+				"type":        "boolean",
+				"description": "thread_update: archive (true) or unarchive (false) the thread.",
+			},
+			"locked": map[string]any{
+				"type":        "boolean",
+				"description": "thread_update: lock (true) or unlock (false) the thread.",
 			},
 		},
 		"required":             []string{"action"},
@@ -196,6 +281,17 @@ func (t *discordManageTool) ParametersSchema() map[string]any {
 const (
 	defaultDiscordRecentLimit = 20
 	maxDiscordRecentLimit     = 50
+	maxDiscordPurgeLimit      = 100
+	maxDiscordSearchLimit     = 25
+	maxDiscordAuditLimit      = 100
+	// maxDiscordTimeoutMinutes is Discord's 28-day timeout cap.
+	maxDiscordTimeoutMinutes = 28 * 24 * 60
+	// maxDiscordBanDeleteSeconds is Discord's 7-day ban message purge cap.
+	maxDiscordBanDeleteSeconds = 7 * 24 * 60 * 60
+	// maxDiscordEditRunes is Discord's per-message content cap.
+	maxDiscordEditRunes = 2000
+	// maxDiscordReasonRunes is Discord's audit-log reason cap.
+	maxDiscordReasonRunes = 512
 )
 
 // Execute implements tools.Tool.
@@ -221,6 +317,8 @@ func (t *discordManageTool) Execute(ctx context.Context, args json.RawMessage) (
 		return t.show(ctx)
 	case discordActionAvatar:
 		return t.avatar(ctx, in)
+	case discordActionBanner:
+		return t.banner(ctx, in)
 	case discordActionUsername:
 		return t.username(ctx, in)
 	case discordActionNickname:
@@ -231,14 +329,52 @@ func (t *discordManageTool) Execute(ctx context.Context, args json.RawMessage) (
 		return t.channels(ctx, in)
 	case discordActionRecent:
 		return t.recent(ctx, in)
+	case discordActionMessage:
+		return t.message(ctx, in)
+	case discordActionPins:
+		return t.pins(ctx, in)
 	case discordActionReact:
 		return t.react(ctx, in)
+	case discordActionUnreact:
+		return t.unreact(ctx, in)
 	case discordActionPin, discordActionUnpin:
 		return t.pin(ctx, in, action == discordActionPin)
 	case discordActionThread:
 		return t.thread(ctx, in)
+	case discordActionThreads:
+		return t.threads(ctx, in)
+	case discordActionThreadUp:
+		return t.threadUpdate(ctx, in)
 	case discordActionDM:
 		return t.dm(ctx, in)
+	case discordActionDelete:
+		return t.deleteMessage(ctx, in)
+	case discordActionPurge:
+		return t.purge(ctx, in)
+	case discordActionEdit:
+		return t.edit(ctx, in)
+	case discordActionTimeout:
+		return t.timeout(ctx, in)
+	case discordActionKick:
+		return t.kick(ctx, in)
+	case discordActionBan:
+		return t.ban(ctx, in)
+	case discordActionUnban:
+		return t.unban(ctx, in)
+	case discordActionBans:
+		return t.bans(ctx, in)
+	case discordActionMember:
+		return t.member(ctx, in)
+	case discordActionMemNick:
+		return t.memberNick(ctx, in)
+	case discordActionRoles:
+		return t.roles(ctx, in)
+	case discordActionRoleAdd, discordActionRoleDel:
+		return t.role(ctx, in, action == discordActionRoleAdd)
+	case discordActionSearch:
+		return t.search(ctx, in)
+	case discordActionAudit:
+		return t.audit(ctx, in)
 	case "":
 		return "", errors.New("discord_manage: action is required")
 	default:
@@ -273,11 +409,19 @@ func (t *discordManageTool) show(ctx context.Context) (string, error) {
 	return b.String(), nil
 }
 
-// avatar sets or clears the bot avatar from a workspace image.
+// avatar sets or clears the bot avatar (global, or per-guild when guild is
+// given) from a workspace image.
 func (t *discordManageTool) avatar(ctx context.Context, in discordManageArgs) (string, error) {
+	guild := strings.TrimSpace(in.Guild)
 	if in.Clear {
 		if strings.TrimSpace(in.Path) != "" {
 			return "", errors.New("discord_manage: avatar takes either path or clear, not both")
+		}
+		if guild != "" {
+			if err := t.cfg.manager.DiscordSetGuildAvatar(ctx, guild, nil, ""); err != nil {
+				return "", fmt.Errorf("discord_manage: %w", err)
+			}
+			return "Removed the bot's guild avatar.", nil
 		}
 		if err := t.cfg.manager.DiscordSetAvatar(ctx, nil, ""); err != nil {
 			return "", fmt.Errorf("discord_manage: %w", err)
@@ -291,6 +435,15 @@ func (t *discordManageTool) avatar(ctx context.Context, in discordManageArgs) (s
 	if err != nil {
 		return "", fmt.Errorf("discord_manage: %w", err)
 	}
+	if guild != "" {
+		if err := t.cfg.manager.DiscordSetGuildAvatar(ctx, guild, media.Data, media.MIMEType); err != nil {
+			return "", fmt.Errorf("discord_manage: %w", err)
+		}
+		if t.cfg.logf != nil {
+			t.cfg.logf("gateway: discord_manage: guild avatar updated from %q (%d bytes, %s)", media.Filename, len(media.Data), media.MIMEType)
+		}
+		return fmt.Sprintf("Updated the bot's guild avatar in %s (%s, %d bytes).", guild, media.MIMEType, len(media.Data)), nil
+	}
 	if err := t.cfg.manager.DiscordSetAvatar(ctx, media.Data, media.MIMEType); err != nil {
 		return "", fmt.Errorf("discord_manage: %w", err)
 	}
@@ -298,6 +451,33 @@ func (t *discordManageTool) avatar(ctx context.Context, in discordManageArgs) (s
 		t.cfg.logf("gateway: discord_manage: avatar updated from %q (%d bytes, %s)", media.Filename, len(media.Data), media.MIMEType)
 	}
 	return fmt.Sprintf("Updated the bot avatar (%s, %d bytes).", media.MIMEType, len(media.Data)), nil
+}
+
+// banner sets or clears the bot's global profile banner.
+func (t *discordManageTool) banner(ctx context.Context, in discordManageArgs) (string, error) {
+	if in.Clear {
+		if strings.TrimSpace(in.Path) != "" {
+			return "", errors.New("discord_manage: banner takes either path or clear, not both")
+		}
+		if err := t.cfg.manager.DiscordSetBanner(ctx, nil, ""); err != nil {
+			return "", fmt.Errorf("discord_manage: %w", err)
+		}
+		return "Removed the bot banner.", nil
+	}
+	if strings.TrimSpace(in.Path) == "" {
+		return "", errors.New("discord_manage: banner requires path (PNG/JPEG/GIF inside the working directory) or clear=true")
+	}
+	media, err := loadManageImage(t.cfg.workDir, in.Path, "image/png", "image/jpeg", "image/gif")
+	if err != nil {
+		return "", fmt.Errorf("discord_manage: %w", err)
+	}
+	if err := t.cfg.manager.DiscordSetBanner(ctx, media.Data, media.MIMEType); err != nil {
+		return "", fmt.Errorf("discord_manage: %w", err)
+	}
+	if t.cfg.logf != nil {
+		t.cfg.logf("gateway: discord_manage: banner updated from %q (%d bytes, %s)", media.Filename, len(media.Data), media.MIMEType)
+	}
+	return fmt.Sprintf("Updated the bot banner (%s, %d bytes).", media.MIMEType, len(media.Data)), nil
 }
 
 // username renames the bot globally.
@@ -415,7 +595,7 @@ func (t *discordManageTool) channels(ctx context.Context, in discordManageArgs) 
 	return b.String(), nil
 }
 
-// recent returns the latest messages of a channel.
+// recent returns one page of a channel's messages.
 func (t *discordManageTool) recent(ctx context.Context, in discordManageArgs) (string, error) {
 	channel, err := t.resolveChannel(ctx, in.Channel)
 	if err != nil {
@@ -428,7 +608,12 @@ func (t *discordManageTool) recent(ctx context.Context, in discordManageArgs) (s
 	if limit > maxDiscordRecentLimit {
 		return "", fmt.Errorf("discord_manage: limit is capped at %d", maxDiscordRecentLimit)
 	}
-	messages, err := t.cfg.manager.DiscordRecentMessages(ctx, channel, limit)
+	before := strings.TrimSpace(in.Before)
+	after := strings.TrimSpace(in.After)
+	if before != "" && after != "" {
+		return "", errors.New("discord_manage: recent takes either before or after, not both")
+	}
+	messages, err := t.cfg.manager.DiscordRecentMessages(ctx, channel, before, after, limit)
 	if err != nil {
 		return "", fmt.Errorf("discord_manage: %w", err)
 	}

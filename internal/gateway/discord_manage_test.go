@@ -4,10 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/Miku0139oao/go-agent/internal/config"
 )
@@ -55,6 +63,54 @@ type fakeDiscordManager struct {
 	dmText    string
 	dmChannel string
 	dmErr     error
+
+	// calls logs the guild-operation actions ("action|arg|arg").
+	calls []string
+
+	bannerCalls int
+	bannerData  []byte
+
+	guildAvatarGuild string
+	guildAvatarData  []byte
+
+	recentBefore string
+	recentAfter  string
+
+	got    DiscordRecentMessage
+	gotErr error
+
+	pinnedList []DiscordRecentMessage
+
+	deleted      []string
+	edited       []string
+	purgeChannel string
+	purgeLimit   int
+	purgeDeleted int
+	purgeErr     error
+
+	threadList    []DiscordThreadInfo
+	threadRef     string
+	threadUpdates []string
+
+	timeouts    []string
+	kicks       []string
+	banOps      []string
+	unbans      []string
+	banList     []DiscordBan
+	bansGuild   string
+	member      DiscordMember
+	memberKey   string
+	memberNicks []string
+	roleList    []DiscordRole
+	roleOps     []string
+	searchArgs  []string
+	searchRes   []DiscordRecentMessage
+	auditList   []DiscordAuditEntry
+	auditArgs   []string
+}
+
+func (f *fakeDiscordManager) rec(parts ...string) {
+	f.calls = append(f.calls, strings.Join(parts, "|"))
 }
 
 func (f *fakeDiscordManager) DiscordSelf(ctx context.Context) (DiscordSelf, error) {
@@ -91,10 +147,135 @@ func (f *fakeDiscordManager) DiscordGuildChannels(ctx context.Context, guild str
 	return f.channels, f.channelsErr
 }
 
-func (f *fakeDiscordManager) DiscordRecentMessages(ctx context.Context, channelID string, limit int) ([]DiscordRecentMessage, error) {
+func (f *fakeDiscordManager) DiscordRecentMessages(ctx context.Context, channelID, beforeID, afterID string, limit int) ([]DiscordRecentMessage, error) {
 	f.recentChannel = channelID
+	f.recentBefore = beforeID
+	f.recentAfter = afterID
 	f.recentLimit = limit
 	return f.recent, f.recentErr
+}
+
+func (f *fakeDiscordManager) DiscordSetGuildAvatar(ctx context.Context, guild string, data []byte, mime string) error {
+	f.guildAvatarGuild = guild
+	f.guildAvatarData = data
+	f.rec("guild_avatar", guild)
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordSetBanner(ctx context.Context, data []byte, mime string) error {
+	f.bannerCalls++
+	f.bannerData = data
+	f.rec("banner")
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordGetMessage(ctx context.Context, channelID, messageID string) (DiscordRecentMessage, error) {
+	f.rec("message", channelID, messageID)
+	return f.got, f.gotErr
+}
+
+func (f *fakeDiscordManager) DiscordPinnedMessages(ctx context.Context, channelID string) ([]DiscordRecentMessage, error) {
+	f.rec("pins", channelID)
+	return f.pinnedList, nil
+}
+
+func (f *fakeDiscordManager) DiscordRemoveReaction(ctx context.Context, channelID, messageID, emoji string) error {
+	f.rec("unreact", channelID, messageID, emoji)
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordDeleteMessage(ctx context.Context, channelID, messageID string) error {
+	f.deleted = append(f.deleted, channelID+"|"+messageID)
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordPurgeMessages(ctx context.Context, channelID string, limit int) (int, error) {
+	f.purgeChannel = channelID
+	f.purgeLimit = limit
+	return f.purgeDeleted, f.purgeErr
+}
+
+func (f *fakeDiscordManager) DiscordEditMessage(ctx context.Context, channelID, messageID, text string) error {
+	f.edited = append(f.edited, channelID+"|"+messageID+"|"+text)
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordThreads(ctx context.Context, guild string) ([]DiscordThreadInfo, error) {
+	f.threadRef = guild
+	return f.threadList, nil
+}
+
+func (f *fakeDiscordManager) DiscordUpdateThread(ctx context.Context, threadID, name string, archived, locked *bool) error {
+	f.threadUpdates = append(f.threadUpdates, fmt.Sprintf("%s|%s|%v|%v", threadID, name, boolPtrText(archived), boolPtrText(locked)))
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordTimeoutMember(ctx context.Context, guild, user string, minutes int) error {
+	f.timeouts = append(f.timeouts, fmt.Sprintf("%s|%s|%d", guild, user, minutes))
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordKickMember(ctx context.Context, guild, user, reason string) error {
+	f.kicks = append(f.kicks, guild+"|"+user+"|"+reason)
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordBanMember(ctx context.Context, guild, user string, deleteMessageSeconds int, reason string) error {
+	f.banOps = append(f.banOps, fmt.Sprintf("%s|%s|%d|%s", guild, user, deleteMessageSeconds, reason))
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordUnbanMember(ctx context.Context, guild, user string) error {
+	f.unbans = append(f.unbans, guild+"|"+user)
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordBans(ctx context.Context, guild string, limit int) ([]DiscordBan, error) {
+	f.bansGuild = guild
+	return f.banList, nil
+}
+
+func (f *fakeDiscordManager) DiscordMemberInfo(ctx context.Context, guild, user string) (DiscordMember, error) {
+	f.memberKey = guild + "|" + user
+	return f.member, nil
+}
+
+func (f *fakeDiscordManager) DiscordSetMemberNickname(ctx context.Context, guild, user, nickname string) error {
+	f.memberNicks = append(f.memberNicks, guild+"|"+user+"|"+nickname)
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordRoles(ctx context.Context, guild string) ([]DiscordRole, error) {
+	f.rec("roles", guild)
+	return f.roleList, nil
+}
+
+func (f *fakeDiscordManager) DiscordAddMemberRole(ctx context.Context, guild, user, role string) error {
+	f.roleOps = append(f.roleOps, "add|"+guild+"|"+user+"|"+role)
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordRemoveMemberRole(ctx context.Context, guild, user, role string) error {
+	f.roleOps = append(f.roleOps, "remove|"+guild+"|"+user+"|"+role)
+	return nil
+}
+
+func (f *fakeDiscordManager) DiscordSearchMessages(ctx context.Context, guild, query, channelID, authorID string, limit int) ([]DiscordRecentMessage, error) {
+	f.searchArgs = []string{guild, query, channelID, authorID, strconv.Itoa(limit)}
+	return f.searchRes, nil
+}
+
+func (f *fakeDiscordManager) DiscordAuditLog(ctx context.Context, guild string, limit int) ([]DiscordAuditEntry, error) {
+	f.auditArgs = []string{guild, strconv.Itoa(limit)}
+	return f.auditList, nil
+}
+
+// boolPtrText renders an optional bool for the recorded-call log.
+func boolPtrText(b *bool) string {
+	if b == nil {
+		return "nil"
+	}
+	return strconv.FormatBool(*b)
 }
 
 func (f *fakeDiscordManager) DiscordAddReaction(ctx context.Context, channelID, messageID, emoji string) error {
@@ -479,3 +660,99 @@ type fakeDiscordAdapter struct {
 
 var _ Adapter = (*fakeDiscordAdapter)(nil)
 var _ DiscordManager = (*fakeDiscordAdapter)(nil)
+
+// fakePinsREST serves canned pin pages, one per call.
+type fakePinsREST struct {
+	rest.Rest
+	pages   []*discord.ChannelPins
+	calls   int
+	befores []time.Time
+}
+
+func (f *fakePinsREST) GetChannelPins(_ snowflake.ID, before time.Time, _ int, _ ...rest.RequestOpt) (*discord.ChannelPins, error) {
+	f.befores = append(f.befores, before)
+	f.calls++
+	if f.calls > len(f.pages) {
+		return &discord.ChannelPins{}, nil
+	}
+	return f.pages[f.calls-1], nil
+}
+
+// pinsPage builds one page of n pins starting at baseID (descending).
+func pinsPage(baseID int, n int, hasMore bool, pinnedAt time.Time) *discord.ChannelPins {
+	page := &discord.ChannelPins{HasMore: hasMore}
+	for i := 0; i < n; i++ {
+		id := snowflake.ID(baseID - i)
+		page.Items = append(page.Items, discord.MessagePin{
+			PinnedAt: pinnedAt,
+			Message:  discord.Message{ID: id, Content: fmt.Sprintf("pin %d", id)},
+		})
+	}
+	return page
+}
+
+// TestDiscordPinnedMessagesPagination pins the pin pagination: repeated pins
+// across a same-second page boundary are deduped, the 200-pin cap applies
+// even when it is reached on the final page, and a stalled cursor stops with
+// a stated truncation instead of looping.
+func TestDiscordPinnedMessagesPagination(t *testing.T) {
+	at := time.Now()
+	adapter := NewDiscordAdapter(config.DiscordConfig{}, "test-token")
+
+	// Page 1: 3 pins, has more. Page 2 repeats one of them and adds 2 — the
+	// repeat must not be listed twice.
+	fake := &fakePinsREST{pages: []*discord.ChannelPins{
+		pinsPage(1000, 3, true, at),
+		{Items: []discord.MessagePin{
+			{PinnedAt: at, Message: discord.Message{ID: 998}},
+			{PinnedAt: at, Message: discord.Message{ID: 997}},
+			{PinnedAt: at, Message: discord.Message{ID: 996}},
+		}},
+	}}
+	adapter.dc = &bot.Client{Rest: fake}
+	pins, err := adapter.DiscordPinnedMessages(context.Background(), "42")
+	if err != nil {
+		t.Fatalf("DiscordPinnedMessages: %v", err)
+	}
+	if len(pins) != 5 {
+		t.Fatalf("pins = %d, want 5 (one repeat deduped): %+v", len(pins), pins)
+	}
+	if fake.calls != 2 {
+		t.Fatalf("pages fetched = %d, want 2", fake.calls)
+	}
+
+	// Final page pushes past the cap: the result is trimmed and states the
+	// truncation.
+	fake = &fakePinsREST{pages: []*discord.ChannelPins{
+		pinsPage(5000, 150, true, at),
+		pinsPage(4849, 100, false, at),
+	}}
+	adapter.dc = &bot.Client{Rest: fake}
+	pins, err = adapter.DiscordPinnedMessages(context.Background(), "42")
+	if err != nil {
+		t.Fatalf("DiscordPinnedMessages: %v", err)
+	}
+	if len(pins) != 201 {
+		t.Fatalf("pins = %d, want 200 + truncation sentinel", len(pins))
+	}
+	if !strings.Contains(pins[len(pins)-1].Content, "truncated") {
+		t.Fatalf("last pin = %+v, want a truncation sentinel", pins[len(pins)-1])
+	}
+
+	// A cursor that stops making progress must not loop forever.
+	fake = &fakePinsREST{pages: []*discord.ChannelPins{
+		pinsPage(9000, 2, true, at),
+		pinsPage(9000, 2, true, at),
+	}}
+	adapter.dc = &bot.Client{Rest: fake}
+	pins, err = adapter.DiscordPinnedMessages(context.Background(), "42")
+	if err != nil {
+		t.Fatalf("DiscordPinnedMessages: %v", err)
+	}
+	if len(pins) != 3 {
+		t.Fatalf("pins = %d, want 2 + progress sentinel", len(pins))
+	}
+	if fake.calls != 2 {
+		t.Fatalf("pages fetched = %d, want 2 (stopped on no progress)", fake.calls)
+	}
+}

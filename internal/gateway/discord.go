@@ -1184,9 +1184,80 @@ func (a *DiscordAdapter) EditText(ctx context.Context, target Target, messageID,
 
 // ReplyAdapter and DeleteAdapter are implemented by DiscordAdapter.
 var (
-	_ ReplyAdapter  = (*DiscordAdapter)(nil)
-	_ DeleteAdapter = (*DiscordAdapter)(nil)
+	_ ReplyAdapter       = (*DiscordAdapter)(nil)
+	_ DeleteAdapter      = (*DiscordAdapter)(nil)
+	_ OptionsTextAdapter = (*DiscordAdapter)(nil)
+	_ EmbedAdapter       = (*DiscordAdapter)(nil)
 )
+
+// SendTextWithOptions implements OptionsTextAdapter: chunked text with an
+// optional reply reference on the first chunk. Mentions must ride inline as
+// <@user-id> tokens on Discord, so a mentions list is refused.
+func (a *DiscordAdapter) SendTextWithOptions(ctx context.Context, target Target, text string, opts TextOptions) error {
+	if len(opts.Mentions) > 0 {
+		return errors.New("discord: mentions use inline <@user-id> tokens, not a mentions list")
+	}
+	client := a.client()
+	if client == nil {
+		return errors.New("discord: not started")
+	}
+	channelID, err := parseChannelID(target.ChatID)
+	if err != nil {
+		return err
+	}
+	var replyID snowflake.ID
+	if strings.TrimSpace(opts.ReplyTo) != "" {
+		replyID, err = snowflake.Parse(strings.TrimSpace(opts.ReplyTo))
+		if err != nil {
+			return fmt.Errorf("discord: invalid reply target %q: %w", opts.ReplyTo, err)
+		}
+	}
+	ctxOpt := rest.WithCtx(nonNilCtx(ctx))
+	replied := false
+	for _, chunk := range ChunkText(text, discordChunkRunes) {
+		if strings.TrimSpace(chunk) == "" {
+			continue
+		}
+		create := newAgentMessage(chunk)
+		if !replied && replyID != 0 {
+			create = newAgentReply(chunk, replyID)
+		}
+		replied = true
+		if _, err := client.Rest.CreateMessage(channelID, create, ctxOpt); err != nil {
+			return fmt.Errorf("discord: send to %s: %w", target.ChatID, err)
+		}
+	}
+	return nil
+}
+
+// SendEmbed implements EmbedAdapter: one embed card through the gateway's
+// mention policy.
+func (a *DiscordAdapter) SendEmbed(ctx context.Context, target Target, out OutboundEmbed) error {
+	client := a.client()
+	if client == nil {
+		return errors.New("discord: not started")
+	}
+	channelID, err := parseChannelID(target.ChatID)
+	if err != nil {
+		return err
+	}
+	embed := discord.NewEmbed()
+	embed.Title = out.Title
+	embed.Description = out.Description
+	embed.URL = out.URL
+	embed.Color = out.Color
+	if out.Footer != "" {
+		embed.Footer = &discord.EmbedFooter{Text: out.Footer}
+	}
+	for _, field := range out.Fields {
+		inline := field.Inline
+		embed.Fields = append(embed.Fields, discord.EmbedField{Name: field.Name, Value: field.Value, Inline: &inline})
+	}
+	if _, err := client.Rest.CreateMessage(channelID, newAgentMessage("").WithEmbeds(embed), rest.WithCtx(nonNilCtx(ctx))); err != nil {
+		return fmt.Errorf("discord: send embed to %s: %w", target.ChatID, err)
+	}
+	return nil
+}
 
 // SendTextReply implements ReplyAdapter: it sends one message as a reply to
 // replyTo using Discord's message_reference. The router chunks long answers
@@ -1332,8 +1403,28 @@ func (a *DiscordAdapter) PurgeHistory(ctx context.Context, target Target, before
 // pin, an id that vanished between the fetch and the delete) does not strand
 // the rest of the chunk.
 func deleteDiscordMessages(ctx context.Context, client rest.Rest, channelID snowflake.ID, ids []snowflake.ID) (int, error) {
-	deleted := 0
+	deleted, skipped := 0, 0
+	var firstErr error
+	// An undeletable message (a system pitch-in notice, a message the bot is
+	// not allowed to touch) must not strand every message after it, so a
+	// per-message failure is counted and the walk continues; the first error
+	// is still reported at the end.
+	fail := func(err error) {
+		skipped++
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	finish := func() error {
+		if firstErr == nil {
+			return nil
+		}
+		return fmt.Errorf("discord: %d message(s) could not be deleted (first: %w)", skipped, firstErr)
+	}
 	for start := 0; start < len(ids); start += discordPurgePage {
+		if err := ctx.Err(); err != nil {
+			return deleted, err
+		}
 		end := start + discordPurgePage
 		if end > len(ids) {
 			end = len(ids)
@@ -1343,25 +1434,56 @@ func deleteDiscordMessages(ctx context.Context, client rest.Rest, channelID snow
 			switch err := client.DeleteMessage(channelID, chunk[0], rest.WithCtx(ctx)); {
 			case err == nil, discordMessageGone(err):
 				deleted++
+			case discordDeleteFutile(err):
+				// No other id in the channel can fare better; stop here
+				// instead of firing a doomed request per message.
+				fail(err)
+				return deleted, finish()
 			default:
-				return deleted, fmt.Errorf("discord: delete message: %w", err)
+				fail(err)
 			}
 			continue
 		}
 		if err := client.BulkDeleteMessages(channelID, chunk, rest.WithCtx(ctx)); err == nil {
 			deleted += len(chunk)
 			continue
+		} else if discordDeleteFutile(err) {
+			fail(err)
+			return deleted, finish()
 		}
 		for _, id := range chunk {
+			if err := ctx.Err(); err != nil {
+				return deleted, err
+			}
 			switch err := client.DeleteMessage(channelID, id, rest.WithCtx(ctx)); {
 			case err == nil, discordMessageGone(err):
 				deleted++
+			case discordDeleteFutile(err):
+				fail(err)
+				return deleted, finish()
 			default:
-				return deleted, fmt.Errorf("discord: delete message: %w", err)
+				fail(err)
 			}
 		}
 	}
-	return deleted, nil
+	return deleted, finish()
+}
+
+// discordDeleteFutile reports whether a delete failure dooms every other
+// delete in the channel too — missing permission or access, or a 401/403
+// response — so a purge should stop rather than retry each id.
+func discordDeleteFutile(err error) bool {
+	if rest.IsJSONErrorCode(err, rest.JSONErrorCodeMissingAccess, rest.JSONErrorCodeLackPermissionsToPerformAction) {
+		return true
+	}
+	var restErr *rest.Error
+	if errors.As(err, &restErr) && restErr.Response != nil {
+		switch restErr.Response.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return true
+		}
+	}
+	return false
 }
 
 // discordMessageGone reports whether a delete error means the message no

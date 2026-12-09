@@ -233,7 +233,7 @@ func TestSendMessageBatchLimits(t *testing.T) {
 		{"too many messages", `{"messages":[` + strings.Repeat(`{"text":"x"},`, maxSendMessages) + `{"text":"x"}]}`, "the limit is 10"},
 		{"too many files in one message", `{"messages":[{"files":["a","b","c","d","e"]}]}`, "the limit is 4"},
 		{"too many files in total", `{"messages":[
-			{"files":["a","b","c","d"]},{"files":["e","f","g","h"]},{"files":["i"]}]}`, "the limit is 8"}, {"empty entry", `{"messages":[{"text":"ok"},{"text":"  "}]}`, "neither text nor files"},
+			{"files":["a","b","c","d"]},{"files":["e","f","g","h"]},{"files":["i"]}]}`, "the limit is 8"}, {"empty entry", `{"messages":[{"text":"ok"},{"text":"  "}]}`, "no text, files or embed"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

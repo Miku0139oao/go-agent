@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mdp/qrterminal/v3"
 	"go.mau.fi/whatsmeow"
@@ -278,6 +280,8 @@ type WhatsAppAdapter struct {
 	versionRecovery atomic.Bool
 	// audioDownload overrides client.Download for tests.
 	audioDownload func(ctx context.Context, msg *waE2E.AudioMessage) ([]byte, error)
+	// documentDownload overrides client.DownloadToFile for tests.
+	documentDownload whatsAppFileDownloader
 	// lidAliases overrides client.Store.LIDs for tests.
 	lidAliases lidAliasStore
 	// contactDisplayName overrides the device contact-store lookup quoted
@@ -285,16 +289,69 @@ type WhatsAppAdapter struct {
 	// (address-book) name and the remote (push) name.
 	contactDisplayName func(ctx context.Context, jid types.JID) (saved, remote string)
 
-	sentMu  sync.Mutex
-	sentIDs map[string]struct{}
-	sentQ   []string
-	sentPos int
+	sentMu   sync.Mutex
+	sentIDs  map[string]struct{}
+	sentQ    []string
+	sentPos  int
+	lastSent map[string]string // chat JID -> newest message ID the bot sent
 
 	// promptMu guards promptRefs: the message ID of a sent approval prompt
 	// mapped to the pending approval it belongs to, so an emoji reaction on
 	// that message can answer it (WhatsApp cannot render buttons).
 	promptMu   sync.Mutex
 	promptRefs map[string]approvalPromptRef
+
+	// quoteMu guards quotes: a bounded FIFO of recent inbound messages, kept
+	// so an outbound reply can embed the quoted message content WhatsApp
+	// renders its quote preview from.
+	quoteMu sync.Mutex
+	quotes  map[string]cachedQuote
+	quoteQ  []string
+	quoteAt int
+}
+
+// cachedQuote is one inbound message remembered for outbound quoting.
+type cachedQuote struct {
+	chat    types.JID
+	sender  types.JID
+	message *waE2E.Message
+}
+
+// maxCachedQuotes bounds the inbound-message quote cache.
+const maxCachedQuotes = 24
+
+// rememberQuote stores one inbound message for later quoting.
+func (a *WhatsAppAdapter) rememberQuote(id string, info types.MessageInfo, msg *waE2E.Message) {
+	if id == "" || msg == nil {
+		return
+	}
+	a.quoteMu.Lock()
+	defer a.quoteMu.Unlock()
+	if a.quotes == nil {
+		a.quotes = make(map[string]cachedQuote)
+		a.quoteQ = make([]string, maxCachedQuotes)
+	}
+	if _, exists := a.quotes[id]; exists {
+		return
+	}
+	if old := a.quoteQ[a.quoteAt]; old != "" {
+		delete(a.quotes, old)
+	}
+	a.quoteQ[a.quoteAt] = id
+	a.quoteAt = (a.quoteAt + 1) % maxCachedQuotes
+	a.quotes[id] = cachedQuote{chat: info.Chat, sender: info.Sender, message: msg}
+}
+
+// quoteFor returns the remembered inbound message with that ID, when it is
+// still cached and belongs to chat.
+func (a *WhatsAppAdapter) quoteFor(chat types.JID, id string) (cachedQuote, bool) {
+	a.quoteMu.Lock()
+	defer a.quoteMu.Unlock()
+	quote, ok := a.quotes[id]
+	if !ok || !sameJID(quote.chat, chat) {
+		return cachedQuote{}, false
+	}
+	return quote, true
 }
 
 // approvalPromptRef ties a sent approval prompt message to its pending
@@ -387,13 +444,14 @@ type allowedJID struct {
 // NewWhatsAppAdapter creates the adapter. It does not connect; Start does.
 func NewWhatsAppAdapter(cfg config.WhatsAppConfig, dbPath string) *WhatsAppAdapter {
 	return &WhatsAppAdapter{
-		cfg:     cfg,
-		dbPath:  strings.TrimSpace(dbPath),
-		broker:  NewApprovalBroker(DefaultApprovalTimeout),
-		allowed: parseAllowedJIDs(cfg.AllowedJIDs),
-		logger:  waLog.Noop,
-		sentIDs: make(map[string]struct{}, sentIDCacheSize),
-		sentQ:   make([]string, 0, sentIDCacheSize),
+		cfg:      cfg,
+		dbPath:   strings.TrimSpace(dbPath),
+		broker:   NewApprovalBroker(DefaultApprovalTimeout),
+		allowed:  parseAllowedJIDs(cfg.AllowedJIDs),
+		logger:   waLog.Noop,
+		sentIDs:  make(map[string]struct{}, sentIDCacheSize),
+		sentQ:    make([]string, 0, sentIDCacheSize),
+		lastSent: make(map[string]string, 4),
 	}
 }
 
@@ -613,6 +671,16 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 		a.handleApprovalReaction(ctx, info, reaction, alt, ownJID)
 		return
 	}
+	// Keep the raw message briefly so an outbound quote can embed the exact
+	// content the reply references (WhatsApp renders the preview from it).
+	// RawMessage, not Message: whatsmeow unwrapped view-once/spoiler
+	// envelopes out of Message, and re-sharing their inner content through a
+	// quote would defeat the one-time/spoiler protection.
+	rawQuote := evt.RawMessage
+	if rawQuote == nil {
+		rawQuote = evt.Message
+	}
+	a.rememberQuote(msgID, info, rawQuote)
 
 	text := extractWhatsAppText(evt.Message)
 	caption, mimeType, imageEligible := eligibleWhatsAppImage(evt.Message)
@@ -665,6 +733,16 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 			}
 		}
 	}
+	if kindText, kindImages := a.whatsAppKindContent(ctx, evt.Message); kindText != "" || len(kindImages) > 0 {
+		if kindText != "" {
+			if strings.TrimSpace(text) == "" {
+				text = kindText
+			} else {
+				text = strings.TrimSpace(text) + "\n\n" + kindText
+			}
+		}
+		images = append(images, kindImages...)
+	}
 	if strings.TrimSpace(text) == "" && len(images) == 0 {
 		log.Printf("whatsapp: ignored non-text message %s from %s in %s", msgID, info.Sender, info.Chat)
 		return
@@ -704,17 +782,18 @@ func (a *WhatsAppAdapter) handleMessage(ctx context.Context, evt *events.Message
 	// "approve" still resolves instead of starting a turn.
 	quoted := a.whatsAppQuotedMessage(ctx, evt.Message, ownJID, ownLID)
 	cb(ctx, IncomingMessage{
-		ID:           msgID,
-		Target:       target,
-		Text:         text,
-		IsDM:         !info.IsGroup,
-		IsSelfChat:   isSelfChat,
-		IsMentioned:  whatsAppMentioned(evt.Message, text, ownJID, ownLID),
-		Timestamp:    timestamp,
-		Images:       images,
-		Quoted:       quoted,
-		RouteChatIDs: a.routeCandidates(ctx, info.Chat, chatAlias),
-		RouteUserIDs: a.routeCandidates(ctx, info.Sender, alt),
+		ID:             msgID,
+		Target:         target,
+		ParticipantJID: info.Sender.ToNonAD().String(),
+		Text:           text,
+		IsDM:           !info.IsGroup,
+		IsSelfChat:     isSelfChat,
+		IsMentioned:    whatsAppMentioned(evt.Message, text, ownJID, ownLID),
+		Timestamp:      timestamp,
+		Images:         images,
+		Quoted:         quoted,
+		RouteChatIDs:   a.routeCandidates(ctx, info.Chat, chatAlias),
+		RouteUserIDs:   a.routeCandidates(ctx, info.Sender, alt),
 	})
 }
 
@@ -837,8 +916,8 @@ func (a *WhatsAppAdapter) isSentID(id string) bool {
 	return ok
 }
 
-// recordSentID remembers a message we sent, evicting the oldest once the cache
-// is full.
+// recordSentID remembers a message we sent, so the self-chat echo is
+// dropped; evicts the oldest once the cache is full.
 func (a *WhatsAppAdapter) recordSentID(id string) {
 	if id == "" {
 		return
@@ -856,6 +935,40 @@ func (a *WhatsAppAdapter) recordSentID(id string) {
 		a.sentPos = (a.sentPos + 1) % sentIDCacheSize
 	}
 	a.sentIDs[id] = struct{}{}
+}
+
+// recordLastSent notes the newest message the chat actually received from the
+// bot after a successful send; edit and revoke default to it. It must only be
+// called once the send succeeded — a failed send never reached the chat.
+func (a *WhatsAppAdapter) recordLastSent(chat types.JID, id string) {
+	if id == "" || chat.IsEmpty() {
+		return
+	}
+	a.sentMu.Lock()
+	defer a.sentMu.Unlock()
+	if a.lastSent == nil {
+		a.lastSent = make(map[string]string, 4)
+	}
+	a.lastSent[chat.ToNonAD().String()] = id
+}
+
+// lastSentMessage returns the newest message the bot sent to chat.
+func (a *WhatsAppAdapter) lastSentMessage(chat types.JID) (string, bool) {
+	a.sentMu.Lock()
+	defer a.sentMu.Unlock()
+	id := a.lastSent[chat.ToNonAD().String()]
+	return id, id != ""
+}
+
+// WhatsAppLastSentMessage implements WhatsAppManager: the newest message the
+// bot sent to the chat, so edit and revoke can default to the bot's own
+// message.
+func (a *WhatsAppAdapter) WhatsAppLastSentMessage(chatJID string) (string, bool) {
+	chat, err := parseChatJID(chatJID)
+	if err != nil {
+		return "", false
+	}
+	return a.lastSentMessage(chat)
 }
 
 // SendText chunks text and sends each part, remembering returned message IDs
@@ -899,8 +1012,85 @@ func (a *WhatsAppAdapter) sendTextReturnID(ctx context.Context, target Target, t
 				a.recordSentID(string(resp.ID))
 			}
 		}
+		a.recordLastSent(jid, last)
 	}
 	return last, nil
+}
+
+// SendTextWithOptions implements OptionsTextAdapter: text with a quoted reply
+// and/or WhatsApp mention metadata. Decorated messages are sent as one
+// ExtendedTextMessage (a reply quote and mentions cannot be split across
+// chunks); plain text keeps the usual chunking through SendText.
+func (a *WhatsAppAdapter) SendTextWithOptions(ctx context.Context, target Target, text string, opts TextOptions) error {
+	if len(opts.Mentions) == 0 && strings.TrimSpace(opts.ReplyTo) == "" {
+		return a.SendText(ctx, target, text)
+	}
+	a.mu.Lock()
+	client := a.client
+	a.mu.Unlock()
+	if client == nil {
+		return errors.New("whatsapp: not started")
+	}
+	jid, err := parseChatJID(target.ChatID)
+	if err != nil {
+		return fmt.Errorf("whatsapp: %w", err)
+	}
+	if utf8.RuneCountInString(text) > whatsappChunkRunes {
+		return fmt.Errorf("whatsapp: a message with reply or mention metadata must fit one WhatsApp message (%d characters)", whatsappChunkRunes)
+	}
+	contextInfo := &waE2E.ContextInfo{}
+	if len(opts.Mentions) > 0 {
+		mentions := make([]string, 0, len(opts.Mentions))
+		for _, raw := range opts.Mentions {
+			mention, err := parseUserJID("mention", raw)
+			if err != nil {
+				return fmt.Errorf("whatsapp: %w", err)
+			}
+			mentions = append(mentions, mention.String())
+		}
+		contextInfo.MentionedJID = mentions
+	}
+	if replyTo := strings.TrimSpace(opts.ReplyTo); replyTo != "" {
+		contextInfo.StanzaID = proto.String(replyTo)
+		// The quote is keyed by the replied message's author; without it the
+		// client would attribute the quote to the sender's own message.
+		if strings.TrimSpace(opts.ReplyAuthor) == "" {
+			return errors.New("whatsapp: a quoted reply needs the replied message's author JID")
+		}
+		author, err := parseUserJID("reply author", opts.ReplyAuthor)
+		if err != nil {
+			return fmt.Errorf("whatsapp: %w", err)
+		}
+		contextInfo.Participant = proto.String(author.ToNonAD().String())
+		// When the replied message is still in the quote cache, embed its
+		// content: WhatsApp renders the quote preview from QuotedMessage, and
+		// the cached sender is the authoritative participant.
+		if quote, ok := a.quoteFor(jid, replyTo); ok {
+			contextInfo.QuotedMessage = quote.message
+			contextInfo.Participant = proto.String(quote.sender.ToNonAD().String())
+		}
+	}
+	message := &waE2E.Message{ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+		Text:        proto.String(text),
+		ContextInfo: contextInfo,
+	}}
+	// Pre-generate and record the message ID before sending so a fast
+	// self-chat echo cannot race ahead of recordSentID.
+	msgID := client.GenerateMessageID()
+	a.recordSentID(string(msgID))
+	resp, err := client.SendMessage(ctx, jid, message, whatsmeow.SendRequestExtra{ID: msgID})
+	if err != nil {
+		return fmt.Errorf("whatsapp: send to %s: %w", jid.String(), err)
+	}
+	sent := string(msgID)
+	if resp.ID != "" {
+		sent = string(resp.ID)
+		if resp.ID != msgID {
+			a.recordSentID(string(resp.ID))
+		}
+	}
+	a.recordLastSent(jid, sent)
+	return nil
 }
 
 // SendTyping reports the composing chat state, best effort.
@@ -976,9 +1166,14 @@ func (a *WhatsAppAdapter) SendMedia(ctx context.Context, target Target, media Ou
 	if err != nil {
 		return fmt.Errorf("whatsapp: send media to %s: %w", jid.String(), err)
 	}
-	if sendResp.ID != "" && sendResp.ID != msgID {
-		a.recordSentID(string(sendResp.ID))
+	sent := string(msgID)
+	if sendResp.ID != "" {
+		sent = string(sendResp.ID)
+		if sendResp.ID != msgID {
+			a.recordSentID(string(sendResp.ID))
+		}
 	}
+	a.recordLastSent(jid, sent)
 	return nil
 }
 
@@ -1086,7 +1281,38 @@ func whatsAppContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
 	if video := msg.GetVideoMessage(); video != nil {
 		return video.GetContextInfo()
 	}
-	return msg.GetDocumentMessage().GetContextInfo()
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		return doc.GetContextInfo()
+	}
+	// The remaining kinds render into the prompt too (whatsAppKindContent),
+	// so a reply quoting one of them must keep its quoted context: location,
+	// live location, contact, contacts, video note and every poll encoding.
+	// V4 wraps the poll in a future-proof envelope without its own
+	// ContextInfo accessor, so it is unwrapped explicitly.
+	if future := msg.GetPollCreationMessageV4(); future != nil {
+		if info := whatsAppContextInfo(future.GetMessage()); info != nil {
+			return info
+		}
+	}
+	remainders := []*waE2E.ContextInfo{
+		msg.GetPtvMessage().GetContextInfo(),
+		msg.GetLocationMessage().GetContextInfo(),
+		msg.GetLiveLocationMessage().GetContextInfo(),
+		msg.GetContactMessage().GetContextInfo(),
+		msg.GetContactsArrayMessage().GetContextInfo(),
+		msg.GetPollCreationMessage().GetContextInfo(),
+		msg.GetPollCreationMessageV2().GetContextInfo(),
+		msg.GetPollCreationMessageV3().GetContextInfo(),
+		msg.GetPollCreationMessageV5().GetContextInfo(),
+		msg.GetPollCreationMessageV6().GetContextInfo(),
+		msg.GetEventMessage().GetContextInfo(),
+	}
+	for _, info := range remainders {
+		if info != nil {
+			return info
+		}
+	}
+	return nil
 }
 
 // whatsappQuotedRunes bounds the quoted body carried into the prompt. A quote
@@ -1151,14 +1377,10 @@ func whatsAppQuotedBody(msg *waE2E.Message) (body, marker string) {
 		return msg.GetContactMessage().GetDisplayName(), "[contact]"
 	case msg.GetContactsArrayMessage() != nil:
 		return "", "[contacts]"
-	case msg.GetPollCreationMessage() != nil || msg.GetPollCreationMessageV2() != nil || msg.GetPollCreationMessageV3() != nil:
-		name := msg.GetPollCreationMessage().GetName()
-		if name == "" {
-			name = msg.GetPollCreationMessageV2().GetName()
-		}
-		if name == "" {
-			name = msg.GetPollCreationMessageV3().GetName()
-		}
+	case msg.GetPollCreationMessage() != nil || msg.GetPollCreationMessageV2() != nil ||
+		msg.GetPollCreationMessageV3() != nil || msg.GetPollCreationMessageV4() != nil ||
+		msg.GetPollCreationMessageV5() != nil || msg.GetPollCreationMessageV6() != nil:
+		name, _ := whatsAppPoll(msg)
 		return name, "[poll]"
 	case msg.GetEventMessage() != nil:
 		return msg.GetEventMessage().GetName(), "[event]"
@@ -1389,6 +1611,345 @@ func (a *WhatsAppAdapter) downloadWhatsAppSticker(ctx context.Context, sticker *
 		return nil
 	}
 	return []ImageAttachment{{MIMEType: mimeType, Data: data}}
+}
+
+// Inbound document/video limits for what the adapter renders into the prompt.
+const (
+	// maxInboundDocumentTextBytes caps a text-like document read into the
+	// prompt.
+	maxInboundDocumentTextBytes = 256 * 1024
+	// maxInboundDocumentTextRunes caps the extracted document text.
+	maxInboundDocumentTextRunes = 12000
+)
+
+// errWhatsAppDocumentTooLarge aborts a document download whose payload
+// outgrows the text bound while it is still being written.
+var errWhatsAppDocumentTooLarge = errors.New("document exceeds the text download bound")
+
+// whatsAppFileDownloader is the one client capability the document reader
+// needs; the connected *whatsmeow.Client implements it, and tests substitute
+// it through WhatsAppAdapter.documentDownload.
+type whatsAppFileDownloader interface {
+	DownloadToFile(ctx context.Context, msg whatsmeow.DownloadableMessage, file whatsmeow.File) error
+}
+
+// boundedFile caps what DownloadToFile may write. whatsmeow streams the
+// encrypted payload into the file and decrypts it in place, so failing the
+// write past the bound aborts the transfer — without this, a document whose
+// sender-declared length lies small would still be downloaded in full before
+// the finished file's size could reject it. The slack absorbs the MAC and
+// padding of the encrypted envelope; the exact plaintext bound is enforced
+// on the finished file.
+type boundedFile struct {
+	*os.File
+	limit int64
+}
+
+func (f *boundedFile) Write(p []byte) (int, error) {
+	if cur, err := f.File.Seek(0, io.SeekCurrent); err == nil && cur+int64(len(p)) > f.limit {
+		return 0, errWhatsAppDocumentTooLarge
+	}
+	return f.File.Write(p)
+}
+
+func (f *boundedFile) WriteAt(p []byte, off int64) (int, error) {
+	if off+int64(len(p)) > f.limit {
+		return 0, errWhatsAppDocumentTooLarge
+	}
+	return f.File.WriteAt(p, off)
+}
+
+// fileDownloader returns the downloader for inbound documents, or nil when
+// the adapter is not connected.
+func (a *WhatsAppAdapter) fileDownloader() whatsAppFileDownloader {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.documentDownload != nil {
+		return a.documentDownload
+	}
+	if a.client == nil {
+		return nil
+	}
+	return a.client
+}
+
+// whatsAppDocumentText downloads a small text-like document and returns its
+// content for the prompt. Binary or oversized documents return "" (their
+// metadata note still tells the agent what arrived).
+func (a *WhatsAppAdapter) whatsAppDocumentText(ctx context.Context, doc *waE2E.DocumentMessage) string {
+	if doc == nil || !whatsAppTextDocument(doc.GetMimetype(), doc.GetFileName()) {
+		return ""
+	}
+	// The declared length is sender-controlled: skip obviously oversized text
+	// documents before downloading. whatsmeow's Download buffers the whole
+	// payload in memory, so the payload is streamed to a temp file instead
+	// through a write cap that aborts an over-limit transfer, and the
+	// finished file's real size is checked again before anything is read.
+	if length := doc.GetFileLength(); length > maxInboundDocumentTextBytes {
+		return ""
+	}
+	downloader := a.fileDownloader()
+	if downloader == nil {
+		return ""
+	}
+	tmp, err := os.CreateTemp("", "go-agent-wa-doc-*")
+	if err != nil {
+		a.warnf("whatsapp: download document: %v", err)
+		return ""
+	}
+	defer func() {
+		tmp.Close()
+		os.Remove(tmp.Name())
+	}()
+	// Allow a little room over the text bound for the MAC and padding of the
+	// encrypted envelope; the finished file's plaintext size is checked below.
+	bounded := &boundedFile{File: tmp, limit: maxInboundDocumentTextBytes + 1024}
+	if err := downloader.DownloadToFile(ctx, doc, bounded); err != nil {
+		if !errors.Is(err, errWhatsAppDocumentTooLarge) {
+			a.warnf("whatsapp: download document: %v", err)
+		}
+		return ""
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		a.warnf("whatsapp: stat document: %v", err)
+		return ""
+	}
+	if info.Size() == 0 || info.Size() > maxInboundDocumentTextBytes {
+		return ""
+	}
+	data, err := io.ReadAll(io.NewSectionReader(tmp, 0, maxInboundDocumentTextBytes))
+	if err != nil {
+		a.warnf("whatsapp: read document: %v", err)
+		return ""
+	}
+	if len(data) == 0 || len(data) > maxInboundDocumentTextBytes {
+		return ""
+	}
+	body := strings.ToValidUTF8(string(data), "")
+	if r := []rune(body); len(r) > maxInboundDocumentTextRunes {
+		body = string(r[:maxInboundDocumentTextRunes]) + "\n… (truncated)"
+	}
+	return "--- document text ---\n" + strings.TrimSpace(body) + "\n--- end of document text ---"
+}
+
+// whatsAppTextDocument reports whether a document's MIME type or filename
+// extension marks it as text the prompt can carry.
+func whatsAppTextDocument(mime, name string) bool {
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	switch {
+	case strings.HasPrefix(mime, "text/"):
+		return true
+	case mime == "application/json", mime == "application/xml", mime == "application/x-yaml",
+		mime == "application/yaml", mime == "application/csv", mime == "application/x-ndjson":
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, ext := range []string{".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".jsonl", ".log", ".yaml", ".yml", ".xml", ".html", ".htm"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// whatsAppInlineThumbnail turns the small preview image WhatsApp embeds in a
+// media message into an attachment. Only the inline preview (JPEGThumbnail)
+// is used: whatsmeow's DownloadThumbnail supports link previews only, and
+// downloading the full video to make a still is not what the note is for.
+func whatsAppInlineThumbnail(data []byte) *ImageAttachment {
+	if len(data) == 0 || len(data) > MaxImageBytesPerFile {
+		return nil
+	}
+	switch {
+	case len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF:
+		return &ImageAttachment{MIMEType: "image/jpeg", Data: data}
+	case len(data) >= 4 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G':
+		return &ImageAttachment{MIMEType: "image/png", Data: data}
+	}
+	return nil
+}
+
+// whatsAppHumanBytes renders a sender-declared size. The declared length is
+// a uint64 the sender controls; clamp it before the int64 conversion so a
+// crafted value cannot wrap negative in the prompt note.
+func whatsAppHumanBytes(size uint64) string {
+	if size > math.MaxInt64 {
+		size = math.MaxInt64
+	}
+	return humanBytes(int64(size))
+}
+
+// whatsAppKindContent renders the non-text message kinds the prompt used to
+// drop (video, document, location, contact, poll, video note, event) into
+// text, and attaches a video thumbnail as an image. Captions ride along as
+// the leading text.
+func (a *WhatsAppAdapter) whatsAppKindContent(ctx context.Context, msg *waE2E.Message) (string, []ImageAttachment) {
+	if msg == nil {
+		return "", nil
+	}
+	var parts []string
+	var images []ImageAttachment
+	addCaption := func(caption string) {
+		if caption = strings.TrimSpace(caption); caption != "" {
+			parts = append(parts, caption)
+		}
+	}
+	if video := msg.GetVideoMessage(); video != nil {
+		addCaption(video.GetCaption())
+		mime := strings.ToLower(strings.TrimSpace(video.GetMimetype()))
+		if mime == "" {
+			mime = "video"
+		}
+		size := whatsAppHumanBytes(video.GetFileLength())
+		parts = append(parts, fmt.Sprintf("[video: %s, %ds, %s; the video file itself is not downloaded]", mime, video.GetSeconds(), size))
+		if thumb := whatsAppInlineThumbnail(video.GetJPEGThumbnail()); thumb != nil {
+			images = append(images, *thumb)
+		}
+	}
+	if doc := msg.GetDocumentMessage(); doc != nil {
+		addCaption(doc.GetCaption())
+		name := strings.TrimSpace(doc.GetFileName())
+		if name == "" {
+			name = "unnamed"
+		}
+		mime := strings.TrimSpace(doc.GetMimetype())
+		if mime == "" {
+			mime = "unknown type"
+		}
+		note := fmt.Sprintf("[document: %s (%s, %s)]", name, mime, whatsAppHumanBytes(doc.GetFileLength()))
+		if body := a.whatsAppDocumentText(ctx, doc); body != "" {
+			note += "\n" + body
+		}
+		parts = append(parts, note)
+	}
+	if location := msg.GetLocationMessage(); location != nil {
+		line := fmt.Sprintf("[location: %.6f, %.6f", location.GetDegreesLatitude(), location.GetDegreesLongitude())
+		if name := strings.TrimSpace(location.GetName()); name != "" {
+			line += ", " + name
+		}
+		if address := strings.TrimSpace(location.GetAddress()); address != "" {
+			line += " — " + address
+		}
+		parts = append(parts, line+"]")
+	}
+	if live := msg.GetLiveLocationMessage(); live != nil {
+		addCaption(live.GetCaption())
+		parts = append(parts, fmt.Sprintf("[live location: %.6f, %.6f]", live.GetDegreesLatitude(), live.GetDegreesLongitude()))
+	}
+	if contact := msg.GetContactMessage(); contact != nil {
+		name := strings.TrimSpace(contact.GetDisplayName())
+		phone := whatsAppVCardPhone(contact.GetVcard())
+		line := "[contact"
+		if name != "" || phone != "" {
+			line += ": "
+			if name != "" {
+				line += name
+			}
+			if phone != "" {
+				if name != "" {
+					line += ", "
+				}
+				line += phone
+			}
+		}
+		parts = append(parts, line+"]")
+	}
+	if contacts := msg.GetContactsArrayMessage(); contacts != nil {
+		var names []string
+		for _, contact := range contacts.GetContacts() {
+			if name := strings.TrimSpace(contact.GetDisplayName()); name != "" {
+				names = append(names, name)
+			}
+		}
+		if len(names) > 10 {
+			names = append(names[:10], "…")
+		}
+		parts = append(parts, fmt.Sprintf("[contacts: %s]", strings.Join(names, ", ")))
+	}
+	if pollName, options := whatsAppPoll(msg); pollName != "" {
+		line := "[poll: " + pollName
+		if len(options) > 0 {
+			line += " — options: " + strings.Join(options, " | ")
+		}
+		parts = append(parts, line+"]")
+	}
+	if ptv := msg.GetPtvMessage(); ptv != nil {
+		addCaption(ptv.GetCaption())
+		parts = append(parts, "[video note]")
+		if thumb := whatsAppInlineThumbnail(ptv.GetJPEGThumbnail()); thumb != nil {
+			images = append(images, *thumb)
+		}
+	}
+	if event := msg.GetEventMessage(); event != nil {
+		line := "[event: " + strings.TrimSpace(event.GetName()) + "]"
+		parts = append(parts, line)
+	}
+	return strings.Join(parts, "\n\n"), images
+}
+
+// whatsAppPoll returns a poll's question and option texts across the poll
+// message versions (V4 wraps the poll one level deep in a future-proof
+// envelope).
+func whatsAppPoll(msg *waE2E.Message) (string, []string) {
+	if poll := msg.GetPollCreationMessage(); poll != nil {
+		return strings.TrimSpace(poll.GetName()), pollOptionTexts(poll.GetOptions())
+	}
+	if poll := msg.GetPollCreationMessageV2(); poll != nil {
+		return strings.TrimSpace(poll.GetName()), pollOptionTexts(poll.GetOptions())
+	}
+	if poll := msg.GetPollCreationMessageV3(); poll != nil {
+		return strings.TrimSpace(poll.GetName()), pollOptionTexts(poll.GetOptions())
+	}
+	if poll := msg.GetPollCreationMessageV5(); poll != nil {
+		return strings.TrimSpace(poll.GetName()), pollOptionTexts(poll.GetOptions())
+	}
+	if poll := msg.GetPollCreationMessageV6(); poll != nil {
+		return strings.TrimSpace(poll.GetName()), pollOptionTexts(poll.GetOptions())
+	}
+	if future := msg.GetPollCreationMessageV4(); future != nil {
+		return whatsAppPoll(future.GetMessage())
+	}
+	return "", nil
+}
+
+// pollOptionTexts extracts the option labels of one poll message version.
+func pollOptionTexts[T interface{ GetOptionName() string }](options []T) []string {
+	var out []string
+	for _, option := range options {
+		if text := strings.TrimSpace(option.GetOptionName()); text != "" {
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
+// whatsAppVCardPhone extracts the first TEL value of a vCard.
+func whatsAppVCardPhone(vcard string) string {
+	for _, line := range strings.Split(vcard, "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		name, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		// vCard 3.0 may group properties ("item1.TEL;type=CELL:+852…"), so
+		// the property name is the segment after the last group dot and
+		// before any parameters.
+		prop := name
+		if before, _, ok := strings.Cut(prop, ";"); ok {
+			prop = before
+		}
+		if dot := strings.LastIndex(prop, "."); dot >= 0 {
+			prop = prop[dot+1:]
+		}
+		if !strings.EqualFold(strings.TrimSpace(prop), "TEL") {
+			continue
+		}
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // eligibleWhatsAppAudio reports whether msg carries a transcribable audio

@@ -13,6 +13,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/config"
 	"github.com/Miku0139oao/go-agent/internal/redact"
 	"github.com/Miku0139oao/go-agent/internal/tools"
+	"github.com/disgoorg/snowflake/v2"
 )
 
 // Batch bounds for one send_message call. They mirror the cron delivery
@@ -27,6 +28,15 @@ const (
 	maxSendFilesTotal = 8
 	// maxSendBytesTotal caps the attachment bytes of the whole call.
 	maxSendBytesTotal = 32 * 1024 * 1024
+	// Discord embed size limits.
+	maxEmbedTitleRunes       = 256
+	maxEmbedDescriptionRunes = 4096
+	maxEmbedFields           = 25
+	maxEmbedFieldNameRunes   = 256
+	maxEmbedFieldValueRunes  = 1024
+	maxEmbedFooterRunes      = 2048
+	// maxEmbedTotalRunes caps the sum of an embed's text parts.
+	maxEmbedTotalRunes = 6000
 )
 
 // sendMessageFile is one attachment of a batch message. In JSON it is either
@@ -64,11 +74,42 @@ func (f *sendMessageFile) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// sendMessageEntry is one message of a batch: its text and the files to send
-// with it.
+// sendMessageEmbedField is one field of an outbound embed.
+type sendMessageEmbedField struct {
+	Name   string `json:"name"`
+	Value  string `json:"value"`
+	Inline bool   `json:"inline"`
+}
+
+// sendMessageEmbed is the rich embed of one batch message (Discord renders it
+// as an embed card; other platforms refuse it).
+type sendMessageEmbed struct {
+	Title       string                  `json:"title"`
+	Description string                  `json:"description"`
+	URL         string                  `json:"url"`
+	Color       int                     `json:"color"`
+	Footer      string                  `json:"footer"`
+	Fields      []sendMessageEmbedField `json:"fields"`
+}
+
+// toOutbound converts the argument form into the adapter form.
+func (e *sendMessageEmbed) toOutbound() OutboundEmbed {
+	out := OutboundEmbed{Title: e.Title, Description: e.Description, URL: e.URL, Color: e.Color, Footer: e.Footer}
+	for _, field := range e.Fields {
+		out.Fields = append(out.Fields, OutboundEmbedField{Name: field.Name, Value: field.Value, Inline: field.Inline})
+	}
+	return out
+}
+
+// sendMessageEntry is one message of a batch: its text, the files to send
+// with it, and optional decorations (quoted reply, WhatsApp mention metadata,
+// Discord embed).
 type sendMessageEntry struct {
-	Text  string            `json:"text"`
-	Files []sendMessageFile `json:"files"`
+	Text     string            `json:"text"`
+	Files    []sendMessageFile `json:"files"`
+	ReplyTo  string            `json:"reply_to"`
+	Mentions []string          `json:"mentions"`
+	Embed    *sendMessageEmbed `json:"embed"`
 }
 
 // sendMessageArgs is the JSON payload of one send_message call.
@@ -95,7 +136,11 @@ type sendMessageConfig struct {
 	adapter func(platform string) (Adapter, bool)
 	// limit reports the platform's per-kind attachment byte limit.
 	limit func(platform string, kind MediaKind) int64
-	logf  func(format string, args ...any)
+	// lastInbound reports the last message the router admitted in the bound
+	// chat. WhatsApp quotes must name that message (its author JID keys the
+	// quote); nil outside chat sessions.
+	lastInbound func() (InboundRef, bool)
+	logf        func(format string, args ...any)
 }
 
 // sendMessageTool sends messages and attachments on demand: to the chat the
@@ -150,7 +195,10 @@ func (t *sendMessageTool) Description() string {
 	fmt.Fprintf(&b, "Limits: %d messages per call, %d files per message, %d files and %s in total. ",
 		maxSendMessages, maxSendFilesPerMessage, maxSendFilesTotal, humanBytes(maxSendBytesTotal))
 	b.WriteString("A message with a single file and a short text sends the text as that file's caption; longer text is sent as its own message first. " +
-		"PNG/JPEG/WebP files are sent as images automatically; pass a file as {\"path\":…,\"as\":\"file\"} to send an image as a document.")
+		"PNG/JPEG/WebP files are sent as images automatically; pass a file as {\"path\":…,\"as\":\"file\"} to send an image as a document. " +
+		"Optional per-message decorations: reply_to quotes a message (Discord: any message id in the chat; WhatsApp: reply_to \"this\" quotes the message that triggered this turn, the only quotable one, because WhatsApp keys a quote by its author; a decorated WhatsApp message must fit one 4000-character message); " +
+		"mentions lists WhatsApp user JIDs whose @number tokens in the text become real mentions (WhatsApp only); " +
+		"embed sends a Discord embed card (title, description, url, color, footer, fields[] with name/value/inline).")
 	return b.String()
 }
 
@@ -184,8 +232,8 @@ func (t *sendMessageTool) ParametersSchema() map[string]any {
 				"type":     "array",
 				"minItems": 1,
 				"maxItems": maxSendMessages,
-				"description": "Messages to send, in order. Each needs text, files, or both. " +
-					"Attachments are sent after their message's text.",
+				"description": "Messages to send, in order. Each needs text, files, an embed, or a combination. " +
+					"Attachments are sent after their message's text; an embed is sent after the text and before the files.",
 				"items": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -214,6 +262,41 @@ func (t *sendMessageTool) ParametersSchema() map[string]any {
 									},
 								},
 							},
+						},
+						"reply_to": map[string]any{
+							"type":        "string",
+							"description": "Message ID to quote. Discord: any message id in the target chat. WhatsApp: \"this\" to quote the message that triggered this turn (the only quotable message; its author JID keys the quote).",
+						},
+						"mentions": map[string]any{
+							"type":        "array",
+							"items":       map[string]any{"type": "string"},
+							"description": "WhatsApp only: user JIDs whose @number tokens in the text render as mentions.",
+						},
+						"embed": map[string]any{
+							"type":        "object",
+							"description": "Discord only: an embed card sent as its own message after the text.",
+							"properties": map[string]any{
+								"title":       map[string]any{"type": "string", "description": fmt.Sprintf("Embed title (≤%d characters).", maxEmbedTitleRunes)},
+								"description": map[string]any{"type": "string", "description": fmt.Sprintf("Embed body (≤%d characters).", maxEmbedDescriptionRunes)},
+								"url":         map[string]any{"type": "string", "description": "URL the title links to (http/https)."},
+								"color":       map[string]any{"type": "integer", "minimum": 0, "maximum": 0xFFFFFF, "description": "Side-bar color as a decimal RGB value."},
+								"footer":      map[string]any{"type": "string", "description": fmt.Sprintf("Footer text (≤%d characters).", maxEmbedFooterRunes)},
+								"fields": map[string]any{
+									"type":     "array",
+									"maxItems": maxEmbedFields,
+									"items": map[string]any{
+										"type": "object",
+										"properties": map[string]any{
+											"name":   map[string]any{"type": "string", "description": fmt.Sprintf("Field name (≤%d characters).", maxEmbedFieldNameRunes)},
+											"value":  map[string]any{"type": "string", "description": fmt.Sprintf("Field value (≤%d characters).", maxEmbedFieldValueRunes)},
+											"inline": map[string]any{"type": "boolean", "description": "Lay the field out inline beside its neighbors."},
+										},
+										"required":             []string{"name", "value"},
+										"additionalProperties": false,
+									},
+								},
+							},
+							"additionalProperties": false,
 						},
 					},
 					"additionalProperties": false,
@@ -260,20 +343,25 @@ func (t *sendMessageTool) Execute(ctx context.Context, args json.RawMessage) (st
 		ctx = context.Background()
 	}
 
-	// Validate and load the whole batch before sending anything: a bad path
-	// or an oversized attachment must fail the call without leaving half of
-	// it delivered.
+	// Validate and load the whole batch before sending anything: a bad path,
+	// an oversized attachment or an unsupported decoration must fail the call
+	// without leaving half of it delivered.
 	type plannedMessage struct {
-		text  string
-		files []OutboundMedia
+		text        string
+		files       []OutboundMedia
+		replyTo     string
+		replyAuthor string
+		mentions    []string
+		embed       *OutboundEmbed
 	}
 	plans := make([]plannedMessage, 0, len(in.Messages))
 	filesTotal := 0
 	var bytesTotal int64
+	usesOptions, usesEmbed := false, false
 	for i, entry := range in.Messages {
 		text := strings.TrimSpace(entry.Text)
-		if text == "" && len(entry.Files) == 0 {
-			return "", fmt.Errorf("send_message: message %d has neither text nor files", i+1)
+		if text == "" && len(entry.Files) == 0 && entry.Embed == nil {
+			return "", fmt.Errorf("send_message: message %d has no text, files or embed", i+1)
 		}
 		if len(entry.Files) > maxSendFilesPerMessage {
 			return "", fmt.Errorf("send_message: message %d carries %d files; the limit is %d",
@@ -284,6 +372,92 @@ func (t *sendMessageTool) Execute(ctx context.Context, args json.RawMessage) (st
 			return "", fmt.Errorf("send_message: %d files in one call; the limit is %d", filesTotal, maxSendFilesTotal)
 		}
 		plan := plannedMessage{text: redact.Redact(text)}
+		if replyTo := strings.TrimSpace(entry.ReplyTo); replyTo != "" {
+			if plan.text == "" {
+				return "", fmt.Errorf("send_message: message %d has reply_to but no text to reply with", i+1)
+			}
+			switch platform {
+			case "whatsapp":
+				ref, tracked := InboundRef{}, false
+				if t.cfg.lastInbound != nil {
+					ref, tracked = t.cfg.lastInbound()
+				}
+				trackedHere := tracked && ref.Platform == "whatsapp" && ref.ChatID == chatID && ref.MessageID != ""
+				// "this"/"trigger" name the turn's triggering message without
+				// requiring the model to know its platform ID (the prompt does
+				// not carry it).
+				switch strings.ToLower(replyTo) {
+				case "this", "trigger":
+					if !trackedHere {
+						return "", fmt.Errorf("send_message: message %d quotes %q, but this turn has no tracked WhatsApp inbound message to quote", i+1, replyTo)
+					}
+					replyTo = ref.MessageID
+				}
+				if !trackedHere || replyTo != ref.MessageID {
+					return "", fmt.Errorf("send_message: message %d quotes %s, but WhatsApp quotes must name the message that triggered this turn (reply_to \"this\") — its author JID keys the quote of %s",
+						i+1, replyTo, chatID)
+				}
+				plan.replyAuthor = ref.ParticipantJID
+				if plan.replyAuthor == "" {
+					plan.replyAuthor = ref.UserID
+				}
+				if plan.replyAuthor == "" {
+					return "", fmt.Errorf("send_message: message %d: the tracked inbound message has no author JID", i+1)
+				}
+				plan.replyTo = replyTo
+			case "discord":
+				// snowflake.Parse accepts "0" and "null" as the zero id; those
+				// are not real messages and must not slip through.
+				if id, err := snowflake.Parse(replyTo); err != nil || id == 0 {
+					return "", fmt.Errorf("send_message: message %d has reply_to %q, which is not a Discord message id", i+1, replyTo)
+				}
+				plan.replyTo = replyTo
+			default:
+				return "", fmt.Errorf("send_message: platform %q does not support reply_to", platform)
+			}
+			usesOptions = true
+		}
+		if len(entry.Mentions) > 0 {
+			if platform != "whatsapp" {
+				return "", fmt.Errorf("send_message: message %d: mentions are a WhatsApp feature; on Discord put <@user-id> tokens in the text", i+1)
+			}
+			if plan.text == "" {
+				return "", fmt.Errorf("send_message: message %d lists mentions but has no text", i+1)
+			}
+			for _, raw := range entry.Mentions {
+				if mention := strings.TrimSpace(raw); mention != "" {
+					// Validate now: a malformed mention must fail the call
+					// before earlier batch items are delivered.
+					if _, err := parseUserJID("mention", mention); err != nil {
+						return "", fmt.Errorf("send_message: message %d: %w", i+1, err)
+					}
+					plan.mentions = append(plan.mentions, mention)
+				}
+			}
+			if len(plan.mentions) > 0 {
+				usesOptions = true
+			}
+		}
+		if platform == "whatsapp" && (plan.replyTo != "" || len(plan.mentions) > 0) {
+			// A decorated message is one ExtendedTextMessage and cannot be
+			// chunked; enforce the single-message limit during planning, not
+			// mid-batch in the adapter.
+			if count := utf8.RuneCountInString(plan.text); count > whatsappChunkRunes {
+				return "", fmt.Errorf("send_message: message %d is decorated (reply_to/mentions) and must fit one WhatsApp message of %d characters, got %d",
+					i+1, whatsappChunkRunes, count)
+			}
+		}
+		if entry.Embed != nil {
+			if platform != "discord" {
+				return "", fmt.Errorf("send_message: message %d: embed cards are a Discord feature", i+1)
+			}
+			embed, err := validateSendEmbed(entry.Embed)
+			if err != nil {
+				return "", fmt.Errorf("send_message: message %d: %w", i+1, err)
+			}
+			plan.embed = &embed
+			usesEmbed = true
+		}
 		for _, file := range entry.Files {
 			media, err := loadOutboundMedia(t.cfg.workDir, file.Path, file.As, t.limitFor(platform))
 			if err != nil {
@@ -301,6 +475,14 @@ func (t *sendMessageTool) Execute(ctx context.Context, args json.RawMessage) (st
 	if filesTotal > 0 && !mediaOK {
 		return "", fmt.Errorf("send_message: platform %q cannot send files", platform)
 	}
+	optionsAdapter, optionsOK := adapter.(OptionsTextAdapter)
+	if usesOptions && !optionsOK {
+		return "", fmt.Errorf("send_message: platform %q does not support reply_to or mentions", platform)
+	}
+	embedAdapter, embedOK := adapter.(EmbedAdapter)
+	if usesEmbed && !embedOK {
+		return "", fmt.Errorf("send_message: platform %q cannot send embed cards", platform)
+	}
 
 	target := Target{Platform: platform, ChatID: chatID}
 	delivered := 0
@@ -311,8 +493,10 @@ func (t *sendMessageTool) Execute(ctx context.Context, args json.RawMessage) (st
 	for i, plan := range plans {
 		// One attachment with a short text: a single platform message with
 		// the text as the caption, which is how chat users expect a captioned
-		// photo or document to arrive.
-		if plan.text != "" && len(plan.files) == 1 && utf8.RuneCountInString(plan.text) <= maxMediaCaptionRunes {
+		// photo or document to arrive. Decorated messages never fold the text
+		// into a caption.
+		if plan.replyTo == "" && len(plan.mentions) == 0 && plan.embed == nil &&
+			plan.text != "" && len(plan.files) == 1 && utf8.RuneCountInString(plan.text) <= maxMediaCaptionRunes {
 			media := plan.files[0]
 			media.Caption = clipMediaCaption(plan.text, maxMediaCaptionRunes)
 			if err := t.sendMedia(ctx, mediaAdapter, target, media); err != nil {
@@ -322,7 +506,23 @@ func (t *sendMessageTool) Execute(ctx context.Context, args json.RawMessage) (st
 			continue
 		}
 		if plan.text != "" {
-			if err := adapter.SendText(ctx, target, plan.text); err != nil {
+			var err error
+			if plan.replyTo != "" || len(plan.mentions) > 0 {
+				err = optionsAdapter.SendTextWithOptions(ctx, target, plan.text, TextOptions{
+					ReplyTo:     plan.replyTo,
+					ReplyAuthor: plan.replyAuthor,
+					Mentions:    plan.mentions,
+				})
+			} else {
+				err = adapter.SendText(ctx, target, plan.text)
+			}
+			if err != nil {
+				return fail(i, err)
+			}
+			delivered++
+		}
+		if plan.embed != nil {
+			if err := embedAdapter.SendEmbed(ctx, target, *plan.embed); err != nil {
 				return fail(i, err)
 			}
 			delivered++
@@ -342,6 +542,69 @@ func (t *sendMessageTool) Execute(ctx context.Context, args json.RawMessage) (st
 		return fmt.Sprintf("Sent %d message(s) to %s/%s.", delivered, platform, chatID), nil
 	}
 	return fmt.Sprintf("Sent %d message(s) with %d file attachment(s) to %s/%s.", delivered, filesTotal, platform, chatID), nil
+}
+
+// validateSendEmbed applies Discord's embed limits and redacts the content,
+// returning the adapter-neutral form.
+func validateSendEmbed(e *sendMessageEmbed) (OutboundEmbed, error) {
+	title := redact.Redact(strings.TrimSpace(e.Title))
+	description := redact.Redact(strings.TrimSpace(e.Description))
+	if title == "" && description == "" {
+		return OutboundEmbed{}, errors.New("embed needs a title or a description")
+	}
+	if count := utf8.RuneCountInString(title); count > maxEmbedTitleRunes {
+		return OutboundEmbed{}, fmt.Errorf("embed title is capped at %d characters, got %d", maxEmbedTitleRunes, count)
+	}
+	if count := utf8.RuneCountInString(description); count > maxEmbedDescriptionRunes {
+		return OutboundEmbed{}, fmt.Errorf("embed description is capped at %d characters, got %d", maxEmbedDescriptionRunes, count)
+	}
+	out := OutboundEmbed{Title: title, Description: description}
+	if url := strings.TrimSpace(e.URL); url != "" {
+		// URLs are model output too: redact exactly like the text parts.
+		url = redact.Redact(url)
+		if !strings.HasPrefix(url, "https://") && !strings.HasPrefix(url, "http://") {
+			return OutboundEmbed{}, errors.New("embed url must start with http:// or https://")
+		}
+		out.URL = url
+	}
+	if e.Color < 0 || e.Color > 0xFFFFFF {
+		return OutboundEmbed{}, fmt.Errorf("embed color must be 0-16777215, got %d", e.Color)
+	}
+	out.Color = e.Color
+	if footer := redact.Redact(strings.TrimSpace(e.Footer)); footer != "" {
+		if count := utf8.RuneCountInString(footer); count > maxEmbedFooterRunes {
+			return OutboundEmbed{}, fmt.Errorf("embed footer is capped at %d characters, got %d", maxEmbedFooterRunes, count)
+		}
+		out.Footer = footer
+	}
+	if len(e.Fields) > maxEmbedFields {
+		return OutboundEmbed{}, fmt.Errorf("embed carries %d fields; the limit is %d", len(e.Fields), maxEmbedFields)
+	}
+	for i, field := range e.Fields {
+		name := redact.Redact(strings.TrimSpace(field.Name))
+		value := redact.Redact(strings.TrimSpace(field.Value))
+		if name == "" || value == "" {
+			return OutboundEmbed{}, fmt.Errorf("embed field %d needs both name and value", i+1)
+		}
+		if count := utf8.RuneCountInString(name); count > maxEmbedFieldNameRunes {
+			return OutboundEmbed{}, fmt.Errorf("embed field %d name is capped at %d characters, got %d", i+1, maxEmbedFieldNameRunes, count)
+		}
+		if count := utf8.RuneCountInString(value); count > maxEmbedFieldValueRunes {
+			return OutboundEmbed{}, fmt.Errorf("embed field %d value is capped at %d characters, got %d", i+1, maxEmbedFieldValueRunes, count)
+		}
+		out.Fields = append(out.Fields, OutboundEmbedField{Name: name, Value: value, Inline: field.Inline})
+	}
+	// Discord rejects an embed whose title + description + footer + all field
+	// names and values exceed 6000 characters; check it here so the batch
+	// fails before anything is delivered.
+	total := utf8.RuneCountInString(out.Title) + utf8.RuneCountInString(out.Description) + utf8.RuneCountInString(out.Footer)
+	for _, field := range out.Fields {
+		total += utf8.RuneCountInString(field.Name) + utf8.RuneCountInString(field.Value)
+	}
+	if total > maxEmbedTotalRunes {
+		return OutboundEmbed{}, fmt.Errorf("embed text totals %d characters; Discord caps an embed's title, description, footer and fields at %d", total, maxEmbedTotalRunes)
+	}
+	return out, nil
 }
 
 // resolveTarget applies the destination defaults and the label lookup: "to"

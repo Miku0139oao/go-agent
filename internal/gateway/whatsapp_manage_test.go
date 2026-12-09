@@ -37,6 +37,33 @@ type fakeWhatsAppManager struct {
 	inviteErr   error
 
 	reacts []string
+
+	edits         []string
+	revokes       []string
+	createName    string
+	createMembers []string
+	createdGroup  WhatsAppGroup
+
+	updateRef  string
+	updateArgs WhatsAppGroupUpdate
+
+	membersRef      string
+	membersChange   WhatsAppMemberChange
+	membersAffected []string
+
+	leaveRef    string
+	joinLink    string
+	joinJID     string
+	joinPending bool
+	contactRef  string
+	contactInfo WhatsAppContactInfo
+
+	lastSent map[string]string
+}
+
+func (f *fakeWhatsAppManager) WhatsAppLastSentMessage(chatJID string) (string, bool) {
+	id, ok := f.lastSent[chatJID]
+	return id, ok && id != ""
 }
 
 func (f *fakeWhatsAppManager) WhatsAppSelf(ctx context.Context) (WhatsAppSelf, error) {
@@ -78,6 +105,49 @@ func (f *fakeWhatsAppManager) WhatsAppGroupInviteLink(ctx context.Context, group
 func (f *fakeWhatsAppManager) WhatsAppAddReaction(ctx context.Context, chatJID, senderJID, messageID, emoji string) error {
 	f.reacts = append(f.reacts, chatJID+"|"+senderJID+"|"+messageID+"|"+emoji)
 	return nil
+}
+
+func (f *fakeWhatsAppManager) WhatsAppEditMessage(ctx context.Context, chatJID, messageID, text string) error {
+	f.edits = append(f.edits, chatJID+"|"+messageID+"|"+text)
+	return nil
+}
+
+func (f *fakeWhatsAppManager) WhatsAppRevokeMessage(ctx context.Context, chatJID, authorJID, messageID string) error {
+	f.revokes = append(f.revokes, chatJID+"|"+authorJID+"|"+messageID)
+	return nil
+}
+
+func (f *fakeWhatsAppManager) WhatsAppCreateGroup(ctx context.Context, name string, participants []string) (WhatsAppGroup, error) {
+	f.createName = name
+	f.createMembers = participants
+	return f.createdGroup, nil
+}
+
+func (f *fakeWhatsAppManager) WhatsAppUpdateGroup(ctx context.Context, group string, update WhatsAppGroupUpdate) error {
+	f.updateRef = group
+	f.updateArgs = update
+	return nil
+}
+
+func (f *fakeWhatsAppManager) WhatsAppUpdateGroupMembers(ctx context.Context, group string, change WhatsAppMemberChange) ([]string, error) {
+	f.membersRef = group
+	f.membersChange = change
+	return f.membersAffected, nil
+}
+
+func (f *fakeWhatsAppManager) WhatsAppLeaveGroup(ctx context.Context, group string) error {
+	f.leaveRef = group
+	return nil
+}
+
+func (f *fakeWhatsAppManager) WhatsAppJoinGroup(ctx context.Context, link string) (WhatsAppGroupJoin, error) {
+	f.joinLink = link
+	return WhatsAppGroupJoin{JID: f.joinJID, Pending: f.joinPending}, nil
+}
+
+func (f *fakeWhatsAppManager) WhatsAppContact(ctx context.Context, userJID string) (WhatsAppContactInfo, error) {
+	f.contactRef = userJID
+	return f.contactInfo, nil
 }
 
 // whatsappManageFixture wires a whatsapp_manage tool over a fake manager.
@@ -221,10 +291,13 @@ func realPNG(t *testing.T) []byte {
 }
 
 // TestWhatsAppManageGroupPhoto pins the picture rules: PNG is converted to
-// JPEG (WhatsApp only accepts JPEG), anything else is refused, and clear and
-// path are exclusive.
+// JPEG (WhatsApp only accepts JPEG), anything else is refused, clear and
+// path are exclusive, and the target group must be the bound chat or an
+// allowed destination.
 func TestWhatsAppManageGroupPhoto(t *testing.T) {
-	f := newWhatsAppManageFixture(t, &Target{Platform: "whatsapp", ChatID: "886912345678@s.whatsapp.net"}, nil, nil)
+	f := newWhatsAppManageFixture(t, &Target{Platform: "whatsapp", ChatID: "886912345678@s.whatsapp.net"},
+		allowedWhatsAppChats("120363000000000001@g.us"), nil)
+	f.mgr.groupDetail = WhatsAppGroupDetail{JID: "120363000000000001@g.us", Name: "測試群"}
 	f.write("photo.png", realPNG(t))
 	out, err := f.exec(`{"action":"group_photo","group":"測試群","path":"photo.png"}`)
 	if err != nil {
@@ -255,9 +328,13 @@ func TestWhatsAppManageGroupPhoto(t *testing.T) {
 	}
 }
 
-// TestWhatsAppManageInviteLink pins the invite link and reset flow.
+// TestWhatsAppManageInviteLink pins the invite link and reset flow: reading
+// the link works for any joined group, while reset is a mutation and must
+// target an allowed destination.
 func TestWhatsAppManageInviteLink(t *testing.T) {
-	f := newWhatsAppManageFixture(t, &Target{Platform: "whatsapp", ChatID: "886912345678@s.whatsapp.net"}, nil, nil)
+	f := newWhatsAppManageFixture(t, &Target{Platform: "whatsapp", ChatID: "886912345678@s.whatsapp.net"},
+		allowedWhatsAppChats("120363000000000001@g.us"), nil)
+	f.mgr.groupDetail = WhatsAppGroupDetail{JID: "120363000000000001@g.us", Name: "測試群"}
 	f.mgr.inviteLink = "https://chat.whatsapp.com/abc"
 	out, err := f.exec(`{"action":"invite_link","group":"測試群"}`)
 	if err != nil || !strings.Contains(out, "https://chat.whatsapp.com/abc") {
@@ -272,6 +349,16 @@ func TestWhatsAppManageInviteLink(t *testing.T) {
 	}
 	if !f.mgr.inviteReset {
 		t.Fatal("reset=true must reach the manager")
+	}
+	// A group outside the allowlist may still be read, but not reset.
+	g := newWhatsAppManageFixture(t, &Target{Platform: "whatsapp", ChatID: "886912345678@s.whatsapp.net"}, nil, nil)
+	g.mgr.groupDetail = WhatsAppGroupDetail{JID: "120363000000000002@g.us", Name: "別的群"}
+	g.mgr.inviteLink = "https://chat.whatsapp.com/def"
+	if _, err := g.exec(`{"action":"invite_link","group":"別的群"}`); err != nil {
+		t.Fatalf("reading an unlisted group's link: %v", err)
+	}
+	if _, err := g.exec(`{"action":"invite_link","group":"別的群","reset":true}`); err == nil || !strings.Contains(err.Error(), "not the current chat") || !strings.Contains(err.Error(), "whatsapp_manage:") {
+		t.Fatalf("reset on an unlisted group: err = %v", err)
 	}
 }
 
