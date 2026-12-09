@@ -255,6 +255,29 @@ func (a *WhatsAppAdapter) WhatsAppAddReaction(ctx context.Context, chatJID, send
 	return nil
 }
 
+// WhatsAppSendPoll creates a poll in the target chat and records the sent
+// message so the edit/revoke defaults can name the bot's newest message.
+func (a *WhatsAppAdapter) WhatsAppSendPoll(ctx context.Context, chatJID, question string, options []string, selectable int) error {
+	client := a.waClient()
+	if client == nil {
+		return errors.New("whatsapp adapter is not running")
+	}
+	chat, err := parseChatJID(chatJID)
+	if err != nil {
+		return err
+	}
+	// Record the pre-generated id before sending so a fast self-chat echo
+	// arriving concurrently cannot race ahead of the echo cache.
+	msgID := client.GenerateMessageID()
+	a.recordSentID(string(msgID))
+	resp, err := client.SendMessage(ctx, chat, client.BuildPollCreation(question, options, selectable), whatsmeow.SendRequestExtra{ID: msgID})
+	if err != nil {
+		return fmt.Errorf("send the poll: %w", err)
+	}
+	a.recordLastSent(chat, string(resp.ID))
+	return nil
+}
+
 // The adapter is the production WhatsAppManager; fail the build if a method
 // drifts off the interface.
 var _ WhatsAppManager = (*WhatsAppAdapter)(nil)

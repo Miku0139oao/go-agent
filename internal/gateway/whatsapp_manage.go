@@ -27,6 +27,7 @@ const (
 	whatsappActionReact      = "react"
 	whatsappActionEdit       = "edit"
 	whatsappActionRevoke     = "revoke"
+	whatsappActionPoll       = "poll"
 	whatsappActionGroupNew   = "group_create"
 	whatsappActionGroupUpd   = "group_update"
 	whatsappActionGroupMemb  = "group_members"
@@ -51,6 +52,15 @@ const maxWhatsAppGroupTopicRunes = 512
 
 // maxWhatsAppEditRunes bounds one edited message's text.
 const maxWhatsAppEditRunes = 4000
+
+// WhatsApp poll limits: a poll carries a question of up to 255 characters
+// and 2–12 options of up to 100 characters each, of which one voter may pick
+// between 1 and all of them.
+const (
+	maxWhatsAppPollQuestionRunes = 255
+	maxWhatsAppPollOptionRunes   = 100
+	maxWhatsAppPollOptions       = 12
+)
 
 // whatsappManageArgs is the JSON payload of one whatsapp_manage call.
 type whatsappManageArgs struct {
@@ -77,6 +87,8 @@ type whatsappManageArgs struct {
 	Members       []string `json:"participants"`
 	Link          string   `json:"link"`
 	User          string   `json:"user"`
+	Options       []string `json:"options"`
+	Selectable    int      `json:"selectable"`
 }
 
 // whatsappManageConfig wires one whatsapp_manage tool.
@@ -128,7 +140,8 @@ func (t *whatsappManageTool) Description() string {
 	b.WriteString("Messages: ")
 	b.WriteString(`react (add an emoji reaction to the message that triggered this turn, or remove=true to take it back; WhatsApp needs the target message's author JID, so only that message can be reacted to); `)
 	b.WriteString(`edit (replace the text of one of the bot's own messages: text, plus message — defaults to the bot's most recent message in the chat; WhatsApp enforces the edit window); `)
-	b.WriteString(`revoke (delete a message for everyone: message defaults to the bot's most recent message; to revoke a user's message as a group admin, message must name the triggering message, optionally with author). `)
+	b.WriteString(`revoke (delete a message for everyone: message defaults to the bot's most recent message; to revoke a user's message as a group admin, message must name the triggering message, optionally with author); `)
+	b.WriteString(`poll (create a poll: text is the question, options holds 2–12 labels, selectable says how many one voter may pick — default 1; to names the chat). `)
 	if t.boundChat() != nil {
 		b.WriteString("to defaults to the current chat and react's message to the message that triggered this turn. ")
 	}
@@ -139,7 +152,7 @@ func (t *whatsappManageTool) Description() string {
 
 // ParametersSchema implements tools.Tool.
 func (t *whatsappManageTool) ParametersSchema() map[string]any {
-	toDesc := "Target chat JID. Defaults to the current chat; other chats must be configured in gateway.send_targets (react/edit/revoke)."
+	toDesc := "Target chat JID. Defaults to the current chat; other chats must be configured in gateway.send_targets (react/edit/revoke/poll)."
 	messageDesc := "Message ID (react/edit/revoke). react defaults to — and can only address — the message that triggered this turn; edit and revoke default to the bot's most recent message in the chat."
 	if t.boundChat() == nil {
 		toDesc = "Target chat JID (required: this session has no WhatsApp chat bound; must be configured in gateway.send_targets)."
@@ -153,7 +166,7 @@ func (t *whatsappManageTool) ParametersSchema() map[string]any {
 				"enum": []string{
 					whatsappActionShow, whatsappActionPresence, whatsappActionAbout, whatsappActionGroups,
 					whatsappActionGroupInfo, whatsappActionGroupPhoto, whatsappActionInviteLink, whatsappActionReact,
-					whatsappActionEdit, whatsappActionRevoke, whatsappActionGroupNew, whatsappActionGroupUpd,
+					whatsappActionEdit, whatsappActionRevoke, whatsappActionPoll, whatsappActionGroupNew, whatsappActionGroupUpd,
 					whatsappActionGroupMemb, whatsappActionGroupLeave, whatsappActionGroupJoin, whatsappActionContact,
 				},
 			},
@@ -164,7 +177,18 @@ func (t *whatsappManageTool) ParametersSchema() map[string]any {
 			},
 			"text": map[string]any{
 				"type":        "string",
-				"description": "about: the new about text. edit: the replacement message text (≤4000 characters).",
+				"description": fmt.Sprintf("about: the new about text. edit: the replacement message text (≤%d characters). poll: the poll question (≤%d characters).", maxWhatsAppEditRunes, maxWhatsAppPollQuestionRunes),
+			},
+			"options": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": fmt.Sprintf("poll: 2–%d option labels (each ≤%d characters, no duplicates).", maxWhatsAppPollOptions, maxWhatsAppPollOptionRunes),
+			},
+			"selectable": map[string]any{
+				"type":        "integer",
+				"minimum":     1,
+				"maximum":     maxWhatsAppPollOptions,
+				"description": "poll: how many options one voter may pick (default 1, at most the number of options).",
 			},
 			"group": map[string]any{
 				"type":        "string",
@@ -296,6 +320,8 @@ func (t *whatsappManageTool) Execute(ctx context.Context, args json.RawMessage) 
 		return t.edit(ctx, in)
 	case whatsappActionRevoke:
 		return t.revoke(ctx, in)
+	case whatsappActionPoll:
+		return t.poll(ctx, in)
 	case whatsappActionGroupNew:
 		return t.groupCreate(ctx, in)
 	case whatsappActionGroupUpd:
@@ -536,6 +562,58 @@ func (t *whatsappManageTool) react(ctx context.Context, in whatsappManageArgs) (
 		return fmt.Sprintf("Removed the reaction from message %s.", message), nil
 	}
 	return fmt.Sprintf("Reacted with %s to message %s.", emoji, message), nil
+}
+
+// poll creates a WhatsApp poll in the target chat. WhatsApp enforces its own
+// limits too; the checks here keep a rejected send from looking like a
+// transport failure.
+func (t *whatsappManageTool) poll(ctx context.Context, in whatsappManageArgs) (string, error) {
+	chat, err := t.resolveChat(in.To)
+	if err != nil {
+		return "", err
+	}
+	// Every outbound text path redacts registered secrets; the poll question
+	// and its options leave the process the same way.
+	question := redact.Redact(strings.TrimSpace(in.Text))
+	if question == "" {
+		return "", errors.New("whatsapp_manage: poll requires text (the poll question)")
+	}
+	if n := len([]rune(question)); n > maxWhatsAppPollQuestionRunes {
+		return "", fmt.Errorf("whatsapp_manage: the poll question is %d characters; WhatsApp allows at most %d", n, maxWhatsAppPollQuestionRunes)
+	}
+	if len(in.Options) < 2 || len(in.Options) > maxWhatsAppPollOptions {
+		return "", fmt.Errorf("whatsapp_manage: poll needs 2 to %d options, got %d", maxWhatsAppPollOptions, len(in.Options))
+	}
+	options := make([]string, 0, len(in.Options))
+	seen := make(map[string]bool, len(in.Options))
+	for _, raw := range in.Options {
+		option := redact.Redact(strings.TrimSpace(raw))
+		if option == "" {
+			return "", errors.New("whatsapp_manage: poll options must be non-empty")
+		}
+		if n := len([]rune(option)); n > maxWhatsAppPollOptionRunes {
+			return "", fmt.Errorf("whatsapp_manage: poll option %q is %d characters; WhatsApp allows at most %d", option, n, maxWhatsAppPollOptionRunes)
+		}
+		if seen[option] {
+			return "", fmt.Errorf("whatsapp_manage: poll option %q appears twice", option)
+		}
+		seen[option] = true
+		options = append(options, option)
+	}
+	selectable := in.Selectable
+	if selectable == 0 {
+		selectable = 1
+	}
+	if selectable < 1 || selectable > len(options) {
+		return "", fmt.Errorf("whatsapp_manage: selectable must be between 1 and the number of options (%d), got %d", len(options), selectable)
+	}
+	if err := t.cfg.manager.WhatsAppSendPoll(ctx, chat, question, options, selectable); err != nil {
+		return "", fmt.Errorf("whatsapp_manage: %w", err)
+	}
+	if t.cfg.logf != nil {
+		t.cfg.logf("gateway: whatsapp_manage: sent poll %q (%d options, selectable %d) to %s", question, len(options), selectable, chat)
+	}
+	return fmt.Sprintf("Sent the poll %q to %s (%d options; each voter may pick %d).", question, chat, len(options), selectable), nil
 }
 
 // resolveChat applies the reaction target policy: the bound chat and the
