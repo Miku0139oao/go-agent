@@ -12,9 +12,9 @@ import (
 )
 
 // TestRouterDeliverFiles pins the cron attachment path end to end: validated
-// files are sent through the adapter's SendMedia with the message as caption,
-// denied/oversized/outside paths are skipped without failing the others, and
-// per-run budgets hold.
+// files are sent through the adapter's SendMedia bare (no caption — the job
+// text already went out as its own message), denied/oversized/outside paths
+// are skipped without failing the others, and per-run budgets hold.
 func TestRouterDeliverFiles(t *testing.T) {
 	media := newMediaMockAdapter("discord")
 	f := newRouterFixture(t)
@@ -33,7 +33,7 @@ func TestRouterDeliverFiles(t *testing.T) {
 	bigPath := write("big.png", append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("x"), 8*1024)...))
 
 	ctx := context.Background()
-	err := r.DeliverFiles(ctx, "discord", "chan-cron", "Scheduled job finished", []string{
+	err := r.DeliverFiles(ctx, "discord", "chan-cron", []string{
 		pngPath,
 		envPath,                   // sensitive name
 		bigPath,                   // over the adapter's image limit
@@ -53,20 +53,20 @@ func TestRouterDeliverFiles(t *testing.T) {
 	if got.media.Kind != MediaKindImage || got.media.MIMEType != "image/png" {
 		t.Fatalf("media = %s/%s", got.media.Kind, got.media.MIMEType)
 	}
-	if got.media.Caption != "Scheduled job finished" {
-		t.Fatalf("caption = %q", got.media.Caption)
+	if got.media.Caption != "" {
+		t.Fatalf("caption = %q, want empty (cron attachments go out bare)", got.media.Caption)
 	}
 	if !bytes.Equal(got.media.Data, png) {
 		t.Fatal("delivered bytes differ from the file")
 	}
 
 	// Unknown platform and adapters without MediaAdapter fail loudly.
-	if err := r.DeliverFiles(ctx, "nope", "chan", "m", []string{pngPath}); err == nil {
+	if err := r.DeliverFiles(ctx, "nope", "chan", []string{pngPath}); err == nil {
 		t.Fatal("unknown platform accepted")
 	}
 	textOnly := newMockAdapter("whatsapp")
 	r2 := f.makeRouterWith(textOnly, 0)
-	if err := r2.DeliverFiles(ctx, "whatsapp", "chat", "m", []string{pngPath}); err == nil {
+	if err := r2.DeliverFiles(ctx, "whatsapp", "chat", []string{pngPath}); err == nil {
 		t.Fatal("adapter without MediaAdapter accepted")
 	}
 }
@@ -86,7 +86,7 @@ func TestRouterDeliverFilesPerRunBudget(t *testing.T) {
 		}
 		files = append(files, p)
 	}
-	if err := r.DeliverFiles(context.Background(), "discord", "chan", "m", files); err != nil {
+	if err := r.DeliverFiles(context.Background(), "discord", "chan", files); err != nil {
 		t.Fatalf("DeliverFiles: %v", err)
 	}
 	if got := len(media.mediaCalls()); got != maxCronDeliverFiles {
@@ -104,13 +104,13 @@ func TestRouterDeliverFilesValidation(t *testing.T) {
 	if err := os.WriteFile(p, append([]byte("\x89PNG\r\n\x1a\n"), []byte("body")...), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}
-	if err := r.DeliverFiles(context.Background(), "discord", "", "m", []string{p}); err == nil {
+	if err := r.DeliverFiles(context.Background(), "discord", "", []string{p}); err == nil {
 		t.Fatal("empty target accepted")
 	}
 }
 
 // flakyMediaAdapter fails a fixed number of leading SendMedia calls so tests
-// can pin what happens to the caption when the first attachment fails.
+// can pin that one failed upload is reported without stopping the batch.
 type flakyMediaAdapter struct {
 	*mediaMockAdapter
 
@@ -147,56 +147,34 @@ func writeDeliverable(t *testing.T, dir, name string, data []byte) string {
 	return p
 }
 
-// TestRouterDeliverFilesCaptionOnlyOnFirst pins the caption policy: the
-// message text rides on the first delivered attachment only. Stamping every
-// file delivered the same text once per file (a 2-file push arrived as three
-// copies of the message).
-func TestRouterDeliverFilesCaptionOnlyOnFirst(t *testing.T) {
+// TestRouterDeliverFilesGoOutBare pins the cron attachment policy: files carry
+// no caption. The scheduler delivers the job's text as its own message first,
+// so a caption would show the same text twice (a one-PDF push arrived as the
+// text message plus the identical caption on the document).
+func TestRouterDeliverFilesGoOutBare(t *testing.T) {
 	media := newMediaMockAdapter("whatsapp")
 	r, dir := deliverFilesFixture(t, media)
 	png := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("c"), 256)...)
 	first := writeDeliverable(t, dir, "chart.png", png)
 	second := writeDeliverable(t, dir, "table.png", png)
 
-	if err := r.DeliverFiles(context.Background(), "whatsapp", "chat-caption", "Daily report", []string{first, second}); err != nil {
+	if err := r.DeliverFiles(context.Background(), "whatsapp", "chat-caption", []string{first, second}); err != nil {
 		t.Fatalf("DeliverFiles: %v", err)
 	}
 	calls := media.mediaCalls()
 	if len(calls) != 2 {
 		t.Fatalf("sent %d attachments, want 2", len(calls))
 	}
-	if calls[0].media.Caption != "Daily report" {
-		t.Fatalf("first caption = %q, want the message text", calls[0].media.Caption)
-	}
-	if calls[1].media.Caption != "" {
-		t.Fatalf("second caption = %q, want empty (text must not repeat per file)", calls[1].media.Caption)
-	}
-}
-
-// TestRouterDeliverFilesCaptionMovesPastSkippedFile pins that a validation
-// skip before the first delivery does not lose the caption.
-func TestRouterDeliverFilesCaptionMovesPastSkippedFile(t *testing.T) {
-	media := newMediaMockAdapter("whatsapp")
-	r, dir := deliverFilesFixture(t, media)
-	env := writeDeliverable(t, dir, ".env", []byte("SECRET=1"))
-	png := append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte("s"), 256)...)
-	valid := writeDeliverable(t, dir, "ok.png", png)
-
-	if err := r.DeliverFiles(context.Background(), "whatsapp", "chat", "Report attached", []string{env, valid}); err != nil {
-		t.Fatalf("DeliverFiles: %v", err)
-	}
-	calls := media.mediaCalls()
-	if len(calls) != 1 {
-		t.Fatalf("sent %d attachments, want 1", len(calls))
-	}
-	if calls[0].media.Caption != "Report attached" {
-		t.Fatalf("caption = %q, want the message text on the first delivered file", calls[0].media.Caption)
+	for i, call := range calls {
+		if call.media.Caption != "" {
+			t.Fatalf("attachment %d caption = %q, want empty (the text is its own message)", i, call.media.Caption)
+		}
 	}
 }
 
-// TestRouterDeliverFilesCaptionMovesPastFailedSend pins that a failed first
-// send keeps the caption for the next file, and the failure is still reported.
-func TestRouterDeliverFilesCaptionMovesPastFailedSend(t *testing.T) {
+// TestRouterDeliverFilesFailedSendDoesNotStopBatch pins that one failed upload
+// is reported while later files still go out, all bare.
+func TestRouterDeliverFilesFailedSendDoesNotStopBatch(t *testing.T) {
 	base := newMediaMockAdapter("whatsapp")
 	adapter := &flakyMediaAdapter{mediaMockAdapter: base, failAt: 1}
 	r, dir := deliverFilesFixture(t, adapter)
@@ -204,7 +182,7 @@ func TestRouterDeliverFilesCaptionMovesPastFailedSend(t *testing.T) {
 	first := writeDeliverable(t, dir, "a.png", png)
 	second := writeDeliverable(t, dir, "b.png", png)
 
-	err := r.DeliverFiles(context.Background(), "whatsapp", "chat", "Report attached", []string{first, second})
+	err := r.DeliverFiles(context.Background(), "whatsapp", "chat", []string{first, second})
 	if err == nil || !strings.Contains(err.Error(), "upload refused") {
 		t.Fatalf("error = %v, want the failed upload reported", err)
 	}
@@ -212,7 +190,7 @@ func TestRouterDeliverFilesCaptionMovesPastFailedSend(t *testing.T) {
 	if len(calls) != 1 {
 		t.Fatalf("delivered %d attachments, want the one that succeeded", len(calls))
 	}
-	if calls[0].media.Caption != "Report attached" {
-		t.Fatalf("caption = %q, want the message text on the first delivered file", calls[0].media.Caption)
+	if calls[0].media.Caption != "" {
+		t.Fatalf("caption = %q, want empty", calls[0].media.Caption)
 	}
 }
