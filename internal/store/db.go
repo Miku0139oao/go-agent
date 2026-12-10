@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/Miku0139oao/go-agent/internal/filelock"
 )
 
 // ErrNotFound is returned when a requested row does not exist.
@@ -28,6 +31,15 @@ var ErrSessionMissing = errors.New("store: session missing")
 
 const (
 	driverName = "sqlite"
+	// busyTimeoutDSN is the DSN fragment making SQLite wait 30 seconds on a
+	// lock held by another connection or process before failing SQLITE_BUSY.
+	// Thirty seconds is generous on purpose: the gateway shares one file with
+	// CLI commands, the TUI and `go-agent db vacuum`, and a failed write
+	// surfaces in a chat as a broken turn while a wait usually ends in
+	// milliseconds. Interactive paths that must not stall (tool-result
+	// persistence) clamp themselves to much shorter contexts. CheckFile reuses
+	// the fragment so a file check waits like every other connection.
+	busyTimeoutDSN = "_pragma=busy_timeout(30000)"
 	// dsnPragmas are applied to every new connection. busy_timeout lets a
 	// second process wait instead of failing immediately on a locked database;
 	// foreign_keys enables ON DELETE CASCADE (SQLite leaves it off by default);
@@ -35,7 +47,7 @@ const (
 	// read-then-write transaction waits via busy_timeout instead of failing
 	// with SQLITE_BUSY_SNAPSHOT when another process (gateway service, TUI)
 	// commits between the read and the write.
-	dsnPragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
+	dsnPragmas = busyTimeoutDSN + "&_pragma=foreign_keys(1)&_txlock=immediate"
 	// dbTimeLayout is the fixed-width, UTC, lexicographically sortable format
 	// used for every timestamp the store writes. SQLite's CURRENT_TIMESTAMP
 	// default uses the same prefix (space-separated UTC), so values written by
@@ -43,12 +55,174 @@ const (
 	dbTimeLayout = "2006-01-02 15:04:05.000000"
 )
 
+// RestorePendingSuffix names the marker file `go-agent db restore` creates
+// next to the state database while it swaps files. The marker makes an
+// interrupted restore detectable: without it, a crash between "move the old
+// database aside" and "install the snapshot" would leave a missing state.db
+// that the next start would silently bootstrap as a fresh, empty database.
+const RestorePendingSuffix = ".restore-pending"
+
+// ErrRestorePending reports that a go-agent database open was refused because
+// an interrupted restore left its marker file next to the database.
+var ErrRestorePending = errors.New("store: an interrupted state database restore left its marker")
+
+// RestorePendingPath reports the marker file path for the database at dbPath.
+func RestorePendingPath(dbPath string) string {
+	return strings.TrimSpace(dbPath) + RestorePendingSuffix
+}
+
+// restoreMarkerDoc is the JSON content `db restore` writes. It is parsed here
+// (not only by the restore command) so the recovery guidance can name the
+// exact files to move.
+type restoreMarkerDoc struct {
+	Previous string `json:"previous,omitempty"`
+	Staged   string `json:"staged,omitempty"`
+	Phase    string `json:"phase"`
+	Started  string `json:"started"`
+}
+
+// CheckRestorePending reports an interrupted-restore marker next to dbPath
+// with recovery instructions tailored to the state the crash actually left on
+// disk, or nil when no marker exists.
+//
+// The filesystem, not the marker's Phase label, is authoritative: a crash can
+// land between a rename and the marker rewrite that would have recorded it.
+// The dangerous state is companions (-wal/-journal holding committed data)
+// already moved to <previous>-* while the old main database is still at
+// state.db — that database passes quick_check on its own, so "db check says ok,
+// delete the marker" would silently drop the moved-aside transactions. The
+// guidance therefore always lists the concrete renames that restore the
+// previous, consistent file set before the marker may be deleted.
+//
+// store.Open runs it while holding the shared state-db lock, so a marker seen
+// there is guaranteed stale (a live restore holds the exclusive lock); the
+// `db restore` command runs it under the exclusive lock before starting a new
+// restore.
+func CheckRestorePending(dbPath string) error {
+	dbPath = strings.TrimSpace(dbPath)
+	markerPath := RestorePendingPath(dbPath)
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("store: read restore marker %s: %w", markerPath, err)
+	}
+	var m restoreMarkerDoc
+	if err := json.Unmarshal(raw, &m); err != nil {
+		m = restoreMarkerDoc{} // unreadable marker: fall back to generic guidance
+	}
+	return fmt.Errorf("%w: %s records: %s\n%s", ErrRestorePending, markerPath, strings.TrimSpace(string(raw)), restoreRecoveryGuide(dbPath, markerPath, m))
+}
+
+// restoreRecoveryGuide renders the operator instructions for the file state an
+// interrupted restore left behind. Every path it prints is one the command
+// itself would have used.
+func restoreRecoveryGuide(dbPath, markerPath string, m restoreMarkerDoc) string {
+	targetExists := fileExists(dbPath)
+	prevExists := m.Previous != "" && fileExists(m.Previous)
+	var prevCompanions []string
+	if m.Previous != "" {
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if fileExists(m.Previous + suffix) {
+				prevCompanions = append(prevCompanions, suffix)
+			}
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("  An interrupted restore never leaves a half-swapped database; finish or undo it first,\n" +
+		"  with every go-agent process stopped:\n")
+	switch {
+	case targetExists && len(prevCompanions) > 0:
+		// The companion loop runs before the main rename, so moved companions
+		// beside a present state.db mean the crash landed inside that window
+		// (the previous main file may or may not exist: the main rename comes
+		// last). The old -wal/-journal holds committed data the main file no
+		// longer has; it must go back before anything is deleted.
+		b.WriteString("  The previous database's companions were already moved aside. Move them back first:\n")
+		for _, suffix := range prevCompanions {
+			fmt.Fprintf(&b, "    %s -> %s\n", m.Previous+suffix, dbPath+suffix)
+		}
+		fmt.Fprintf(&b, "  Then verify with `go-agent db check` and delete %s.\n", markerPath)
+		if m.Staged != "" && fileExists(m.Staged) {
+			fmt.Fprintf(&b, "  The staged snapshot copy %s is a leftover and can be deleted too.\n", m.Staged)
+		}
+	case targetExists && prevExists:
+		// Nothing at all was moved (or a failed install rolled everything
+		// back); only the marker itself is left over.
+		fmt.Fprintf(&b, "  Nothing of the current database was moved: verify it with `go-agent db check`, then delete %s.\n", markerPath)
+	case prevExists:
+		// The old database was moved aside and the snapshot was not installed.
+		b.WriteString("  The previous database was moved aside and the new one was never installed. Move it back:\n")
+		fmt.Fprintf(&b, "    %s -> %s\n", m.Previous, dbPath)
+		for _, suffix := range prevCompanions {
+			fmt.Fprintf(&b, "    %s -> %s\n", m.Previous+suffix, dbPath+suffix)
+		}
+		fmt.Fprintf(&b, "  Then verify with `go-agent db check` and delete %s (or rerun `go-agent db restore`).\n", markerPath)
+	case targetExists:
+		// No preserved copy and no moved companions: the swap completed (or
+		// there was nothing to preserve); the marker is the only leftover.
+		fmt.Fprintf(&b, "  No preserved database is left on disk, so the restore had completed:\n"+
+			"  verify with `go-agent db check`, then delete %s.\n", markerPath)
+	default:
+		b.WriteString("  Neither the current nor a preserved database is on disk. Rerun `go-agent db restore <snapshot>`\n")
+		fmt.Fprintf(&b, "  with a known-good snapshot once the marker %s has been inspected and deleted.\n", markerPath)
+	}
+	return b.String()
+}
+
+// fileExists reports whether path exists (any type).
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// coreTables are the tables every go-agent database has carried since the
+// first schema. `db restore` uses them to refuse installing a structurally
+// valid SQLite file that is not a go-agent database (for example another
+// application's database passed by mistake).
+var coreTables = []string{"sessions", "messages"}
+
+// MissingCoreTables reports which core go-agent tables the database at dbPath
+// lacks. It inspects the file through a plain connection (no migrations, no
+// writes beyond what opening a WAL database implies) and returns nil when all
+// of them exist.
+func MissingCoreTables(ctx context.Context, dbPath string) ([]string, error) {
+	dbPath = strings.TrimSpace(dbPath)
+	if dbPath == "" {
+		return nil, errors.New("store: missing core tables: database path is required")
+	}
+	db, err := sql.Open(driverName, dbPath+"?"+busyTimeoutDSN)
+	if err != nil {
+		return nil, fmt.Errorf("store: inspect %q: %w", dbPath, err)
+	}
+	defer func() { _ = db.Close() }()
+	var missing []string
+	for _, name := range coreTables {
+		var n int
+		if err := db.QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = ?`, name).Scan(&n); err != nil {
+			return nil, fmt.Errorf("store: inspect %q: %w", dbPath, err)
+		}
+		if n == 0 {
+			missing = append(missing, name)
+		}
+	}
+	return missing, nil
+}
+
 // Store wraps a SQLite database. All methods are safe for concurrent use; the
 // connection pool is limited to one connection so writers serialize and the
 // `:memory:` database keeps its state alive.
 type Store struct {
-	db        *sql.DB
-	path      string
+	db   *sql.DB
+	path string
+	// dbLock is the shared advisory lock (state.db.lock) proving this process
+	// has the database open. File-level maintenance (db restore) needs the
+	// exclusive lock and fails while any shared holder lives, which is what
+	// keeps restores from running under a live gateway.
+	dbLock    *filelock.HomeLock
 	closeOnce sync.Once
 	closeErr  error
 	// warnings records non-fatal problems detected while opening the
@@ -69,10 +243,42 @@ type Store struct {
 // in-memory database. WAL journaling is requested for file-backed databases
 // and falls back to the rollback journal when the filesystem refuses it; the
 // fallback is reported through Warnings.
+//
+// A file-backed open also takes the shared advisory lock (dbPath+".lock") and
+// holds it until Close, which is what lets `go-agent db restore` prove that no
+// process has the database open before it swaps files.
 func Open(dbPath string) (*Store, error) {
 	dsn := buildDSN(dbPath)
+	var dbLock *filelock.HomeLock
+	if lockableDBPath(dbPath) {
+		lock, err := filelock.LockStateDB(dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("store: open %q: %w", dbPath, err)
+		}
+		dbLock = lock
+	}
+	releaseLock := func() {
+		if dbLock != nil {
+			_ = dbLock.Release()
+			dbLock = nil
+		}
+	}
+	// The restore-marker check runs under the shared lock. A live restore
+	// holds the exclusive lock and surfaces as ErrStateDBLocked above; once
+	// the shared lock is ours, no restore can create a marker until we release
+	// it, so a marker seen here is unambiguously left by an interrupted
+	// restore. Checking before the lock left a window where a restore could
+	// write its marker and die between the check and the lock acquisition,
+	// after which this open would bootstrap an empty database.
+	if dbLock != nil {
+		if err := CheckRestorePending(dbPath); err != nil {
+			releaseLock()
+			return nil, fmt.Errorf("store: open %q: %w", dbPath, err)
+		}
+	}
 	db, err := sql.Open(driverName, dsn)
 	if err != nil {
+		releaseLock()
 		return nil, fmt.Errorf("store: open %q: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
@@ -83,10 +289,11 @@ func Open(dbPath string) (*Store, error) {
 	defer cancel()
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("store: ping %q: %w", dbPath, err)
+		releaseLock()
+		return nil, fmt.Errorf("store: ping %q: %w%s", dbPath, err, corruptionHint(err))
 	}
 
-	s := &Store{db: db, path: dbPath}
+	s := &Store{db: db, path: dbPath, dbLock: dbLock}
 	s.journalModeQuery = func(ctx context.Context, pragma string) (string, error) {
 		var mode string
 		err := s.db.QueryRowContext(ctx, pragma).Scan(&mode)
@@ -97,9 +304,20 @@ func Open(dbPath string) (*Store, error) {
 	}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("store: migrate %q: %w", dbPath, err)
+		releaseLock()
+		return nil, fmt.Errorf("store: migrate %q: %w%s", dbPath, err, corruptionHint(err))
 	}
 	return s, nil
+}
+
+// lockableDBPath reports whether dbPath is a plain file path a state-DB
+// advisory lock can be taken on (in-memory and "file:" URI databases are not).
+func lockableDBPath(dbPath string) bool {
+	p := strings.TrimSpace(dbPath)
+	if isMemoryPath(p) {
+		return false
+	}
+	return !strings.HasPrefix(strings.ToLower(p), "file:")
 }
 
 // BackupTo writes a consistent snapshot of the database to dst using SQLite's
@@ -124,13 +342,95 @@ func (s *Store) BackupTo(ctx context.Context, dst string) error {
 	return nil
 }
 
-// Close releases the underlying database handle. Safe for concurrent and repeated calls.
+// CheckFile runs SQLite's integrity pragma against the database file at dbPath
+// (quick_check, or the full integrity_check when full is set) and returns the
+// pragma's result rows; a healthy database returns exactly ["ok"]. It opens
+// the file directly instead of going through Open: Open runs migrations, which
+// fails on a corrupt database before the check can report what is wrong. The
+// handle is used for reads only, but opening a WAL database can write (recover
+// or checkpoint), so callers that must not touch the original pass a copy.
+func CheckFile(ctx context.Context, dbPath string, full bool) ([]string, error) {
+	dbPath = strings.TrimSpace(dbPath)
+	if dbPath == "" {
+		return nil, errors.New("store: check: database path is required")
+	}
+	db, err := sql.Open(driverName, dbPath+"?"+busyTimeoutDSN)
+	if err != nil {
+		return nil, fmt.Errorf("store: check %q: %w", dbPath, err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := scanIntegrityRows(ctx, db, full)
+	if err != nil {
+		return rows, fmt.Errorf("store: check %q: %w", dbPath, err)
+	}
+	return rows, nil
+}
+
+// IntegrityCheck runs SQLite's quick_check (or integrity_check when full) on
+// the open database and returns its result rows.
+func (s *Store) IntegrityCheck(ctx context.Context, full bool) ([]string, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("store: integrity check: database is not open")
+	}
+	return scanIntegrityRows(ctx, s.db, full)
+}
+
+// scanIntegrityRows runs the integrity pragma and collects its result rows.
+func scanIntegrityRows(ctx context.Context, db *sql.DB, full bool) ([]string, error) {
+	pragma := "PRAGMA quick_check"
+	if full {
+		pragma = "PRAGMA integrity_check"
+	}
+	rows, err := db.QueryContext(ctx, pragma)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			return out, err
+		}
+		out = append(out, line)
+	}
+	return out, rows.Err()
+}
+
+// IntegrityOK reports whether an integrity pragma result set is the single
+// healthy "ok" row.
+func IntegrityOK(rows []string) bool {
+	return len(rows) == 1 && strings.EqualFold(strings.TrimSpace(rows[0]), "ok")
+}
+
+// corruptionHint returns an operator-facing recovery note when err reports a
+// corrupt database image, and "" otherwise. It rides on the migrate error so a
+// gateway that cannot open a corrupt database says how to fix it instead of
+// failing with SQLite's one-liner.
+func corruptionHint(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.ToLower(err.Error())
+	if !strings.Contains(msg, "malformed") && !strings.Contains(msg, "not a database") {
+		return ""
+	}
+	return "\n  the state database image is corrupt; stop every go-agent process and restore a verified snapshot with `go-agent db restore <snapshot>`" +
+		" — never copy state.db, state.db-wal or state.db-shm by hand while a go-agent process is running"
+}
+
+// Close releases the underlying database handle and its advisory lock. Safe
+// for concurrent and repeated calls.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
 	s.closeOnce.Do(func() {
 		s.closeErr = s.db.Close()
+		if s.dbLock != nil {
+			s.closeErr = errors.Join(s.closeErr, s.dbLock.Release())
+			s.dbLock = nil
+		}
 	})
 	return s.closeErr
 }

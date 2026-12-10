@@ -1,6 +1,6 @@
 //go:build !windows
 
-package config
+package filelock
 
 import (
 	"errors"
@@ -25,6 +25,16 @@ func lockFileExclusive(f *os.File) error {
 // unlockFile releases the flock.
 func unlockFile(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_UN)
+}
+
+// lockFileShared tries to take a shared flock without blocking. Shared holders
+// coexist; an exclusive holder excludes them all.
+func lockFileShared(f *os.File) error {
+	err := unix.Flock(int(f.Fd()), unix.LOCK_SH|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+		return errLockHeld
+	}
+	return err
 }
 
 // isLockHeld reports whether err means the lock is held elsewhere.

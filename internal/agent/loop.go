@@ -1123,9 +1123,11 @@ func (r *SessionRunner) persistAbortedToolResults(ctx context.Context, calls []l
 
 const (
 	// persistToolResultTimeout bounds one tool-result row's write attempt. It
-	// matches SQLite's busy_timeout so a row whose predecessor waited out
-	// another process's lock still gets a fresh window (and one retry)
-	// instead of inheriting an already-expired batch context.
+	// is deliberately shorter than SQLite's 30s busy_timeout: a row whose
+	// predecessor burned its window on another process's lock still gets a
+	// fresh window (and one retry) instead of inheriting an already-expired
+	// batch context, and a wedged database fails a row within the turn
+	// instead of stalling it for the full busy timeout.
 	persistToolResultTimeout = 5 * time.Second
 	// persistToolResultsDeadline bounds the whole batch: a stopped turn must
 	// not stay blocked row after row when state.db is wedged. Every attempt is

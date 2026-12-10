@@ -3004,6 +3004,28 @@ servers re-authorize on first use. Profiles under `profiles/` are not part of
 the archive; back them up as separate homes (each can be backed up with a
 `--home`/`--profile` pointed at it).
 
+### 17.1 `go-agent db`: checking, compacting and restoring `state.db`
+
+SQLite serializes SQL access across processes, but nothing protects the
+database *files* from being swapped under a running process. Copying,
+renaming or restoring `state.db` (or deleting its `-wal`/`-shm`) while any
+go-agent process has it open can tear pages and corrupt the image
+(`database disk image is malformed (11)`). Use the `db` commands instead:
+
+| Command | Behavior |
+|---|---|
+| `go-agent db check [snapshot]` | Runs SQLite `quick_check` (`--full` for `integrity_check`) on the live database, or on a copy of `snapshot`. Safe while the gateway runs. Healthy prints `<path>: ok`; corruption prints the problem rows and exits non-zero pointing at `db restore` |
+| `go-agent db vacuum` | Runs `VACUUM` + WAL truncate through the store's connection. Safe while the gateway runs (prints a note when another process has the database open; its turns may briefly wait) |
+| `go-agent db restore <snapshot>` | The only supported restore. The snapshot must be one self-contained file (no data-bearing `-wal`/`-journal` beside it; `go-agent backup` and sqlite3 `.backup` always produce one). It is verified through the staged copy that becomes the live file, and must at least contain the `sessions`/`messages` tables (a valid SQLite file from another app is refused). The current database and all its companions (`-wal`/`-shm`/`-journal`) are moved aside as `state.db.pre-restore-<YYYYMMDD-HHMMSS.mmm>*` (companions first, so no old journal can be replayed), then the verified copy is installed and checked again. While the swap runs, a `state.db.restore-pending` marker records what moved where: if go-agent ever refuses to start citing that marker, read it — an interrupted restore never silently boots an empty database. Refuses while any go-agent process has the database open — stop the gateway first (`systemctl --user stop go-agent`, or close the TUI) |
+
+Every go-agent process holds a shared advisory lock (`state.db.lock`, next to
+the database) from `store.Open` until `Close`; `db restore` takes it
+exclusively, which is how it proves nothing else is using the database. This
+is also why `db restore` and `db check` are safe to run from an agent's
+terminal: the lock is OS-level, so a child process cannot bypass it. Restoring
+by hand (`cp state.db.bak state.db`) remains the one way to break this
+contract — never do it while go-agent is running.
+
 ## 18. Read-only dashboard
 
 ```sh
@@ -3129,8 +3151,12 @@ rejects client version <v>` (the fetched version equals the current one).
 
 ### 20.3 SQLite locks and WAL fallback
 
-All connections use `busy_timeout=5000`, `_txlock=immediate` and
-`foreign_keys=ON`. Every open attempts `journal_mode=WAL`; when SQLite cannot
+Every store connection (agent runtime, gateway, CLI, TUI) uses
+`busy_timeout=30000`, `_txlock=immediate` and
+`foreign_keys=ON`. The file-level integrity check (`db check`) opens with only
+the 30 s busy timeout — it runs no transactions of its own — and the WhatsApp
+session database keeps its own `busy_timeout=5000`. Every store open attempts
+`journal_mode=WAL`; when SQLite cannot
 switch the mode, the store falls back to `journal_mode=DELETE` (there is no
 filesystem-type detection). The fallback warning is printed only by commands
 that build an agent runtime (`-q`, TUI/REPL, `gateway start`, `webhook serve`,
@@ -3142,9 +3168,16 @@ that build an agent runtime (`-q`, TUI/REPL, `gateway start`, `webhook serve`,
 - Keep `state.db` on a local filesystem; network filesystems break SQLite
   locking and WAL.
 - `backup` uses `VACUUM INTO`, so it is safe while the gateway runs; copying
-  `state.db` by hand while it is open is not.
+  `state.db` by hand while it is open is not. Use `go-agent db check`,
+  `go-agent db vacuum` and `go-agent db restore` (see §17.1) instead.
 - A gateway that crashed leaves no stale lock; `-wal`/`-shm` files are normal
-  and excluded from backups.
+  and excluded from backups. The advisory `state.db.lock` file is normal too —
+  the OS releases its lock when the holder exits, so the file itself being
+  present means nothing.
+- `database disk image is malformed (11)` means the image is corrupt: the
+  gateway refuses to start on it (startup `quick_check`) and the fix is
+  `go-agent db restore <snapshot>` with every go-agent process stopped — never
+  copy database files over a live database.
 
 ### 20.4 OAuth and callback ports
 
