@@ -1181,6 +1181,33 @@ func TestRootVersionFlag(t *testing.T) {
 	}
 }
 
+// TestRootVersionCommand pins that the bare word `version` is a subcommand
+// that prints the version. Before it existed, root's arbitrary-args fallback
+// treated "version" as a one-shot prompt and started a full agent turn.
+func TestRootVersionCommand(t *testing.T) {
+	cmd := NewRootCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"version"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("version: %v", err)
+	}
+	if got := strings.TrimSpace(out.String()); got != "go-agent version "+BuildVersion {
+		t.Fatalf("version output = %q", got)
+	}
+
+	// `--version` and `version` must agree, and extra arguments are refused
+	// instead of silently becoming a prompt.
+	cmd2 := NewRootCmd()
+	cmd2.SetOut(&out)
+	cmd2.SetErr(&out)
+	cmd2.SetArgs([]string{"version", "extra"})
+	if err := cmd2.Execute(); err == nil {
+		t.Fatal("version with extra args accepted")
+	}
+}
+
 func TestBackupCommand(t *testing.T) {
 	home := t.TempDir()
 	// The command must work before any state.db exists.
