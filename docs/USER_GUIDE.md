@@ -59,8 +59,8 @@ Every tagged release (`vX.Y.Z`) attaches archives for `linux/amd64`,
 `linux/arm64`, `windows/amd64` and `darwin/arm64`, plus `checksums.txt`. The
 archive contains the executable named `go-agent` (Windows: `go-agent.exe`) —
 there is no rename step. GoReleaser injects the version, so `go-agent
---version` prints `go-agent version 1.2.3`; source builds report `go-agent
-version dev`.
+--version` (or the `go-agent version` subcommand) prints `go-agent version
+1.2.3`; source builds report `go-agent version dev`.
 
 ### 1.3 First-time setup
 
@@ -3361,7 +3361,7 @@ per-hook and hooks leaf fields.
 
 | Situation | Exit |
 |---|---|
-| success; `--help`, `--version`, `completion` | 0 |
+| success; `--help`, `--version`, `version`, `completion` | 0 |
 | most command errors, invalid flags, bad config | 1 (two stderr lines: `Error: …` and `go-agent: …`) |
 | `goal` achieved | 0 |
 | `goal` blocked or cycles exhausted | 1 |

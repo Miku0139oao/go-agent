@@ -117,8 +117,24 @@ skills, scheduled jobs, MCP tool servers, and WhatsApp/Discord gateways.`,
 		newACPCmd(),
 		newGoalCmd(),
 		newUpgradeCmd(),
+		newVersionCmd(),
 	)
 	return cmd
+}
+
+// newVersionCmd prints the build version, mirroring `go-agent --version`.
+// Without it the root command's arbitrary-args fallback treats the word
+// "version" as a one-shot prompt and starts a full agent turn.
+func newVersionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print the go-agent version",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			fmt.Fprintf(cmd.OutOrStdout(), "go-agent version %s\n", BuildVersion)
+			return nil
+		},
+	}
 }
 
 // Execute runs the CLI and returns any error for main to report.
