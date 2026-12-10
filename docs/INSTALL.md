@@ -270,10 +270,13 @@ Migrating from `active_profile` / Hermes:
 
 ## Upgrading
 
-- Script and manual installs: `go-agent upgrade` replaces the binary with the
-  latest release after verifying `checksums.txt`; `go-agent upgrade --check`
-  only reports. Re-running the one-line installer with `--version` is always
-  safe as well.
+- Script and manual installs: `go-agent upgrade` (alias: `go-agent update`)
+  replaces the binary with the latest release after verifying `checksums.txt`;
+  `go-agent upgrade --check` only reports. Re-running the one-line installer
+  with `--version` is always safe as well. On Windows the running executable
+  is renamed aside and swapped in place (a watchdog restores it if the process
+  dies mid-swap), so updating works even while go-agent is running — the irm
+  installer refuses to replace a running executable instead.
 - Source builds (`BuildVersion == "dev"`) are refused without `--force`.
 - Scoop: `scoop update go-agent`. Docker: pull the new tag and recreate the
   container.

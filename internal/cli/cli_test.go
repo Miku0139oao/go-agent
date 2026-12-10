@@ -1208,6 +1208,20 @@ func TestRootVersionCommand(t *testing.T) {
 	}
 }
 
+// TestUpgradeUpdateAlias pins that `go-agent update` resolves to the upgrade
+// command (check + self-update) instead of falling through to the root
+// one-shot prompt.
+func TestUpgradeUpdateAlias(t *testing.T) {
+	root := NewRootCmd()
+	cmd, _, err := root.Find([]string{"update"})
+	if err != nil {
+		t.Fatalf("find update: %v", err)
+	}
+	if cmd.Name() != "upgrade" {
+		t.Fatalf("update resolved to %q, want the upgrade command", cmd.Name())
+	}
+}
+
 func TestBackupCommand(t *testing.T) {
 	home := t.TempDir()
 	// The command must work before any state.db exists.

@@ -58,10 +58,12 @@ func newUpgradeCmd() *cobra.Command {
 		force bool
 	)
 	cmd := &cobra.Command{
-		Use:   "upgrade",
-		Short: "Upgrade go-agent to the latest GitHub release",
+		Use:     "upgrade",
+		Aliases: []string{"update"},
+		Short:   "Upgrade go-agent to the latest GitHub release (alias: update)",
 		Long: `Download the latest release for this platform, verify it against the
 release's checksums.txt, and atomically replace the running binary.
+"go-agent update" is an alias of this command.
 
 Source builds report their version as "dev" and refuse to upgrade unless
 --force is passed. On Windows the running executable is first renamed to
