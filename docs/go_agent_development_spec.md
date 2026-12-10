@@ -164,7 +164,7 @@
 - **涉及檔案**：`internal/cli/`、`internal/store/`、`internal/gateway/`
 - **實作規格**：
   - 新增 `go-agent service install|uninstall|status`：自動生成並註冊 Linux `systemd --user` unit、macOS `launchd` plist，或 Windows Scheduled Task / Service，支援開機自啟與崩潰自動重啟。
-  - SQLite 連線初始化統一啟用 `PRAGMA busy_timeout = 5000`、`PRAGMA foreign_keys = ON`；若偵測到 `WAL` 啟用失敗（常見於容器掛載 virtiofs / NFS），自動降級為 `journal_mode = DELETE` 並寫入啟動警告日誌。
+  - SQLite 連線初始化統一啟用 `PRAGMA busy_timeout = 30000`、`PRAGMA foreign_keys = ON`（指 state.db 的 store 連線；`db check` 的一律檢查只帶 busy_timeout，WhatsApp session DB 另用 5000ms）；若偵測到 `WAL` 啟用失敗（常見於容器掛載 virtiofs / NFS），自動降級為 `journal_mode = DELETE` 並寫入啟動警告日誌。（2026-12-11 起 busy_timeout 由 5000 提高為 30000：gateway 與 CLI/TUI 共庫，跨程序長鎖如 VACUUM 不應讓訊息寫入直接失敗；互動路徑另有較短的 ctx 上限。）
   - `gateway start` 監聽 `SIGINT` / `SIGTERM`，先停止接收新訊息、等待進行中的工具與 DB 交易於 `15s` 內完成後再退出。
 
 ### 4.4 生命週期 Hooks、極輕量本機狀態頁與 GoReleaser

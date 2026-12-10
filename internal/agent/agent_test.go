@@ -289,6 +289,12 @@ func TestBuildSystemPromptSections(t *testing.T) {
 		"# Runtime",
 		"# Project instructions (AGENTS.md)",
 		"Always run tests.",
+		// The data-safety line is the prompt-level guard against the 2026-12-11
+		// corruption class (agent-driven shell surgery on live state.db files);
+		// pin it so a runtimeContext refactor cannot drop it silently.
+		"- Data safety: never touch a go-agent state database",
+		"state.db-journal",
+		"`go-agent db restore <snapshot>` while every go-agent process is stopped",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)

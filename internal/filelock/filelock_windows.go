@@ -1,6 +1,6 @@
 //go:build windows
 
-package config
+package filelock
 
 import (
 	"errors"
@@ -32,6 +32,21 @@ func lockFileExclusive(f *os.File) error {
 func unlockFile(f *os.File) error {
 	overlapped := new(windows.Overlapped)
 	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, overlapped)
+}
+
+// lockFileShared tries to take a shared byte-range lock without blocking.
+// Omitting LOCKFILE_EXCLUSIVE_LOCK allows other shared holders while still
+// conflicting with an exclusive holder.
+func lockFileShared(f *os.File) error {
+	overlapped := new(windows.Overlapped)
+	err := windows.LockFileEx(
+		windows.Handle(f.Fd()),
+		windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0, 1, 0, overlapped)
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return errLockHeld
+	}
+	return err
 }
 
 // isLockHeld reports whether err means the lock is held elsewhere.

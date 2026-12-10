@@ -91,6 +91,43 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 	}
 	defer func() { _ = rt.Close() }()
 	printWarnings(cmd, rt.WarningsSnapshot())
+	// A structurally corrupt state.db makes every later write fail with
+	// "database disk image is malformed"; the 2026-12-11 incident ran like that
+	// until the bot noticed. Fail fast with the recovery path instead of
+	// serving broken turns — but only for real corruption. A check that could
+	// not complete (lock contention, an interrupted start, an I/O error) is
+	// not evidence of corruption, and pointing at `db restore` for it would
+	// invite an unnecessary, destructive swap.
+	switch problems, checkErr := rt.Store.IntegrityCheck(ctx, false); {
+	case checkErr == nil && store.IntegrityOK(problems):
+		// healthy
+	case checkErr == nil:
+		detail := strings.Join(problems, "\n  ")
+		if detail == "" {
+			detail = "quick_check returned no rows"
+		}
+		return fmt.Errorf("gateway: state database %s failed its startup integrity check:\n  %s\n\n"+
+			"Refusing to serve while every write would fail. Restore a verified snapshot with every go-agent process stopped:\n"+
+			"  go-agent db check <snapshot>      # verify the backup first\n"+
+			"  go-agent db restore <snapshot>    # keeps the current database as state.db.pre-restore-<time>",
+			rt.Paths.StateDB, detail)
+	default:
+		msg := strings.ToLower(checkErr.Error())
+		corrupt := strings.Contains(msg, "malformed") || strings.Contains(msg, "not a database") || strings.Contains(msg, "corrupt")
+		if ctx.Err() != nil && !corrupt {
+			return fmt.Errorf("gateway: startup was interrupted while checking state database %s: %w", rt.Paths.StateDB, checkErr)
+		}
+		if corrupt {
+			return fmt.Errorf("gateway: state database %s failed its startup integrity check: %v\n\n"+
+				"Refusing to serve while every write would fail. Restore a verified snapshot with every go-agent process stopped:\n"+
+				"  go-agent db check <snapshot>      # verify the backup first\n"+
+				"  go-agent db restore <snapshot>    # keeps the current database as state.db.pre-restore-<time>",
+				rt.Paths.StateDB, checkErr)
+		}
+		return fmt.Errorf("gateway: could not complete the startup integrity check of state database %s: %v\n"+
+			"  This is not necessarily corruption (another process may hold a lock, or the check was interrupted).\n"+
+			"  Inspect it directly with `go-agent db check`, then start the gateway again.", rt.Paths.StateDB, checkErr)
+	}
 	rt.StartCurator(ctx)
 
 	cfg := rt.Cfg

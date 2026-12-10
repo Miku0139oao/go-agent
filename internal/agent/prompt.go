@@ -189,8 +189,16 @@ func runtimeContext(workingDir string) string {
 	fmt.Fprintf(&b, "- OS: %s\n", runtime.GOOS)
 	fmt.Fprintf(&b, "- Architecture: %s\n", runtime.GOARCH)
 	if dir != "" {
-		fmt.Fprintf(&b, "- Working directory: %s", dir)
+		fmt.Fprintf(&b, "- Working directory: %s\n", dir)
 	}
+	// Static by design (see the cached-prefix note above). This line exists
+	// because an agent session once improvised file-level database surgery on a
+	// live gateway and corrupted state.db (2026-12-11); the supported commands
+	// are the only safe path.
+	b.WriteString("- Data safety: never touch a go-agent state database (`state.db`, `state.db-wal`, `state.db-shm`, `state.db-journal`) " +
+		"with shell commands (`cp`, `mv`, `rm`, `sqlite3`) while a go-agent process may be running — swapping those files " +
+		"under a live process corrupts the database. Back up with `go-agent backup`, inspect with `go-agent db check`, " +
+		"compact with `go-agent db vacuum`, and restore only with `go-agent db restore <snapshot>` while every go-agent process is stopped.")
 	return b.String()
 }
 
