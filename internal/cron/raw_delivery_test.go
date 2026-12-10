@@ -40,8 +40,8 @@ type deliveryCapture struct {
 type capturedDelivery struct{ platform, target, message string }
 
 type capturedFiles struct {
-	platform, target, message string
-	files                     []string
+	platform, target string
+	files            []string
 }
 
 func (c *deliveryCapture) deliver(_ context.Context, platform, target, message string) error {
@@ -52,10 +52,10 @@ func (c *deliveryCapture) deliver(_ context.Context, platform, target, message s
 	return nil
 }
 
-func (c *deliveryCapture) deliverFiles(_ context.Context, platform, target, message string, files []string) error {
+func (c *deliveryCapture) deliverFiles(_ context.Context, platform, target string, files []string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.files = append(c.files, capturedFiles{platform, target, message, append([]string(nil), files...)})
+	c.files = append(c.files, capturedFiles{platform, target, append([]string(nil), files...)})
 	c.order = append(c.order, "files")
 	return nil
 }
@@ -243,7 +243,7 @@ func TestSchedulerRawFailureDelivery(t *testing.T) {
 
 // TestSchedulerRawMediaDelivery pins that PR3's MEDIA: attachments keep
 // working in raw mode: the stripped text is delivered verbatim first, then the
-// files.
+// files go out bare (the text must not repeat as a caption).
 func TestSchedulerRawMediaDelivery(t *testing.T) {
 	st := newTestStore(t)
 	clock := newTestClock(time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC))
@@ -281,9 +281,6 @@ func TestSchedulerRawMediaDelivery(t *testing.T) {
 	if len(files) != 1 || len(files[0].files) != 1 || files[0].files[0] != mediaPath {
 		t.Fatalf("raw media files = %+v, want [%s]", files, mediaPath)
 	}
-	if files[0].message != "chart attached" {
-		t.Fatalf("file caption = %q, want the delivered text", files[0].message)
-	}
 	if len(order) != 2 || order[0] != "text" || order[1] != "files" {
 		t.Fatalf("delivery order = %v, want text then files", order)
 	}
@@ -291,7 +288,7 @@ func TestSchedulerRawMediaDelivery(t *testing.T) {
 
 // TestSchedulerRawMediaOnlySendsFiles covers a raw agent reply that is only
 // MEDIA: lines: there is no text to send, but the attachments must still go
-// out (with an empty caption) instead of being lost with the skipped text.
+// out instead of being lost with the skipped text.
 func TestSchedulerRawMediaOnlySendsFiles(t *testing.T) {
 	st := newTestStore(t)
 	clock := newTestClock(time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC))
@@ -319,8 +316,8 @@ func TestSchedulerRawMediaOnlySendsFiles(t *testing.T) {
 	if len(messages) != 0 {
 		t.Fatalf("empty raw text still delivered: %q", messages)
 	}
-	if len(files) != 1 || files[0].message != "" || len(files[0].files) != 1 {
-		t.Fatalf("media-only delivery = %+v, want one file with an empty caption", files)
+	if len(files) != 1 || len(files[0].files) != 1 {
+		t.Fatalf("media-only delivery = %+v, want one file", files)
 	}
 	if len(order) != 1 || order[0] != "files" {
 		t.Fatalf("delivery order = %v, want files only", order)

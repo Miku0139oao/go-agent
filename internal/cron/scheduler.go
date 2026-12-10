@@ -68,9 +68,10 @@ type JobExecutor func(ctx context.Context, job *store.CronJob) (outputSummary st
 type DeliveryFunc func(ctx context.Context, platform, target, message string) error
 
 // DeliverFilesFunc sends a job's attachment files after its text delivery
-// succeeded. message is the delivered text, so a platform caption can mirror
-// it. Files were already validated against the job's runtime workspace.
-type DeliverFilesFunc func(ctx context.Context, platform, target, message string, files []string) error
+// succeeded. The files go out bare: the text was already delivered as its own
+// message, so carrying it as a caption would show the same text twice in the
+// chat. Files were already validated against the job's runtime workspace.
+type DeliverFilesFunc func(ctx context.Context, platform, target string, files []string) error
 
 // normalizeScheduleType canonicalizes a schedule type. It is strict: the empty
 // string is an error (callers that accept a default must apply it first).
@@ -727,9 +728,9 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		if strings.TrimSpace(message) == "" {
 			// Raw delivery adds no wrapper, so a successful run whose text is
 			// empty after MEDIA: lines were stripped has nothing to say. Its
-			// attachments still go out, with an empty caption.
+			// attachments still go out, bare.
 			if len(mediaFiles) > 0 {
-				s.deliverJobFiles(ctx, job, "", mediaFiles)
+				s.deliverJobFiles(ctx, job, mediaFiles)
 			}
 			failureDelivered = run.Status == "error"
 		} else if derr := s.Deliver(ctx, job.DeliveryPlatform, job.DeliveryTarget, message); derr != nil {
@@ -738,7 +739,7 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 		} else {
 			failureDelivered = run.Status == "error"
 			if len(mediaFiles) > 0 {
-				s.deliverJobFiles(ctx, job, message, mediaFiles)
+				s.deliverJobFiles(ctx, job, mediaFiles)
 			}
 		}
 	} else if run.Status == "error" && !suppressDelivery {
@@ -768,7 +769,7 @@ func (s *Scheduler) RunJobNow(ctx context.Context, jobID string) (*store.CronRun
 
 // deliverJobFiles sends one job's validated MEDIA: attachments. Every
 // failure is logged and skipped; attachments never fail (or retry) the run.
-func (s *Scheduler) deliverJobFiles(ctx context.Context, job *store.CronJob, message string, files []string) {
+func (s *Scheduler) deliverJobFiles(ctx context.Context, job *store.CronJob, files []string) {
 	if len(files) == 0 {
 		return
 	}
@@ -792,7 +793,7 @@ func (s *Scheduler) deliverJobFiles(ctx context.Context, job *store.CronJob, mes
 	// Attachments follow the text delivery; a failed text delivery (still
 	// retrying through the outbox) must not be followed by orphan files.
 	deliverCtx := context.WithoutCancel(ctx)
-	if err := s.DeliverFiles(deliverCtx, job.DeliveryPlatform, job.DeliveryTarget, message, valid); err != nil {
+	if err := s.DeliverFiles(deliverCtx, job.DeliveryPlatform, job.DeliveryTarget, valid); err != nil {
 		s.logf("cron: deliver attachments for job %s to %s/%s: %v", job.ID, job.DeliveryPlatform, job.DeliveryTarget, err)
 	}
 }

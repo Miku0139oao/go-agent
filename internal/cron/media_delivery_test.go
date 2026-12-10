@@ -29,7 +29,7 @@ func mediaFixture(t *testing.T, output string, mutate func(*store.CronJob)) (*Sc
 		texts = append(texts, message)
 		return nil
 	})
-	s.DeliverFiles = func(_ context.Context, platform, target, message string, paths []string) error {
+	s.DeliverFiles = func(_ context.Context, platform, target string, paths []string) error {
 		files = append(files, platform+"/"+target)
 		files = append(files, paths...)
 		return nil
@@ -142,7 +142,7 @@ func TestMediaDeliveryToleratesFailures(t *testing.T) {
 	}
 
 	s3, job3, _, _ := mediaFixture(t, "report\nMEDIA:/work/a.png", nil)
-	s3.DeliverFiles = func(context.Context, string, string, string, []string) error {
+	s3.DeliverFiles = func(context.Context, string, string, []string) error {
 		return &notAllowedError{"delivery down"}
 	}
 	run3, err := s3.RunJobNow(context.Background(), job3.ID)
