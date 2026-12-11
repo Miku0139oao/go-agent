@@ -262,3 +262,45 @@ func TestValidateGuestRuntime(t *testing.T) {
 		t.Fatalf("unannotated tool err = %v", err)
 	}
 }
+
+// TestWebVisitorServerHeaders pins the per-visitor MCP connection contract:
+// the visitor's Authorization replaces the service one, the validated visitor
+// address is the only X-Forwarded-For value sent (a configured chain is
+// dropped), and malformed or missing addresses are never forwarded.
+func TestWebVisitorServerHeaders(t *testing.T) {
+	base := map[string]string{
+		"Authorization":   "Bearer service-token",
+		"x-forwarded-for": "10.9.9.9, 10.9.9.8",
+		"X-Custom":        "kept",
+	}
+	headers := webVisitorServerHeaders(base, "visitor-token", "203.0.113.7")
+	if got := headers["Authorization"]; got != "Bearer visitor-token" {
+		t.Fatalf("Authorization = %q, want the visitor token", got)
+	}
+	xffKeys := 0
+	for k, v := range headers {
+		if strings.EqualFold(k, "X-Forwarded-For") {
+			xffKeys++
+			if v != "203.0.113.7" {
+				t.Fatalf("X-Forwarded-For = %q, want the single visitor address", v)
+			}
+		}
+	}
+	if xffKeys != 1 {
+		t.Fatalf("X-Forwarded-For appears %d times, want exactly 1 (configured spellings must be dropped)", xffKeys)
+	}
+	if headers["X-Custom"] != "kept" {
+		t.Fatalf("configured headers were not preserved: %v", headers)
+	}
+	for _, bad := range []string{"", "   ", "garbage", "1.2.3.4, 5.6.7.8", "2001:db8::1, 2001:db8::2"} {
+		for k := range webVisitorServerHeaders(base, "t", bad) {
+			if strings.EqualFold(k, "X-Forwarded-For") {
+				t.Fatalf("clientIP %q produced X-Forwarded-For %q", bad, k)
+			}
+		}
+	}
+	headers = webVisitorServerHeaders(nil, "t", "::ffff:203.0.113.9")
+	if got := headers["X-Forwarded-For"]; got != "203.0.113.9" {
+		t.Fatalf("mapped IPv4 = %q, want the dotted quad", got)
+	}
+}

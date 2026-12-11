@@ -178,6 +178,7 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 		Model:           rt.Cfg.Provider + "/" + rt.Cfg.Model,
 		WebUI:           settings.WebUI,
 		WebTools:        webUITools(rt),
+		MediaDir:        filepath.Join(rt.Paths.TmpDir, "mcp_media"),
 		// BaseContext is the SIGINT/SIGTERM context: when the process is asked
 		// to stop, in-flight guest turns are canceled instead of burning tokens
 		// through the remaining turn timeout.
@@ -461,12 +462,48 @@ func mcpGuestTurn(rt *Runtime) mcpserve.TurnFunc {
 	}
 }
 
+// webVisitorServerHeaders copies a server's configured headers and replaces the
+// credential with the visitor's Authorization, adding the visitor's address as
+// a single X-Forwarded-For value when one was validated. Both keys are dropped
+// from the copy even under a non-canonical spelling: two map entries would let
+// Go's randomized iteration decide which value is sent, and a configured
+// forwarding chain must not survive next to the visitor's own address.
+func webVisitorServerHeaders(base map[string]string, token, clientIP string) map[string]string {
+	headers := make(map[string]string, len(base)+2)
+	for k, v := range base {
+		if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "X-Forwarded-For") {
+			continue
+		}
+		headers[k] = v
+	}
+	headers["Authorization"] = "Bearer " + token
+	if ip, ok := normalizeWebVisitorIP(clientIP); ok {
+		headers["X-Forwarded-For"] = ip
+	}
+	return headers
+}
+
+// normalizeWebVisitorIP accepts exactly one literal address: anything
+// malformed or multi-valued is dropped so a bad value can never inject extra
+// forwarding hops into the site's account logs.
+func normalizeWebVisitorIP(v string) (string, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" || strings.ContainsAny(v, ",") {
+		return "", false
+	}
+	ip := net.ParseIP(v)
+	if ip == nil {
+		return "", false
+	}
+	return ip.String(), true
+}
+
 // webUITools returns the allow-listed guest tools for the browser page. With a
 // visitor credential it dials the same servers again under that token, so the
 // site's per-user quotas and tool visibility apply; without one it returns the
 // profile's already-connected servers (the service credential).
 func webUITools(rt *Runtime) mcpserve.WebToolsFunc {
-	return func(ctx context.Context, token string) ([]tools.Tool, func(), error) {
+	return func(ctx context.Context, token, clientIP string) ([]tools.Tool, func(), error) {
 		if rt.Cfg == nil {
 			return nil, nil, errors.New("webui: configuration is not loaded")
 		}
@@ -484,6 +521,11 @@ func webUITools(rt *Runtime) mcpserve.WebToolsFunc {
 			return out
 		}
 		if strings.TrimSpace(token) == "" {
+			// Anonymous visitors ride the profile's shared service connections.
+			// Their headers were fixed at connect time and cannot carry a
+			// per-visitor address; the session check (/api/session) still
+			// forwards the address upstream, so the account center's log is
+			// not stuck on loopback.
 			if rt.MCP == nil {
 				return nil, nil, nil
 			}
@@ -508,14 +550,7 @@ func webUITools(rt *Runtime) mcpserve.WebToolsFunc {
 			// Replace any operator-configured Authorization header, including a
 			// non-canonical spelling: two map entries would make Go's randomized
 			// iteration decide whether the visitor or the service token is sent.
-			headers := make(map[string]string, len(sc.Headers)+1)
-			for k, v := range sc.Headers {
-				if strings.EqualFold(k, "Authorization") {
-					continue
-				}
-				headers[k] = v
-			}
-			headers["Authorization"] = "Bearer " + token
+			headers := webVisitorServerHeaders(sc.Headers, token, clientIP)
 			sc.Headers = headers
 			conns = append(conns, sc)
 		}
@@ -529,6 +564,9 @@ func webUITools(rt *Runtime) mcpserve.WebToolsFunc {
 		defer cancel()
 		mgr := agentmcp.NewManager()
 		mgr.SetEnvResolver(rt.Env)
+		// Same media directory as the service manager, so image tool results on
+		// the member path become files + markers (and SSE image events) too.
+		mgr.SetMediaDir(filepath.Join(rt.Paths.TmpDir, "mcp_media"))
 		connectErrs := mgr.ConnectAll(connectCtx, conns)
 		connected := filter(mgr.Tools())
 		if len(connectErrs) > 0 && len(connected) == 0 {

@@ -74,8 +74,11 @@ type TurnFunc func(ctx context.Context, resumeID, externalChatID string, req Tur
 
 // WebToolsFunc returns the tools one web UI visitor may list and call. token
 // is the visitor's short-lived MCP credential ("" for anonymous visitors);
-// close releases anything bound to it and may be nil.
-type WebToolsFunc func(ctx context.Context, token string) (toolSet []tools.Tool, close func(), err error)
+// clientIP is the visitor address the front proxy reported, already validated
+// and normalized by webRequestIP ("" when the proxy did not report one), so
+// outbound connections can forward it upstream; close releases anything bound
+// to the visitor and may be nil.
+type WebToolsFunc func(ctx context.Context, token, clientIP string) (toolSet []tools.Tool, close func(), err error)
 
 // Deps is the host wiring. Tokens maps caller name to its bearer token value
 // (resolved from the environment by the CLI; values never reach logs).
@@ -95,6 +98,10 @@ type Deps struct {
 	// WebTools supplies the allow-listed tools for the browser page. Required
 	// when WebUI.Enabled.
 	WebTools WebToolsFunc
+	// MediaDir is where MCP tool-result images are saved (the profile's
+	// tmp/mcp_media). The web UI reads images back from here to show them to
+	// the visitor; empty disables image delivery.
+	MediaDir string
 	// BaseContext, when set, cancels in-flight turns when it is canceled
 	// (the CLI passes its SIGINT/SIGTERM context). This keeps a graceful
 	// shutdown from waiting out every turn's timeout.
