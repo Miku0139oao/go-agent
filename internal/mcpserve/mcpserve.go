@@ -50,6 +50,12 @@ const (
 	// DefaultWebUIClientIPHeader is the proxy header carrying the visitor
 	// address; it is trusted only over a loopback connection.
 	DefaultWebUIClientIPHeader = "X-Forwarded-For"
+	// DefaultWebUIInternalURL is the co-located integrating site's internal
+	// event sink for feedback and hot-question forwarding.
+	DefaultWebUIInternalURL = "http://127.0.0.1:18080"
+	// DefaultWebUIInternalTokenEnv names the environment variable carrying the
+	// machine token for the internal endpoints.
+	DefaultWebUIInternalTokenEnv = "TOS_INTERNAL_TOKEN"
 )
 
 // Limits bounds guest usage. A negative day/minute value disables that
@@ -103,7 +109,17 @@ type WebUISettings struct {
 	// AllowAnonymousPlayground lets visitors without a session run tools on
 	// the service credentials. Off by default (fail closed).
 	AllowAnonymousPlayground bool
-	Auth                     WebUIAuthSettings
+	// InternalURL is the integrating site's internal event sink (its
+	// /internal/* endpoints). Defaults to DefaultWebUIInternalURL.
+	InternalURL string
+	// InternalTokenEnv names the environment variable holding the machine
+	// token for the internal endpoints (default DefaultWebUIInternalTokenEnv).
+	InternalTokenEnv string
+	// InternalToken is the machine token itself, resolved by the caller at
+	// startup from InternalTokenEnv. Empty disables feedback and
+	// hot-question forwarding.
+	InternalToken string
+	Auth          WebUIAuthSettings
 }
 
 // WebUIAuthSettings verifies the integrating site's session cookie by
@@ -214,6 +230,14 @@ func SettingsFrom(c config.MCPServeConfig) Settings {
 	if clientIPHeader == "" {
 		clientIPHeader = DefaultWebUIClientIPHeader
 	}
+	internalURL := strings.TrimSpace(web.InternalURL)
+	if internalURL == "" {
+		internalURL = DefaultWebUIInternalURL
+	}
+	internalTokenEnv := strings.TrimSpace(web.InternalTokenEnv)
+	if internalTokenEnv == "" {
+		internalTokenEnv = DefaultWebUIInternalTokenEnv
+	}
 	s.WebUI = WebUISettings{
 		Enabled:                  web.Enabled,
 		LoginURL:                 strings.TrimSpace(web.LoginURL),
@@ -225,6 +249,8 @@ func SettingsFrom(c config.MCPServeConfig) Settings {
 		IPPerMinute:              ipPerMinute,
 		ClientIPHeader:           clientIPHeader,
 		AllowAnonymousPlayground: web.AllowAnonymousPlayground,
+		InternalURL:              internalURL,
+		InternalTokenEnv:         internalTokenEnv,
 		Auth: WebUIAuthSettings{
 			CheckURL:      strings.TrimSpace(auth.CheckURL),
 			Cookies:       cookies,
@@ -279,6 +305,7 @@ func (s Settings) ValidateWebUI() error {
 	for name, raw := range map[string]string{
 		"mcp_serve.webui.auth.check_url": w.Auth.CheckURL,
 		"mcp_serve.webui.login_url":      w.LoginURL,
+		"mcp_serve.webui.internal_url":   w.InternalURL,
 	} {
 		if raw == "" {
 			continue

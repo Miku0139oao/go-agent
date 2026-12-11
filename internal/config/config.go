@@ -1075,6 +1075,18 @@ type MCPServeWebUI struct {
 	// playground. Off by default: anonymous playground calls run on the
 	// service credentials, which would otherwise be a free data API.
 	AllowAnonymousPlayground bool `yaml:"allow_anonymous_playground,omitempty"`
+	// InternalURL is the integrating site's internal event sink (its
+	// /internal/* endpoints, e.g. feedback and hot-question forwarding).
+	// Defaults to the co-located http://127.0.0.1:18080. Forwarding is enabled
+	// only when InternalTokenEnv resolves to a token; the endpoints are
+	// loopback-only on the site's side and never exposed through the proxy.
+	InternalURL string `yaml:"internal_url,omitempty"`
+	// InternalTokenEnv names the environment variable holding the machine
+	// token sent as X-Internal-Token to the internal endpoints (default
+	// TOS_INTERNAL_TOKEN). The value is read at startup from the environment
+	// or the profile's .env; without it, feedback forwarding answers 502 and
+	// question forwarding is skipped.
+	InternalTokenEnv string `yaml:"internal_token_env,omitempty"`
 	// Auth verifies the integrating site's session cookie and resolves the
 	// signed-in user. The page never sees or stores a credential.
 	Auth MCPServeWebUIAuth `yaml:"auth,omitempty"`
