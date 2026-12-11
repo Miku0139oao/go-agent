@@ -162,6 +162,8 @@ func (s *Server) mountWebUI(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/tool", s.handleWebTool)
 	mux.HandleFunc("GET /api/conversations", s.handleWebConversations)
 	mux.HandleFunc("GET /api/conversations/{id}", s.handleWebConversation)
+	mux.HandleFunc("PATCH /api/conversations/{id}", s.handleWebConversationUpdate)
+	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleWebConversationDelete)
 	mux.HandleFunc("POST /api/feedback", s.handleWebFeedback)
 }
 
@@ -336,6 +338,17 @@ func setWebHeaders(w http.ResponseWriter) {
 	h.Set("Cache-Control", "no-store")
 }
 
+func webOriginAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !sameWebHost(u.Host, r) {
+			writeJSONError(w, http.StatusForbidden, errorPayload{Code: "forbidden_origin", Message: "cross-origin requests are not allowed"})
+			return false
+		}
+	}
+	return true
+}
+
 // webPostAllowed rejects requests a browser could be tricked into making with
 // the visitor's cookies. The site's session cookie is shared across subdomains
 // (SameSite treats those as same-site), so a forged POST from a sibling origin
@@ -347,14 +360,7 @@ func webPostAllowed(w http.ResponseWriter, r *http.Request) bool {
 		writeJSONError(w, http.StatusUnsupportedMediaType, errorPayload{Code: "unsupported_media_type", Message: "requests must use Content-Type: application/json"})
 		return false
 	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || !sameWebHost(u.Host, r) {
-			writeJSONError(w, http.StatusForbidden, errorPayload{Code: "forbidden_origin", Message: "cross-origin requests are not allowed"})
-			return false
-		}
-	}
-	return true
+	return webOriginAllowed(w, r)
 }
 
 // sameWebHost compares an Origin host with the Host this request reached us

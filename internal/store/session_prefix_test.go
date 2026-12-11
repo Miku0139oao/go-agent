@@ -53,6 +53,15 @@ func TestFindLatestSessionByExternalChatPrefix(t *testing.T) {
 		t.Fatalf("latest after touch = %q, want %q", got.ExternalChatID, older.ExternalChatID)
 	}
 
+	// Archived sessions must not be resumed when no explicit conversation id is passed.
+	if _, err := s.ArchiveSession(ctx, older.ID, base.Add(6*time.Minute)); err != nil {
+		t.Fatalf("ArchiveSession: %v", err)
+	}
+	got, err = s.FindLatestSessionByExternalChatPrefix(ctx, "mcp", prefix)
+	if err != nil || got.ID != newer.ID {
+		t.Fatalf("after archive latest = (%+v, %v), want %q", got, err, newer.ID)
+	}
+
 	if _, err := s.FindLatestSessionByExternalChatPrefix(ctx, "mcp", ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("empty prefix error = %v, want ErrNotFound", err)
 	}
