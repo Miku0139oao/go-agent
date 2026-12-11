@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +24,15 @@ const maxLocalImageBytes = 5 * 1024 * 1024
 func newSkillsLoader(cfg *config.Config, paths config.Paths) *skills.Loader {
 	if cfg == nil {
 		cfg = config.DefaultConfig()
+	}
+	// Built-in skills ship inside the binary; seed any missing ones into the
+	// home's skills directory so every install (CLI, gateway, mcp profiles)
+	// has them without a separate install step. Completed directories are
+	// never overwritten, so user edits survive. A seed failure is not fatal —
+	// the loader still serves whatever is on disk — but it must be visible,
+	// because a half-seeded directory would otherwise fail silently.
+	if err := skills.SeedBuiltins(paths.SkillsDir); err != nil {
+		log.Printf("go-agent: seed built-in skills: %v", err)
 	}
 	return skills.NewLoader(paths.SkillsDir, cfg.Skills.ExtraDirs, cfg.Skills.Disabled)
 }
