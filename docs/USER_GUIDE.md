@@ -1409,6 +1409,16 @@ skills/devops/docker/SKILL.md
 skills/devops/docker/references/cheatsheet.md
 ```
 
+Built-in skills: the binary embeds a small set of skills and seeds any missing
+ones into `<home>/skills` the first time a command loads the skills (a
+completed skill directory is never overwritten, so user edits survive; an
+empty directory left by an interrupted seed is completed on the next run).
+`grill-me` ships this way: a relentless interrogation companion for plans,
+decisions and ideas. It is available as `/grill-me` in the TUI/REPL, as
+`/skill grill-me` on the gateway and Discord, and by name to any agent turn
+(`skills_list` / `skill_view`). Deleting the directory re-seeds it on the next
+run; switch it off with `skills.disabled: [grill-me]` instead.
+
 Optional YAML frontmatter (must start at line 1 with `---`, terminated by
 `---` or `...`): `name`, `description`, `tags`, `platforms`. There is no
 `category` field: the category is the directory path relative to the skills
