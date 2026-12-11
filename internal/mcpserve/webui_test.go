@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -1085,6 +1086,80 @@ func TestWebUIAskImages(t *testing.T) {
 	if out := decodeWebBody(t, data); out["code"] != "unsupported_image_type" {
 		t.Fatalf("SSE invalid image code = %v", out)
 	}
+}
+
+// TestWebAskSurvivesReadTimeout pins a production failure: the upload read
+// window is re-armed on the last body read, which can land after the body has
+// hit EOF and net/http has started its background read; the deadline then
+// fires during the turn, net/http cancels the connection context, the stream
+// dies with "the request was canceled", and the still-open keep-alive
+// connection reuses the canceled context for the next request (which then dies
+// at the quota reservation). /api/ask must drop the deadline once the body is
+// parsed.
+func TestWebAskSurvivesReadTimeout(t *testing.T) {
+	idle := webAskReadIdle
+	webAskReadIdle = 200 * time.Millisecond
+	t.Cleanup(func() { webAskReadIdle = idle })
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ft := &fakeTurn{st: st}
+	ft.fn = func(ctx context.Context, _, _ string, _ TurnRequest) (*agent.TurnResult, error) {
+		// Outlast the upload read window the way an image turn can.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(700 * time.Millisecond):
+		}
+		return &agent.TurnResult{FinalText: "slow-ok"}, nil
+	}
+	srv, err := New(Deps{
+		Store:           st,
+		Turn:            ft.run,
+		Tokens:          map[string]string{"web": "test-token"},
+		Limits:          Limits{PerGuestPerDay: 20, PerGuestPerMinute: 1000, GlobalPerDay: 200, PerGuestConcurrency: 1, GlobalConcurrency: 2},
+		TurnLimits:      TurnLimits{Timeout: 5 * time.Second, MaxIterations: 7},
+		Memory:          MemoryLimits{MaxMessages: 20, MaxChars: 8000, IdleReset: 24 * time.Hour},
+		WebUI:           WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3},
+		WebTools:        staticWebTools(&fakeWebTool{name: "echo"}),
+		MaxMessageChars: 100_000,
+		Logger:          log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// The body must declare more than webAskSmallBody so the upload window
+	// (the deadline this test is about) actually arms.
+	long := strings.Repeat("a", webAskSmallBody+4<<10)
+	client := &http.Client{Transport: &http.Transport{MaxConnsPerHost: 1, MaxIdleConnsPerHost: 1}}
+	ask := func(label string) {
+		t.Helper()
+		resp, body := webDo(t, client, "POST", ts.URL+"/api/ask",
+			map[string]any{"message": long}, withHeader("Accept", "text/event-stream"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: ask = %d %s", label, resp.StatusCode, body)
+		}
+		frames := parseSSE(t, string(body))
+		for _, f := range frames {
+			if f.event == "error" {
+				t.Fatalf("%s: stream failed: %s", label, body)
+			}
+		}
+		if len(frames) == 0 || frames[len(frames)-1].event != "done" {
+			t.Fatalf("%s: no done frame: %s", label, body)
+		}
+		if got := decodeWebBody(t, []byte(frames[len(frames)-1].data)); got["reply"] != "slow-ok" {
+			t.Fatalf("%s: done = %v", label, got)
+		}
+	}
+	ask("first")  // the slow turn must outlive the upload read window
+	ask("second") // the reused keep-alive connection must not be poisoned
 }
 
 func TestParseWebAskSmallBodyBypassesSlots(t *testing.T) {

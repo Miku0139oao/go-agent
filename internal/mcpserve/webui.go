@@ -83,9 +83,8 @@ const (
 	// for every endpoint. The deadline is pushed forward on every read that
 	// makes progress, but never past the absolute cap, so a stalled client
 	// frees its parse slot within webAskReadIdle while a slow but progressing
-	// upload can still reach the full 16 MiB.
-	webAskReadTimeout = 3 * time.Minute
-	webAskReadIdle    = 20 * time.Second
+	// upload can still reach the full 16 MiB. Values live in the vars below so
+	// tests can shrink the windows.
 	// webToolOutputLimit caps one playground tool result shown to the page.
 	webToolOutputLimit = 256 << 10
 	// webTokenCacheSkew stops using a cached per-user credential this long
@@ -107,6 +106,13 @@ const (
 	// distinct from WebUIClient so the anti-amplification gate and the
 	// per-visitor limiter do not consume each other's budget.
 	webCheckClient = "webui-check"
+)
+
+// webAskReadTimeout and webAskReadIdle are the upload windows described in
+// the const block above; vars so tests can shrink them.
+var (
+	webAskReadTimeout = 3 * time.Minute
+	webAskReadIdle    = 20 * time.Second
 )
 
 // webSession is the visitor identity resolved for one request.
@@ -708,6 +714,13 @@ func readWebAsk(w http.ResponseWriter, r *http.Request) (*webAskInput, *errorPay
 	return &in, nil
 }
 
+// clearReadDeadline removes the connection's read deadline, if the writer
+// supports it. Best effort: recorders and wrappers without deadline support
+// report ErrNotSupported and keep the server default.
+func clearReadDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+}
+
 // webAskDeadlineReader pushes the connection's read deadline forward whenever
 // the client delivers bytes, never past hard. A stalled upload therefore hits
 // the idle deadline and frees its parse slot; a slow but progressing one may
@@ -804,6 +817,16 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, webStatus(parseFault.Code), *parseFault)
 		return
 	}
+	// The body is fully parsed, so the upload window must end here. Its last
+	// read re-arms the connection's read deadline after the body already hit
+	// EOF — i.e. after net/http started its background read with the deadline
+	// cleared — and the deadline would then fire during the turn: the
+	// background read reports a timeout, net/http cancels the connection
+	// context, the in-flight turn dies with "the request was canceled", and
+	// the still-open keep-alive connection reuses the canceled context for the
+	// next request (which then dies at the quota reservation). Disconnects are
+	// still detected via EOF; the turn keeps its own TurnLimits.Timeout.
+	clearReadDeadline(w)
 	id := Identity{Client: WebUIClient, Guest: sess.Guest}
 	conv := strings.TrimSpace(in.ConversationID)
 	if in.NewConversation {
