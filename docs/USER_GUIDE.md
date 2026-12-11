@@ -2097,7 +2097,8 @@ Every route answers JSON errors with `code`/`message`/`retry_after`
 (`bad_request`, `rate_limited`, `quota_exceeded`, `busy`, `timeout`,
 `internal`, `auth_unavailable`, `login_required`, `unknown_tool`,
 `too_many_images`, `unsupported_image_type`, `image_too_large`,
-`invalid_image`, `body_too_large`, `unsupported_media_type`, `forbidden_origin`).
+`invalid_image`, `body_too_large`, `body_timeout`, `unsupported_media_type`,
+`forbidden_origin`).
 
 Images: `/api/ask` accepts up to two inline images as
 `{"images":[{"media_type":"image/jpeg"|"image/png","data":"<standard base64, no data: prefix>"}]}`.
@@ -2107,19 +2108,21 @@ answer 400 with the codes above, except an image over the cap (`400
 image_too_large`). The `/api/ask` body cap is 16 MiB: a request whose
 `Content-Length` already exceeds it is refused unread with `413
 body_too_large`, and a body sent without a declared length trips the same code
-when it crosses the cap while reading. This route extends its own read
-deadline to two minutes (other endpoints keep the 30 s default), so the full
-16 MiB is reachable from a slow uplink. The text limit is unchanged; a request
-may carry images with an empty `message`. Bodies are read and base64-decoded
-under a small global concurrency bound (independent of visitor identity,
-because anonymous visitor cookies are minted by the client), so an upload
-flood cannot force unbounded memory use; a saturated parse queue answers `503
-busy` with `Retry-After`. Body and attachment validation run **before** the
-event stream opens, so these failures always arrive as the real HTTP status
-with a JSON body, even when the client sent `Accept: text/event-stream`.
-Images ride as inline vision parts on that user message, so the profile's
-model must accept image input. Only an `[attached image: …]` marker is
-persisted — image bytes never enter `state.db`.
+when it crosses the cap while reading. The text limit is unchanged; a request
+may carry images with an empty `message`. Bodies that declare at most 64 KiB
+(ordinary text asks) parse without the upload queue, so stalled uploads can
+never crowd them out. Larger or length-less bodies parse under a small global
+queue (independent of visitor identity, because anonymous visitor cookies are
+minted by the client) and get an extended read deadline — 20 s without
+progress, 3 min in total — so a stalled client frees its slot quickly while a
+slow but progressing upload can still send the full 16 MiB; an upload that
+exceeds the deadline answers `408 body_timeout`, and a saturated queue answers
+`503 busy` with `Retry-After`. Body and attachment validation run
+**before** the event stream opens, so these failures always arrive as the real
+HTTP status with a JSON body, even when the client sent `Accept:
+text/event-stream`. Images ride as inline vision parts on that user message,
+so the profile's model must accept image input. Only an `[attached image: …]`
+marker is persisted — image bytes never enter `state.db`.
 
 `POST /api/ask` and `POST /api/tool` require `Content-Type: application/json`
 (other types get `415 unsupported_media_type`), and when an `Origin` header is
