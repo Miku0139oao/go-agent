@@ -43,6 +43,13 @@ const (
 	// DefaultWebUIAnonymousPerDay is the default daily message quota for
 	// anonymous web UI visitors: barely enough to try the page.
 	DefaultWebUIAnonymousPerDay = 3
+	// DefaultWebUIPerIPPerMinute bounds one client address's pre-identity
+	// session-check traffic. It is more generous than the per-visitor minute
+	// limit because a household, school or carrier NAT shares one address.
+	DefaultWebUIPerIPPerMinute = 60
+	// DefaultWebUIClientIPHeader is the proxy header carrying the visitor
+	// address; it is trusted only over a loopback connection.
+	DefaultWebUIClientIPHeader = "X-Forwarded-For"
 )
 
 // Limits bounds guest usage. A negative day/minute value disables that
@@ -86,7 +93,17 @@ type WebUISettings struct {
 	// disables the cap.
 	AnonymousPerIPPerDay int
 	MemberPerIPPerDay    int
-	Auth                 WebUIAuthSettings
+	// IPPerMinute bounds one client address's pre-identity session-check
+	// traffic (default 60; <= 0 disables).
+	IPPerMinute int
+	// ClientIPHeader names the proxy header carrying the visitor address
+	// (default X-Forwarded-For). Only honoured when the connection arrives
+	// over loopback, i.e. from the local reverse proxy.
+	ClientIPHeader string
+	// AllowAnonymousPlayground lets visitors without a session run tools on
+	// the service credentials. Off by default (fail closed).
+	AllowAnonymousPlayground bool
+	Auth                     WebUIAuthSettings
 }
 
 // WebUIAuthSettings verifies the integrating site's session cookie by
@@ -189,14 +206,25 @@ func SettingsFrom(c config.MCPServeConfig) Settings {
 	if anonPerDay == 0 {
 		anonPerDay = DefaultWebUIAnonymousPerDay
 	}
+	ipPerMinute := web.IPPerMinute
+	if ipPerMinute == 0 {
+		ipPerMinute = DefaultWebUIPerIPPerMinute
+	}
+	clientIPHeader := strings.TrimSpace(web.ClientIPHeader)
+	if clientIPHeader == "" {
+		clientIPHeader = DefaultWebUIClientIPHeader
+	}
 	s.WebUI = WebUISettings{
-		Enabled:              web.Enabled,
-		LoginURL:             strings.TrimSpace(web.LoginURL),
-		AllowAnonymous:       web.AllowAnonymous,
-		AnonymousPerDay:      anonPerDay,
-		MemberPerDay:         web.MemberPerDay,
-		AnonymousPerIPPerDay: web.AnonymousPerIPPerDay,
-		MemberPerIPPerDay:    web.MemberPerIPPerDay,
+		Enabled:                  web.Enabled,
+		LoginURL:                 strings.TrimSpace(web.LoginURL),
+		AllowAnonymous:           web.AllowAnonymous,
+		AnonymousPerDay:          anonPerDay,
+		MemberPerDay:             web.MemberPerDay,
+		AnonymousPerIPPerDay:     web.AnonymousPerIPPerDay,
+		MemberPerIPPerDay:        web.MemberPerIPPerDay,
+		IPPerMinute:              ipPerMinute,
+		ClientIPHeader:           clientIPHeader,
+		AllowAnonymousPlayground: web.AllowAnonymousPlayground,
 		Auth: WebUIAuthSettings{
 			CheckURL:      strings.TrimSpace(auth.CheckURL),
 			Cookies:       cookies,
@@ -263,6 +291,11 @@ func (s Settings) ValidateWebUI() error {
 	for _, name := range w.Auth.Cookies {
 		if strings.ContainsAny(name, "=; \t") {
 			return fmt.Errorf("mcp serve: mcp_serve.webui.auth.cookies entry %q is not a cookie name", name)
+		}
+	}
+	for _, r := range w.ClientIPHeader {
+		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+			return fmt.Errorf("mcp serve: mcp_serve.webui.client_ip_header %q is not an HTTP header name", w.ClientIPHeader)
 		}
 	}
 	return nil

@@ -11,6 +11,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -139,6 +140,10 @@ type Server struct {
 	// a cookie-keyed gate cannot bound this work). Nil when the web UI is
 	// disabled.
 	webAskSlots chan struct{}
+	// ipUnknownLog is the unix time of the last "client address unknown" log:
+	// a missing proxy header silently disables the per-address gates and must
+	// be visible without flooding the log.
+	ipUnknownLog atomic.Int64
 }
 
 // New validates the wiring and applies defaults for optional fields.
@@ -327,7 +332,7 @@ func (s *Server) ask(ctx context.Context, id Identity, reqCtx context.Context, i
 			res, out, err = toolErr("internal", "the assistant failed; retry later", 0), AskOutput{}, nil
 		}
 	}()
-	r, fault := s.runGuestTurn(ctx, reqCtx, id, strings.TrimSpace(in.Message), strings.TrimSpace(in.ConversationID), guestTurnOptions{PerGuestPerDay: s.deps.Limits.PerGuestPerDay})
+	r, fault := s.runGuestTurn(ctx, reqCtx, id, strings.TrimSpace(in.Message), strings.TrimSpace(in.ConversationID), guestTurnOptions{PerGuestPerDay: s.deps.Limits.PerGuestPerDay, Kind: "mcp"})
 	if fault != nil {
 		return toolErr(fault.Code, fault.Message, fault.RetryAfter), AskOutput{}, nil
 	}
@@ -344,8 +349,9 @@ type guestTurnResult struct {
 	// Tokens and ToolCalls are observability only: they feed the turn log so
 	// abuse (long prompts, many tool round trips) is visible per request, and
 	// are not returned to callers.
-	Tokens    int
-	ToolCalls int
+	Tokens     int
+	ToolCalls  int
+	Iterations int
 }
 
 // guestTurnOptions carries the per-call policy of one guest turn.
@@ -365,6 +371,14 @@ type guestTurnOptions struct {
 	PrepareTools func(context.Context) ([]tools.Tool, func(), *errorPayload)
 	// Images are inline vision parts for this turn (web UI uploads only).
 	Images []llm.ImagePart
+	// Kind labels the entry point in the turn log ("anon", "member", "mcp").
+	Kind string
+	// IPClient, IPHash and PerIPPerDay carry the web UI's per-address daily
+	// quota identity. runGuestTurn charges it after the rate and concurrency
+	// gates so a rejected request does not consume address quota.
+	IPClient    string
+	IPHash      string
+	PerIPPerDay int
 }
 
 // runGuestTurn applies the whole guest policy — validation, per-minute rate,
@@ -386,14 +400,21 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 
 	now := s.now()
 	if ok, retry := s.limiter.allow(id, now, s.deps.Limits.PerGuestPerMinute); !ok {
+		s.logReject(opts, id, "rate_limited")
 		return nil, &errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry}
 	}
 	if !s.inflight.acquire(id) {
+		s.logReject(opts, id, "busy")
 		return nil, &errorPayload{Code: "busy", Message: "another request from this visitor is still running; retry shortly", RetryAfter: 2}
 	}
 	defer s.inflight.release(id)
 
 	day := now.UTC().Format("2006-01-02")
+	// The per-address daily cap (web UI) is charged after the rate and
+	// concurrency gates: a busy or rate-limited request must not consume it.
+	if fault := s.reserveWebIPQuotaKey(ctx, opts.IPClient, opts.IPHash, day, opts.PerIPPerDay); fault != nil {
+		return nil, fault
+	}
 	resv, err := s.deps.Store.ReserveMCPQuota(ctx, id.Client, id.Guest, day, opts.PerGuestPerDay, s.deps.Limits.GlobalPerDay)
 	if err != nil {
 		s.logger.Printf("quota reserve failed: %v", err)
@@ -407,8 +428,14 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 		}
 	}
 	if !resv.Allowed {
-		s.logger.Printf("client=%s guest=%s quota exceeded (per_guest_per_day=%d global=%d/%d)", id.Client, id.Guest, opts.PerGuestPerDay, resv.GlobalRequests, s.deps.Limits.GlobalPerDay)
-		return nil, &errorPayload{Code: "quota_exceeded", Message: "this visitor has reached today's question limit"}
+		s.logger.Printf("client=%s kind=%s guest=%s ip=%s reject=quota_exceeded per_guest=%d/%d global=%d/%d",
+			id.Client, opts.Kind, id.Guest, shortIPHash(opts.IPHash), resv.Requests, opts.PerGuestPerDay, resv.GlobalRequests, s.deps.Limits.GlobalPerDay)
+		msg := "this visitor has reached today's question limit"
+		if s.deps.Limits.GlobalPerDay > 0 && resv.GlobalRequests >= s.deps.Limits.GlobalPerDay &&
+			(opts.PerGuestPerDay <= 0 || resv.Requests < opts.PerGuestPerDay) {
+			msg = "the assistant has reached today's overall limit; retry tomorrow"
+		}
+		return nil, &errorPayload{Code: "quota_exceeded", Message: msg}
 	}
 
 	// The session key includes the authenticated client so one caller can
@@ -483,12 +510,13 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 		}
 	}
 	reply := ""
-	tokens, toolCalls := 0, 0
+	tokens, toolCalls, iterations := 0, 0, 0
 	if result != nil {
 		// FinalText only: any reasoning trace stays internal.
 		reply = strings.TrimSpace(result.FinalText)
 		tokens = result.Usage.InputTokens + result.Usage.OutputTokens
 		toolCalls = result.ToolCallsExecuted
+		iterations = result.Iterations
 		if tokens > 0 {
 			if terr := s.deps.Store.AddMCPQuotaTokens(context.WithoutCancel(ctx), id.Client, id.Guest, day, tokens); terr != nil {
 				s.logger.Printf("quota token update failed: %v", terr)
@@ -498,8 +526,29 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 	if reply == "" {
 		reply = "抱歉，這次沒有取得可以回答的內容，請換個方式再問一次。"
 	}
-	s.logger.Printf("client=%s guest=%s conv=%s ok in %s tokens=%d tools=%d", id.Client, id.Guest, conv, s.now().Sub(started).Round(time.Millisecond), tokens, toolCalls)
-	return &guestTurnResult{Reply: reply, ConversationID: conv, RequestsLeft: left, Tokens: tokens, ToolCalls: toolCalls}, nil
+	// tools=0 is the cheap proxy for "the turn did not ground its answer in
+	// the game database"; iter counts model calls in the turn.
+	s.logger.Printf("client=%s kind=%s guest=%s ip=%s conv=%s ok in %s iter=%d tools=%d tokens=%d chars=%d",
+		id.Client, opts.Kind, id.Guest, shortIPHash(opts.IPHash), conv, s.now().Sub(started).Round(time.Millisecond),
+		iterations, toolCalls, tokens, utf8.RuneCountInString(reply))
+	return &guestTurnResult{Reply: reply, ConversationID: conv, RequestsLeft: left, Tokens: tokens, ToolCalls: toolCalls, Iterations: iterations}, nil
+}
+
+// logReject records a request refused by the shared gates. The pre-identity
+// limiter throttles these lines naturally.
+func (s *Server) logReject(opts guestTurnOptions, id Identity, code string) {
+	s.logger.Printf("client=%s kind=%s guest=%s ip=%s reject=%s", id.Client, opts.Kind, id.Guest, shortIPHash(opts.IPHash), code)
+}
+
+// shortIPHash shortens a hashed address for logs without exposing it in full.
+func shortIPHash(hash string) string {
+	if hash == "" {
+		return "-"
+	}
+	if len(hash) > 12 {
+		return hash[:12]
+	}
+	return hash
 }
 
 // errorPayload is the isError body callers parse.

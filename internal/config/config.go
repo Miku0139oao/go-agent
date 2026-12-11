@@ -1061,6 +1061,20 @@ type MCPServeWebUI struct {
 	// quota so shared addresses (households, CGNAT) only see it under abuse.
 	AnonymousPerIPPerDay int `yaml:"anonymous_per_ip_per_day,omitempty"`
 	MemberPerIPPerDay    int `yaml:"member_per_ip_per_day,omitempty"`
+	// IPPerMinute bounds requests per client address per minute across the
+	// pre-identity session-check gates (default 60; negative disables). It is
+	// deliberately more generous than limits.per_guest_per_minute because one
+	// address may front a whole household, campus or carrier NAT.
+	IPPerMinute int `yaml:"ip_per_minute,omitempty"`
+	// ClientIPHeader names the trusted proxy header carrying the visitor
+	// address; it is only honoured when the connection itself comes from
+	// loopback (default X-Forwarded-For; the Caddy front overwrites it with
+	// the resolved client address).
+	ClientIPHeader string `yaml:"client_ip_header,omitempty"`
+	// AllowAnonymousPlayground lets visitors without a session use the tool
+	// playground. Off by default: anonymous playground calls run on the
+	// service credentials, which would otherwise be a free data API.
+	AllowAnonymousPlayground bool `yaml:"allow_anonymous_playground,omitempty"`
 	// Auth verifies the integrating site's session cookie and resolves the
 	// signed-in user. The page never sees or stores a credential.
 	Auth MCPServeWebUIAuth `yaml:"auth,omitempty"`
