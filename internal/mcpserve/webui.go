@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -61,6 +63,12 @@ const (
 	// so the per-image cap is also the combined budget.
 	webMaxImages     = 2
 	webMaxImageBytes = 5 << 20
+	// webImagesPerTurn caps tool-result images forwarded to the chat page, so
+	// one turn cannot flood the SSE stream with binary payloads.
+	webImagesPerTurn = 4
+	// webImageBytes caps one forwarded image (the MCP layer keeps files at or
+	// under 5 MiB before writing them).
+	webImageBytes = 5 << 20
 	// webAskParseConcurrency bounds how many /api/ask bodies are read and
 	// base64-decoded at once. The per-visitor rate, concurrency and quota gates
 	// live inside runGuestTurn and cannot protect this step: anonymous visitors
@@ -401,6 +409,14 @@ func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
 	}
 	req.Header.Set("Cookie", cookieHeader)
 	req.Header.Set("Accept", "application/json")
+	// Tell the integrating site the visitor's real address. The check request
+	// leaves this process over loopback, so without it the account center would
+	// log this machine as the source of every member request. Only an address
+	// webRequestIP validated is sent: one normalized value, never a
+	// client-supplied chain.
+	if ip, ok := s.webRequestIP(r); ok {
+		req.Header.Set("X-Forwarded-For", ip)
+	}
 	// Do not follow redirects: a redirect to a login page is a normal "not
 	// signed in" (the integrating site is asked to answer 401 JSON instead).
 	client := &http.Client{
@@ -988,6 +1004,54 @@ func (s *Server) parseWebAsk(w http.ResponseWriter, r *http.Request) (*webAskInp
 	return in, images, nil
 }
 
+// webImageMarker matches the text marker the MCP media renderer writes for an
+// image saved to the profile's media directory:
+//
+//	[image: image/png, 12 KiB, saved to /path/mcp_<hash>.png — use vision_analyze to inspect it]
+var webImageMarker = regexp.MustCompile(`\[image: ([^,\]]+), \d+ KiB, saved to (.+?) — use vision_analyze to inspect it\]`)
+
+// webMediaFile matches the content-addressed file names saveMCPImage writes.
+// The chat page only ever receives files with these names from MediaDir, never
+// an arbitrary path a tool might print.
+var webMediaFile = regexp.MustCompile(`^mcp_[0-9a-f]{16}\.(png|jpg|jpeg|webp|gif|svg)$`)
+
+// emitWebToolImages turns image markers in one tool result into SSE image
+// events for the chat page. Only content-addressed files directly inside
+// MediaDir are read, so tool output can never point the browser at another
+// file. It returns how many images were emitted (at most remaining).
+func (s *Server) emitWebToolImages(sw *sseWriter, output string, remaining int) int {
+	if sw == nil || s.deps.MediaDir == "" || output == "" || remaining <= 0 {
+		return 0
+	}
+	emitted := 0
+	for _, m := range webImageMarker.FindAllStringSubmatch(output, -1) {
+		if emitted >= remaining {
+			break
+		}
+		mimeType := strings.TrimSpace(m[1])
+		name := filepath.Base(strings.TrimSpace(m[2]))
+		if !webMediaFile.MatchString(name) {
+			continue
+		}
+		switch mimeType {
+		case "image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml":
+		default:
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(s.deps.MediaDir, name))
+		if err != nil || len(data) == 0 || len(data) > webImageBytes {
+			continue
+		}
+		sw.event("image", map[string]string{
+			"mime": mimeType,
+			"name": name,
+			"data": base64.StdEncoding.EncodeToString(data),
+		})
+		emitted++
+	}
+	return emitted
+}
+
 func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	setWebHeaders(w)
 	sw := newSSEWriter(w)
@@ -1055,10 +1119,13 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	// concurrency and quota gates: a rejected request must not pay for (or
 	// trigger) a full MCP connection storm.
 	replaceMCP := sess.MCPToken != ""
+	// The visitor's validated address, forwarded on the per-visitor MCP
+	// connections so the integrated site logs the real client, not loopback.
+	webIP, _ := s.webRequestIP(r)
 	var prepare func(context.Context) ([]tools.Tool, func(), *errorPayload)
 	if replaceMCP {
 		prepare = func(ctx context.Context) ([]tools.Tool, func(), *errorPayload) {
-			toolSet, closeFn, err := s.deps.WebTools(ctx, sess.MCPToken)
+			toolSet, closeFn, err := s.deps.WebTools(ctx, sess.MCPToken, webIP)
 			if err != nil {
 				s.logger.Printf("webui: tools for visitor credential: %v", err)
 				s.webAuthForget(r)
@@ -1072,6 +1139,7 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	var sink agent.EventSink
 	if stream {
 		lastStatus := ""
+		imagesSent := 0
 		sendStatus := func(label string) {
 			if label == "" || label == lastStatus {
 				return
@@ -1091,6 +1159,11 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 			case agent.EventToolStart:
 				sendStatus(webStatusLabel(ev.ToolName))
 			case agent.EventToolEnd:
+				// Forward any images the tool produced (saved by the MCP media
+				// renderer under MediaDir) before the status label resets.
+				if imagesSent < webImagesPerTurn {
+					imagesSent += s.emitWebToolImages(sw, ev.ToolOutput, webImagesPerTurn-imagesSent)
+				}
 				// The tool finished; the next model call may take a while, so
 				// replace the tool-specific label instead of letting it go stale.
 				sendStatus("正在思考…")
@@ -1168,7 +1241,8 @@ func (s *Server) handleWebTools(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.inflight.release(id)
-	toolSet, closeFn, err := s.deps.WebTools(r.Context(), sess.MCPToken)
+	listIP, _ := s.webRequestIP(r)
+	toolSet, closeFn, err := s.deps.WebTools(r.Context(), sess.MCPToken, listIP)
 	if err != nil {
 		s.logger.Printf("webui: list tools: %v", err)
 		if sess.MCPToken != "" {
@@ -1269,7 +1343,8 @@ func (s *Server) handleWebTool(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "quota_exceeded", Message: "this visitor has reached today's request limit"})
 		return
 	}
-	toolSet, closeFn, err := s.deps.WebTools(r.Context(), sess.MCPToken)
+	playIP, _ := s.webRequestIP(r)
+	toolSet, closeFn, err := s.deps.WebTools(r.Context(), sess.MCPToken, playIP)
 	if err != nil {
 		s.logger.Printf("webui: tools for playground: %v", err)
 		if sess.MCPToken != "" {
@@ -1377,6 +1452,19 @@ func newSSEWriter(w http.ResponseWriter) *sseWriter {
 	return &sseWriter{w: w, flusher: f}
 }
 
+// webSSEWriteTimeout bounds a single SSE write. A stalled client (zero
+// window, dropped network) would otherwise block the turn's write forever
+// after keepalive has already stopped reading; the deadline makes the write
+// fail and lets net/http tear the connection down.
+const webSSEWriteTimeout = 30 * time.Second
+
+// armWriteDeadline refreshes the per-write deadline. Deadlines are absolute
+// per connection, so every write arms a fresh one; the call is a no-op when
+// the ResponseWriter does not support deadlines (httptest recorders).
+func (s *sseWriter) armWriteDeadline() {
+	_ = http.NewResponseController(s.w).SetWriteDeadline(time.Now().Add(webSSEWriteTimeout))
+}
+
 // started reports whether the SSE headers have been written.
 func (s *sseWriter) started() bool {
 	s.mu.Lock()
@@ -1408,6 +1496,7 @@ func (s *sseWriter) startLocked() bool {
 	// Ask reverse proxies not to buffer the stream; Cloudflare and Caddy pass
 	// event streams through, nginx honors this header.
 	h.Set("X-Accel-Buffering", "no")
+	s.armWriteDeadline()
 	s.w.WriteHeader(http.StatusOK)
 	// A comment frame commits the response body immediately; SSE clients ignore
 	// it, while proxies see bytes before the first token arrives.
@@ -1434,6 +1523,7 @@ func (s *sseWriter) keepalive(stop chan struct{}) {
 		case <-t.C:
 			s.mu.Lock()
 			if !s.closed && s.started_ {
+				s.armWriteDeadline()
 				_, _ = io.WriteString(s.w, ": keepalive\n\n")
 				if s.flusher != nil {
 					s.flusher.Flush()
@@ -1456,6 +1546,7 @@ func (s *sseWriter) event(name string, payload any) {
 	if !s.startLocked() {
 		return
 	}
+	s.armWriteDeadline()
 	_, _ = fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, body)
 	if s.flusher != nil {
 		s.flusher.Flush()
