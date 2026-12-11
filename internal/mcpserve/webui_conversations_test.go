@@ -15,12 +15,15 @@ import (
 
 // seedWebConversation writes what a finished turn leaves behind: one session
 // carrying the visitor in its external chat id, and the given message roles.
+// The external chat id uses the web UI client name ("webui"), not the
+// sessions.source column ("mcp"): the two differ in production and mixing them
+// up makes every history listing empty.
 func seedWebConversation(t *testing.T, env *testEnv, guest, conv, title string, roles ...string) string {
 	t.Helper()
 	ctx := context.Background()
 	sess := &store.Session{
 		Source:         SessionSource,
-		ExternalChatID: SessionSource + "|" + guest + "|" + conv,
+		ExternalChatID: WebUIClient + "|" + guest + "|" + conv,
 		Title:          title,
 		Provider:       "test",
 		Model:          "test",

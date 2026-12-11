@@ -46,8 +46,14 @@ func TestSaveMCPImageContentAddressed(t *testing.T) {
 		t.Fatalf("identical images saved twice: %q vs %q", path1, path2)
 	}
 
+	// SVG cards from the tos-ai render tool are saved like other images.
+	svg := []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`)
+	if path, marker := saveMCPImage(dir, "image/svg+xml", svg); path == "" || !strings.HasSuffix(path, ".svg") || !strings.Contains(marker, "image/svg+xml") {
+		t.Fatalf("svg image: %q, %q", path, marker)
+	}
+
 	// Rejections: unsupported type, oversize, empty payload.
-	if path, marker := saveMCPImage(dir, "image/svg+xml", tinyPNG); path != "" || !strings.Contains(marker, "unsupported type") {
+	if path, marker := saveMCPImage(dir, "image/tiff", tinyPNG); path != "" || !strings.Contains(marker, "unsupported type") {
 		t.Fatalf("unsupported MIME: %q, %q", path, marker)
 	}
 	huge := make([]byte, maxMCPImageBytes+1)

@@ -8,14 +8,16 @@ import (
 	"time"
 )
 
-// seedWebConv inserts one webui session (external chat id
-// "<source>|<guest>|<conv>") with the given roles and returns its id.
-func seedWebConv(t *testing.T, s *Store, source, guest, conv, title string, roles ...string) string {
+// seedWebConv inserts one webui session for the given sessions.source column
+// value and external-chat client, with external chat id
+// "<client>|<guest>|<conv>" (source and client differ in production: the web
+// UI runs through the MCP pipeline, so source="mcp" but client="webui").
+func seedWebConv(t *testing.T, s *Store, source, client, guest, conv, title string, roles ...string) string {
 	t.Helper()
 	ctx := context.Background()
 	sess := &Session{
 		Source:         source,
-		ExternalChatID: source + "|" + guest + "|" + conv,
+		ExternalChatID: client + "|" + guest + "|" + conv,
 		Title:          title,
 		Provider:       "test",
 		Model:          "test",
@@ -46,11 +48,11 @@ func TestListWebConversationsOrderingAndIsolation(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 
-	oldID := seedWebConv(t, s, "mcp", "a_one", "conv_old", "Old chat", "user", "assistant")
-	newID := seedWebConv(t, s, "mcp", "a_one", "conv_new", "New chat", "user", "assistant")
-	otherID := seedWebConv(t, s, "mcp", "a_two", "conv_other", "Other visitor", "user")
-	archivedID := seedWebConv(t, s, "mcp", "a_one", "conv_archived", "Archived", "user")
-	assistantOnlyID := seedWebConv(t, s, "mcp", "a_one", "conv_no_user", "No user message", "assistant")
+	oldID := seedWebConv(t, s, "mcp", "webui", "a_one", "conv_old", "Old chat", "user", "assistant")
+	newID := seedWebConv(t, s, "mcp", "webui", "a_one", "conv_new", "New chat", "user", "assistant")
+	otherID := seedWebConv(t, s, "mcp", "webui", "a_two", "conv_other", "Other visitor", "user")
+	archivedID := seedWebConv(t, s, "mcp", "webui", "a_one", "conv_archived", "Archived", "user")
+	assistantOnlyID := seedWebConv(t, s, "mcp", "webui", "a_one", "conv_no_user", "No user message", "assistant")
 	stampWebConv(t, s, oldID, base)
 	stampWebConv(t, s, newID, base.Add(time.Hour))
 	stampWebConv(t, s, otherID, base.Add(2*time.Hour))
@@ -60,7 +62,7 @@ func TestListWebConversationsOrderingAndIsolation(t *testing.T) {
 		t.Fatalf("ArchiveSession: %v", err)
 	}
 
-	got, err := s.ListWebConversations(ctx, "mcp", "a_one", 50)
+	got, err := s.ListWebConversations(ctx, "mcp", "webui", "a_one", 50)
 	if err != nil {
 		t.Fatalf("ListWebConversations: %v", err)
 	}
@@ -71,7 +73,7 @@ func TestListWebConversationsOrderingAndIsolation(t *testing.T) {
 		t.Fatalf("conv_new title/updated = %q/%v", got[0].Title, got[0].UpdatedAt)
 	}
 
-	got, err = s.ListWebConversations(ctx, "mcp", "a_two", 50)
+	got, err = s.ListWebConversations(ctx, "mcp", "webui", "a_two", 50)
 	if err != nil {
 		t.Fatalf("ListWebConversations(a_two): %v", err)
 	}
@@ -79,7 +81,7 @@ func TestListWebConversationsOrderingAndIsolation(t *testing.T) {
 		t.Fatalf("visitor a_two conversations = %+v, want [conv_other]", got)
 	}
 
-	got, err = s.ListWebConversations(ctx, "mcp", "a_unknown", 50)
+	got, err = s.ListWebConversations(ctx, "mcp", "webui", "a_unknown", 50)
 	if err != nil {
 		t.Fatalf("ListWebConversations(unknown): %v", err)
 	}
@@ -92,12 +94,12 @@ func TestListWebConversationsIdleResetCollapsesToNewestSession(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 	base := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
-	first := seedWebConv(t, s, "mcp", "a_one", "conv_dup", "First title", "user")
-	second := seedWebConv(t, s, "mcp", "a_one", "conv_dup", "Second title", "user")
+	first := seedWebConv(t, s, "mcp", "webui", "a_one", "conv_dup", "First title", "user")
+	second := seedWebConv(t, s, "mcp", "webui", "a_one", "conv_dup", "Second title", "user")
 	stampWebConv(t, s, first, base)
 	stampWebConv(t, s, second, base.Add(time.Hour))
 
-	got, err := s.ListWebConversations(ctx, "mcp", "a_one", 50)
+	got, err := s.ListWebConversations(ctx, "mcp", "webui", "a_one", 50)
 	if err != nil {
 		t.Fatalf("ListWebConversations: %v", err)
 	}
@@ -114,10 +116,10 @@ func TestListWebConversationsLimit(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 	for i := 0; i < 55; i++ {
-		id := seedWebConv(t, s, "mcp", "a_one", fmt.Sprintf("conv_%02d", i), "chat", "user")
+		id := seedWebConv(t, s, "mcp", "webui", "a_one", fmt.Sprintf("conv_%02d", i), "chat", "user")
 		stampWebConv(t, s, id, base.Add(time.Duration(i)*time.Minute))
 	}
-	got, err := s.ListWebConversations(ctx, "mcp", "a_one", 50)
+	got, err := s.ListWebConversations(ctx, "mcp", "webui", "a_one", 50)
 	if err != nil {
 		t.Fatalf("ListWebConversations: %v", err)
 	}
@@ -132,9 +134,9 @@ func TestListWebConversationsLimit(t *testing.T) {
 func TestGetWebConversationOwnership(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	sessID := seedWebConv(t, s, "mcp", "a_owner", "conv_secret", "Secret", "user", "tool", "assistant", "summary")
+	sessID := seedWebConv(t, s, "mcp", "webui", "a_owner", "conv_secret", "Secret", "user", "tool", "assistant", "summary")
 
-	sess, msgs, err := s.GetWebConversation(ctx, "mcp", "a_owner", "conv_secret")
+	sess, msgs, err := s.GetWebConversation(ctx, "mcp", "webui", "a_owner", "conv_secret")
 	if err != nil {
 		t.Fatalf("owner lookup: %v", err)
 	}
@@ -150,10 +152,10 @@ func TestGetWebConversationOwnership(t *testing.T) {
 		}
 	}
 
-	if _, _, err := s.GetWebConversation(ctx, "mcp", "a_other", "conv_secret"); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s.GetWebConversation(ctx, "mcp", "webui", "a_other", "conv_secret"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("foreign visitor err = %v, want ErrNotFound", err)
 	}
-	if _, _, err := s.GetWebConversation(ctx, "mcp", "a_owner", "conv_missing"); !errors.Is(err, ErrNotFound) {
+	if _, _, err := s.GetWebConversation(ctx, "mcp", "webui", "a_owner", "conv_missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing conversation err = %v, want ErrNotFound", err)
 	}
 }

@@ -18,26 +18,32 @@ type WebConversationSummary struct {
 }
 
 // WebConversationsPrefix returns the external-chat prefix that ties one web
-// visitor's conversations together ("<source>|<guest>|"). Guest segments are
+// visitor's conversations together ("<client>|<guest>|"). Guest segments are
 // restricted to [A-Za-z0-9._-], so the prefix cannot be split by a crafted id.
-func WebConversationsPrefix(source, guest string) string {
-	return source + "|" + guest + "|"
+//
+// The client here is the one embedded in the external chat id (the web UI
+// writes "webui"), which is not the same thing as the sessions.source column
+// (the web UI runs through the MCP pipeline, so source is "mcp"); callers must
+// pass both.
+func WebConversationsPrefix(client, guest string) string {
+	return client + "|" + guest + "|"
 }
 
 // ListWebConversations returns the newest conversations recorded for one webui
-// identity, at most limit rows (non-positive means 50). The sessions table
-// already carries everything the history needs — ownership (the external chat
-// id embeds the source and the visitor), the title (written from the first
-// user message before the first model call), created_at/updated_at, and
-// archived_at — so no parallel ownership table is written. Archived sessions
-// and ones that never received a user message are omitted. A conversation can
-// have more than one session row after an idle reset; the newest row per
-// conversation id is listed once.
-func (s *Store) ListWebConversations(ctx context.Context, source, guest string, limit int) ([]WebConversationSummary, error) {
+// identity, at most limit rows (non-positive means 50). source filters the
+// sessions.source column; client is the embedded external-chat client ("webui"
+// for the browser chat). The sessions table already carries everything the
+// history needs — ownership (the external chat id embeds the source and the
+// visitor), the title (written from the first user message before the first
+// model call), created_at/updated_at, and archived_at — so no parallel
+// ownership table is written. Archived sessions and ones that never received a
+// user message are omitted. A conversation can have more than one session row
+// after an idle reset; the newest row per conversation id is listed once.
+func (s *Store) ListWebConversations(ctx context.Context, source, client, guest string, limit int) ([]WebConversationSummary, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	prefix := WebConversationsPrefix(source, guest)
+	prefix := WebConversationsPrefix(client, guest)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT external_chat_id, title, created_at, updated_at FROM (
 			SELECT s.external_chat_id AS external_chat_id,
@@ -89,8 +95,8 @@ func (s *Store) ListWebConversations(ctx context.Context, source, guest string, 
 // callers filter roles and presentation). Ownership is enforced by the
 // external chat id — a conversation id owned by another visitor (or nobody)
 // resolves to ErrNotFound, indistinguishable from a missing conversation.
-func (s *Store) GetWebConversation(ctx context.Context, source, guest, conv string) (*Session, []*Message, error) {
-	sess, err := s.FindLatestSessionByExternalChat(ctx, source, WebConversationsPrefix(source, guest)+conv)
+func (s *Store) GetWebConversation(ctx context.Context, source, client, guest, conv string) (*Session, []*Message, error) {
+	sess, err := s.FindLatestSessionByExternalChat(ctx, source, WebConversationsPrefix(client, guest)+conv)
 	if err != nil {
 		return nil, nil, err
 	}
