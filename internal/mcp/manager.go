@@ -57,7 +57,7 @@ func IsNetworkTransport(cfg ServerConfig) bool {
 	if transport == "" {
 		return strings.TrimSpace(cfg.URL) != ""
 	}
-	return transport == "http" || transport == "sse" || transport == "streamable-http"
+	return transport == "http" || transport == "sse" || transport == "streamable-http" || transport == "streamable"
 }
 
 type serverConn struct {
