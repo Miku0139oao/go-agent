@@ -69,6 +69,11 @@ const (
 	// webAskParseWait bounds how long a request queues for a parse slot. Parses
 	// are short; waiting longer only piles connections up behind a flood.
 	webAskParseWait = 10 * time.Second
+	// webAskReadTimeout is the read deadline for one /api/ask request. The
+	// server's 30 s default (ReadTimeout) covers 16 MiB only at ~4-5 Mbps, so
+	// uploads from slow connections would be cut mid-body; this route extends
+	// its own deadline instead of weakening the default for every endpoint.
+	webAskReadTimeout = 2 * time.Minute
 	// webToolOutputLimit caps one playground tool result shown to the page.
 	webToolOutputLimit = 256 << 10
 	// webTokenCacheSkew stops using a cached per-user credential this long
@@ -703,6 +708,12 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Image uploads can outlast the server's default 30 s read timeout (16 MiB
+	// at ~1 Mbps takes over two minutes), so this route extends its own read
+	// deadline; every other endpoint keeps the short default. Best effort:
+	// plain recorders and wrappers without deadline support report
+	// ErrNotSupported, and the server's own timeout still applies.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(webAskReadTimeout))
 	// Parse under a global slot so a flood of image uploads cannot force
 	// unbounded body reads and base64 decodes. The per-visitor gates run later
 	// inside runGuestTurn; they cannot cover this step because anonymous

@@ -2107,7 +2107,9 @@ answer 400 with the codes above, except an image over the cap (`400
 image_too_large`). The `/api/ask` body cap is 16 MiB: a request whose
 `Content-Length` already exceeds it is refused unread with `413
 body_too_large`, and a body sent without a declared length trips the same code
-when it crosses the cap while reading. The text limit is unchanged; a request
+when it crosses the cap while reading. This route extends its own read
+deadline to two minutes (other endpoints keep the 30 s default), so the full
+16 MiB is reachable from a slow uplink. The text limit is unchanged; a request
 may carry images with an empty `message`. Bodies are read and base64-decoded
 under a small global concurrency bound (independent of visitor identity,
 because anonymous visitor cookies are minted by the client), so an upload
