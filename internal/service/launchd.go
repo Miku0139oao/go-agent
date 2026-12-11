@@ -11,7 +11,16 @@ import (
 
 // launchdPlistPath is the LaunchAgent definition inside ~/Library/LaunchAgents.
 func (m *Manager) launchdPlistPath() string {
-	return filepath.Join(m.launchAgents, Label+".plist")
+	return filepath.Join(m.launchAgents, m.launchdLabel()+".plist")
+}
+
+// launchdArgsXML renders the ProgramArguments entries after the executable.
+func (m *Manager) launchdArgsXML() string {
+	var b strings.Builder
+	for _, arg := range m.commandArgs() {
+		b.WriteString("\t\t<string>" + xmlEscape(arg) + "</string>\n")
+	}
+	return b.String()
 }
 
 // launchdPlist renders the LaunchAgent. KeepAlive.SuccessfulExit=false
@@ -23,13 +32,11 @@ func (m *Manager) launchdPlist() string {
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>` + xmlEscape(Label) + `</string>
+	<string>` + xmlEscape(m.launchdLabel()) + `</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>` + xmlEscape(m.exe) + `</string>
-		<string>gateway</string>
-		<string>start</string>
-	</array>
+` + m.launchdArgsXML() + `	</array>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>GO_AGENT_HOME</key>
@@ -64,7 +71,7 @@ func (m *Manager) installLaunchd(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("service: launchctl load %s: %w", plistPath, err)
 	}
 	return fmt.Sprintf("installed and loaded %s\n  plist: %s\n  logs: log stream --predicate 'process == \"go-agent\"'\n",
-		Label, plistPath), nil
+		m.launchdLabel(), plistPath), nil
 }
 
 func (m *Manager) uninstallLaunchd(ctx context.Context) (string, error) {
@@ -81,7 +88,7 @@ func (m *Manager) statusLaunchd(ctx context.Context) (Status, error) {
 	if _, err := os.Stat(st.Path); err == nil {
 		st.Installed = true
 	}
-	out, err := m.run(ctx, "launchctl", "list", Label)
+	out, err := m.run(ctx, "launchctl", "list", m.launchdLabel())
 	if err != nil {
 		st.Detail = "launchd: job not loaded"
 		return st, nil

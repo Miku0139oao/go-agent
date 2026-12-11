@@ -208,3 +208,16 @@
 ### D. 調整後執行順序
 
 `1.1` → `1.2` → **A1（MCP 非阻塞／lazy／重連）** → **A2（輔助模型路由）** → `1.3` → `1.4` → `2.1` → `2.2` → `3.3` → `3.1` → `3.2`（含 OAuth） → `2.3` → `4.2` → `4.1` → `4.3` → `3.4`（其餘） → `4.4`
+
+---
+
+## 使用者補充需求（2026-12-11）：訪客 MCP 伺服器（guest MCP server）
+
+網站後端代表匿名訪客呼叫的 MCP 端點。與上列「go-agent 作為 MCP client」相反，這次是 go-agent 對外提供一個極小的 MCP server（`go-agent mcp serve`）。
+
+- **介面**：單一工具 `guest_ask(message, conversation_id?)`；stateless Streamable HTTP（JSON 回應）於 `mcp_serve.listen`（預設 `127.0.0.1:8071`），另有 `GET /healthz`。每個請求需 `Authorization: Bearer`（token 由 `mcp_serve.clients.<name>.token_env` 指向環境變數，值只放 `.env`）；訪客身分走 `X-Guest-Id` 標頭（缺省為 `shared`）。配額與併發以（client token, guest id）為鍵；對話記憶再加上 conversation id，三者合起來才是 session 鍵。
+- **對話記憶**：`conversation_id` 由伺服器簽發並綁定呼叫方；以一般 session 儲存（`source=mcp`、`external_chat_id=<client>|<guest>|<conversation>`），因此不同 client 即使 guest id 相同也無法接續彼此的對話。每回合前把最舊的完整 user-turn 標記為 compressed（不刪除、仍可搜尋），直到作用窗符合 `memory.max_messages`／`memory.max_chars`；最新一回合永遠整段保留。閒置超過 `memory.idle_reset_hours` 以同一 `conversation_id` 開新 session。
+- **邊界**：訪客不可指定模型、提示或工具；`mcp.lazy_tools` 必須為 false、`mcp_servers.*.lazy` 不得使用、每個 server 必須有非空 `include`，`tools.enabled` 是逐工具的 fail-closed 允許清單，啟動時逐一驗證伺服器真的宣告了這些工具，且每個啟用工具都必須帶 `readOnlyHint`（未標註視為可變更、拒絕啟動）。`subagent.max_depth` 必須為 0：委派工具在允許清單過濾之後才註冊，否則會繞過清單。回覆只含最終答案，不含思維鏈或工具軌跡。
+- **限額**：每位訪客每日請求配額（`mcp_quota` 表，UTC 日界、跨重啟累計）、每分鐘速率窗與併發槽（記憶體內、fail-fast `busy`），外加全域每日上限與全域併發上限。逾時（`turn.timeout_seconds`，預設 90s）回 `timeout`。
+- **錯誤**：`isError` 結果的內容為 JSON `{code, message, retry_after?}`，代碼 `bad_request`／`rate_limited`／`quota_exceeded`／`busy`／`timeout`／`internal`。
+- **部署**：專用 profile home（guest 預設會清空 `mcp_servers`，需手動補回）＋獨立服務 `service install --name go-agent-mcp --args "mcp serve"`。非 loopback 綁定需 `allow_external: true`，且程式本身不做 TLS——對外一律經反向代理（Caddy 範例見 USER_GUIDE §10.7）。

@@ -116,11 +116,23 @@ type Runtime struct {
 	warnMu   sync.Mutex
 	Warnings []string
 
+	// mcpReady is closed when the startup MCP connection phase has finished
+	// (nil when MCP loading was skipped or no eager servers exist). It is
+	// written by connectMCP/connectMCPBlocking during LoadRuntime, before the
+	// Runtime is returned, and only read by WaitMCPReady afterwards.
+	mcpReady chan struct{}
+
 	procMu       sync.Mutex
 	procManagers []*tools.ProcessManager
 
 	runnerMu sync.Mutex
 	runners  []*agent.SessionRunner
+	// runnerPM maps a live runner to the per-session ProcessManager that
+	// BuildRegistry created for it. Long-lived sessions (gateway, TUI) keep it
+	// until Close; short-lived ones (mcp, cron, webhook) hand it back through
+	// releaseRunner so a per-request session does not accumulate a process
+	// manager for the life of the process.
+	runnerPM map[*agent.SessionRunner]*tools.ProcessManager
 
 	// gatewaySendTools, when set, supplies per-session tools that need the
 	// gateway's live platform adapters (send_message). Only the gateway
@@ -876,10 +888,13 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 	if len(eager) == 0 {
 		return
 	}
+	ready := make(chan struct{})
+	rt.mcpReady = ready
 	// Detach from the caller's cancellation: the CLI context may be replaced
 	// when an interactive front end takes over signal handling.
 	base := context.WithoutCancel(ctx)
 	go func() {
+		defer close(ready)
 		connectCtx, cancel := context.WithTimeout(base, mcpConnectTimeout)
 		defer cancel()
 		for _, err := range rt.MCP.ConnectAll(connectCtx, eager) {
@@ -902,6 +917,23 @@ func (rt *Runtime) connectMCPBlocking(ctx context.Context, timeout time.Duration
 	defer cancel()
 	for _, err := range rt.MCP.ConnectAll(connectCtx, eager) {
 		rt.addWarning(err.Error())
+	}
+}
+
+// WaitMCPReady blocks until the startup MCP connection phase (launched in the
+// background by LoadRuntime) has finished, so a command that must inspect the
+// discovered tool set can do so deterministically. It returns immediately
+// when MCP loading was synchronous or skipped.
+func (rt *Runtime) WaitMCPReady(ctx context.Context) error {
+	ready := rt.mcpReady
+	if ready == nil {
+		return nil
+	}
+	select {
+	case <-ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -1458,13 +1490,19 @@ func (rt *Runtime) releaseRunner(runner *agent.SessionRunner) {
 		return
 	}
 	rt.runnerMu.Lock()
+	var pm *tools.ProcessManager
 	for i, existing := range rt.runners {
 		if existing == runner {
 			rt.runners = append(rt.runners[:i], rt.runners[i+1:]...)
 			break
 		}
 	}
+	if rt.runnerPM != nil {
+		pm = rt.runnerPM[runner]
+		delete(rt.runnerPM, runner)
+	}
 	rt.runnerMu.Unlock()
+	rt.releaseProcessManager(pm)
 }
 
 // RunnerOptions describes one session to open.
@@ -1606,6 +1644,12 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 
 	rt.runnerMu.Lock()
 	rt.runners = append(rt.runners, runner)
+	if pm != nil {
+		if rt.runnerPM == nil {
+			rt.runnerPM = make(map[*agent.SessionRunner]*tools.ProcessManager)
+		}
+		rt.runnerPM[runner] = pm
+	}
 	rt.runnerMu.Unlock()
 	return runner, nil
 }

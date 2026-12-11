@@ -206,6 +206,9 @@ type Config struct {
 	MCPServers map[string]MCPServerConfig `yaml:"mcp_servers"`
 	// MCP tunes how discovered MCP tools are exposed to the model.
 	MCP MCPConfig `yaml:"mcp"`
+	// MCPServe configures `go-agent mcp serve`, the guest-facing MCP server a
+	// website backend calls (bearer-authenticated, quota-limited).
+	MCPServe MCPServeConfig `yaml:"mcp_serve"`
 	// Auxiliary routes background tasks (compression summaries, session
 	// titles, learning reviews) to cheaper provider/model pairs.
 	Auxiliary AuxiliaryConfig `yaml:"auxiliary"`
@@ -1001,6 +1004,64 @@ type MCPConfig struct {
 // Lazy reports whether lazy MCP tool exposure is enabled (the default).
 func (c MCPConfig) Lazy() bool {
 	return c.LazyTools == nil || *c.LazyTools
+}
+
+// MCPServeConfig configures `go-agent mcp serve`: the guest-facing MCP server
+// a website backend calls. Every field has a safe default (see
+// internal/mcpserve); the feature is off unless the command runs.
+type MCPServeConfig struct {
+	// Listen is the TCP address the server binds. Default 127.0.0.1:8071.
+	Listen string `yaml:"listen,omitempty"`
+	// AllowExternal must be true for a non-loopback Listen address; it is the
+	// explicit opt-in to exposing the guest server beyond localhost.
+	AllowExternal bool `yaml:"allow_external,omitempty"`
+	// Clients maps a caller name to the environment variable holding its
+	// bearer token. Token values never live in config.yaml.
+	Clients map[string]MCPServeClient `yaml:"clients,omitempty"`
+	// Limits bounds per-visitor and global usage.
+	Limits MCPServeLimits `yaml:"limits,omitempty"`
+	// Turn bounds one agent turn.
+	Turn MCPServeTurn `yaml:"turn,omitempty"`
+	// Memory bounds the conversation history a visitor's turn sees.
+	Memory MCPServeMemory `yaml:"memory,omitempty"`
+	// MaxMessageChars caps one inbound message (default 4000 runes).
+	MaxMessageChars int `yaml:"max_message_chars,omitempty"`
+}
+
+// MCPServeClient names the environment variable holding one caller's token.
+type MCPServeClient struct {
+	TokenEnv string `yaml:"token_env"`
+}
+
+// MCPServeLimits bounds guest usage. Zero values take the defaults
+// (per_guest_per_day 20, per_guest_per_minute 10, global_per_day 200,
+// per_guest_concurrency 1, global_concurrency 2); negative disables a limit.
+type MCPServeLimits struct {
+	PerGuestPerDay      int `yaml:"per_guest_per_day,omitempty"`
+	PerGuestPerMinute   int `yaml:"per_guest_per_minute,omitempty"`
+	GlobalPerDay        int `yaml:"global_per_day,omitempty"`
+	PerGuestConcurrency int `yaml:"per_guest_concurrency,omitempty"`
+	GlobalConcurrency   int `yaml:"global_concurrency,omitempty"`
+}
+
+// MCPServeTurn bounds a single guest turn.
+type MCPServeTurn struct {
+	// TimeoutSeconds caps the whole turn (default 90; values < 1 take the
+	// default — a guest turn is never unbounded).
+	TimeoutSeconds int `yaml:"timeout_seconds,omitempty"`
+	// MaxIterations caps model calls per turn (default 10).
+	MaxIterations int `yaml:"max_iterations,omitempty"`
+}
+
+// MCPServeMemory bounds the conversation history sent to the model.
+type MCPServeMemory struct {
+	// MaxMessages caps active messages per conversation (default 20).
+	MaxMessages int `yaml:"max_messages,omitempty"`
+	// MaxChars caps the summed content+tool-call size (default 8000).
+	MaxChars int `yaml:"max_chars,omitempty"`
+	// IdleResetHours starts a fresh memory after this much inactivity
+	// (default 24); a negative value keeps the conversation forever.
+	IdleResetHours int `yaml:"idle_reset_hours,omitempty"`
 }
 
 // AuxModelConfig overrides the provider and/or model for one auxiliary task.

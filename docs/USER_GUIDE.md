@@ -829,6 +829,28 @@ but the `auth` config section is not inherited, so config validation fails with
 valid config), but it cannot print its usual config hint while validation
 fails, so add the block by hand.
 
+### 3.23 `mcp_serve`
+
+Configuration for the guest-facing MCP server (§10.7). The keys are inert
+unless `go-agent mcp serve` runs.
+
+| Key | Type | Default | Notes |
+|---|---|---|---|
+| `listen` | string | `127.0.0.1:8071` | TCP address; a non-loopback address additionally requires `allow_external: true` |
+| `allow_external` | bool | `false` | Explicit opt-in to a non-loopback bind. The server speaks plain HTTP; terminate TLS in a proxy |
+| `clients.<name>.token_env` | string | — | Environment variable (usually in this home's `.env`) holding that caller's bearer token; values never live in `config.yaml` |
+| `limits.per_guest_per_day` | int | `20` | Persisted daily request quota per visitor (UTC day); negative disables |
+| `limits.per_guest_per_minute` | int | `10` | In-memory burst guard per visitor; negative disables |
+| `limits.global_per_day` | int | `200` | Persisted daily cap across all visitors; negative disables |
+| `limits.per_guest_concurrency` | int | `1` | In-flight turns per visitor; further calls fail fast with `busy` |
+| `limits.global_concurrency` | int | `2` | In-flight turns across all visitors |
+| `turn.timeout_seconds` | int | `90` | Whole-turn budget; expiry is reported as `timeout`; values below 1 take the default (a guest turn is never unbounded) |
+| `turn.max_iterations` | int | `10` | Model calls per turn |
+| `memory.max_messages` | int | `20` | Active window per conversation; older complete user-turns are hidden (still stored and searchable) |
+| `memory.max_chars` | int | `8000` | Character cap on the same window (content plus tool-call payloads) |
+| `memory.idle_reset_hours` | int | `24` | A conversation idle this long starts fresh under the same `conversation_id`; negative disables the reset (kept forever) |
+| `max_message_chars` | int | `4000` | Inbound message cap, in runes |
+
 ## 4. Models, providers and authentication
 
 ### 4.1 Provider kinds
@@ -1878,6 +1900,174 @@ first callback of an attempt is delivered. A missing code:
 (`sse` mapped to `http`), and any connection error aborts session creation
 with the joined errors. ACP sessions always receive the lazy meta tools.
 
+### 10.7 Guest MCP server (`go-agent mcp serve`)
+
+Everything above describes go-agent as an MCP **client**. `go-agent mcp serve`
+runs the reverse side: a small MCP server that a website backend calls on
+behalf of anonymous visitors. It exposes exactly one tool, `guest_ask`, backed
+by a normal agent turn restricted to read-only MCP tools.
+
+Run it from a dedicated home of its own — a profile home, usually created with
+the `guest` preset (§3.22) and then given an explicit `mcp_servers` block,
+because the preset clears it. The process takes the profile home's
+single-instance lock, which is why it cannot share a home with the gateway.
+
+```sh
+# one-time, from the base home
+go-agent profile create shop --preset guest
+# then edit <base>/profiles/shop/config.yaml (see below) and put tokens in
+# <base>/profiles/shop/.env (chmod 600)
+
+go-agent --profile shop mcp serve --check   # validate and exit
+go-agent --profile shop mcp serve
+go-agent --profile shop service install --name go-agent-mcp --args "mcp serve"
+```
+
+#### Wire protocol
+
+- `POST /mcp`: stateless Streamable HTTP, JSON responses (no SSE, no
+  `Mcp-Session-Id`, no resumability). MCP protocol versions are negotiated by
+  the go-sdk.
+- Every request needs `Authorization: Bearer <token>`, where the token matches
+  one of `mcp_serve.clients.<name>.token_env`. Comparison is constant-time
+  across all configured clients. Missing or invalid credentials get HTTP 401
+  with `WWW-Authenticate: Bearer realm="go-agent-mcp"`.
+- `X-Guest-Id: <id>` identifies the end visitor (`[A-Za-z0-9._-]{1,128}`). An
+  absent header puts the request in the shared `shared` bucket; a malformed
+  one is HTTP 400. Quota, concurrency and conversation memory are keyed by
+  (client token name, guest id) — plus the conversation id for memory — so
+  two visitors never share history, and one client can never resume another
+  client's conversation.
+- `GET /healthz` returns `{"status":"ok"}` without authentication.
+
+`guest_ask` takes `{"message": "...", "conversation_id": "..."}` and returns
+human-readable text content plus `structuredContent`:
+
+```json
+{
+  "reply": "…the assistant's final answer…",
+  "conversation_id": "conv_…",
+  "quota": {"requests_left_today": 17}
+}
+```
+
+`conversation_id` is optional; the server mints one and binds it to the
+caller. Only the final answer is returned — intermediate reasoning and tool
+traces never reach the caller.
+
+Failures are `isError` results whose text content is a JSON object:
+
+| `code` | Meaning | Retry |
+|---|---|---|
+| `bad_request` | empty/oversized message, malformed `conversation_id`, or HTTP-level bad `X-Guest-Id` (the latter as HTTP 400) | fix the request |
+| `rate_limited` | per-visitor minute window exhausted; `retry_after` seconds included | after `retry_after` |
+| `quota_exceeded` | the visitor or the global daily quota is exhausted | next UTC day |
+| `busy` | a concurrency slot is unavailable: this visitor already has an in-flight turn, or the global in-flight cap is saturated | shortly |
+| `timeout` | the turn exceeded `turn.timeout_seconds` | simplify or retry |
+| `internal` | unexpected failure; details stay in the server log | later |
+
+#### What a guest turn may do
+
+The caller cannot choose a model, prompt or tools. The home's configuration
+decides all of it, and the command enforces the following at startup:
+
+- `mcp.lazy_tools: false` and no `mcp_servers.<name>.lazy: true`; lazy meta
+  tools (`mcp_call`) would bypass a per-tool allow-list.
+- Every `mcp_servers` entry has a non-empty `include` list, so a server never
+  contributes its full tool set implicitly.
+- `tools.enabled` is the fail-closed allow-list of concrete `mcp_*` names, and
+  every listed name must be advertised by the connected servers. An expired
+  upstream token therefore surfaces at startup as "enabled tool(s) are not
+  advertised", not as a runtime surprise.
+- Every enabled tool must carry the MCP `readOnlyHint` annotation. A tool the
+  upstream server does not mark read-only counts as mutating and the command
+  refuses to start — the read-only property is verified, not assumed.
+- `subagent.max_depth: 0`: delegation tools are registered after the session
+  allow-list filter, so they would otherwise reach a guest session; the
+  command refuses a configuration that enables them.
+
+Example for a retail MCP server exposing 25 read-only tools, on a small,
+fast model (DeepSeek via an OpenAI-compatible endpoint here):
+
+```yaml
+provider: custom
+model: deepseek-v4.1-flash
+base_url: https://api.example.com
+api_key_env: LLM_API_KEY
+reasoning_effort: low
+context_window: 1000000
+approval_mode: deny-dangerous
+max_iterations: 10
+
+mcp_servers:
+  shop:
+    transport: http
+    url: https://shop.example.com/mcp
+    headers:
+      Authorization: "Bearer ${SHOP_MCP_TOKEN}"
+    include:            # read-only subset only
+      - search_products
+      - get_product
+      - list_categories
+      # … every read-only tool, nothing else
+
+tools:
+  enabled:              # exposed names: mcp_<server>_<tool>
+    - mcp_shop_search_products
+    - mcp_shop_get_product
+    - mcp_shop_list_categories
+
+mcp:
+  lazy_tools: false
+
+mcp_serve:
+  listen: 127.0.0.1:8071
+  clients:
+    website:
+      token_env: MCP_GUEST_TOKEN
+  limits:
+    per_guest_per_day: 20
+    per_guest_per_minute: 10
+    global_per_day: 200
+  memory:
+    max_messages: 20
+    max_chars: 8000
+```
+
+Conversation memory is stored as ordinary sessions (`source: mcp`,
+`external_chat_id: <client>|<guest>|<conversation_id>`, so sessions, quota and
+concurrency are all keyed by the authenticated client plus the visitor), and
+`go-agent sessions` and `session_search` still work. Before each turn the server
+hides the oldest complete user-turns until the active window fits
+`memory.max_messages` and `memory.max_chars` (the newest turn is always kept
+whole, even when it alone exceeds a cap); hidden messages remain in the
+database. A conversation idle longer than `memory.idle_reset_hours` starts a
+fresh session under the same `conversation_id` (a negative value disables the
+idle reset).
+
+#### Exposing it beyond localhost
+
+The process serves plain HTTP. For a public endpoint, keep `listen` on
+loopback, set `allow_external: true` only if you really bind elsewhere, and
+put TLS in a reverse proxy:
+
+```caddyfile
+mcp.example.com {
+    reverse_proxy 127.0.0.1:8071
+}
+```
+
+Generate each caller's token once (`openssl rand -hex 32`), store it in the
+home's `.env` (`MCP_GUEST_TOKEN=…`, file mode 0600) and give the website
+backend the same value. Rotating a token means editing `.env` and restarting
+the service. `mcp_serve.clients` is a name → `token_env` map, so several
+backends can each have their own token and be revoked independently.
+
+Quota counts live in the `mcp_quota` table of the home's `state.db`
+(`go-agent db` handles this file like any other), survive restarts, and reset
+by UTC date. The per-minute rate window and concurrency slots are in memory:
+a restart forgives them.
+
 ## 11. Usage, pricing and budgets
 
 ### 11.1 The usage ledger
@@ -1887,10 +2077,10 @@ Every model call appends one row to `usage_ledger`: `ts`, `profile`, `source`,
 `cache_read_tokens`, `cache_write_tokens`, `estimated_usd`.
 
 Recorded sources: `cli` (TUI, plain REPL and `-q` all record `cli`), `discord`,
-`whatsapp`, `cron`, `acp`, `webhook:<name>`, `subagent`, `review`,
-`compression`, `title`, `vision`, `embeddings`. (The `usage --help` text lists
-`tui` instead of `cli` and omits `acp`, `webhook:<name>` and `embeddings`; the
-ledger values above are authoritative.)
+`whatsapp`, `cron`, `acp`, `webhook:<name>`, `mcp` (guest MCP turns, §10.7),
+`subagent`, `review`, `compression`, `title`, `vision`, `embeddings`. (The
+`usage --help` text lists `tui` instead of `cli` and omits `acp`,
+`webhook:<name>` and `embeddings`; the ledger values above are authoritative.)
 
 ### 11.2 The `usage` command
 
@@ -2406,10 +2596,9 @@ is on). SIGINT/SIGTERM trigger a graceful drain: new messages are refused, the
 router waits up to 15s for in-flight turns and their DB writes, then adapters
 stop with whatever remains of that budget (at least 1s). The webhook server
 then gets its own 10s shutdown plus a 5s drain, and runtime close allows 10s
-for background reviews and embeddings. These stages are additive, so a
-worst-case stop can approach 40s; the systemd unit's `TimeoutStopSec=25` is
-longer than the 15s turn drain but can still SIGKILL a worst-case stop before
-every stage finishes (raise it, e.g. to 45s, if every stage must finish). An
+for background reviews and embeddings. All stages share one 45s shutdown
+deadline, and the systemd unit's `TimeoutStopSec=60` leaves headroom over it,
+so systemd never SIGKILLs a graceful shutdown. An
 adapter that fails or
 stops unexpectedly is fatal: `gateway: adapter
 <name>: <err>` / `gateway: adapter <name>: stopped unexpectedly`; a service
@@ -2948,7 +3137,7 @@ directory as the working directory:
 - Linux: systemd `--user` unit under `$XDG_CONFIG_HOME/systemd/user` (default
   `~/.config/systemd/user/go-agent.service`) — **the OS user's home, not the
   go-agent home** — with `Restart=on-failure`, `RestartSec=5`,
-  `TimeoutStopSec=25` (longer than the gateway's 15s in-flight drain).
+  `TimeoutStopSec=60` (longer than the gateway's 45s shutdown budget).
 - macOS: LaunchAgent `~/Library/LaunchAgents/com.go-agent.gateway.plist`
   (also under the OS user home), `RunAtLoad`, `KeepAlive.SuccessfulExit=false`.
 - Windows: Scheduled Task `go-agent-gateway`, defined by
@@ -2958,6 +3147,27 @@ directory as the working directory:
 
 Because the home follows the active profile, switching profiles and re-running
 `service install` changes which home the service runs.
+
+`--name` and `--args` install additional, independent services instead of the
+gateway. The usual case is the guest MCP server (§10.7) from a dedicated
+profile home:
+
+```sh
+go-agent --profile shop service install --name go-agent-mcp --args "mcp serve"
+go-agent --profile shop service status  --name go-agent-mcp
+go-agent --profile shop service uninstall --name go-agent-mcp
+```
+
+The defaults keep the historical identifiers (`go-agent.service`,
+`com.go-agent.gateway`, the `go-agent-gateway` task). A custom name is
+sanitized to `[a-z0-9.-]` and derives `<name>.service`, `com.go-agent.<name>`
+and the Scheduled Task name `<name>`; `--args` replaces the command tail
+(default `gateway start`) and is split shell-style, so one argument may be
+quoted (`--args 'mcp serve --flag "a b"'`). Arguments are escaped for each
+platform's service definition. With a custom `--name` or `--args`,
+`service install`, `status` and `uninstall` accept a profile home directly
+(they do not insist on the base home the way the gateway does), so
+`service status --name go-agent-mcp` inspects the same home `install` used.
 
 `service status` prints `service: not installed|installed|installed, running|
 installed, not running`, the platform, the definition path when known, and

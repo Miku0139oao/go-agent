@@ -11,7 +11,7 @@ import (
 // systemdUnitPath is the unit file inside the systemd --user configuration
 // directory.
 func (m *Manager) systemdUnitPath() string {
-	return filepath.Join(m.systemdDir, SystemdUnit)
+	return filepath.Join(m.systemdDir, m.systemdUnitName())
 }
 
 // systemdUnit renders the --user unit. Restart=on-failure gives crash
@@ -21,12 +21,16 @@ func (m *Manager) systemdUnitPath() string {
 func (m *Manager) systemdUnit() string {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
-	b.WriteString("Description=go-agent gateway (WhatsApp/Discord + cron)\n")
+	fmt.Fprintf(&b, "Description=%s\n", m.description())
 	b.WriteString("After=network-online.target\n")
 	b.WriteString("Wants=network-online.target\n\n")
 	b.WriteString("[Service]\n")
 	b.WriteString("Type=simple\n")
-	fmt.Fprintf(&b, "ExecStart=%s gateway start\n", systemdQuote(m.exe))
+	execArgs := make([]string, 0, len(m.commandArgs()))
+	for _, arg := range m.commandArgs() {
+		execArgs = append(execArgs, systemdExecArg(arg))
+	}
+	fmt.Fprintf(&b, "ExecStart=%s %s\n", systemdExecArg(m.exe), strings.Join(execArgs, " "))
 	fmt.Fprintf(&b, "WorkingDirectory=%s\n", systemdQuote(m.workDir))
 	fmt.Fprintf(&b, "Environment=%s\n", systemdQuote("GO_AGENT_HOME="+m.home))
 	b.WriteString("Restart=on-failure\n")
@@ -50,6 +54,39 @@ func systemdQuote(s string) string {
 	return `"` + escaped + `"`
 }
 
+// systemdExecArg renders one ExecStart word. systemd expands % specifiers and
+// $ variables even inside quotes, so literals are doubled; a word containing
+// whitespace or quoting characters is double-quoted and backslash-escaped the
+// way systemd unquotes. Simple words pass through byte-identically, so the
+// default "gateway start" unit does not change.
+func systemdExecArg(s string) string {
+	s = strings.ReplaceAll(s, "%", "%%")
+	s = strings.ReplaceAll(s, "$", "$$")
+	if s == "" {
+		return `""`
+	}
+	if !strings.ContainsAny(s, " \t\n\"'\\;") {
+		return s
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\', '"':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
 func (m *Manager) installSystemd(ctx context.Context) (string, error) {
 	if err := os.MkdirAll(m.systemdDir, 0o755); err != nil {
 		return "", fmt.Errorf("service: create %s: %w", m.systemdDir, err)
@@ -61,19 +98,19 @@ func (m *Manager) installSystemd(ctx context.Context) (string, error) {
 	if _, err := m.run(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
 		return "", fmt.Errorf("service: reload systemd: %w", err)
 	}
-	if _, err := m.run(ctx, "systemctl", "--user", "enable", "--now", SystemdUnit); err != nil {
+	if _, err := m.run(ctx, "systemctl", "--user", "enable", "--now", m.systemdUnitName()); err != nil {
 		return "", fmt.Errorf("service: enable %s: %w\n"+
-			"  (a per-user systemd session is required; on headless machines run `loginctl enable-linger $USER` once)", SystemdUnit, err)
+			"  (a per-user systemd session is required; on headless machines run `loginctl enable-linger $USER` once)", m.systemdUnitName(), err)
 	}
 	return fmt.Sprintf("installed and started %s\n  unit: %s\n  logs: journalctl --user -u %s -f\n",
-		SystemdUnit, unitPath, SystemdUnit), nil
+		m.systemdUnitName(), unitPath, m.systemdUnitName()), nil
 }
 
 func (m *Manager) uninstallSystemd(ctx context.Context) (string, error) {
 	unitPath := m.systemdUnitPath()
 	var notes []string
 	if _, err := os.Stat(unitPath); err == nil {
-		if _, err := m.run(ctx, "systemctl", "--user", "disable", "--now", SystemdUnit); err != nil {
+		if _, err := m.run(ctx, "systemctl", "--user", "disable", "--now", m.systemdUnitName()); err != nil {
 			notes = append(notes, fmt.Sprintf("systemctl disable failed: %v", err))
 		}
 	}
@@ -93,8 +130,8 @@ func (m *Manager) statusSystemd(ctx context.Context) (Status, error) {
 	if _, err := os.Stat(st.Path); err == nil {
 		st.Installed = true
 	}
-	active, _ := m.run(ctx, "systemctl", "--user", "is-active", SystemdUnit)
-	enabled, _ := m.run(ctx, "systemctl", "--user", "is-enabled", SystemdUnit)
+	active, _ := m.run(ctx, "systemctl", "--user", "is-active", m.systemdUnitName())
+	enabled, _ := m.run(ctx, "systemctl", "--user", "is-enabled", m.systemdUnitName())
 	active = strings.TrimSpace(active)
 	enabled = strings.TrimSpace(enabled)
 	st.Running = active == "active"
