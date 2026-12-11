@@ -143,6 +143,8 @@ func (s *Server) mountWebUI(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/ask", s.handleWebAsk)
 	mux.HandleFunc("GET /api/tools", s.handleWebTools)
 	mux.HandleFunc("POST /api/tool", s.handleWebTool)
+	mux.HandleFunc("GET /api/conversations", s.handleWebConversations)
+	mux.HandleFunc("GET /api/conversations/{id}", s.handleWebConversation)
 }
 
 // webRequestIP resolves the visitor address the trusted front proxy reported.
