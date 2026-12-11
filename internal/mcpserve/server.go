@@ -147,6 +147,10 @@ type Server struct {
 	// a cookie-keyed gate cannot bound this work). Nil when the web UI is
 	// disabled.
 	webAskSlots chan struct{}
+	// webFeedbackGate is the per-address hourly gate on /api/feedback: a
+	// low-volume abuse brake for a write path that fans out to the site's
+	// internal sink. Nil when the web UI is disabled.
+	webFeedbackGate *hourGate
 	// ipUnknownLog is the unix time of the last "client address unknown" log:
 	// a missing proxy header silently disables the per-address gates and must
 	// be visible without flooding the log.
@@ -206,6 +210,7 @@ func New(d Deps) (*Server, error) {
 	if d.WebUI.Enabled {
 		srv.webCheckSlots = make(chan struct{}, webCheckConcurrency)
 		srv.webAskSlots = make(chan struct{}, webAskParseConcurrency)
+		srv.webFeedbackGate = newHourGate(webFeedbackPerIPPerHour)
 	}
 	return srv, nil
 }

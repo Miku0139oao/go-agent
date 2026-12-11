@@ -103,6 +103,12 @@ const (
 	// webMaxTokenCache caps how long a token-bearing identity is reused even if
 	// the site reports a longer expiry.
 	webMaxTokenCache = 15 * time.Minute
+	// webSessionPlanField and webSessionQuotaField are the session-check
+	// response fields from the admin-console contract (7.2): the plan label
+	// and the per-user daily chat quota (0 = service default, negative =
+	// unlimited). Both are optional.
+	webSessionPlanField  = "plan"
+	webSessionQuotaField = "chat_daily_quota"
 	// webCheckConcurrency bounds outbound session checks across all visitors.
 	// Without it, unauthenticated traffic is amplified 1:1 into requests to the
 	// site's rate-limited check endpoint.
@@ -132,6 +138,17 @@ type webSession struct {
 	LoggedIn bool
 	// Name is the display name from the session check; never persisted.
 	Name string
+	// UserID is the site's raw user id from the session check, used only to
+	// attribute feedback forwarded to the site's internal sink. Never
+	// persisted, logged, or returned to the browser.
+	UserID string
+	// Plan is the site's plan label from the session check ("free"/"pro"),
+	// passed through to the page. Informational only.
+	Plan string
+	// ChatDailyQuota overrides the member daily quota: 0 keeps the
+	// configured default, a positive value is the site's daily cap, and a
+	// negative value means unlimited. Anonymous visitors are unaffected.
+	ChatDailyQuota int
 	// MCPToken is the short-lived per-user MCP credential from the session
 	// check. It is held in the in-memory identity cache until shortly before
 	// its expiry — never persisted, logged, or returned to the browser.
@@ -145,6 +162,7 @@ func (s *Server) mountWebUI(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/tool", s.handleWebTool)
 	mux.HandleFunc("GET /api/conversations", s.handleWebConversations)
 	mux.HandleFunc("GET /api/conversations/{id}", s.handleWebConversation)
+	mux.HandleFunc("POST /api/feedback", s.handleWebFeedback)
 }
 
 // webRequestIP resolves the visitor address the trusted front proxy reported.
@@ -393,7 +411,7 @@ func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
 		if e.denied {
 			return webSession{}, nil
 		}
-		return webSession{Guest: webMemberPrefix + hashID(e.id), LoggedIn: true, Name: e.name, MCPToken: e.token}, nil
+		return webSession{Guest: webMemberPrefix + hashID(e.id), LoggedIn: true, Name: e.name, UserID: e.id, Plan: e.plan, ChatDailyQuota: e.chatDailyQuota, MCPToken: e.token}, nil
 	}
 	// Bound outbound checks globally: a flood of invalid or rotated session
 	// cookies must not turn this API into an unbounded amplifier for the site's
@@ -465,6 +483,19 @@ func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
 	if auth.NameField != "" {
 		name = jsonFieldString(body, auth.NameField)
 	}
+	// The admin-console contract extends the session response with the plan
+	// label and the per-user daily chat quota (0 = use this service's default,
+	// negative = unlimited). Both are optional: sites that do not send them
+	// keep the configured defaults.
+	plan := jsonFieldString(body, webSessionPlanField)
+	quota := 0
+	// Accept the quota as a number or a string, like the other site-provided
+	// fields: a string encoding must not silently disable the override.
+	if raw := jsonFieldString(body, webSessionQuotaField); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= -1 && v <= 1<<20 {
+			quota = v
+		}
+	}
 	// Token-bearing checks are cached until the credential's expiry: the site's
 	// session endpoint is rate-limited per IP, and its short-lived token stays
 	// valid for its whole window (logout/disable revoke it upstream on every
@@ -477,8 +508,8 @@ func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
 			}
 		}
 	}
-	s.webAuthCacheStore(cacheKey, webAuthEntry{id: id, name: name, token: token}, s.webAuthTTL(auth, token, expiry))
-	return webSession{Guest: webMemberPrefix + hashID(id), LoggedIn: true, Name: name, MCPToken: token}, nil
+	s.webAuthCacheStore(cacheKey, webAuthEntry{id: id, name: name, plan: plan, chatDailyQuota: quota, token: token}, s.webAuthTTL(auth, token, expiry))
+	return webSession{Guest: webMemberPrefix + hashID(id), LoggedIn: true, Name: name, UserID: id, Plan: plan, ChatDailyQuota: quota, MCPToken: token}, nil
 }
 
 // webAuthTTL decides how long one successful check is reused. Identity-only
@@ -506,7 +537,11 @@ func (s *Server) webAuthTTL(auth WebUIAuthSettings, token string, expiry time.Ti
 type webAuthEntry struct {
 	id, name string
 	token    string
-	exp      time.Time
+	// plan and chatDailyQuota carry the site's per-user quota contract
+	// through the identity cache so cached turns see the same limits.
+	plan           string
+	chatDailyQuota int
+	exp            time.Time
 	// denied marks a cached "not signed in" outcome; id/token are empty.
 	denied bool
 }
@@ -762,6 +797,11 @@ func (s *Server) handleWebMeta(w http.ResponseWriter, r *http.Request) {
 		"login_required":             !sess.LoggedIn && !s.deps.WebUI.AllowAnonymous,
 		"login_url":                  s.deps.WebUI.LoginURL,
 		"max_message_chars":          s.deps.MaxMessageChars,
+		// The site's quota contract, passed through for the page's quota
+		// display: the plan label and the effective daily message quota
+		// (negative = unlimited, 0 = not enforced).
+		"plan":             sess.Plan,
+		"chat_daily_quota": s.webDailyQuota(sess),
 	}
 	if sess.LoggedIn && sess.Name != "" {
 		resp["display_name"] = sess.Name
@@ -773,10 +813,15 @@ func (s *Server) handleWebMeta(w http.ResponseWriter, r *http.Request) {
 }
 
 // webDailyQuota returns the effective per-visitor daily request quota for the
-// browser page. Members inherit limits.per_guest_per_day unless
-// member_per_day overrides it; anonymous visitors get anonymous_per_day.
-func (s *Server) webDailyQuota(loggedIn bool) int {
-	if loggedIn {
+// browser page. A member's chat_daily_quota from the site's session check
+// wins when present (positive = cap, negative = unlimited); otherwise members
+// inherit limits.per_guest_per_day unless member_per_day overrides it.
+// Anonymous visitors get anonymous_per_day, unaffected by the site contract.
+func (s *Server) webDailyQuota(sess webSession) int {
+	if sess.LoggedIn {
+		if sess.ChatDailyQuota != 0 {
+			return sess.ChatDailyQuota
+		}
 		if s.deps.WebUI.MemberPerDay != 0 {
 			return s.deps.WebUI.MemberPerDay
 		}
@@ -1089,6 +1134,11 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	// next request (which then dies at the quota reservation). Disconnects are
 	// still detected via EOF; the turn keeps its own TurnLimits.Timeout.
 	clearReadDeadline(w)
+	// Hot-question telemetry (admin-console contract 7.4): tell the site's
+	// internal sink that a question was asked. Fire-and-forget in a detached
+	// goroutine — it must never block or delay the stream, and it carries no
+	// user association.
+	s.forwardWebQuestion(in.Message)
 	id := Identity{Client: WebUIClient, Guest: sess.Guest}
 	conv := strings.TrimSpace(in.ConversationID)
 	if in.NewConversation {
@@ -1107,7 +1157,7 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	perDay := s.webDailyQuota(sess.LoggedIn)
+	perDay := s.webDailyQuota(sess)
 	// The per-address daily cap is charged inside runGuestTurn, after the rate
 	// and concurrency gates so a rejected request does not burn address quota;
 	// it is keyed by the address only, so rotating the anonymous cookie or
@@ -1327,7 +1377,7 @@ func (s *Server) handleWebTool(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, webStatus(fault.Code), *fault)
 		return
 	}
-	perDay := s.webDailyQuota(sess.LoggedIn)
+	perDay := s.webDailyQuota(sess)
 	resv, err := s.deps.Store.ReserveMCPQuota(r.Context(), id.Client, id.Guest, day, perDay, s.deps.Limits.GlobalPerDay)
 	if err != nil {
 		s.logger.Printf("webui: playground quota: %v", err)

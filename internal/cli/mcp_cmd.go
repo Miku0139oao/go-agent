@@ -133,6 +133,13 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 	printWarnings(cmd, rt.WarningsSnapshot())
 
 	settings := mcpserve.SettingsFrom(rt.Cfg.MCPServe)
+	// Resolve the machine token for the site's internal event sink (feedback
+	// and hot-question forwarding, admin-console contract §7). The token comes
+	// from the environment/.env; without it those features stay off and the
+	// rest of the API is unaffected.
+	if settings.WebUI.Enabled && settings.WebUI.InternalToken == "" {
+		settings.WebUI.InternalToken = strings.TrimSpace(rt.Env.Get(settings.WebUI.InternalTokenEnv))
+	}
 	if err := settings.ValidateWebUI(); err != nil {
 		return err
 	}
@@ -217,6 +224,11 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 			}
 			if settings.WebUI.MemberPerIPPerDay > 0 {
 				access += fmt.Sprintf(", %d/ip/day member", settings.WebUI.MemberPerIPPerDay)
+			}
+			if settings.WebUI.InternalToken != "" {
+				access += ", feedback/question events on"
+			} else {
+				access += ", feedback/question events off (no " + settings.WebUI.InternalTokenEnv + ")"
 			}
 			webuiText = "enabled, /api port, " + access
 			if settings.WebUI.Auth.CheckURL != "" {
