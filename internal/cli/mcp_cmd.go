@@ -2,11 +2,15 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -194,6 +198,19 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 			if settings.WebUI.AllowAnonymous {
 				access = fmt.Sprintf("anonymous allowed, %d/day", settings.WebUI.AnonymousPerDay)
 			}
+			playground := "login only"
+			if settings.WebUI.AllowAnonymousPlayground {
+				playground = "anonymous allowed"
+			}
+			access += ", playground " + playground
+			if settings.WebUI.IPPerMinute > 0 {
+				access += fmt.Sprintf(", %d/min/ip", settings.WebUI.IPPerMinute)
+			} else {
+				access += ", per-ip minute gate disabled"
+			}
+			if settings.WebUI.ClientIPHeader != "" {
+				access += ", client_ip_header=" + settings.WebUI.ClientIPHeader
+			}
 			if settings.WebUI.AnonymousPerIPPerDay > 0 {
 				access += fmt.Sprintf(", %d/ip/day anonymous", settings.WebUI.AnonymousPerIPPerDay)
 			}
@@ -205,10 +222,17 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 				webuiText += ", check " + settings.WebUI.Auth.CheckURL
 			}
 		}
+		soulText := rt.Paths.SoulFile
+		if soul, err := os.ReadFile(rt.Paths.SoulFile); err == nil {
+			sum := sha256.Sum256(soul)
+			soulText += fmt.Sprintf(" (sha256 %s)", hex.EncodeToString(sum[:6]))
+		} else {
+			soulText += " (unreadable: " + err.Error() + ")"
+		}
 		fmt.Fprintf(cmd.OutOrStdout(),
-			"mcp serve: configuration OK\n  listen: %s (allow_external=%t)\n  clients: %s\n  model: %s/%s\n  tools: %d (%s)\n  limits: %d/visitor/day, %d/visitor/min, %d/day global, concurrency %d/visitor, %d global\n  turn: %s, max %d iterations\n  memory: %d messages, %d chars, %s idle reset\n  webui: %s\n",
+			"mcp serve: configuration OK\n  listen: %s (allow_external=%t)\n  clients: %s\n  model: %s/%s\n  soul: %s\n  tools: %d (%s)\n  limits: %d/visitor/day, %d/visitor/min, %d/day global, concurrency %d/visitor, %d global\n  turn: %s, max %d iterations\n  memory: %d messages, %d chars, %s idle reset\n  webui: %s\n",
 			listen, settings.AllowExternal, strings.Join(clientNames, ", "),
-			rt.Cfg.Provider, rt.Cfg.Model,
+			rt.Cfg.Provider, rt.Cfg.Model, soulText,
 			len(rt.Cfg.Tools.Enabled), strings.Join(rt.Cfg.Tools.Enabled, ", "),
 			settings.Limits.PerGuestPerDay, settings.Limits.PerGuestPerMinute, settings.Limits.GlobalPerDay,
 			settings.Limits.PerGuestConcurrency, settings.Limits.GlobalConcurrency,
@@ -335,6 +359,30 @@ func validateGuestRuntime(rt *Runtime, settings mcpserve.Settings) error {
 	// instead of silently exposing them.
 	if cfg.Subagent.MaxDepth > 0 {
 		return errors.New("mcp serve: set subagent.max_depth: 0 in this home; delegation tools are registered after the guest allow-list filter and would expose write paths the allow-list cannot name")
+	}
+	// The guest prompt falls back to the built-in default soul when SOUL.md is
+	// missing — a general-purpose software assistant that can be talked into
+	// unrelated work. Refuse to serve without an explicit domain-locked soul.
+	soulPath := rt.Paths.SoulFile
+	soul, err := os.ReadFile(soulPath)
+	if err != nil || strings.TrimSpace(string(soul)) == "" {
+		return fmt.Errorf("mcp serve: %s is missing or empty; write the domain-locked SOUL.md before serving (the built-in default is a general-purpose assistant)", soulPath)
+	}
+	if !strings.Contains(string(soul), "神魔之塔") {
+		return fmt.Errorf("mcp serve: %s lacks the 神魔之塔 domain marker; refusing to serve a general-purpose assistant", soulPath)
+	}
+	// Background review writes MEMORY.md/USER.md that every later guest prompt
+	// inherits: visitor text could then steer future guests.
+	if cfg.Memory.BackgroundReview {
+		return errors.New("mcp serve: set memory.background_review: false; visitor conversations must not write memory that future guest prompts inherit")
+	}
+	// Project context files in the guest workspace would be concatenated into
+	// the guest prompt alongside the domain-locked soul.
+	workDir := filepath.Join(rt.Paths.Home, "workspace")
+	for _, name := range []string{".go-agent.md", "AGENTS.override.md", "AGENTS.md", "CLAUDE.md"} {
+		if _, statErr := os.Stat(filepath.Join(workDir, name)); statErr == nil {
+			return fmt.Errorf("mcp serve: %s exists in the guest workspace; remove it so visitor turns cannot inherit project instructions", filepath.Join(workDir, name))
+		}
 	}
 	advertised := make(map[string]tools.Tool)
 	if rt.MCP != nil {
