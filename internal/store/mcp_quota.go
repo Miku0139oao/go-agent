@@ -38,8 +38,11 @@ func (s *Store) ReserveMCPQuota(ctx context.Context, client, guestID, day string
 			return err
 		}
 		var global int
+		// The webui's per-address rows (client "webui-ip-*") mirror requests
+		// that the per-guest rows already count; summing them here would make
+		// every web request consume two units of the global daily budget.
 		if err := tx.QueryRowContext(ctx,
-			`SELECT COALESCE(SUM(requests), 0) FROM mcp_quota WHERE day = ?`, day).Scan(&global); err != nil {
+			`SELECT COALESCE(SUM(requests), 0) FROM mcp_quota WHERE day = ? AND client NOT LIKE 'webui-ip-%'`, day).Scan(&global); err != nil {
 			return err
 		}
 		res.Requests = guest
