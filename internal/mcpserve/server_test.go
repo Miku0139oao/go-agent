@@ -598,3 +598,59 @@ func TestErrorPayloadFormat(t *testing.T) {
 		t.Fatalf("payload = %+v", p)
 	}
 }
+
+func TestFailedTurnRollsBackDanglingUserPrompt(t *testing.T) {
+	env := newTestEnv(t, func(d *Deps) { d.TurnLimits.Timeout = 100 * time.Millisecond })
+	cs := env.client(t, "test-token", "visitor-1")
+
+	// First turn succeeds.
+	_, out := ask(t, cs, "first question", "")
+	sess, err := env.st.FindLatestSessionByExternalChat(context.Background(), SessionSource, "web|visitor-1|"+out.ConversationID)
+	if err != nil {
+		t.Fatalf("session missing: %v", err)
+	}
+
+	// Second turn persists the user message and partial tool traffic, then times out.
+	env.turn.fn = func(ctx context.Context, resumeID, ext string, req TurnRequest) (*agent.TurnResult, error) {
+		_ = env.st.AppendMessage(ctx, &store.Message{SessionID: resumeID, Role: "user", Content: req.Message})
+		_ = env.st.AppendMessage(ctx, &store.Message{SessionID: resumeID, Role: "tool", Content: "partial"})
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	res, _ := ask(t, cs, "second timed out", out.ConversationID)
+	requireToolError(t, res, "timeout")
+
+	msgs, err := env.st.GetAllMessages(context.Background(), sess.ID)
+	if err != nil {
+		t.Fatalf("GetAllMessages: %v", err)
+	}
+	if len(msgs) != 2 || msgs[0].Content != "first question" || msgs[1].Content != "answer: first question" {
+		t.Fatalf("after timeout rollback msgs = %+v, want only first turn intact", msgs)
+	}
+
+	// Pre-persist failure must not roll back the earlier completed turn.
+	env.turn.fn = func(ctx context.Context, resumeID, ext string, req TurnRequest) (*agent.TurnResult, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	res, _ = ask(t, cs, "fails early", out.ConversationID)
+	requireToolError(t, res, "timeout")
+	msgs, err = env.st.GetAllMessages(context.Background(), sess.ID)
+	if err != nil || len(msgs) != 2 {
+		t.Fatalf("early failure touched completed turn: msgs=%+v err=%v", msgs, err)
+	}
+
+	// Brand-new conversation failure deletes its orphan session row cleanly.
+	env.turn.fn = func(ctx context.Context, resumeID, ext string, req TurnRequest) (*agent.TurnResult, error) {
+		s := &store.Session{Source: SessionSource, ExternalChatID: ext, Provider: "fake", Model: "fake"}
+		_ = env.st.CreateSession(ctx, s)
+		_ = env.st.AppendMessage(ctx, &store.Message{SessionID: s.ID, Role: "user", Content: req.Message})
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	res, _ = ask(t, cs, "orphan new conv", "conv_orphan_fail")
+	requireToolError(t, res, "timeout")
+	if _, err := env.st.FindLatestSessionByExternalChat(context.Background(), SessionSource, "web|visitor-1|conv_orphan_fail"); err != store.ErrNotFound {
+		t.Fatalf("orphan failed session still exists: err=%v", err)
+	}
+}

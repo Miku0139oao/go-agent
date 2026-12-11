@@ -12,9 +12,12 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -60,6 +63,12 @@ const (
 	// so the per-image cap is also the combined budget.
 	webMaxImages     = 2
 	webMaxImageBytes = 5 << 20
+	// webImagesPerTurn caps tool-result images forwarded to the chat page, so
+	// one turn cannot flood the SSE stream with binary payloads.
+	webImagesPerTurn = 4
+	// webImageBytes caps one forwarded image (the MCP layer keeps files at or
+	// under 5 MiB before writing them).
+	webImageBytes = 5 << 20
 	// webAskParseConcurrency bounds how many /api/ask bodies are read and
 	// base64-decoded at once. The per-visitor rate, concurrency and quota gates
 	// live inside runGuestTurn and cannot protect this step: anonymous visitors
@@ -83,9 +92,8 @@ const (
 	// for every endpoint. The deadline is pushed forward on every read that
 	// makes progress, but never past the absolute cap, so a stalled client
 	// frees its parse slot within webAskReadIdle while a slow but progressing
-	// upload can still reach the full 16 MiB.
-	webAskReadTimeout = 3 * time.Minute
-	webAskReadIdle    = 20 * time.Second
+	// upload can still reach the full 16 MiB. Values live in the vars below so
+	// tests can shrink the windows.
 	// webToolOutputLimit caps one playground tool result shown to the page.
 	webToolOutputLimit = 256 << 10
 	// webTokenCacheSkew stops using a cached per-user credential this long
@@ -95,6 +103,12 @@ const (
 	// webMaxTokenCache caps how long a token-bearing identity is reused even if
 	// the site reports a longer expiry.
 	webMaxTokenCache = 15 * time.Minute
+	// webSessionPlanField and webSessionQuotaField are the session-check
+	// response fields from the admin-console contract (7.2): the plan label
+	// and the per-user daily chat quota (0 = service default, negative =
+	// unlimited). Both are optional.
+	webSessionPlanField  = "plan"
+	webSessionQuotaField = "chat_daily_quota"
 	// webCheckConcurrency bounds outbound session checks across all visitors.
 	// Without it, unauthenticated traffic is amplified 1:1 into requests to the
 	// site's rate-limited check endpoint.
@@ -109,6 +123,13 @@ const (
 	webCheckClient = "webui-check"
 )
 
+// webAskReadTimeout and webAskReadIdle are the upload windows described in
+// the const block above; vars so tests can shrink them.
+var (
+	webAskReadTimeout = 3 * time.Minute
+	webAskReadIdle    = 20 * time.Second
+)
+
 // webSession is the visitor identity resolved for one request.
 type webSession struct {
 	// Guest keys quota and memory: "u_<hash>" for members, "a_<cookie>" for
@@ -117,6 +138,17 @@ type webSession struct {
 	LoggedIn bool
 	// Name is the display name from the session check; never persisted.
 	Name string
+	// UserID is the site's raw user id from the session check, used only to
+	// attribute feedback forwarded to the site's internal sink. Never
+	// persisted, logged, or returned to the browser.
+	UserID string
+	// Plan is the site's plan label from the session check ("free"/"pro"),
+	// passed through to the page. Informational only.
+	Plan string
+	// ChatDailyQuota overrides the member daily quota: 0 keeps the
+	// configured default, a positive value is the site's daily cap, and a
+	// negative value means unlimited. Anonymous visitors are unaffected.
+	ChatDailyQuota int
 	// MCPToken is the short-lived per-user MCP credential from the session
 	// check. It is held in the in-memory identity cache until shortly before
 	// its expiry — never persisted, logged, or returned to the browser.
@@ -128,6 +160,172 @@ func (s *Server) mountWebUI(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/ask", s.handleWebAsk)
 	mux.HandleFunc("GET /api/tools", s.handleWebTools)
 	mux.HandleFunc("POST /api/tool", s.handleWebTool)
+	mux.HandleFunc("GET /api/conversations", s.handleWebConversations)
+	mux.HandleFunc("GET /api/conversations/{id}", s.handleWebConversation)
+	mux.HandleFunc("PATCH /api/conversations/{id}", s.handleWebConversationUpdate)
+	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleWebConversationDelete)
+	mux.HandleFunc("POST /api/feedback", s.handleWebFeedback)
+}
+
+// webRequestIP resolves the visitor address the trusted front proxy reported.
+// Proxy headers are trusted only when the connection itself arrives over
+// loopback: the API listens on loopback behind the site's reverse proxy, which
+// rewrites X-Forwarded-For with the address it resolved. Among the header's
+// entries the rightmost valid address wins — the one the nearest proxy
+// appended — so a client-prepended value cannot impersonate another address.
+// Addresses are normalized so a visitor cannot rotate quota identities
+// (IPv4-mapped forms collapse to IPv4; IPv6 is truncated to its /64).
+func (s *Server) webRequestIP(r *http.Request) (string, bool) {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	host = strings.TrimSpace(host)
+	if raw := net.ParseIP(host); raw != nil && !raw.IsLoopback() {
+		// A direct (non-proxy) connection: its own address is authoritative;
+		// any header it sent is ignored.
+		return normalizeWebIP(host)
+	}
+	header := s.deps.WebUI.ClientIPHeader
+	if header == "" {
+		header = DefaultWebUIClientIPHeader
+	}
+	return webHeaderIP(r.Header.Values(header))
+}
+
+// webHeaderIP returns the rightmost valid address in a proxy header's values.
+func webHeaderIP(values []string) (string, bool) {
+	if len(values) == 0 {
+		return "", false
+	}
+	parts := strings.Split(strings.Join(values, ","), ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if ip, ok := normalizeWebIP(strings.TrimSpace(parts[i])); ok {
+			return ip, true
+		}
+	}
+	return "", false
+}
+
+// normalizeWebIP canonicalizes an address for quota keys: IPv4 (including
+// IPv4-mapped IPv6) as-is, IPv6 truncated to the /64 its subscriber shares.
+func normalizeWebIP(v string) (string, bool) {
+	ip := net.ParseIP(strings.TrimSpace(v))
+	if ip == nil {
+		return "", false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String(), true
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String(), true
+}
+
+const (
+	webIPClientAnonymous = "webui-ip-anon"
+	webIPClientMember    = "webui-ip-member"
+)
+
+// webIPQuotaKey hashes a client address for quota accounting: the store needs
+// a stable per-address key without accumulating raw addresses.
+func webIPQuotaKey(ip string) string {
+	sum := sha256.Sum256([]byte("webui-ip:" + ip))
+	return hex.EncodeToString(sum[:16])
+}
+
+// webIPIdentity resolves the per-address quota identity for one request. A
+// limit <= 0 means the cap is disabled. An unresolvable address returns an
+// empty identity: the per-address gates fail open (a single shared bucket
+// would lock the whole site) but the condition is logged, throttled.
+func (s *Server) webIPIdentity(r *http.Request, loggedIn bool) (client, key string, limit int) {
+	client, limit = webIPClientAnonymous, s.deps.WebUI.AnonymousPerIPPerDay
+	if loggedIn {
+		client, limit = webIPClientMember, s.deps.WebUI.MemberPerIPPerDay
+	}
+	if limit <= 0 {
+		return "", "", 0
+	}
+	ip, ok := s.webRequestIP(r)
+	if !ok {
+		s.noteWebIPUnknown(r)
+		return "", "", 0
+	}
+	return client, webIPQuotaKey(ip), limit
+}
+
+// noteWebIPUnknown logs an unresolvable client address at most once a minute:
+// it means the front proxy did not send the configured header, which silently
+// disables the per-address gates and must be visible without flooding the log.
+func (s *Server) noteWebIPUnknown(r *http.Request) {
+	now := s.now().Unix()
+	last := s.ipUnknownLog.Load()
+	if now-last < 60 || !s.ipUnknownLog.CompareAndSwap(last, now) {
+		return
+	}
+	header := s.deps.WebUI.ClientIPHeader
+	if header == "" {
+		header = DefaultWebUIClientIPHeader
+	}
+	s.logger.Printf("webui: client address unknown (header %q missing; remote %s); per-address gates skipped", header, r.RemoteAddr)
+}
+
+// reserveWebIPQuotaKey charges one request against a per-address daily cap.
+// The cap is keyed by the address only, so clearing the anonymous cookie or
+// minting fresh accounts cannot reset it.
+func (s *Server) reserveWebIPQuotaKey(ctx context.Context, client, key, day string, limit int) *errorPayload {
+	if client == "" || key == "" || limit <= 0 {
+		return nil
+	}
+	resv, err := s.deps.Store.ReserveMCPQuota(ctx, client, key, day, limit, 0)
+	if err != nil {
+		s.logger.Printf("webui: ip quota reserve failed: %v", err)
+		return &errorPayload{Code: "internal", Message: "the assistant is temporarily unavailable"}
+	}
+	if !resv.Allowed {
+		short := key
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		s.logger.Printf("webui: ip quota exceeded client=%s ipkey=%s", client, short)
+		return &errorPayload{Code: "quota_exceeded", Message: "this address has reached today's question limit"}
+	}
+	return nil
+}
+
+// webStatusLabel maps a tool call to a fixed, user-safe progress label. The
+// page renders it next to the spinner while the turn runs; unknown tools get
+// a generic label so tool names, arguments and results never reach the
+// browser.
+func webStatusLabel(name string) string {
+	switch {
+	case strings.Contains(name, "tos_checkup"):
+		return "正在查詢背包資料…"
+	case strings.Contains(name, "tos_search"):
+		return "正在查詢卡牌與攻略…"
+	case strings.Contains(name, "tos_get_card"):
+		return "正在查閱卡片資料…"
+	case strings.Contains(name, "tos_get_skill"):
+		return "正在查閱技能資料…"
+	case strings.Contains(name, "tos_get_stage"), strings.Contains(name, "tos_list_stages"):
+		return "正在查閱關卡資料…"
+	case strings.Contains(name, "tos_enemy_skills"):
+		return "正在查詢敵人技能…"
+	case strings.Contains(name, "tos_counters"):
+		return "正在尋找解盾方法…"
+	case strings.Contains(name, "tos_find_cards_by_tag"):
+		return "正在篩選卡片…"
+	case strings.Contains(name, "tos_extreme_rank"):
+		return "正在查詢排行榜…"
+	case strings.Contains(name, "tos_forum_search"), strings.Contains(name, "tos_forum_get"):
+		return "正在查閱論壇心得…"
+	case strings.Contains(name, "tos_team_skill"):
+		return "正在查詢隊伍技…"
+	case strings.Contains(name, "tos_terms"):
+		return "正在查詢名詞…"
+	case strings.Contains(name, "tos_recall"):
+		return "正在回想先前對話…"
+	default:
+		return "正在查資料…"
+	}
 }
 
 // setWebHeaders applies the API's security policy. Responses carry only JSON
@@ -138,6 +336,17 @@ func setWebHeaders(w http.ResponseWriter) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "no-store")
+}
+
+func webOriginAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !sameWebHost(u.Host, r) {
+			writeJSONError(w, http.StatusForbidden, errorPayload{Code: "forbidden_origin", Message: "cross-origin requests are not allowed"})
+			return false
+		}
+	}
+	return true
 }
 
 // webPostAllowed rejects requests a browser could be tricked into making with
@@ -151,29 +360,15 @@ func webPostAllowed(w http.ResponseWriter, r *http.Request) bool {
 		writeJSONError(w, http.StatusUnsupportedMediaType, errorPayload{Code: "unsupported_media_type", Message: "requests must use Content-Type: application/json"})
 		return false
 	}
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		u, err := url.Parse(origin)
-		if err != nil || !sameWebHost(u.Host, r) {
-			writeJSONError(w, http.StatusForbidden, errorPayload{Code: "forbidden_origin", Message: "cross-origin requests are not allowed"})
-			return false
-		}
-	}
-	return true
+	return webOriginAllowed(w, r)
 }
 
 // sameWebHost compares an Origin host with the Host this request reached us
-// under, accepting the proxy's X-Forwarded-Host when a reverse proxy rewrote
-// Host to the loopback upstream.
+// under. The front proxy forwards the original Host, so no header fallback is
+// needed — and honouring X-Forwarded-Host would let a forged request name its
+// own origin.
 func sameWebHost(originHost string, r *http.Request) bool {
-	if strings.EqualFold(originHost, r.Host) {
-		return true
-	}
-	if xfh := r.Header.Get("X-Forwarded-Host"); xfh != "" {
-		if first := strings.TrimSpace(strings.Split(xfh, ",")[0]); strings.EqualFold(originHost, first) {
-			return true
-		}
-	}
-	return false
+	return strings.EqualFold(originHost, r.Host)
 }
 
 // ensureWebGuest returns the browser's anonymous visitor id, minting and
@@ -222,7 +417,7 @@ func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
 		if e.denied {
 			return webSession{}, nil
 		}
-		return webSession{Guest: webMemberPrefix + hashID(e.id), LoggedIn: true, Name: e.name, MCPToken: e.token}, nil
+		return webSession{Guest: webMemberPrefix + hashID(e.id), LoggedIn: true, Name: e.name, UserID: e.id, Plan: e.plan, ChatDailyQuota: e.chatDailyQuota, MCPToken: e.token}, nil
 	}
 	// Bound outbound checks globally: a flood of invalid or rotated session
 	// cookies must not turn this API into an unbounded amplifier for the site's
@@ -240,6 +435,14 @@ func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
 	}
 	req.Header.Set("Cookie", cookieHeader)
 	req.Header.Set("Accept", "application/json")
+	// Tell the integrating site the visitor's real address. The check request
+	// leaves this process over loopback, so without it the account center would
+	// log this machine as the source of every member request. Only an address
+	// webRequestIP validated is sent: one normalized value, never a
+	// client-supplied chain.
+	if ip, ok := s.webRequestIP(r); ok {
+		req.Header.Set("X-Forwarded-For", ip)
+	}
 	// Do not follow redirects: a redirect to a login page is a normal "not
 	// signed in" (the integrating site is asked to answer 401 JSON instead).
 	client := &http.Client{
@@ -286,6 +489,19 @@ func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
 	if auth.NameField != "" {
 		name = jsonFieldString(body, auth.NameField)
 	}
+	// The admin-console contract extends the session response with the plan
+	// label and the per-user daily chat quota (0 = use this service's default,
+	// negative = unlimited). Both are optional: sites that do not send them
+	// keep the configured defaults.
+	plan := jsonFieldString(body, webSessionPlanField)
+	quota := 0
+	// Accept the quota as a number or a string, like the other site-provided
+	// fields: a string encoding must not silently disable the override.
+	if raw := jsonFieldString(body, webSessionQuotaField); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= -1 && v <= 1<<20 {
+			quota = v
+		}
+	}
 	// Token-bearing checks are cached until the credential's expiry: the site's
 	// session endpoint is rate-limited per IP, and its short-lived token stays
 	// valid for its whole window (logout/disable revoke it upstream on every
@@ -298,8 +514,8 @@ func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
 			}
 		}
 	}
-	s.webAuthCacheStore(cacheKey, webAuthEntry{id: id, name: name, token: token}, s.webAuthTTL(auth, token, expiry))
-	return webSession{Guest: webMemberPrefix + hashID(id), LoggedIn: true, Name: name, MCPToken: token}, nil
+	s.webAuthCacheStore(cacheKey, webAuthEntry{id: id, name: name, plan: plan, chatDailyQuota: quota, token: token}, s.webAuthTTL(auth, token, expiry))
+	return webSession{Guest: webMemberPrefix + hashID(id), LoggedIn: true, Name: name, UserID: id, Plan: plan, ChatDailyQuota: quota, MCPToken: token}, nil
 }
 
 // webAuthTTL decides how long one successful check is reused. Identity-only
@@ -327,7 +543,11 @@ func (s *Server) webAuthTTL(auth WebUIAuthSettings, token string, expiry time.Ti
 type webAuthEntry struct {
 	id, name string
 	token    string
-	exp      time.Time
+	// plan and chatDailyQuota carry the site's per-user quota contract
+	// through the identity cache so cached turns see the same limits.
+	plan           string
+	chatDailyQuota int
+	exp            time.Time
 	// denied marks a cached "not signed in" outcome; id/token are empty.
 	denied bool
 }
@@ -356,14 +576,24 @@ func (s *Server) webAuthCacheStore(key string, e webAuthEntry, ttl time.Duration
 		s.webAuth = make(map[string]webAuthEntry)
 	}
 	if len(s.webAuth) >= webAuthCacheLimit {
+		// Evict expired entries first, then the entries closest to expiry. A
+		// cookie flood must not drop valid member identities (which would send
+		// every one of them back through the rate-limited session check).
 		now := s.now()
 		for k, old := range s.webAuth {
 			if now.After(old.exp) {
 				delete(s.webAuth, k)
 			}
 		}
-		if len(s.webAuth) >= webAuthCacheLimit {
-			s.webAuth = make(map[string]webAuthEntry)
+		for len(s.webAuth) >= webAuthCacheLimit {
+			oldestKey := ""
+			var oldest time.Time
+			for k, e := range s.webAuth {
+				if oldestKey == "" || e.exp.Before(oldest) {
+					oldestKey, oldest = k, e.exp
+				}
+			}
+			delete(s.webAuth, oldestKey)
 		}
 	}
 	e.exp = s.now().Add(ttl)
@@ -506,6 +736,23 @@ func (s *Server) resolveWebSession(w http.ResponseWriter, r *http.Request) (webS
 		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
 		return webSession{}, false
 	}
+	// The cookie key above resets whenever the visitor's browser drops its
+	// anonymous cookie, so charge the same gate per address too: without this,
+	// rotating cookies turns the visitor into a fresh bucket and one client can
+	// force one outbound check_url per request. The per-address budget is its
+	// own (default 60/min): a household, campus or carrier NAT shares it, so it
+	// must be far more generous than the per-visitor minute limit.
+	if limit := s.deps.WebUI.IPPerMinute; limit > 0 {
+		if ip, ok := s.webRequestIP(r); ok {
+			ipID := Identity{Client: webCheckClient + "-ip", Guest: webIPQuotaKey(ip)}
+			if ok, retry := s.limiter.allow(ipID, s.now(), limit); !ok {
+				writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
+				return webSession{}, false
+			}
+		} else {
+			s.noteWebIPUnknown(r)
+		}
+	}
 	sess, err := s.identifyWeb(r)
 	if err != nil {
 		s.logger.Printf("webui: %v", err)
@@ -532,16 +779,35 @@ func (s *Server) handleWebMeta(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
 		return
 	}
+	// Same per-address gate as resolveWebSession: meta also reaches the site's
+	// session check, and a rotated cookie must not reset its budget.
+	if limit := s.deps.WebUI.IPPerMinute; limit > 0 {
+		if ip, ok := s.webRequestIP(r); ok {
+			metaIP := Identity{Client: webCheckClient + "-ip", Guest: webIPQuotaKey(ip)}
+			if ok, retry := s.limiter.allow(metaIP, s.now(), limit); !ok {
+				writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
+				return
+			}
+		} else {
+			s.noteWebIPUnknown(r)
+		}
+	}
 	sess, err := s.identifyWeb(r)
 	if err != nil {
 		s.logger.Printf("webui: %v", err)
 	}
 	resp := map[string]any{
-		"allow_anonymous":   s.deps.WebUI.AllowAnonymous,
-		"logged_in":         sess.LoggedIn,
-		"login_required":    !sess.LoggedIn && !s.deps.WebUI.AllowAnonymous,
-		"login_url":         s.deps.WebUI.LoginURL,
-		"max_message_chars": s.deps.MaxMessageChars,
+		"allow_anonymous":            s.deps.WebUI.AllowAnonymous,
+		"allow_anonymous_playground": s.deps.WebUI.AllowAnonymousPlayground,
+		"logged_in":                  sess.LoggedIn,
+		"login_required":             !sess.LoggedIn && !s.deps.WebUI.AllowAnonymous,
+		"login_url":                  s.deps.WebUI.LoginURL,
+		"max_message_chars":          s.deps.MaxMessageChars,
+		// The site's quota contract, passed through for the page's quota
+		// display: the plan label and the effective daily message quota
+		// (negative = unlimited, 0 = not enforced).
+		"plan":             sess.Plan,
+		"chat_daily_quota": s.webDailyQuota(sess),
 	}
 	if sess.LoggedIn && sess.Name != "" {
 		resp["display_name"] = sess.Name
@@ -553,10 +819,15 @@ func (s *Server) handleWebMeta(w http.ResponseWriter, r *http.Request) {
 }
 
 // webDailyQuota returns the effective per-visitor daily request quota for the
-// browser page. Members inherit limits.per_guest_per_day unless
-// member_per_day overrides it; anonymous visitors get anonymous_per_day.
-func (s *Server) webDailyQuota(loggedIn bool) int {
-	if loggedIn {
+// browser page. A member's chat_daily_quota from the site's session check
+// wins when present (positive = cap, negative = unlimited); otherwise members
+// inherit limits.per_guest_per_day unless member_per_day overrides it.
+// Anonymous visitors get anonymous_per_day, unaffected by the site contract.
+func (s *Server) webDailyQuota(sess webSession) int {
+	if sess.LoggedIn {
+		if sess.ChatDailyQuota != 0 {
+			return sess.ChatDailyQuota
+		}
 		if s.deps.WebUI.MemberPerDay != 0 {
 			return s.deps.WebUI.MemberPerDay
 		}
@@ -708,6 +979,13 @@ func readWebAsk(w http.ResponseWriter, r *http.Request) (*webAskInput, *errorPay
 	return &in, nil
 }
 
+// clearReadDeadline removes the connection's read deadline, if the writer
+// supports it. Best effort: recorders and wrappers without deadline support
+// report ErrNotSupported and keep the server default.
+func clearReadDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+}
+
 // webAskDeadlineReader pushes the connection's read deadline forward whenever
 // the client delivers bytes, never past hard. A stalled upload therefore hits
 // the idle deadline and frees its parse slot; a slow but progressing one may
@@ -779,6 +1057,54 @@ func (s *Server) parseWebAsk(w http.ResponseWriter, r *http.Request) (*webAskInp
 	return in, images, nil
 }
 
+// webImageMarker matches the text marker the MCP media renderer writes for an
+// image saved to the profile's media directory:
+//
+//	[image: image/png, 12 KiB, saved to /path/mcp_<hash>.png — use vision_analyze to inspect it]
+var webImageMarker = regexp.MustCompile(`\[image: ([^,\]]+), \d+ KiB, saved to (.+?) — use vision_analyze to inspect it\]`)
+
+// webMediaFile matches the content-addressed file names saveMCPImage writes.
+// The chat page only ever receives files with these names from MediaDir, never
+// an arbitrary path a tool might print.
+var webMediaFile = regexp.MustCompile(`^mcp_[0-9a-f]{16}\.(png|jpg|jpeg|webp|gif|svg)$`)
+
+// emitWebToolImages turns image markers in one tool result into SSE image
+// events for the chat page. Only content-addressed files directly inside
+// MediaDir are read, so tool output can never point the browser at another
+// file. It returns how many images were emitted (at most remaining).
+func (s *Server) emitWebToolImages(sw *sseWriter, output string, remaining int) int {
+	if sw == nil || s.deps.MediaDir == "" || output == "" || remaining <= 0 {
+		return 0
+	}
+	emitted := 0
+	for _, m := range webImageMarker.FindAllStringSubmatch(output, -1) {
+		if emitted >= remaining {
+			break
+		}
+		mimeType := strings.TrimSpace(m[1])
+		name := filepath.Base(strings.TrimSpace(m[2]))
+		if !webMediaFile.MatchString(name) {
+			continue
+		}
+		switch mimeType {
+		case "image/png", "image/jpeg", "image/webp", "image/gif", "image/svg+xml":
+		default:
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(s.deps.MediaDir, name))
+		if err != nil || len(data) == 0 || len(data) > webImageBytes {
+			continue
+		}
+		sw.event("image", map[string]string{
+			"mime": mimeType,
+			"name": name,
+			"data": base64.StdEncoding.EncodeToString(data),
+		})
+		emitted++
+	}
+	return emitted
+}
+
 func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	setWebHeaders(w)
 	sw := newSSEWriter(w)
@@ -804,6 +1130,21 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, webStatus(parseFault.Code), *parseFault)
 		return
 	}
+	// The body is fully parsed, so the upload window must end here. Its last
+	// read re-arms the connection's read deadline after the body already hit
+	// EOF — i.e. after net/http started its background read with the deadline
+	// cleared — and the deadline would then fire during the turn: the
+	// background read reports a timeout, net/http cancels the connection
+	// context, the in-flight turn dies with "the request was canceled", and
+	// the still-open keep-alive connection reuses the canceled context for the
+	// next request (which then dies at the quota reservation). Disconnects are
+	// still detected via EOF; the turn keeps its own TurnLimits.Timeout.
+	clearReadDeadline(w)
+	// Hot-question telemetry (admin-console contract 7.4): tell the site's
+	// internal sink that a question was asked. Fire-and-forget in a detached
+	// goroutine — it must never block or delay the stream, and it carries no
+	// user association.
+	s.forwardWebQuestion(in.Message)
 	id := Identity{Client: WebUIClient, Guest: sess.Guest}
 	conv := strings.TrimSpace(in.ConversationID)
 	if in.NewConversation {
@@ -822,15 +1163,27 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	perDay := s.webDailyQuota(sess.LoggedIn)
+	perDay := s.webDailyQuota(sess)
+	// The per-address daily cap is charged inside runGuestTurn, after the rate
+	// and concurrency gates so a rejected request does not burn address quota;
+	// it is keyed by the address only, so rotating the anonymous cookie or
+	// minting fresh accounts cannot reset it.
+	ipClient, ipKey, ipLimit := s.webIPIdentity(r, sess.LoggedIn)
+	kind := "anon"
+	if sess.LoggedIn {
+		kind = "member"
+	}
 	// The visitor's tool set is dialed inside runGuestTurn, after the rate,
 	// concurrency and quota gates: a rejected request must not pay for (or
 	// trigger) a full MCP connection storm.
 	replaceMCP := sess.MCPToken != ""
+	// The visitor's validated address, forwarded on the per-visitor MCP
+	// connections so the integrated site logs the real client, not loopback.
+	webIP, _ := s.webRequestIP(r)
 	var prepare func(context.Context) ([]tools.Tool, func(), *errorPayload)
 	if replaceMCP {
 		prepare = func(ctx context.Context) ([]tools.Tool, func(), *errorPayload) {
-			toolSet, closeFn, err := s.deps.WebTools(ctx, sess.MCPToken)
+			toolSet, closeFn, err := s.deps.WebTools(ctx, sess.MCPToken, webIP)
 			if err != nil {
 				s.logger.Printf("webui: tools for visitor credential: %v", err)
 				s.webAuthForget(r)
@@ -843,21 +1196,53 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	stream := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 	var sink agent.EventSink
 	if stream {
+		lastStatus := ""
+		imagesSent := 0
+		sendStatus := func(label string) {
+			if label == "" || label == lastStatus {
+				return
+			}
+			lastStatus = label
+			sw.event("status", map[string]string{"t": label})
+		}
 		sink = func(ev agent.Event) {
-			// Assistant text only: reasoning traces and tool traffic never
-			// leave the server, matching the guest_ask contract.
-			if ev.Type == agent.EventTextDelta && ev.Text != "" {
-				sw.event("delta", map[string]string{"t": ev.Text})
+			// Assistant text plus fixed progress labels only: reasoning traces,
+			// tool names, arguments and results never leave the server, matching
+			// the guest_ask contract.
+			switch ev.Type {
+			case agent.EventTextDelta:
+				if ev.Text != "" {
+					sw.event("delta", map[string]string{"t": ev.Text})
+				}
+			case agent.EventToolStart:
+				sendStatus(webStatusLabel(ev.ToolName))
+			case agent.EventToolEnd:
+				// Forward any images the tool produced (saved by the MCP media
+				// renderer under MediaDir) before the status label resets.
+				if imagesSent < webImagesPerTurn {
+					imagesSent += s.emitWebToolImages(sw, ev.ToolOutput, webImagesPerTurn-imagesSent)
+				}
+				// The tool finished; the next model call may take a while, so
+				// replace the tool-specific label instead of letting it go stale.
+				sendStatus("正在思考…")
 			}
 		}
 		// Commit the stream before the turn so keepalives cover the wait for
 		// the first token; a quiet stream past a proxy's idle timeout would be
 		// cut. Failures from here on arrive as an SSE error event.
 		sw.open()
+		// A turn can spend many seconds in model calls and tool round trips
+		// before the first text token; tell the page what is happening so the
+		// spinner never sits silent.
+		sendStatus("正在思考…")
 	}
 	res, fault := s.runGuestTurn(r.Context(), r.Context(), id, strings.TrimSpace(in.Message), conv, guestTurnOptions{
 		Sink:            sink,
 		PerGuestPerDay:  perDay,
+		Kind:            kind,
+		IPClient:        ipClient,
+		IPHash:          ipKey,
+		PerIPPerDay:     ipLimit,
 		ReplaceMCPTools: replaceMCP,
 		PrepareTools:    prepare,
 		Images:          images,
@@ -914,7 +1299,8 @@ func (s *Server) handleWebTools(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.inflight.release(id)
-	toolSet, closeFn, err := s.deps.WebTools(r.Context(), sess.MCPToken)
+	listIP, _ := s.webRequestIP(r)
+	toolSet, closeFn, err := s.deps.WebTools(r.Context(), sess.MCPToken, listIP)
 	if err != nil {
 		s.logger.Printf("webui: list tools: %v", err)
 		if sess.MCPToken != "" {
@@ -954,6 +1340,12 @@ func (s *Server) handleWebTool(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Anonymous playground calls run on the shared service credentials: that
+	// is a free data API unless the operator explicitly opts in.
+	if !sess.LoggedIn && !s.deps.WebUI.AllowAnonymousPlayground {
+		writeJSONError(w, http.StatusForbidden, errorPayload{Code: "login_required", Message: "sign in to use the playground"})
+		return
+	}
 	id := Identity{Client: WebUIClient, Guest: sess.Guest}
 	if ok, retry := s.limiter.allow(id, s.now(), s.deps.Limits.PerGuestPerMinute); !ok {
 		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
@@ -984,7 +1376,14 @@ func (s *Server) handleWebTool(w http.ResponseWriter, r *http.Request) {
 	defer s.inflight.release(id)
 	now := s.now()
 	day := now.UTC().Format("2006-01-02")
-	perDay := s.webDailyQuota(sess.LoggedIn)
+	// The per-address daily cap is charged after the rate and concurrency
+	// gates: a rejected request must not burn address quota.
+	ipClient, ipKey, ipLimit := s.webIPIdentity(r, sess.LoggedIn)
+	if fault := s.reserveWebIPQuotaKey(r.Context(), ipClient, ipKey, day, ipLimit); fault != nil {
+		writeJSONError(w, webStatus(fault.Code), *fault)
+		return
+	}
+	perDay := s.webDailyQuota(sess)
 	resv, err := s.deps.Store.ReserveMCPQuota(r.Context(), id.Client, id.Guest, day, perDay, s.deps.Limits.GlobalPerDay)
 	if err != nil {
 		s.logger.Printf("webui: playground quota: %v", err)
@@ -1002,7 +1401,8 @@ func (s *Server) handleWebTool(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "quota_exceeded", Message: "this visitor has reached today's request limit"})
 		return
 	}
-	toolSet, closeFn, err := s.deps.WebTools(r.Context(), sess.MCPToken)
+	playIP, _ := s.webRequestIP(r)
+	toolSet, closeFn, err := s.deps.WebTools(r.Context(), sess.MCPToken, playIP)
 	if err != nil {
 		s.logger.Printf("webui: tools for playground: %v", err)
 		if sess.MCPToken != "" {
@@ -1110,6 +1510,19 @@ func newSSEWriter(w http.ResponseWriter) *sseWriter {
 	return &sseWriter{w: w, flusher: f}
 }
 
+// webSSEWriteTimeout bounds a single SSE write. A stalled client (zero
+// window, dropped network) would otherwise block the turn's write forever
+// after keepalive has already stopped reading; the deadline makes the write
+// fail and lets net/http tear the connection down.
+const webSSEWriteTimeout = 30 * time.Second
+
+// armWriteDeadline refreshes the per-write deadline. Deadlines are absolute
+// per connection, so every write arms a fresh one; the call is a no-op when
+// the ResponseWriter does not support deadlines (httptest recorders).
+func (s *sseWriter) armWriteDeadline() {
+	_ = http.NewResponseController(s.w).SetWriteDeadline(time.Now().Add(webSSEWriteTimeout))
+}
+
 // started reports whether the SSE headers have been written.
 func (s *sseWriter) started() bool {
 	s.mu.Lock()
@@ -1141,6 +1554,7 @@ func (s *sseWriter) startLocked() bool {
 	// Ask reverse proxies not to buffer the stream; Cloudflare and Caddy pass
 	// event streams through, nginx honors this header.
 	h.Set("X-Accel-Buffering", "no")
+	s.armWriteDeadline()
 	s.w.WriteHeader(http.StatusOK)
 	// A comment frame commits the response body immediately; SSE clients ignore
 	// it, while proxies see bytes before the first token arrives.
@@ -1167,6 +1581,7 @@ func (s *sseWriter) keepalive(stop chan struct{}) {
 		case <-t.C:
 			s.mu.Lock()
 			if !s.closed && s.started_ {
+				s.armWriteDeadline()
 				_, _ = io.WriteString(s.w, ": keepalive\n\n")
 				if s.flusher != nil {
 					s.flusher.Flush()
@@ -1189,6 +1604,7 @@ func (s *sseWriter) event(name string, payload any) {
 	if !s.startLocked() {
 		return
 	}
+	s.armWriteDeadline()
 	_, _ = fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, body)
 	if s.flusher != nil {
 		s.flusher.Flush()

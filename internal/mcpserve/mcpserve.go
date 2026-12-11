@@ -31,7 +31,7 @@ const (
 	DefaultGlobalPerDay       = 200
 	DefaultPerGuestConcurrent = 1
 	DefaultGlobalConcurrent   = 2
-	DefaultTimeoutSeconds     = 90
+	DefaultTimeoutSeconds     = 240
 	DefaultMaxIterations      = 10
 	DefaultMemoryMessages     = 20
 	DefaultMemoryChars        = 8000
@@ -43,6 +43,19 @@ const (
 	// DefaultWebUIAnonymousPerDay is the default daily message quota for
 	// anonymous web UI visitors: barely enough to try the page.
 	DefaultWebUIAnonymousPerDay = 3
+	// DefaultWebUIPerIPPerMinute bounds one client address's pre-identity
+	// session-check traffic. It is more generous than the per-visitor minute
+	// limit because a household, school or carrier NAT shares one address.
+	DefaultWebUIPerIPPerMinute = 60
+	// DefaultWebUIClientIPHeader is the proxy header carrying the visitor
+	// address; it is trusted only over a loopback connection.
+	DefaultWebUIClientIPHeader = "X-Forwarded-For"
+	// DefaultWebUIInternalURL is the co-located integrating site's internal
+	// event sink for feedback and hot-question forwarding.
+	DefaultWebUIInternalURL = "http://127.0.0.1:18080"
+	// DefaultWebUIInternalTokenEnv names the environment variable carrying the
+	// machine token for the internal endpoints.
+	DefaultWebUIInternalTokenEnv = "TOS_INTERNAL_TOKEN"
 )
 
 // Limits bounds guest usage. A negative day/minute value disables that
@@ -81,7 +94,32 @@ type WebUISettings struct {
 	AllowAnonymous  bool
 	AnonymousPerDay int
 	MemberPerDay    int
-	Auth            WebUIAuthSettings
+	// AnonymousPerIPPerDay and MemberPerIPPerDay cap requests per client IP
+	// per UTC day, independent of the visitor cookie and of accounts; 0
+	// disables the cap.
+	AnonymousPerIPPerDay int
+	MemberPerIPPerDay    int
+	// IPPerMinute bounds one client address's pre-identity session-check
+	// traffic (default 60; <= 0 disables).
+	IPPerMinute int
+	// ClientIPHeader names the proxy header carrying the visitor address
+	// (default X-Forwarded-For). Only honoured when the connection arrives
+	// over loopback, i.e. from the local reverse proxy.
+	ClientIPHeader string
+	// AllowAnonymousPlayground lets visitors without a session run tools on
+	// the service credentials. Off by default (fail closed).
+	AllowAnonymousPlayground bool
+	// InternalURL is the integrating site's internal event sink (its
+	// /internal/* endpoints). Defaults to DefaultWebUIInternalURL.
+	InternalURL string
+	// InternalTokenEnv names the environment variable holding the machine
+	// token for the internal endpoints (default DefaultWebUIInternalTokenEnv).
+	InternalTokenEnv string
+	// InternalToken is the machine token itself, resolved by the caller at
+	// startup from InternalTokenEnv. Empty disables feedback and
+	// hot-question forwarding.
+	InternalToken string
+	Auth          WebUIAuthSettings
 }
 
 // WebUIAuthSettings verifies the integrating site's session cookie by
@@ -184,12 +222,35 @@ func SettingsFrom(c config.MCPServeConfig) Settings {
 	if anonPerDay == 0 {
 		anonPerDay = DefaultWebUIAnonymousPerDay
 	}
+	ipPerMinute := web.IPPerMinute
+	if ipPerMinute == 0 {
+		ipPerMinute = DefaultWebUIPerIPPerMinute
+	}
+	clientIPHeader := strings.TrimSpace(web.ClientIPHeader)
+	if clientIPHeader == "" {
+		clientIPHeader = DefaultWebUIClientIPHeader
+	}
+	internalURL := strings.TrimSpace(web.InternalURL)
+	if internalURL == "" {
+		internalURL = DefaultWebUIInternalURL
+	}
+	internalTokenEnv := strings.TrimSpace(web.InternalTokenEnv)
+	if internalTokenEnv == "" {
+		internalTokenEnv = DefaultWebUIInternalTokenEnv
+	}
 	s.WebUI = WebUISettings{
-		Enabled:         web.Enabled,
-		LoginURL:        strings.TrimSpace(web.LoginURL),
-		AllowAnonymous:  web.AllowAnonymous,
-		AnonymousPerDay: anonPerDay,
-		MemberPerDay:    web.MemberPerDay,
+		Enabled:                  web.Enabled,
+		LoginURL:                 strings.TrimSpace(web.LoginURL),
+		AllowAnonymous:           web.AllowAnonymous,
+		AnonymousPerDay:          anonPerDay,
+		MemberPerDay:             web.MemberPerDay,
+		AnonymousPerIPPerDay:     web.AnonymousPerIPPerDay,
+		MemberPerIPPerDay:        web.MemberPerIPPerDay,
+		IPPerMinute:              ipPerMinute,
+		ClientIPHeader:           clientIPHeader,
+		AllowAnonymousPlayground: web.AllowAnonymousPlayground,
+		InternalURL:              internalURL,
+		InternalTokenEnv:         internalTokenEnv,
 		Auth: WebUIAuthSettings{
 			CheckURL:      strings.TrimSpace(auth.CheckURL),
 			Cookies:       cookies,
@@ -244,6 +305,7 @@ func (s Settings) ValidateWebUI() error {
 	for name, raw := range map[string]string{
 		"mcp_serve.webui.auth.check_url": w.Auth.CheckURL,
 		"mcp_serve.webui.login_url":      w.LoginURL,
+		"mcp_serve.webui.internal_url":   w.InternalURL,
 	} {
 		if raw == "" {
 			continue
@@ -256,6 +318,11 @@ func (s Settings) ValidateWebUI() error {
 	for _, name := range w.Auth.Cookies {
 		if strings.ContainsAny(name, "=; \t") {
 			return fmt.Errorf("mcp serve: mcp_serve.webui.auth.cookies entry %q is not a cookie name", name)
+		}
+	}
+	for _, r := range w.ClientIPHeader {
+		if !(r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+			return fmt.Errorf("mcp serve: mcp_serve.webui.client_ip_header %q is not an HTTP header name", w.ClientIPHeader)
 		}
 	}
 	return nil

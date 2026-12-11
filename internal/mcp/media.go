@@ -44,6 +44,11 @@ func mcpImageExtension(mime string) (string, bool) {
 		return ".webp", true
 	case "image/gif":
 		return ".gif", true
+	case "image/svg+xml":
+		// Render tools on the tos-ai server cannot rasterize (no rsvg/Chrome),
+		// so they return the SVG card itself; the chat page displays it in an
+		// <img>, where scripts never run.
+		return ".svg", true
 	}
 	return "", false
 }

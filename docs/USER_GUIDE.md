@@ -844,7 +844,7 @@ unless `go-agent mcp serve` runs.
 | `limits.global_per_day` | int | `200` | Persisted daily cap across all visitors; negative disables |
 | `limits.per_guest_concurrency` | int | `1` | In-flight turns per visitor; further calls fail fast with `busy` |
 | `limits.global_concurrency` | int | `2` | In-flight turns across all visitors |
-| `turn.timeout_seconds` | int | `90` | Whole-turn budget; expiry is reported as `timeout`; values below 1 take the default (a guest turn is never unbounded) |
+| `turn.timeout_seconds` | int | `240` | Whole-turn budget; expiry is reported as `timeout`; values below 1 take the default (a guest turn is never unbounded) |
 | `turn.max_iterations` | int | `10` | Model calls per turn |
 | `memory.max_messages` | int | `20` | Active window per conversation; older complete user-turns are hidden (still stored and searchable) |
 | `memory.max_chars` | int | `8000` | Character cap on the same window (content plus tool-call payloads) |
