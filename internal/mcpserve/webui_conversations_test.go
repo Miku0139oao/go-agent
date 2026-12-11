@@ -226,3 +226,132 @@ func TestWebConversationsTitleTruncation(t *testing.T) {
 		t.Fatalf("multiline title = %q, want whitespace collapsed", byID["conv_multiline"])
 	}
 }
+
+func TestWebConversationsArchiveUnarchiveAndDelete(t *testing.T) {
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI = WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	seedWebConversation(t, env, "a_aaa", "conv_one", "第一則", "user", "assistant")
+	seedWebConversation(t, env, "a_bbb", "conv_other", "別人的", "user", "assistant")
+
+	c := newJarClient(t)
+	withGuest := withCookie("go_agent_web", "aaa")
+
+	// Cross-origin PATCH and DELETE must fail closed.
+	resp, _ := webDo(t, c, "PATCH", env.ts.URL+"/api/conversations/conv_one", map[string]any{"archived": true}, func(r *http.Request) {
+		withGuest(r)
+		r.Header.Set("Origin", "https://evil.example")
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin PATCH = %d, want 403", resp.StatusCode)
+	}
+	resp, _ = webDo(t, c, "DELETE", env.ts.URL+"/api/conversations/conv_one", nil, func(r *http.Request) {
+		withGuest(r)
+		r.Header.Set("Origin", "https://evil.example")
+	})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin DELETE = %d, want 403", resp.StatusCode)
+	}
+
+	// Bad archived filter query returns 400.
+	resp, _ = webDo(t, c, "GET", env.ts.URL+"/api/conversations?archived=bogus", nil, withGuest)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad filter = %d, want 400", resp.StatusCode)
+	}
+
+	// Missing archived field on PATCH returns 400.
+	resp, _ = webDo(t, c, "PATCH", env.ts.URL+"/api/conversations/conv_one", map[string]any{}, withGuest)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing archived field = %d, want 400", resp.StatusCode)
+	}
+
+	// Foreign or missing id returns 404 on PATCH and DELETE.
+	for _, path := range []string{"/api/conversations/conv_other", "/api/conversations/conv_missing", "/api/conversations/bad!id"} {
+		resp, _ = webDo(t, c, "PATCH", env.ts.URL+path, map[string]any{"archived": true}, withGuest)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("PATCH %s = %d, want 404", path, resp.StatusCode)
+		}
+		resp, _ = webDo(t, c, "DELETE", env.ts.URL+path, nil, withGuest)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("DELETE %s = %d, want 404", path, resp.StatusCode)
+		}
+	}
+
+	// Archive owned conversation -> disappears from active list, appears in ?archived=true, readable with archived_at.
+	resp, body := webDo(t, c, "PATCH", env.ts.URL+"/api/conversations/conv_one", map[string]any{"archived": true}, withGuest)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("archive = %d %s", resp.StatusCode, body)
+	}
+	patchBody := decodeWebBody(t, body)
+	if patchBody["archived"] != true || patchBody["archived_at"] == "" {
+		t.Fatalf("archive body = %v", patchBody)
+	}
+	resp, body = webDo(t, c, "GET", env.ts.URL+"/api/conversations", nil, withGuest)
+	if len(decodeConversations(t, body)) != 0 {
+		t.Fatalf("active list after archive = %s, want empty", body)
+	}
+	resp, body = webDo(t, c, "GET", env.ts.URL+"/api/conversations?archived=true", nil, withGuest)
+	if archList := decodeConversations(t, body); len(archList) != 1 || archList[0]["id"] != "conv_one" {
+		t.Fatalf("archived list = %s, want conv_one", body)
+	}
+	resp, body = webDo(t, c, "GET", env.ts.URL+"/api/conversations/conv_one", nil, withGuest)
+	if resp.StatusCode != http.StatusOK || decodeWebBody(t, body)["archived_at"] == "" {
+		t.Fatalf("detail of archived = %d %s", resp.StatusCode, body)
+	}
+
+	// Unarchive -> back to active list.
+	resp, body = webDo(t, c, "PATCH", env.ts.URL+"/api/conversations/conv_one", map[string]any{"archived": false}, withGuest)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unarchive = %d %s", resp.StatusCode, body)
+	}
+	resp, body = webDo(t, c, "GET", env.ts.URL+"/api/conversations", nil, withGuest)
+	if actList := decodeConversations(t, body); len(actList) != 1 || actList[0]["id"] != "conv_one" {
+		t.Fatalf("active list after unarchive = %s, want conv_one", body)
+	}
+
+	// Delete -> gone from both active and archived, GET/DELETE return 404.
+	resp, body = webDo(t, c, "DELETE", env.ts.URL+"/api/conversations/conv_one", nil, withGuest)
+	if resp.StatusCode != http.StatusOK || decodeWebBody(t, body)["deleted"] != true {
+		t.Fatalf("delete = %d %s", resp.StatusCode, body)
+	}
+	resp, _ = webDo(t, c, "GET", env.ts.URL+"/api/conversations/conv_one", nil, withGuest)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("get after delete = %d, want 404", resp.StatusCode)
+	}
+	resp, _ = webDo(t, c, "DELETE", env.ts.URL+"/api/conversations/conv_one", nil, withGuest)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("second delete = %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestWebConversationReplyUnarchivesOnSuccess(t *testing.T) {
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI = WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 5}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	seedWebConversation(t, env, "a_aaa", "conv_arch_reply", "舊對話", "user", "assistant")
+	c := newJarClient(t)
+	withGuest := withCookie("go_agent_web", "aaa")
+
+	resp, _ := webDo(t, c, "PATCH", env.ts.URL+"/api/conversations/conv_arch_reply", map[string]any{"archived": true}, withGuest)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("archive = %d", resp.StatusCode)
+	}
+	// Continuing an archived conversation succeeds and moves it back to active history.
+	resp, body := webDo(t, c, "POST", env.ts.URL+"/api/ask", map[string]any{
+		"message":         "繼續討論",
+		"conversation_id": "conv_arch_reply",
+	}, withGuest)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ask = %d %s", resp.StatusCode, body)
+	}
+	resp, body = webDo(t, c, "GET", env.ts.URL+"/api/conversations", nil, withGuest)
+	if act := decodeConversations(t, body); len(act) != 1 || act[0]["id"] != "conv_arch_reply" {
+		t.Fatalf("active list after reply = %s, want conv_arch_reply unarchived", body)
+	}
+	resp, body = webDo(t, c, "GET", env.ts.URL+"/api/conversations?archived=true", nil, withGuest)
+	if len(decodeConversations(t, body)) != 0 {
+		t.Fatalf("archived list after reply = %s, want empty", body)
+	}
+}

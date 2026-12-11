@@ -455,6 +455,7 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 	// concurrency keys, which are also (client, guest)).
 	ext := id.Client + "|" + id.Guest + "|" + conv
 	resumeID := ""
+	var prevLastMsgID int64
 	sess, err := s.deps.Store.FindLatestSessionByExternalChat(ctx, SessionSource, ext)
 	switch {
 	case err == nil && sess != nil:
@@ -464,6 +465,9 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 				id.Client, id.Guest, conv, now.Sub(sess.UpdatedAt).Hours())
 		} else {
 			resumeID = sess.ID
+			if lastID, lerr := s.deps.Store.LastMessageID(ctx, sess.ID); lerr == nil {
+				prevLastMsgID = lastID
+			}
 			if terr := s.trimHistory(ctx, sess.ID); terr != nil {
 				s.logger.Printf("memory trim failed (session %s): %v", sess.ID, terr)
 			}
@@ -510,6 +514,7 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 		Images:          opts.Images,
 	})
 	if err != nil {
+		s.cleanupFailedTurn(SessionSource, ext, resumeID, prevLastMsgID)
 		switch {
 		case errors.Is(tctx.Err(), context.DeadlineExceeded):
 			s.logger.Printf("client=%s guest=%s conv=%s turn timed out after %s", id.Client, id.Guest, conv, s.deps.TurnLimits.Timeout)
@@ -520,6 +525,9 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 			s.logger.Printf("client=%s guest=%s conv=%s turn failed: %v", id.Client, id.Guest, conv, err)
 			return nil, &errorPayload{Code: "internal", Message: "the assistant failed; retry later"}
 		}
+	}
+	if resumeID != "" {
+		_ = s.deps.Store.UnarchiveExternalChat(context.WithoutCancel(ctx), SessionSource, ext)
 	}
 	reply := ""
 	tokens, toolCalls, iterations := 0, 0, 0
@@ -544,6 +552,23 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 		id.Client, opts.Kind, id.Guest, shortIPHash(opts.IPHash), conv, s.now().Sub(started).Round(time.Millisecond),
 		iterations, toolCalls, tokens, utf8.RuneCountInString(reply))
 	return &guestTurnResult{Reply: reply, ConversationID: conv, RequestsLeft: left, Tokens: tokens, ToolCalls: toolCalls, Iterations: iterations}, nil
+}
+
+// cleanupFailedTurn removes messages left behind when a guest turn fails
+// mid-execution before producing a reply, preventing duplicate user prompts on
+// retry or orphan empty sessions in history.
+func (s *Server) cleanupFailedTurn(source, externalChatID, resumeID string, prevLastMsgID int64) {
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	latest, err := s.deps.Store.FindLatestSessionByExternalChat(cleanupCtx, source, externalChatID)
+	if err != nil || latest == nil {
+		return
+	}
+	if resumeID == "" || latest.ID != resumeID {
+		_ = s.deps.Store.DeleteSession(cleanupCtx, latest.ID)
+		return
+	}
+	_, _, _ = s.deps.Store.DeleteLastTurnAfter(cleanupCtx, resumeID, prevLastMsgID)
 }
 
 // logReject records a request refused by the shared gates. The pre-identity

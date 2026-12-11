@@ -31,7 +31,7 @@ const (
 	DefaultGlobalPerDay       = 200
 	DefaultPerGuestConcurrent = 1
 	DefaultGlobalConcurrent   = 2
-	DefaultTimeoutSeconds     = 90
+	DefaultTimeoutSeconds     = 240
 	DefaultMaxIterations      = 10
 	DefaultMemoryMessages     = 20
 	DefaultMemoryChars        = 8000
