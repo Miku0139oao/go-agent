@@ -19,13 +19,17 @@ import (
 )
 
 const (
-	// Name identifies the service definition on every platform.
+	// DefaultName is the canonical service name. A custom --name derives the
+	// platform identifiers from it (see the Manager helpers), while the
+	// default keeps the historical identifiers below.
+	DefaultName = "go-agent"
+	// Name identifies the default service definition on Windows.
 	Name = "go-agent-gateway"
-	// Label is the launchd job label.
+	// Label is the default launchd job label.
 	Label = "com.go-agent.gateway"
-	// SystemdUnit is the systemd --user unit filename.
+	// SystemdUnit is the default systemd --user unit filename.
 	SystemdUnit = "go-agent.service"
-	// WindowsTaskName is the Scheduled Task name.
+	// WindowsTaskName is the default Scheduled Task name.
 	WindowsTaskName = "go-agent-gateway"
 )
 
@@ -46,6 +50,13 @@ type Options struct {
 	// StateDir holds the generated Windows task definition and launcher.
 	StateDir string
 	Run      CommandRunner
+	// Name names the service definition; empty means DefaultName. The default
+	// keeps the historical go-agent.service / com.go-agent.gateway /
+	// go-agent-gateway identifiers; a custom name derives all three from it.
+	Name string
+	// Args is the command tail the service runs; empty means "gateway start".
+	// `mcp serve`, for example, runs the guest MCP server as its own service.
+	Args string
 }
 
 // Status describes the installed service.
@@ -63,6 +74,8 @@ type Manager struct {
 	exe          string
 	home         string
 	workDir      string
+	name         string
+	args         []string
 	systemdDir   string
 	launchAgents string
 	stateDir     string
@@ -70,18 +83,21 @@ type Manager struct {
 }
 
 // New builds a Manager. It never fails: missing values are filled from the
-// environment, and Install/Status report platform problems.
+// environment, and Install/Status report platform problems. A service name is
+// sanitized to [a-z0-9.-] so it is safe to embed in unit/plist/task names.
 func New(opts Options) *Manager {
 	m := &Manager{
 		goos:         opts.GOOS,
 		exe:          opts.Executable,
 		home:         opts.Home,
 		workDir:      opts.WorkDir,
+		name:         sanitizeServiceName(opts.Name),
 		systemdDir:   opts.SystemdUnitDir,
 		launchAgents: opts.LaunchAgentsDir,
 		stateDir:     opts.StateDir,
 		run:          opts.Run,
 	}
+	m.args = splitServiceArgs(opts.Args)
 	if m.goos == "" {
 		m.goos = runtime.GOOS
 	}
@@ -116,6 +132,171 @@ func New(opts Options) *Manager {
 
 // Platform reports the target operating system.
 func (m *Manager) Platform() string { return m.goos }
+
+// splitServiceArgs parses Options.Args, defaulting to "gateway start". A
+// malformed string (unterminated quote) falls back to whitespace splitting:
+// New never fails, and the CLI validates with ParseArgs before calling it.
+func splitServiceArgs(s string) []string {
+	args, err := ParseArgs(s)
+	if err != nil || len(args) == 0 {
+		args = strings.Fields(s)
+	}
+	if len(args) == 0 {
+		args = []string{"gateway", "start"}
+	}
+	return args
+}
+
+// ParseArgs splits a service argument string the way a shell would for the
+// common cases: whitespace separates words, single quotes are literal, double
+// quotes group (with \" and \\ escapes), and a backslash outside quotes
+// escapes the next character. --args uses it so one argument may contain
+// spaces (for example a prompt or path) without being split apart.
+func ParseArgs(s string) ([]string, error) {
+	var (
+		args    []string
+		current strings.Builder
+		has     bool // true once any part of the token exists (even if empty)
+		quote   rune // 0, '\'' or '"'
+		escape  bool
+	)
+	flush := func() {
+		if has {
+			args = append(args, current.String())
+			current.Reset()
+			has = false
+		}
+	}
+	for _, r := range s {
+		switch quote {
+		case '\'':
+			if r == '\'' {
+				quote = 0
+			} else {
+				current.WriteRune(r)
+			}
+			has = true
+		case '"':
+			switch {
+			case escape:
+				// Inside double quotes only \" and \\ are escapes; any other
+				// backslash stays literal.
+				if r != '"' && r != '\\' {
+					current.WriteRune('\\')
+				}
+				current.WriteRune(r)
+				escape = false
+			case r == '"':
+				quote = 0
+			case r == '\\':
+				escape = true
+			default:
+				current.WriteRune(r)
+			}
+			has = true
+		default:
+			switch {
+			case escape:
+				current.WriteRune(r)
+				escape = false
+				has = true
+			case r == ' ' || r == '\t' || r == '\n' || r == '\r':
+				flush()
+			case r == '\'':
+				quote = '\''
+				has = true
+			case r == '"':
+				quote = '"'
+				has = true
+			case r == '\\':
+				escape = true
+				has = true
+			default:
+				current.WriteRune(r)
+				has = true
+			}
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated %c quote", quote)
+	}
+	if escape {
+		return nil, fmt.Errorf("trailing backslash")
+	}
+	flush()
+	return args, nil
+}
+
+// sanitizeServiceName reduces a user-supplied service name to the character
+// set safe for unit, plist and Scheduled Task identifiers.
+func sanitizeServiceName(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-.")
+	if out == "" {
+		return DefaultName
+	}
+	return out
+}
+
+// NormalizeServiceName applies the same sanitization New applies, so a CLI can
+// decide whether a user-supplied name resolves to the default definition.
+func NormalizeServiceName(name string) string { return sanitizeServiceName(name) }
+
+// isDefaultName reports whether the historical default identifiers apply.
+func (m *Manager) isDefaultName() bool { return m.name == "" || m.name == DefaultName }
+
+// ServiceName reports the configured service name (default "go-agent").
+func (m *Manager) ServiceName() string {
+	if m.isDefaultName() {
+		return DefaultName
+	}
+	return m.name
+}
+
+// systemdUnitName is the systemd --user unit filename for this service.
+func (m *Manager) systemdUnitName() string {
+	if m.isDefaultName() {
+		return SystemdUnit
+	}
+	return m.name + ".service"
+}
+
+// launchdLabel is the launchd job label for this service.
+func (m *Manager) launchdLabel() string {
+	if m.isDefaultName() {
+		return Label
+	}
+	return "com.go-agent." + m.name
+}
+
+// windowsTaskName is the Scheduled Task name for this service.
+func (m *Manager) windowsTaskName() string {
+	if m.isDefaultName() {
+		return WindowsTaskName
+	}
+	return m.name
+}
+
+// commandArgs returns the command tail the service runs (default
+// "gateway start").
+func (m *Manager) commandArgs() []string { return m.args }
+
+// description names the service in generated platform definitions.
+func (m *Manager) description() string {
+	if m.isDefaultName() {
+		return "go-agent gateway (WhatsApp/Discord + cron)"
+	}
+	return "go-agent service (" + m.name + ")"
+}
 
 // Install writes the platform definition, registers it, and starts the
 // gateway. It returns a short human-readable report.

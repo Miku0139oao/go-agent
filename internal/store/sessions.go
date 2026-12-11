@@ -468,6 +468,49 @@ func (s *Store) GetAllMessages(ctx context.Context, sessionID string) ([]*Messag
 		 ORDER BY seq ASC, id ASC`, sessionID)
 }
 
+// MarkMessagesCompressed marks the given messages compressed without inserting
+// a summary. GetActiveMessages hides compressed rows, so this caps the history
+// the model sees while the rows and their FTS entries stay in the database
+// (same semantics as agent compression). Used by the guest MCP server to bound
+// conversation memory; no-op for an empty id list.
+func (s *Store) MarkMessagesCompressed(ctx context.Context, sessionID string, ids []int64) (int64, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	if s == nil || s.db == nil {
+		return 0, errors.New("store: mark messages compressed: database is not open")
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return 0, errors.New("store: mark messages compressed: session id is required")
+	}
+	var total int64
+	for start := 0; start < len(ids); start += 500 {
+		end := start + 500
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, sessionID)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		res, err := s.db.ExecContext(ctx,
+			`UPDATE messages SET is_compressed = 1
+			 WHERE session_id = ? AND COALESCE(is_compressed, 0) = 0
+			   AND id IN (`+placeholders(len(chunk))+`)`, args...)
+		if err != nil {
+			return total, fmt.Errorf("store: mark messages compressed: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, fmt.Errorf("store: mark messages compressed: %w", err)
+		}
+		total += n
+	}
+	return total, nil
+}
+
 func (s *Store) queryMessages(ctx context.Context, query string, args ...any) ([]*Message, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {

@@ -397,3 +397,200 @@ func TestRunCommandReportsOutput(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestDefaultServiceIdentifiersUnchanged(t *testing.T) {
+	m := testManager(t, "linux", (&fakeRunner{}).run)
+	if got := m.ServiceName(); got != DefaultName {
+		t.Fatalf("ServiceName = %q, want %q", got, DefaultName)
+	}
+	if got := m.systemdUnitName(); got != SystemdUnit {
+		t.Fatalf("systemdUnitName = %q, want %q", got, SystemdUnit)
+	}
+	if got := m.launchdLabel(); got != Label {
+		t.Fatalf("launchdLabel = %q, want %q", got, Label)
+	}
+	if got := m.windowsTaskName(); got != WindowsTaskName {
+		t.Fatalf("windowsTaskName = %q, want %q", got, WindowsTaskName)
+	}
+	if got := strings.Join(m.commandArgs(), " "); got != "gateway start" {
+		t.Fatalf("commandArgs = %q, want %q", got, "gateway start")
+	}
+}
+
+func TestCustomServiceNameAndArgs(t *testing.T) {
+	dir := t.TempDir()
+	m := New(Options{
+		GOOS:            "linux",
+		Name:            "Go Agent MCP!",
+		Args:            "mcp serve",
+		Executable:      filepath.Join(dir, "bin", "go-agent"),
+		Home:            filepath.Join(dir, "home"),
+		WorkDir:         filepath.Join(dir, "work"),
+		SystemdUnitDir:  filepath.Join(dir, "systemd"),
+		LaunchAgentsDir: filepath.Join(dir, "LaunchAgents"),
+		StateDir:        filepath.Join(dir, "service"),
+		Run:             (&fakeRunner{}).run,
+	})
+	if got := m.ServiceName(); got != "go-agent-mcp" {
+		t.Fatalf("ServiceName = %q, want go-agent-mcp", got)
+	}
+	if got := m.systemdUnitName(); got != "go-agent-mcp.service" {
+		t.Fatalf("systemdUnitName = %q", got)
+	}
+	if got := m.launchdLabel(); got != "com.go-agent.go-agent-mcp" {
+		t.Fatalf("launchdLabel = %q", got)
+	}
+	if got := m.windowsTaskName(); got != "go-agent-mcp" {
+		t.Fatalf("windowsTaskName = %q", got)
+	}
+	if got := strings.Join(m.commandArgs(), " "); got != "mcp serve" {
+		t.Fatalf("commandArgs = %q", got)
+	}
+	unit := m.systemdUnit()
+	if !strings.Contains(unit, "mcp serve") || strings.Contains(unit, "gateway start") {
+		t.Fatalf("unit does not run the configured args:\n%s", unit)
+	}
+	if want := filepath.Join(m.systemdDir, "go-agent-mcp.service"); m.systemdUnitPath() != want {
+		t.Fatalf("systemdUnitPath = %q, want %q", m.systemdUnitPath(), want)
+	}
+
+	// A name that sanitizes to nothing falls back to the historical default.
+	fallback := New(Options{GOOS: "linux", Name: "!!!", Args: "mcp serve"})
+	if got := fallback.ServiceName(); got != DefaultName {
+		t.Fatalf("fallback ServiceName = %q, want %q", got, DefaultName)
+	}
+	if got := fallback.systemdUnitName(); got != SystemdUnit {
+		t.Fatalf("fallback systemd unit = %q, want %q", got, SystemdUnit)
+	}
+}
+
+func TestParseArgs(t *testing.T) {
+	cases := []struct {
+		in   string
+		want []string
+	}{
+		{"", nil},
+		{"   ", nil},
+		{"mcp serve", []string{"mcp", "serve"}},
+		{`mcp serve --prompt 'a b'`, []string{"mcp", "serve", "--prompt", "a b"}},
+		{`x "quoted \"inner\" tail"`, []string{"x", `quoted "inner" tail`}},
+		{`a\ b`, []string{"a b"}},
+		{`'' ""`, []string{"", ""}},
+		{`100% $HOME`, []string{"100%", "$HOME"}},
+		{`say "back\\slash"`, []string{"say", `back\slash`}},
+		{`say "back\slash"`, []string{"say", `back\slash`}},
+		{`mixed 'one two'three`, []string{"mixed", "one twothree"}},
+	}
+	for _, tc := range cases {
+		got, err := ParseArgs(tc.in)
+		if err != nil {
+			t.Fatalf("ParseArgs(%q): %v", tc.in, err)
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("ParseArgs(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("ParseArgs(%q)[%d] = %q, want %q", tc.in, i, got[i], tc.want[i])
+			}
+		}
+	}
+	for _, bad := range []string{`'oops`, `"oops`, `trailing\`} {
+		if _, err := ParseArgs(bad); err == nil {
+			t.Fatalf("ParseArgs(%q) accepted a malformed string", bad)
+		}
+	}
+}
+
+func TestSystemdExecArg(t *testing.T) {
+	cases := map[string]string{
+		"gateway":    "gateway",
+		"100%":       "100%%",
+		"$HOME":      "$$HOME",
+		"a b":        `"a b"`,
+		`say "hi"`:   `"say \"hi\""`,
+		`back\slash`: `"back\\slash"`,
+		"":           `""`,
+		"a;b":        `"a;b"`,
+		"tab\there":  `"tab\there"`,
+	}
+	for in, want := range cases {
+		if got := systemdExecArg(in); got != want {
+			t.Fatalf("systemdExecArg(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	// The default unit must stay byte-identical for the default args.
+	m := testManager(t, "linux", (&fakeRunner{}).run)
+	unit := m.systemdUnit()
+	if !strings.Contains(unit, "ExecStart="+systemdExecArg(m.exe)+" gateway start\n") {
+		t.Fatalf("default unit ExecStart changed:\n%s", unit)
+	}
+}
+
+func TestWindowsArg(t *testing.T) {
+	cases := map[string]string{
+		"gateway": "gateway",
+		"100%":    "100%%",
+		"a b":     `"a b"`,
+		`a"b`:     `"a\"b"`,
+		"a&b":     `"a&b"`,
+		`dir\`:    `dir\`,
+		`x y\`:    `"x y\\"`,
+		`x\ y`:    `"x\ y"`,
+		"":        `""`,
+	}
+	for in, want := range cases {
+		if got := windowsArg(in); got != want {
+			t.Fatalf("windowsArg(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestWindowsCmdQuotesEachArg(t *testing.T) {
+	dir := t.TempDir()
+	m := New(Options{
+		GOOS:       "windows",
+		Args:       `mcp serve --greeting "hello world" --pct 50%`,
+		Executable: `C:\Program Files\go-agent\go-agent.exe`,
+		Home:       filepath.Join(dir, "home"),
+		WorkDir:    filepath.Join(dir, "work"),
+		StateDir:   filepath.Join(dir, "service"),
+		Run:        (&fakeRunner{}).run,
+	})
+	cmd := m.windowsCmd()
+	wantLine := `"C:\Program Files\go-agent\go-agent.exe" mcp serve --greeting "hello world" --pct 50%%` + "\r\n"
+	if !strings.Contains(cmd, wantLine) {
+		t.Fatalf("windowsCmd does not quote the args:\n%s\nwant line: %s", cmd, wantLine)
+	}
+}
+
+func TestWindowsLaunchRejectsUnsafeArgs(t *testing.T) {
+	dir := t.TempDir()
+	base := func(args string) *Manager {
+		return New(Options{
+			GOOS:       "windows",
+			Args:       args,
+			Executable: filepath.Join(dir, "go-agent.exe"),
+			Home:       filepath.Join(dir, "home"),
+			WorkDir:    filepath.Join(dir, "work"),
+			StateDir:   filepath.Join(dir, "service"),
+			Run:        (&fakeRunner{}).run,
+		})
+	}
+	if err := base(`mcp serve`).windowsLaunchError(); err != nil {
+		t.Fatalf("plain args refused: %v", err)
+	}
+	if err := base(`mcp serve --x 'say "hi"'`).windowsLaunchError(); err == nil {
+		t.Fatal("an argument with a double quote was accepted")
+	}
+	if err := base("mcp serve --x 'line1\nline2'").windowsLaunchError(); err == nil {
+		t.Fatal("an argument with a newline was accepted")
+	}
+
+	// The launcher disables delayed expansion so `!` stays literal.
+	cmd := base(`mcp serve`).windowsCmd()
+	if !strings.Contains(cmd, "setlocal DisableDelayedExpansion") {
+		t.Fatalf("launcher does not disable delayed expansion:\n%s", cmd)
+	}
+}

@@ -811,6 +811,19 @@ var schemaStatements = []string{
 		updated_at      DATETIME NOT NULL,
 		PRIMARY KEY (platform, chat_id)
 	)`,
+	// mcp_quota counts guest MCP requests per caller, guest and UTC day. Rows
+	// are durable so a restart never resets a daily allowance; the day index
+	// serves the global daily sum.
+	`CREATE TABLE IF NOT EXISTS mcp_quota (
+		client     TEXT NOT NULL,
+		guest_id   TEXT NOT NULL,
+		day        TEXT NOT NULL,
+		requests   INTEGER NOT NULL DEFAULT 0,
+		tokens     INTEGER NOT NULL DEFAULT 0,
+		updated_at DATETIME NOT NULL,
+		PRIMARY KEY (client, guest_id, day)
+	)`,
+	`CREATE INDEX IF NOT EXISTS idx_mcp_quota_day ON mcp_quota(day)`,
 }
 
 // postMigrationStatements create indexes over columns added by the additive
