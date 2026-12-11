@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -134,6 +135,100 @@ func (s *Server) mountWebUI(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/ask", s.handleWebAsk)
 	mux.HandleFunc("GET /api/tools", s.handleWebTools)
 	mux.HandleFunc("POST /api/tool", s.handleWebTool)
+}
+
+// webRequestIP extracts the client address the trusted front proxy reported.
+// The web API listens on loopback behind the integrating site's proxy, which
+// overwrites X-Forwarded-For with the real client address, so a direct
+// external connection cannot spoof it.
+func webRequestIP(r *http.Request) string {
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		if i := strings.IndexByte(xff, ','); i >= 0 {
+			xff = xff[:i]
+		}
+		if ip := strings.TrimSpace(xff); ip != "" {
+			return ip
+		}
+	}
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// webIPQuotaKey hashes a client address for quota accounting: the store needs
+// a stable per-address key without accumulating raw addresses.
+func webIPQuotaKey(ip string) string {
+	sum := sha256.Sum256([]byte("webui-ip:" + ip))
+	return hex.EncodeToString(sum[:16])
+}
+
+// reserveWebIPQuota charges one request against the per-IP daily cap. The cap
+// is keyed by the client address only, so clearing the anonymous cookie or
+// minting fresh accounts cannot reset it. A cap of 0 disables the check.
+func (s *Server) reserveWebIPQuota(r *http.Request, loggedIn bool) *errorPayload {
+	limit := s.deps.WebUI.AnonymousPerIPPerDay
+	client := "webui-ip-anon"
+	if loggedIn {
+		limit = s.deps.WebUI.MemberPerIPPerDay
+		client = "webui-ip-member"
+	}
+	if limit <= 0 {
+		return nil
+	}
+	key := webIPQuotaKey(webRequestIP(r))
+	day := s.now().UTC().Format("2006-01-02")
+	resv, err := s.deps.Store.ReserveMCPQuota(r.Context(), client, key, day, limit, 0)
+	if err != nil {
+		s.logger.Printf("webui: ip quota reserve failed: %v", err)
+		return &errorPayload{Code: "internal", Message: "the assistant is temporarily unavailable"}
+	}
+	if !resv.Allowed {
+		short := key
+		if len(short) > 12 {
+			short = short[:12]
+		}
+		s.logger.Printf("webui: ip quota exceeded client=%s ipkey=%s", client, short)
+		return &errorPayload{Code: "quota_exceeded", Message: "this address has reached today's question limit"}
+	}
+	return nil
+}
+
+// webStatusLabel maps a tool call to a fixed, user-safe progress label. The
+// page renders it next to the spinner while the turn runs; unknown tools get
+// a generic label so tool names, arguments and results never reach the
+// browser.
+func webStatusLabel(name string) string {
+	switch {
+	case strings.Contains(name, "tos_checkup"):
+		return "正在查詢背包資料…"
+	case strings.Contains(name, "tos_search"):
+		return "正在查詢卡牌與攻略…"
+	case strings.Contains(name, "tos_get_card"):
+		return "正在查閱卡片資料…"
+	case strings.Contains(name, "tos_get_skill"):
+		return "正在查閱技能資料…"
+	case strings.Contains(name, "tos_get_stage"), strings.Contains(name, "tos_list_stages"):
+		return "正在查閱關卡資料…"
+	case strings.Contains(name, "tos_enemy_skills"):
+		return "正在查詢敵人技能…"
+	case strings.Contains(name, "tos_counters"):
+		return "正在尋找解盾方法…"
+	case strings.Contains(name, "tos_find_cards_by_tag"):
+		return "正在篩選卡片…"
+	case strings.Contains(name, "tos_extreme_rank"):
+		return "正在查詢排行榜…"
+	case strings.Contains(name, "tos_forum_search"), strings.Contains(name, "tos_forum_get"):
+		return "正在查閱論壇心得…"
+	case strings.Contains(name, "tos_team_skill"):
+		return "正在查詢隊伍技…"
+	case strings.Contains(name, "tos_terms"):
+		return "正在查詢名詞…"
+	case strings.Contains(name, "tos_recall"):
+		return "正在回想先前對話…"
+	default:
+		return "正在查資料…"
+	}
 }
 
 // setWebHeaders applies the API's security policy. Responses carry only JSON
@@ -827,6 +922,14 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	// next request (which then dies at the quota reservation). Disconnects are
 	// still detected via EOF; the turn keeps its own TurnLimits.Timeout.
 	clearReadDeadline(w)
+	// Charge the per-address daily cap before any turn work: the per-visitor
+	// quota below is keyed by a cookie the visitor mints for themselves, so a
+	// rotating cookie would otherwise reset the daily limit (and the LLM bill
+	// behind it) on every request.
+	if fault := s.reserveWebIPQuota(r, sess.LoggedIn); fault != nil {
+		writeJSONError(w, webStatus(fault.Code), *fault)
+		return
+	}
 	id := Identity{Client: WebUIClient, Guest: sess.Guest}
 	conv := strings.TrimSpace(in.ConversationID)
 	if in.NewConversation {
@@ -867,16 +970,26 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	var sink agent.EventSink
 	if stream {
 		sink = func(ev agent.Event) {
-			// Assistant text only: reasoning traces and tool traffic never
-			// leave the server, matching the guest_ask contract.
-			if ev.Type == agent.EventTextDelta && ev.Text != "" {
-				sw.event("delta", map[string]string{"t": ev.Text})
+			// Assistant text plus fixed progress labels only: reasoning traces,
+			// tool names, arguments and results never leave the server, matching
+			// the guest_ask contract.
+			switch ev.Type {
+			case agent.EventTextDelta:
+				if ev.Text != "" {
+					sw.event("delta", map[string]string{"t": ev.Text})
+				}
+			case agent.EventToolStart:
+				sw.event("status", map[string]string{"t": webStatusLabel(ev.ToolName)})
 			}
 		}
 		// Commit the stream before the turn so keepalives cover the wait for
 		// the first token; a quiet stream past a proxy's idle timeout would be
 		// cut. Failures from here on arrive as an SSE error event.
 		sw.open()
+		// A turn can spend many seconds in model calls and tool round trips
+		// before the first text token; tell the page what is happening so the
+		// spinner never sits silent.
+		sw.event("status", map[string]string{"t": "正在思考…"})
 	}
 	res, fault := s.runGuestTurn(r.Context(), r.Context(), id, strings.TrimSpace(in.Message), conv, guestTurnOptions{
 		Sink:            sink,

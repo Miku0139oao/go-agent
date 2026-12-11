@@ -81,7 +81,12 @@ type WebUISettings struct {
 	AllowAnonymous  bool
 	AnonymousPerDay int
 	MemberPerDay    int
-	Auth            WebUIAuthSettings
+	// AnonymousPerIPPerDay and MemberPerIPPerDay cap requests per client IP
+	// per UTC day, independent of the visitor cookie and of accounts; 0
+	// disables the cap.
+	AnonymousPerIPPerDay int
+	MemberPerIPPerDay    int
+	Auth                 WebUIAuthSettings
 }
 
 // WebUIAuthSettings verifies the integrating site's session cookie by
@@ -185,11 +190,13 @@ func SettingsFrom(c config.MCPServeConfig) Settings {
 		anonPerDay = DefaultWebUIAnonymousPerDay
 	}
 	s.WebUI = WebUISettings{
-		Enabled:         web.Enabled,
-		LoginURL:        strings.TrimSpace(web.LoginURL),
-		AllowAnonymous:  web.AllowAnonymous,
-		AnonymousPerDay: anonPerDay,
-		MemberPerDay:    web.MemberPerDay,
+		Enabled:              web.Enabled,
+		LoginURL:             strings.TrimSpace(web.LoginURL),
+		AllowAnonymous:       web.AllowAnonymous,
+		AnonymousPerDay:      anonPerDay,
+		MemberPerDay:         web.MemberPerDay,
+		AnonymousPerIPPerDay: web.AnonymousPerIPPerDay,
+		MemberPerIPPerDay:    web.MemberPerIPPerDay,
 		Auth: WebUIAuthSettings{
 			CheckURL:      strings.TrimSpace(auth.CheckURL),
 			Cookies:       cookies,
