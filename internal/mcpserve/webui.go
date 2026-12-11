@@ -14,6 +14,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"os"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -64,16 +65,27 @@ const (
 	// live inside runGuestTurn and cannot protect this step: anonymous visitors
 	// mint their own go_agent_web cookie, so rotating it bypasses any
 	// cookie-keyed gate. Body parsing is therefore bounded globally, before the
-	// turn's own policy runs.
+	// turn's own policy runs. Only bodies that declare more than
+	// webAskSmallBody bytes take a slot: ordinary text asks skip the queue so
+	// a handful of stalled uploads can never crowd them out.
 	webAskParseConcurrency = 4
-	// webAskParseWait bounds how long a request queues for a parse slot. Parses
-	// are short; waiting longer only piles connections up behind a flood.
+	// webAskSmallBody is the largest declared body (Content-Length) that is
+	// parsed without a slot. A 4000-rune message plus conversation metadata is
+	// far below this; an undeclared (chunked) body is treated as large.
+	webAskSmallBody = 64 << 10
+	// webAskParseWait bounds how long a large body queues for a parse slot.
+	// Uploads that cannot start within this window fail fast so connections do
+	// not pile up behind a flood.
 	webAskParseWait = 10 * time.Second
-	// webAskReadTimeout is the read deadline for one /api/ask request. The
+	// webAskReadTimeout and webAskReadIdle govern slot-holding uploads. The
 	// server's 30 s default (ReadTimeout) covers 16 MiB only at ~4-5 Mbps, so
-	// uploads from slow connections would be cut mid-body; this route extends
-	// its own deadline instead of weakening the default for every endpoint.
-	webAskReadTimeout = 2 * time.Minute
+	// these requests extend their own deadline instead of weakening the default
+	// for every endpoint. The deadline is pushed forward on every read that
+	// makes progress, but never past the absolute cap, so a stalled client
+	// frees its parse slot within webAskReadIdle while a slow but progressing
+	// upload can still reach the full 16 MiB.
+	webAskReadTimeout = 3 * time.Minute
+	webAskReadIdle    = 20 * time.Second
 	// webToolOutputLimit caps one playground tool result shown to the page.
 	webToolOutputLimit = 256 << 10
 	// webTokenCacheSkew stops using a cached per-user credential this long
@@ -630,6 +642,10 @@ func (l *webImageList) UnmarshalJSON(b []byte) error {
 	if err != nil {
 		return err
 	}
+	if tok == nil { // JSON null, e.g. a page serializing an absent attachment list
+		*l = nil
+		return nil
+	}
 	if d, ok := tok.(json.Delim); !ok || d != '[' {
 		return errors.New("images must be an array")
 	}
@@ -673,10 +689,14 @@ func readWebAsk(w http.ResponseWriter, r *http.Request) (*webAskInput, *errorPay
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
+		switch {
+		case errors.As(err, &maxErr):
 			return nil, tooLarge
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			return nil, &errorPayload{Code: "body_timeout", Message: "the upload did not finish in time; retry on a faster connection"}
+		default:
+			return nil, badBody
 		}
-		return nil, badBody
 	}
 	var in webAskInput
 	if err := json.Unmarshal(body, &in); err != nil {
@@ -686,6 +706,77 @@ func readWebAsk(w http.ResponseWriter, r *http.Request) (*webAskInput, *errorPay
 		return nil, badBody
 	}
 	return &in, nil
+}
+
+// webAskDeadlineReader pushes the connection's read deadline forward whenever
+// the client delivers bytes, never past hard. A stalled upload therefore hits
+// the idle deadline and frees its parse slot; a slow but progressing one may
+// use the whole absolute budget.
+type webAskDeadlineReader struct {
+	body        io.Reader
+	setDeadline func(time.Time) error
+	idle        time.Duration
+	hard        time.Time
+}
+
+func (d *webAskDeadlineReader) Read(p []byte) (int, error) {
+	n, err := d.body.Read(p)
+	if n > 0 && d.setDeadline != nil {
+		next := time.Now().Add(d.idle)
+		if d.hard.Before(next) {
+			next = d.hard
+		}
+		_ = d.setDeadline(next)
+	}
+	return n, err
+}
+
+func (d *webAskDeadlineReader) Close() error {
+	if c, ok := d.body.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+// parseWebAsk reads and decodes one /api/ask body and its images. Bodies that
+// declare more than webAskSmallBody bytes (or declare no length) parse under a
+// global slot, so upload floods cannot force unbounded reads and decodes while
+// ordinary text asks never wait behind them. The slot is released by defer, so
+// every error and panic path frees it exactly once.
+func (s *Server) parseWebAsk(w http.ResponseWriter, r *http.Request) (*webAskInput, []llm.ImagePart, *errorPayload) {
+	if r.ContentLength < 0 || r.ContentLength > webAskSmallBody {
+		if !s.acquireWebAskParse(r.Context()) {
+			return nil, nil, &errorPayload{Code: "busy", Message: "too many uploads are being processed; retry shortly", RetryAfter: 2}
+		}
+		defer s.releaseWebAskParse()
+		// Only slot-holding requests get the extended deadline; small asks keep
+		// the server's short default. Best effort: recorders and wrappers
+		// without deadline support report ErrNotSupported, and the server's own
+		// timeout still applies.
+		rc := http.NewResponseController(w)
+		hard := time.Now().Add(webAskReadTimeout)
+		first := time.Now().Add(webAskReadIdle)
+		if hard.Before(first) {
+			first = hard
+		}
+		if err := rc.SetReadDeadline(first); err == nil {
+			r.Body = &webAskDeadlineReader{
+				body:        r.Body,
+				setDeadline: rc.SetReadDeadline,
+				idle:        webAskReadIdle,
+				hard:        hard,
+			}
+		}
+	}
+	in, fault := readWebAsk(w, r)
+	if fault != nil {
+		return nil, nil, fault
+	}
+	images, fault := decodeWebImages(in.Images)
+	if fault != nil {
+		return nil, nil, fault
+	}
+	return in, images, nil
 }
 
 func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
@@ -708,30 +799,9 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Image uploads can outlast the server's default 30 s read timeout (16 MiB
-	// at ~1 Mbps takes over two minutes), so this route extends its own read
-	// deadline; every other endpoint keeps the short default. Best effort:
-	// plain recorders and wrappers without deadline support report
-	// ErrNotSupported, and the server's own timeout still applies.
-	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(webAskReadTimeout))
-	// Parse under a global slot so a flood of image uploads cannot force
-	// unbounded body reads and base64 decodes. The per-visitor gates run later
-	// inside runGuestTurn; they cannot cover this step because anonymous
-	// visitors can rotate the client-supplied go_agent_web cookie.
-	if !s.acquireWebAskParse(r.Context()) {
-		writeJSONError(w, http.StatusServiceUnavailable, errorPayload{Code: "busy", Message: "too many uploads are being processed; retry shortly", RetryAfter: 2})
-		return
-	}
-	in, parseFault := readWebAsk(w, r)
+	in, images, parseFault := s.parseWebAsk(w, r)
 	if parseFault != nil {
-		s.releaseWebAskParse()
 		writeJSONError(w, webStatus(parseFault.Code), *parseFault)
-		return
-	}
-	images, imgFault := decodeWebImages(in.Images)
-	s.releaseWebAskParse()
-	if imgFault != nil {
-		writeJSONError(w, webStatus(imgFault.Code), *imgFault)
 		return
 	}
 	id := Identity{Client: WebUIClient, Guest: sess.Guest}
@@ -997,6 +1067,8 @@ func webStatus(code string) int {
 		return http.StatusBadRequest
 	case "body_too_large":
 		return http.StatusRequestEntityTooLarge
+	case "body_timeout":
+		return http.StatusRequestTimeout
 	case "rate_limited", "quota_exceeded":
 		return http.StatusTooManyRequests
 	case "busy":

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1028,6 +1029,12 @@ func TestWebUIAskImages(t *testing.T) {
 	for i := range manyEmpty {
 		manyEmpty[i] = map[string]any{}
 	}
+
+	// images:null (a page serializing an absent attachment list) is a text ask.
+	resp, out = ask(map[string]any{"message": "no attachments", "images": nil})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("null images = %d %v", resp.StatusCode, out)
+	}
 	for _, tc := range []struct {
 		name   string
 		images []map[string]any
@@ -1080,6 +1087,37 @@ func TestWebUIAskImages(t *testing.T) {
 	}
 }
 
+func TestParseWebAskSmallBodyBypassesSlots(t *testing.T) {
+	srv := &Server{webAskSlots: make(chan struct{}, webAskParseConcurrency)}
+	for i := 0; i < webAskParseConcurrency; i++ {
+		srv.webAskSlots <- struct{}{}
+	}
+
+	// A body whose declared length is small parses without a slot even when
+	// every upload slot is taken: a flood of stalled uploads must not crowd
+	// ordinary text asks out.
+	small := `{"message":"hi"}`
+	req := httptest.NewRequest("POST", "/api/ask", strings.NewReader(small))
+	req.ContentLength = int64(len(small))
+	in, images, fault := srv.parseWebAsk(httptest.NewRecorder(), req)
+	if fault != nil || in == nil || in.Message != "hi" || len(images) != 0 {
+		t.Fatalf("small body with full slots = %+v %+v %+v", in, images, fault)
+	}
+
+	// A large body with no free slot fails fast as busy instead of waiting.
+	large := `{"message":"` + strings.Repeat("a", webAskSmallBody) + `"}`
+	req = httptest.NewRequest("POST", "/api/ask", strings.NewReader(large))
+	req.ContentLength = int64(len(large))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, fault := srv.parseWebAsk(httptest.NewRecorder(), req.WithContext(ctx)); fault == nil || fault.Code != "busy" {
+		t.Fatalf("large body with full slots = %+v", fault)
+	}
+	if got := len(srv.webAskSlots); got != webAskParseConcurrency {
+		t.Fatalf("busy path leaked a parse slot: %d/%d held", got, webAskParseConcurrency)
+	}
+}
+
 func TestReadWebAskBodyLimits(t *testing.T) {
 	// A declared length over the cap is refused before the body is read. The
 	// actual body here is tiny; only the declared length is over the limit.
@@ -1102,7 +1140,19 @@ func TestReadWebAskBodyLimits(t *testing.T) {
 	if _, fault := readWebAsk(rec, req); fault == nil || fault.Code != "body_too_large" {
 		t.Fatalf("chunked oversize fault = %+v", fault)
 	}
+
+	// A read deadline expiring mid-upload is reported as a timeout, not as
+	// malformed JSON.
+	req = httptest.NewRequest("POST", "/api/ask", timeoutReader{})
+	req.ContentLength = 1024
+	if _, fault := readWebAsk(httptest.NewRecorder(), req); fault == nil || fault.Code != "body_timeout" {
+		t.Fatalf("timeout fault = %+v", fault)
+	}
 }
+
+type timeoutReader struct{}
+
+func (timeoutReader) Read([]byte) (int, error) { return 0, os.ErrDeadlineExceeded }
 
 func TestNewWebUIValidation(t *testing.T) {
 	st, err := store.Open(":memory:")
