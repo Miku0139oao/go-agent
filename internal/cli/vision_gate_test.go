@@ -50,7 +50,7 @@ func TestVisionAnalyzeHonorsBudgetPause(t *testing.T) {
 
 	provider := &countingProvider{}
 	registry, _, _, err := rt.BuildRegistry(workDir, provider, "stub-model", rt.ApprovalGuard(""),
-		func() string { return "sess-vision" }, nil, nil, false)
+		func() string { return "sess-vision" }, nil, nil, false, false)
 	if err != nil {
 		t.Fatalf("BuildRegistry: %v", err)
 	}

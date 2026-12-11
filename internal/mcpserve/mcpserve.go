@@ -12,8 +12,10 @@
 package mcpserve
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strings"
 	"time"
 
@@ -35,6 +37,12 @@ const (
 	DefaultMemoryChars        = 8000
 	DefaultMemoryIdleHours    = 24
 	DefaultMaxMessageChars    = 4000
+	// DefaultWebUICacheSeconds caches a successful identity-only session check
+	// so every message does not pay an extra round trip to the site.
+	DefaultWebUICacheSeconds = 60
+	// DefaultWebUIAnonymousPerDay is the default daily message quota for
+	// anonymous web UI visitors: barely enough to try the page.
+	DefaultWebUIAnonymousPerDay = 3
 )
 
 // Limits bounds guest usage. A negative day/minute value disables that
@@ -64,6 +72,35 @@ type MemoryLimits struct {
 	IdleReset   time.Duration
 }
 
+// WebUISettings is the normalized browser-UI API configuration. The API is
+// served on the same listener as the MCP endpoint and is off by default; the
+// page that calls it is owned by the integrating site.
+type WebUISettings struct {
+	Enabled         bool
+	LoginURL        string
+	AllowAnonymous  bool
+	AnonymousPerDay int
+	MemberPerDay    int
+	Auth            WebUIAuthSettings
+}
+
+// WebUIAuthSettings verifies the integrating site's session cookie by
+// forwarding it to CheckURL.
+type WebUIAuthSettings struct {
+	CheckURL      string
+	Cookies       []string
+	UserIDField   string
+	NameField     string
+	MCPTokenField string
+	// ExpiryField names the JSON field carrying the MCP token's RFC 3339
+	// expiry; it bounds the identity cache for token-bearing checks.
+	ExpiryField string
+	// Cache is the lifetime of a successful identity-only check (0 disables).
+	// Token-bearing checks use min(expiry - 30s, Cache) when an expiry is
+	// present, or Cache when it is not.
+	Cache time.Duration
+}
+
 // Settings is the normalized runtime configuration derived from
 // config.MCPServeConfig.
 type Settings struct {
@@ -73,6 +110,7 @@ type Settings struct {
 	Turn            TurnLimits
 	Memory          MemoryLimits
 	MaxMessageChars int
+	WebUI           WebUISettings
 }
 
 // SettingsFrom fills every unset field with its default. Negative day,
@@ -112,6 +150,56 @@ func SettingsFrom(c config.MCPServeConfig) Settings {
 	if idle > 0 {
 		s.Memory.IdleReset = time.Duration(idle) * time.Hour
 	}
+	web := c.WebUI
+	auth := web.Auth
+	cache := time.Duration(defaultInt(auth.CacheSeconds, DefaultWebUICacheSeconds)) * time.Second
+	if auth.CacheSeconds < 0 {
+		cache = 0
+	}
+	cookies := make([]string, 0, len(auth.Cookies))
+	for _, name := range auth.Cookies {
+		if name = strings.TrimSpace(name); name != "" {
+			cookies = append(cookies, name)
+		}
+	}
+	userIDField := strings.TrimSpace(auth.UserIDField)
+	if userIDField == "" {
+		userIDField = "user_id"
+	}
+	mcpTokenField := strings.TrimSpace(auth.MCPTokenField)
+	switch mcpTokenField {
+	case "":
+		mcpTokenField = "mcp_token"
+	case "-":
+		mcpTokenField = ""
+	}
+	expiryField := strings.TrimSpace(auth.MCPTokenExpiresField)
+	switch expiryField {
+	case "":
+		expiryField = "mcp_token_expires_at"
+	case "-":
+		expiryField = ""
+	}
+	anonPerDay := web.AnonymousPerDay
+	if anonPerDay == 0 {
+		anonPerDay = DefaultWebUIAnonymousPerDay
+	}
+	s.WebUI = WebUISettings{
+		Enabled:         web.Enabled,
+		LoginURL:        strings.TrimSpace(web.LoginURL),
+		AllowAnonymous:  web.AllowAnonymous,
+		AnonymousPerDay: anonPerDay,
+		MemberPerDay:    web.MemberPerDay,
+		Auth: WebUIAuthSettings{
+			CheckURL:      strings.TrimSpace(auth.CheckURL),
+			Cookies:       cookies,
+			UserIDField:   userIDField,
+			NameField:     strings.TrimSpace(auth.NameField),
+			MCPTokenField: mcpTokenField,
+			ExpiryField:   expiryField,
+			Cache:         cache,
+		},
+	}
 	return s
 }
 
@@ -141,6 +229,36 @@ func ValidateListen(listen string, allowExternal bool) (string, error) {
 		return "", fmt.Errorf("mcp serve: listen %s is not a loopback address; set mcp_serve.allow_external: true to expose the guest server (it serves plain HTTP and belongs behind a TLS proxy)", listen)
 	}
 	return listen, nil
+}
+
+// ValidateWebUI checks the webui block. It is a no-op when the page is
+// disabled, so existing homes are unaffected.
+func (s Settings) ValidateWebUI() error {
+	w := s.WebUI
+	if !w.Enabled {
+		return nil
+	}
+	if w.Auth.CheckURL == "" && !w.AllowAnonymous {
+		return errors.New("mcp serve: webui is enabled but no visitor could ever be identified: set mcp_serve.webui.auth.check_url and/or mcp_serve.webui.allow_anonymous: true")
+	}
+	for name, raw := range map[string]string{
+		"mcp_serve.webui.auth.check_url": w.Auth.CheckURL,
+		"mcp_serve.webui.login_url":      w.LoginURL,
+	} {
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("mcp serve: %s must be an absolute http(s) URL, got %q", name, raw)
+		}
+	}
+	for _, name := range w.Auth.Cookies {
+		if strings.ContainsAny(name, "=; \t") {
+			return fmt.Errorf("mcp serve: mcp_serve.webui.auth.cookies entry %q is not a cookie name", name)
+		}
+	}
+	return nil
 }
 
 // isLoopbackHost treats empty, localhost and the loopback literals as local.

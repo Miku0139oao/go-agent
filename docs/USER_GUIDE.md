@@ -850,6 +850,18 @@ unless `go-agent mcp serve` runs.
 | `memory.max_chars` | int | `8000` | Character cap on the same window (content plus tool-call payloads) |
 | `memory.idle_reset_hours` | int | `24` | A conversation idle this long starts fresh under the same `conversation_id`; negative disables the reset (kept forever) |
 | `max_message_chars` | int | `4000` | Inbound message cap, in runes |
+| `webui.enabled` | bool | `false` | Serve the browser UI API at `/api/*` on the same listener for the integrating site's own page, §10.7. The UI itself lives in that site's repository |
+| `webui.login_url` | string | — | The integrating site's sign-in page, returned in `/api/meta`; must be an absolute http(s) URL |
+| `webui.allow_anonymous` | bool | `false` | Let visitors without a valid site session use the API under `anonymous_per_day`; when false they get `401 login_required` |
+| `webui.anonymous_per_day` | int | `3` | Daily request quota for anonymous visitors; negative disables |
+| `webui.member_per_day` | int | `0` | Daily request quota for signed-in members; `0` inherits `limits.per_guest_per_day` |
+| `webui.auth.check_url` | string | — | The site's session-check endpoint; the visitor's cookies are forwarded there (server-to-server). Required unless anonymous-only |
+| `webui.auth.cookies` | list | — | Cookie names to forward; default forwards the browser's whole Cookie header except this API's own visitor cookie |
+| `webui.auth.user_id_field` | string | `user_id` | JSON field in the check response carrying the user id (string or number); hashed before storage |
+| `webui.auth.name_field` | string | — | Optional JSON field with a display name shown in the page header |
+| `webui.auth.mcp_token_field` | string | `mcp_token` | JSON field with a short-lived per-user MCP bearer; when set, turns and playground calls use it (the site's own quotas and tool visibility apply). Set to `-` to disable the feature |
+| `webui.auth.mcp_token_expires_field` | string | `mcp_token_expires_at` | JSON field with the token's RFC 3339 expiry; bounds the identity cache. `-` falls back to `cache_seconds` |
+| `webui.auth.cache_seconds` | int | `60` | Cache lifetime for identity-only checks (token-bearing checks are cached until 30 s before their expiry); negative disables |
 
 ## 4. Models, providers and authentication
 
@@ -2067,6 +2079,146 @@ Quota counts live in the `mcp_quota` table of the home's `state.db`
 (`go-agent db` handles this file like any other), survive restarts, and reset
 by UTC date. The per-minute rate window and concurrency slots are in memory:
 a restart forgives them.
+
+#### Browser UI API (webui)
+
+`mcp_serve.webui` (off by default) exposes a small JSON/SSE **API port** on the
+same listener for the integrating site's own browser UI: a chat view and a
+tool playground live in that site, not in this repository. The API:
+
+| Route | Purpose |
+|---|---|
+| `GET /api/meta` | `allow_anonymous`, `logged_in`, `login_required`, `login_url`, `max_message_chars`, and `display_name`/`auth_error` when relevant |
+| `POST /api/ask` | `{message, conversation_id?, new_conversation?}`. With `Accept: text/event-stream` it streams `delta` (`{"t":"…"}`), `done` (`{reply, conversation_id, requests_left_today, logged_in}`) and `error` events; otherwise it answers one JSON object with the same fields. Assistant text only — reasoning and tool traffic never leave the server |
+| `GET /api/tools` | the allow-listed tools (`name`, `description`, `read_only`, `parameters`) for the playground |
+| `POST /api/tool` | `{name, arguments}` → `{ok, output|error, requests_left_today}`. Unknown names are `400 unknown_tool`; the list endpoint is the allow-list |
+
+Every route answers JSON errors with `code`/`message`/`retry_after`
+(`bad_request`, `rate_limited`, `quota_exceeded`, `busy`, `timeout`,
+`internal`, `auth_unavailable`, `login_required`, `unknown_tool`,
+`unsupported_media_type`, `forbidden_origin`).
+
+`POST /api/ask` and `POST /api/tool` require `Content-Type: application/json`
+(other types get `415 unsupported_media_type`), and when an `Origin` header is
+present its host must match the host the request arrived on (otherwise `403
+forbidden_origin`). This blocks form-based cross-origin posts carrying the
+shared subdomain cookie; the GET routes expose nothing an attacker can read
+cross-origin (the API sends no CORS headers).
+
+The page is served by the integrating site from its own origin (for
+`chat.tos-ai.app`: the site's SvelteKit app) and reverse-proxies `/api/*` to
+this server, so requests are same-origin and the browser's session cookie is
+sent without CORS. The proxy must pass SSE through unbuffered (flush per
+chunk); this server already sends `X-Accel-Buffering: no` and a `: keepalive`
+comment every 15 s. A streaming ask commits its headers and an `: open`
+comment before the turn runs, so a slow first token cannot leave the
+connection silent past a proxy's idle timeout. Because that commits HTTP 200,
+failures after the stream opens (rate, quota, auth, timeout) arrive as an SSE
+`error` event; non-streaming requests get the real status code.
+
+Identity: the browser sends its site session cookie (for `chat.tos-ai.app`
+behind `tos-ai.app`, the site must set it with `Domain=.tos-ai.app`; a
+host-only cookie never reaches another subdomain). The server forwards the
+selected cookies (server-to-server, never to the browser) to
+`webui.auth.check_url`. An HTTP 200 JSON body containing `user_id_field` means
+signed in; anything else means anonymous. If the body also carries
+`mcp_token_field` (`mcp_token`) it is used as `Authorization: Bearer <token>`
+against the same `mcp_servers` for that visitor's turns and playground calls,
+so the site's per-user quotas and tool visibility apply upstream. When a token
+is present, the visitor's tool set **replaces** the profile's shared MCP tools
+for that session: the runtime drops the service-credential tools before adding
+the visitor's, so a tool the token cannot see is absent rather than silently
+callable under the service credential. A profile whose MCP servers are all
+stdio cannot carry a per-visitor token and answers members with `502
+auth_unavailable` instead of falling back. The site's
+endpoint (for `tos-ai.app`: `GET /api/session`) answers
+`{"user_id": 42, "username": "…", "role": "user", "mcp_token": "tos_…",
+"mcp_token_expires_at": "2026-12-11T12:15:00Z"}`; a disabled or signed-out
+account is a non-200 answer. Missing token or non-200 → anonymous, fail
+closed. A transport failure of the check is `502 auth_unavailable` on the data
+routes (`/api/ask`, `/api/tools`, `/api/tool`) — never a silent downgrade,
+which would split a member's quota and could hand them service-credential
+tools; `/api/meta` answers 200 with `auth_error: true` so the page can render
+the "sign-in check unavailable" state.
+
+Successful checks are cached per cookie value: a token-bearing check is reused
+until 30 seconds before `mcp_token_expires_at` (at most 15 minutes), so the
+site's session endpoint (rate-limited per IP) is not hit on every message;
+revocation still takes effect immediately because the site re-validates the
+token on every MCP call. Identity-only checks use `cache_seconds` (default
+60; negative disables). Definitive signed-out answers (non-200, malformed
+body, missing token) are cached for 15 seconds, so repeated bad cookies do not
+hammer the endpoint; transport failures are never cached. Before the check
+runs, every data request passes a per-minute gate keyed by the anonymous
+browser cookie (a separate bucket from the member's own limit), and at most 8
+outbound checks run concurrently across all visitors. Saturation is `502
+auth_unavailable` on the data routes, never a silent anonymous downgrade.
+
+Per-visitor daily quota: `webui.member_per_day` for signed-in members (`0`
+inherits `limits.per_guest_per_day`) and `webui.anonymous_per_day` (default
+`3`) for anonymous visitors, in the same persisted quota table as `guest_ask`.
+Anonymous visitors are keyed by an HttpOnly `go_agent_web` cookie set through
+the site's proxy. `webui.allow_anonymous: false` requires sign-in (`401
+login_required`; `login_url` is surfaced for the page's sign-in button).
+Playground tool runs count as one request against the same daily quota and
+share the per-minute rate and concurrency limits with chat turns. The rate,
+concurrency and daily-quota gates run before the visitor's MCP servers are
+dialed, so a rejected or quota-exhausted request never opens connections; an
+unknown playground name still consumes one unit (probing the allow-list is not
+free). The site's own per-member MCP quota applies on top of the `mcp_token`
+path.
+
+Signed-in members get server-side conversation continuity: an ask without a
+`conversation_id` resumes the member's most recent conversation, so memory
+follows the account across browsers and devices; `new_conversation: true`
+starts a fresh one. Anonymous visitors rely on the page passing its
+`conversation_id` back.
+
+Example for a site whose account center is `tos-ai.app` and whose page will be
+served at `chat.tos-ai.app`:
+
+```yaml
+mcp_serve:
+  listen: 127.0.0.1:8071
+  allow_external: false        # keep loopback; TLS and the UI are in the proxy
+  limits:
+    per_guest_per_day: 100     # members inherit this
+  webui:
+    enabled: true
+    login_url: https://tos-ai.app/account
+    allow_anonymous: true
+    anonymous_per_day: 3
+    auth:
+      check_url: https://tos-ai.app/api/session
+      cookies: [tos_sess]
+      user_id_field: user_id
+      name_field: username
+      mcp_token_field: mcp_token          # short-lived per-user MCP bearer
+      mcp_token_expires_field: mcp_token_expires_at
+```
+
+#### Co-located deployment (beside the site's own MCP server)
+
+When `mcp serve` runs on the same host as the integrating site's MCP server
+(for `chat.tos-ai.app`: the `sg.on9.uk` machine), the simplest topology is:
+
+- keep `mcp_serve.listen` on `127.0.0.1:8071`. The site's Caddy routes only
+  `/api/ask`, `/api/meta`, `/api/tools` and `/api/tool` to it, with SSE
+  flushing enabled; `/api/session` stays with the site's account center.
+- point this profile's `mcp_servers` at the site's loopback MCP listener
+  (`http://127.0.0.1:18080/mcp` for `tos-mcpd`), which is exempt from the
+  site's public per-IP bucket while its per-user quotas still apply.
+- the session check may call the public `/api/session` from the same machine;
+  add the host's egress IP to the site's trusted-IP list (`TOS_TRUSTED_IPS`)
+  so the per-IP limit does not throttle checks, or use a loopback session
+  endpoint if one exists.
+- give this public profile its own API key in the profile's `.env` (mode
+  0600), e.g. `LLM_API_KEY=…` with `api_key_env: LLM_API_KEY` — never the
+  operator's personal key. Key values are never logged or returned.
+
+API responses carry `Content-Security-Policy: default-src 'none';
+frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer` and `Cache-Control: no-store`.
 
 ## 11. Usage, pricing and budgets
 

@@ -1,0 +1,930 @@
+package mcpserve
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"runtime/debug"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/tools"
+)
+
+// The web UI surface is an API port only: the page itself (chat + playground)
+// is owned by the integrating site and served from its own origin, which
+// reverse-proxies /api/* to this server. Keeping the assets out of this
+// repository lets the site's UI ship on its own schedule while this service
+// stays a plain JSON/SSE backend.
+const (
+	// WebUIClient is the synthetic client every browser visitor is attributed
+	// to. MCP callers authenticate under their configured client names, so the
+	// two surfaces never share quota, memory or rate state.
+	WebUIClient = "webui"
+	// webGuestCookie stores the per-browser visitor id for anonymous visitors.
+	// It is set on the API responses; the integrating site's origin receives it
+	// through its proxy.
+	webGuestCookie = "go_agent_web"
+	// webAnonymousPrefix and webMemberPrefix keep the two identity kinds
+	// distinct in the guest id even if a cookie value and a hashed member id
+	// ever collided.
+	webAnonymousPrefix = "a_"
+	webMemberPrefix    = "u_"
+	// webAuthCacheLimit bounds the in-memory cookie-check cache.
+	webAuthCacheLimit = 4096
+	// webCheckTimeout bounds one session-check request to the site.
+	webCheckTimeout = 5 * time.Second
+	// webRequestBodyLimit bounds /api/ask and /api/tool bodies.
+	webRequestBodyLimit = 64 << 10
+	// webToolOutputLimit caps one playground tool result shown to the page.
+	webToolOutputLimit = 256 << 10
+	// webTokenCacheSkew stops using a cached per-user credential this long
+	// before it expires, so a request never starts with a token that dies
+	// mid-turn.
+	webTokenCacheSkew = 30 * time.Second
+	// webMaxTokenCache caps how long a token-bearing identity is reused even if
+	// the site reports a longer expiry.
+	webMaxTokenCache = 15 * time.Minute
+	// webCheckConcurrency bounds outbound session checks across all visitors.
+	// Without it, unauthenticated traffic is amplified 1:1 into requests to the
+	// site's rate-limited check endpoint.
+	webCheckConcurrency = 8
+	// webNegativeCacheTTL briefly remembers a definitive "not signed in" answer
+	// so repeated bad cookies do not re-run the outbound check. Transport
+	// failures are never cached: they must clear as soon as the site recovers.
+	webNegativeCacheTTL = 15 * time.Second
+	// webCheckClient keys the pre-identity rate limiter. It is deliberately
+	// distinct from WebUIClient so the anti-amplification gate and the
+	// per-visitor limiter do not consume each other's budget.
+	webCheckClient = "webui-check"
+)
+
+// webSession is the visitor identity resolved for one request.
+type webSession struct {
+	// Guest keys quota and memory: "u_<hash>" for members, "a_<cookie>" for
+	// anonymous visitors.
+	Guest    string
+	LoggedIn bool
+	// Name is the display name from the session check; never persisted.
+	Name string
+	// MCPToken is the short-lived per-user MCP credential from the session
+	// check. It is held in the in-memory identity cache until shortly before
+	// its expiry — never persisted, logged, or returned to the browser.
+	MCPToken string
+}
+
+func (s *Server) mountWebUI(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/meta", s.handleWebMeta)
+	mux.HandleFunc("POST /api/ask", s.handleWebAsk)
+	mux.HandleFunc("GET /api/tools", s.handleWebTools)
+	mux.HandleFunc("POST /api/tool", s.handleWebTool)
+}
+
+// setWebHeaders applies the API's security policy. Responses carry only JSON
+// or SSE, never executable page content, and keep no credentials in caches.
+func setWebHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("Cache-Control", "no-store")
+}
+
+// webPostAllowed rejects requests a browser could be tricked into making with
+// the visitor's cookies. The site's session cookie is shared across subdomains
+// (SameSite treats those as same-site), so a forged POST from a sibling origin
+// would otherwise reach these handlers. A JSON content type cannot be produced
+// by an HTML form and is not a CORS-simple request, so requiring it blocks
+// form-based CSRF; a present Origin must also match the request's own host.
+func webPostAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/json" {
+		writeJSONError(w, http.StatusUnsupportedMediaType, errorPayload{Code: "unsupported_media_type", Message: "requests must use Content-Type: application/json"})
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !sameWebHost(u.Host, r) {
+			writeJSONError(w, http.StatusForbidden, errorPayload{Code: "forbidden_origin", Message: "cross-origin requests are not allowed"})
+			return false
+		}
+	}
+	return true
+}
+
+// sameWebHost compares an Origin host with the Host this request reached us
+// under, accepting the proxy's X-Forwarded-Host when a reverse proxy rewrote
+// Host to the loopback upstream.
+func sameWebHost(originHost string, r *http.Request) bool {
+	if strings.EqualFold(originHost, r.Host) {
+		return true
+	}
+	if xfh := r.Header.Get("X-Forwarded-Host"); xfh != "" {
+		if first := strings.TrimSpace(strings.Split(xfh, ",")[0]); strings.EqualFold(originHost, first) {
+			return true
+		}
+	}
+	return false
+}
+
+// ensureWebGuest returns the browser's anonymous visitor id, minting and
+// setting the cookie when absent or malformed.
+func (s *Server) ensureWebGuest(w http.ResponseWriter, r *http.Request) string {
+	if c, err := r.Cookie(webGuestCookie); err == nil && ValidGuestID(c.Value) {
+		return c.Value
+	}
+	value := newWebGuestID()
+	http.SetCookie(w, &http.Cookie{
+		Name:     webGuestCookie,
+		Value:    value,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   365 * 24 * 3600,
+	})
+	return value
+}
+
+func newWebGuestID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "web_" + hex.EncodeToString([]byte(time.Now().UTC().Format("20060102150405.000000000")))
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// identifyWeb resolves the signed-in member, if any, by forwarding the
+// visitor's cookies to the site's session-check endpoint. It never writes a
+// response; the zero session means anonymous. A non-nil error means the check
+// endpoint itself failed (transport), which callers must not treat as
+// "signed out": silently downgrading a member would split their quota and
+// memory and could hand them service-token tools.
+func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
+	auth := s.deps.WebUI.Auth
+	if auth.CheckURL == "" || len(r.Cookies()) == 0 {
+		return webSession{}, nil
+	}
+	cookieHeader := selectedCookieHeader(r, auth.Cookies)
+	if cookieHeader == "" {
+		return webSession{}, nil
+	}
+	cacheKey := hashID(cookieHeader)
+	if e, ok := s.webAuthCached(cacheKey); ok {
+		if e.denied {
+			return webSession{}, nil
+		}
+		return webSession{Guest: webMemberPrefix + hashID(e.id), LoggedIn: true, Name: e.name, MCPToken: e.token}, nil
+	}
+	// Bound outbound checks globally: a flood of invalid or rotated session
+	// cookies must not turn this API into an unbounded amplifier for the site's
+	// rate-limited check endpoint. Saturation fails closed (auth unavailable),
+	// never with a silent anonymous downgrade.
+	if !s.acquireWebCheck() {
+		return webSession{}, errors.New("webui: too many concurrent session checks")
+	}
+	defer s.releaseWebCheck()
+	ctx, cancel := context.WithTimeout(r.Context(), webCheckTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, auth.CheckURL, nil)
+	if err != nil {
+		return webSession{}, fmt.Errorf("webui: build check request: %w", err)
+	}
+	req.Header.Set("Cookie", cookieHeader)
+	req.Header.Set("Accept", "application/json")
+	// Do not follow redirects: a redirect to a login page is a normal "not
+	// signed in" (the integrating site is asked to answer 401 JSON instead).
+	client := &http.Client{
+		Timeout: webCheckTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return webSession{}, fmt.Errorf("webui: session check: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		s.webAuthDeny(cacheKey)
+		return webSession{}, nil
+	}
+	var body map[string]any
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 64<<10))
+	dec.UseNumber()
+	if err := dec.Decode(&body); err != nil {
+		s.webAuthDeny(cacheKey)
+		return webSession{}, nil
+	}
+	id := jsonFieldString(body, auth.UserIDField)
+	if id == "" {
+		s.webAuthDeny(cacheKey)
+		return webSession{}, nil
+	}
+	token := ""
+	if auth.MCPTokenField != "" {
+		token = jsonFieldString(body, auth.MCPTokenField)
+		if token == "" {
+			// The site promised a per-user credential and did not send one;
+			// treating this as signed in would run the turn (and the
+			// playground) on service-token tools, breaking per-user quota
+			// accounting upstream. Fail closed to anonymous instead.
+			s.logger.Printf("webui: session check returned no %s; treating the visitor as anonymous", auth.MCPTokenField)
+			s.webAuthDeny(cacheKey)
+			return webSession{}, nil
+		}
+	}
+	name := ""
+	if auth.NameField != "" {
+		name = jsonFieldString(body, auth.NameField)
+	}
+	// Token-bearing checks are cached until the credential's expiry: the site's
+	// session endpoint is rate-limited per IP, and its short-lived token stays
+	// valid for its whole window (logout/disable revoke it upstream on every
+	// MCP call). Without an expiry field, cache_seconds applies.
+	var expiry time.Time
+	if auth.ExpiryField != "" {
+		if raw := jsonFieldString(body, auth.ExpiryField); raw != "" {
+			if t, err := time.Parse(time.RFC3339, raw); err == nil {
+				expiry = t
+			}
+		}
+	}
+	s.webAuthCacheStore(cacheKey, webAuthEntry{id: id, name: name, token: token}, s.webAuthTTL(auth, token, expiry))
+	return webSession{Guest: webMemberPrefix + hashID(id), LoggedIn: true, Name: name, MCPToken: token}, nil
+}
+
+// webAuthTTL decides how long one successful check is reused. Identity-only
+// checks use the configured cache lifetime; token-bearing checks use the
+// token's remaining lifetime (bounded by webMaxTokenCache), falling back to
+// the configured lifetime when the site reports no expiry. A non-positive
+// result means "do not cache".
+func (s *Server) webAuthTTL(auth WebUIAuthSettings, token string, expiry time.Time) time.Duration {
+	if token == "" || expiry.IsZero() {
+		if auth.Cache < 0 {
+			return 0
+		}
+		return auth.Cache
+	}
+	ttl := expiry.Sub(s.now()) - webTokenCacheSkew
+	if ttl <= 0 {
+		return 0
+	}
+	if ttl > webMaxTokenCache {
+		ttl = webMaxTokenCache
+	}
+	return ttl
+}
+
+type webAuthEntry struct {
+	id, name string
+	token    string
+	exp      time.Time
+	// denied marks a cached "not signed in" outcome; id/token are empty.
+	denied bool
+}
+
+func (s *Server) webAuthCached(key string) (webAuthEntry, bool) {
+	s.webAuthMu.Lock()
+	defer s.webAuthMu.Unlock()
+	e, ok := s.webAuth[key]
+	if !ok {
+		return webAuthEntry{}, false
+	}
+	if s.now().After(e.exp) {
+		delete(s.webAuth, key)
+		return webAuthEntry{}, false
+	}
+	return e, true
+}
+
+func (s *Server) webAuthCacheStore(key string, e webAuthEntry, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	s.webAuthMu.Lock()
+	defer s.webAuthMu.Unlock()
+	if s.webAuth == nil {
+		s.webAuth = make(map[string]webAuthEntry)
+	}
+	if len(s.webAuth) >= webAuthCacheLimit {
+		now := s.now()
+		for k, old := range s.webAuth {
+			if now.After(old.exp) {
+				delete(s.webAuth, k)
+			}
+		}
+		if len(s.webAuth) >= webAuthCacheLimit {
+			s.webAuth = make(map[string]webAuthEntry)
+		}
+	}
+	e.exp = s.now().Add(ttl)
+	s.webAuth[key] = e
+}
+
+// webAuthForget drops the cached identity for this browser. Callers use it
+// when the site's MCP layer rejected the cached token (logout, password
+// change, disabled account): the next request re-runs the session check and
+// falls back to anonymous instead of reusing a dead credential until expiry.
+func (s *Server) webAuthForget(r *http.Request) {
+	cookieHeader := selectedCookieHeader(r, s.deps.WebUI.Auth.Cookies)
+	if cookieHeader == "" {
+		return
+	}
+	key := hashID(cookieHeader)
+	s.webAuthMu.Lock()
+	delete(s.webAuth, key)
+	s.webAuthMu.Unlock()
+}
+
+// webAuthDeny caches a definitive signed-out outcome for this browser, briefly
+// and keyed like the positive cache. Transport errors are not cached.
+func (s *Server) webAuthDeny(cacheKey string) {
+	s.webAuthCacheStore(cacheKey, webAuthEntry{denied: true}, webNegativeCacheTTL)
+}
+
+// acquireWebCheck takes one outbound-check slot without waiting.
+func (s *Server) acquireWebCheck() bool {
+	if s.webCheckSlots == nil {
+		return true
+	}
+	select {
+	case s.webCheckSlots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) releaseWebCheck() {
+	if s.webCheckSlots != nil {
+		<-s.webCheckSlots
+	}
+}
+
+// hashID returns a stable pseudonym for quota keys and logs. The raw user id
+// (or cookie header) never reaches the database or the log. It is an unsalted
+// truncated SHA-256, not anonymization: low-entropy ids remain enumerable by
+// anyone holding the database, so treat it as a pseudonym only.
+func hashID(v string) string {
+	sum := sha256.Sum256([]byte(v))
+	return hex.EncodeToString(sum[:16])
+}
+
+func jsonFieldString(body map[string]any, field string) string {
+	v, ok := body[field]
+	if !ok {
+		return ""
+	}
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case json.Number:
+		return t.String()
+	}
+	return ""
+}
+
+// selectedCookieHeader builds the Cookie header forwarded to the site's
+// session check. With names configured only those cookies are forwarded;
+// otherwise the whole browser Cookie header is, minus this page's own visitor
+// cookie (which is not the site's business and would also churn the identity
+// cache key when it is first minted).
+func selectedCookieHeader(r *http.Request, names []string) string {
+	parts := make([]string, 0, len(names)+4)
+	if len(names) == 0 {
+		for _, c := range r.Cookies() {
+			if c.Name == webGuestCookie {
+				continue
+			}
+			parts = append(parts, c.Name+"="+c.Value)
+		}
+		return strings.Join(parts, "; ")
+	}
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		want[n] = true
+	}
+	for _, c := range r.Cookies() {
+		if want[c.Name] {
+			parts = append(parts, c.Name+"="+c.Value)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// resolveWebSession applies the login policy shared by every API handler. It
+// returns ok=false after writing an error response when the visitor may not
+// proceed.
+func (s *Server) resolveWebSession(w http.ResponseWriter, r *http.Request) (webSession, bool) {
+	anonID := s.ensureWebGuest(w, r)
+	// Charge an anti-amplification gate before the outbound identity check. It
+	// is keyed by the browser's anonymous cookie, not the site session, so a
+	// flood of invalid or rotated session cookies cannot force one check_url
+	// request per call. The per-identity limiter still applies after the member
+	// is resolved, on a separate bucket.
+	preID := Identity{Client: webCheckClient, Guest: webAnonymousPrefix + anonID}
+	if ok, retry := s.limiter.allow(preID, s.now(), s.deps.Limits.PerGuestPerMinute); !ok {
+		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
+		return webSession{}, false
+	}
+	sess, err := s.identifyWeb(r)
+	if err != nil {
+		s.logger.Printf("webui: %v", err)
+		writeJSONError(w, http.StatusBadGateway, errorPayload{Code: "auth_unavailable", Message: "the sign-in check is unavailable; retry shortly"})
+		return webSession{}, false
+	}
+	if !sess.LoggedIn {
+		if !s.deps.WebUI.AllowAnonymous {
+			writeJSONError(w, http.StatusUnauthorized, errorPayload{Code: "login_required", Message: "sign in to use this page"})
+			return webSession{}, false
+		}
+		sess.Guest = webAnonymousPrefix + anonID
+	}
+	return sess, true
+}
+
+func (s *Server) handleWebMeta(w http.ResponseWriter, r *http.Request) {
+	setWebHeaders(w)
+	guest := s.ensureWebGuest(w, r)
+	// Every meta call may reach the site's session check (negative results are
+	// not cached), so it shares the per-visitor rate limit with the APIs.
+	metaID := Identity{Client: WebUIClient, Guest: webAnonymousPrefix + guest}
+	if ok, retry := s.limiter.allow(metaID, s.now(), s.deps.Limits.PerGuestPerMinute); !ok {
+		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
+		return
+	}
+	sess, err := s.identifyWeb(r)
+	if err != nil {
+		s.logger.Printf("webui: %v", err)
+	}
+	resp := map[string]any{
+		"allow_anonymous":   s.deps.WebUI.AllowAnonymous,
+		"logged_in":         sess.LoggedIn,
+		"login_required":    !sess.LoggedIn && !s.deps.WebUI.AllowAnonymous,
+		"login_url":         s.deps.WebUI.LoginURL,
+		"max_message_chars": s.deps.MaxMessageChars,
+	}
+	if sess.LoggedIn && sess.Name != "" {
+		resp["display_name"] = sess.Name
+	}
+	if err != nil {
+		resp["auth_error"] = true
+	}
+	writeJSON(w, resp)
+}
+
+// webDailyQuota returns the effective per-visitor daily request quota for the
+// browser page. Members inherit limits.per_guest_per_day unless
+// member_per_day overrides it; anonymous visitors get anonymous_per_day.
+func (s *Server) webDailyQuota(loggedIn bool) int {
+	if loggedIn {
+		if s.deps.WebUI.MemberPerDay != 0 {
+			return s.deps.WebUI.MemberPerDay
+		}
+		return s.deps.Limits.PerGuestPerDay
+	}
+	return s.deps.WebUI.AnonymousPerDay
+}
+
+type webAskInput struct {
+	Message         string `json:"message"`
+	ConversationID  string `json:"conversation_id"`
+	NewConversation bool   `json:"new_conversation"`
+}
+
+func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
+	setWebHeaders(w)
+	sw := newSSEWriter(w)
+	defer sw.close()
+	defer func() {
+		if p := recover(); p != nil {
+			s.logger.Printf("webui panic: %v\n%s", p, debug.Stack())
+			if !sw.started() {
+				writeJSONError(w, http.StatusInternalServerError, errorPayload{Code: "internal", Message: "the assistant failed; retry later"})
+			}
+		}
+	}()
+
+	if !webPostAllowed(w, r) {
+		return
+	}
+	sess, ok := s.resolveWebSession(w, r)
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, webRequestBodyLimit)
+	var in webAskInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "bad_request", Message: "request body must be JSON with a message field"})
+		return
+	}
+	id := Identity{Client: WebUIClient, Guest: sess.Guest}
+	conv := strings.TrimSpace(in.ConversationID)
+	if in.NewConversation {
+		conv = ""
+	}
+	// Signed-in members get server-side conversation continuity: without an
+	// explicit conversation id, resume their most recent one, so the memory
+	// follows the account across browsers and devices. new_conversation opts
+	// out of that resume. Anonymous visitors rely on the page passing its
+	// conversation id back.
+	if conv == "" && sess.LoggedIn && !in.NewConversation {
+		prefix := id.Client + "|" + id.Guest + "|"
+		if latest, err := s.deps.Store.FindLatestSessionByExternalChatPrefix(r.Context(), SessionSource, prefix); err == nil && latest != nil {
+			if c := conversationFromExternalChatID(latest.ExternalChatID, prefix); c != "" {
+				conv = c
+			}
+		}
+	}
+	perDay := s.webDailyQuota(sess.LoggedIn)
+	// The visitor's tool set is dialed inside runGuestTurn, after the rate,
+	// concurrency and quota gates: a rejected request must not pay for (or
+	// trigger) a full MCP connection storm.
+	replaceMCP := sess.MCPToken != ""
+	var prepare func(context.Context) ([]tools.Tool, func(), *errorPayload)
+	if replaceMCP {
+		prepare = func(ctx context.Context) ([]tools.Tool, func(), *errorPayload) {
+			toolSet, closeFn, err := s.deps.WebTools(ctx, sess.MCPToken)
+			if err != nil {
+				s.logger.Printf("webui: tools for visitor credential: %v", err)
+				s.webAuthForget(r)
+				return nil, nil, &errorPayload{Code: "auth_unavailable", Message: "the tool credential could not be prepared; reload the page"}
+			}
+			return toolSet, closeFn, nil
+		}
+	}
+
+	stream := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+	var sink agent.EventSink
+	if stream {
+		sink = func(ev agent.Event) {
+			// Assistant text only: reasoning traces and tool traffic never
+			// leave the server, matching the guest_ask contract.
+			if ev.Type == agent.EventTextDelta && ev.Text != "" {
+				sw.event("delta", map[string]string{"t": ev.Text})
+			}
+		}
+		// Commit the stream before the turn so keepalives cover the wait for
+		// the first token; a quiet stream past a proxy's idle timeout would be
+		// cut. Failures from here on arrive as an SSE error event.
+		sw.open()
+	}
+	res, fault := s.runGuestTurn(r.Context(), r.Context(), id, strings.TrimSpace(in.Message), conv, guestTurnOptions{
+		Sink:            sink,
+		PerGuestPerDay:  perDay,
+		ReplaceMCPTools: replaceMCP,
+		PrepareTools:    prepare,
+	})
+	if fault != nil {
+		if sw.started() {
+			sw.event("error", fault)
+			return
+		}
+		writeJSONError(w, webStatus(fault.Code), *fault)
+		return
+	}
+	done := map[string]any{
+		"reply":               res.Reply,
+		"conversation_id":     res.ConversationID,
+		"requests_left_today": res.RequestsLeft,
+		"logged_in":           sess.LoggedIn,
+	}
+	if sw.started() {
+		sw.event("done", done)
+		return
+	}
+	writeJSON(w, done)
+}
+
+type webToolInfo struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	ReadOnly    bool           `json:"read_only"`
+	Parameters  map[string]any `json:"parameters"`
+}
+
+func (s *Server) handleWebTools(w http.ResponseWriter, r *http.Request) {
+	setWebHeaders(w)
+	defer func() {
+		if p := recover(); p != nil {
+			s.logger.Printf("webui tools panic: %v\n%s", p, debug.Stack())
+			writeJSONError(w, http.StatusInternalServerError, errorPayload{Code: "internal", Message: "the tools are unavailable; retry shortly"})
+		}
+	}()
+	sess, ok := s.resolveWebSession(w, r)
+	if !ok {
+		return
+	}
+	id := Identity{Client: WebUIClient, Guest: sess.Guest}
+	if ok, retry := s.limiter.allow(id, s.now(), s.deps.Limits.PerGuestPerMinute); !ok {
+		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
+		return
+	}
+	// Listing dials the visitor's MCP servers too; hold the concurrency slot so
+	// repeated listings cannot open connections in parallel.
+	if !s.inflight.acquire(id) {
+		writeJSONError(w, http.StatusServiceUnavailable, errorPayload{Code: "busy", Message: "another request from this visitor is still running; retry shortly", RetryAfter: 2})
+		return
+	}
+	defer s.inflight.release(id)
+	toolSet, closeFn, err := s.deps.WebTools(r.Context(), sess.MCPToken)
+	if err != nil {
+		s.logger.Printf("webui: list tools: %v", err)
+		if sess.MCPToken != "" {
+			s.webAuthForget(r)
+		}
+		writeJSONError(w, http.StatusBadGateway, errorPayload{Code: "auth_unavailable", Message: "the tools are unavailable; retry shortly"})
+		return
+	}
+	if closeFn != nil {
+		defer closeFn()
+	}
+	list := make([]webToolInfo, 0, len(toolSet))
+	for _, t := range toolSet {
+		list = append(list, webToolInfo{
+			Name:        t.Name(),
+			Description: t.Description(),
+			ReadOnly:    tools.IsReadOnly(t),
+			Parameters:  t.ParametersSchema(),
+		})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	writeJSON(w, map[string]any{"tools": list, "logged_in": sess.LoggedIn})
+}
+
+func (s *Server) handleWebTool(w http.ResponseWriter, r *http.Request) {
+	setWebHeaders(w)
+	defer func() {
+		if p := recover(); p != nil {
+			s.logger.Printf("webui tool panic: %v\n%s", p, debug.Stack())
+			writeJSONError(w, http.StatusInternalServerError, errorPayload{Code: "internal", Message: "the tool failed; retry later"})
+		}
+	}()
+	if !webPostAllowed(w, r) {
+		return
+	}
+	sess, ok := s.resolveWebSession(w, r)
+	if !ok {
+		return
+	}
+	id := Identity{Client: WebUIClient, Guest: sess.Guest}
+	if ok, retry := s.limiter.allow(id, s.now(), s.deps.Limits.PerGuestPerMinute); !ok {
+		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, webRequestBodyLimit)
+	var in struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "bad_request", Message: "request body must be JSON with a tool name"})
+		return
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" {
+		writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "bad_request", Message: "tool name must not be empty"})
+		return
+	}
+	// Take the concurrency slot and charge the daily quota before dialing the
+	// visitor's MCP servers: a busy or quota-exhausted visitor must not force a
+	// fresh connection per request. Unknown tool names still consume a unit —
+	// the tool list is the allow-list, and probing names is not free.
+	if !s.inflight.acquire(id) {
+		writeJSONError(w, http.StatusServiceUnavailable, errorPayload{Code: "busy", Message: "another request from this visitor is still running; retry shortly", RetryAfter: 2})
+		return
+	}
+	defer s.inflight.release(id)
+	now := s.now()
+	day := now.UTC().Format("2006-01-02")
+	perDay := s.webDailyQuota(sess.LoggedIn)
+	resv, err := s.deps.Store.ReserveMCPQuota(r.Context(), id.Client, id.Guest, day, perDay, s.deps.Limits.GlobalPerDay)
+	if err != nil {
+		s.logger.Printf("webui: playground quota: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, errorPayload{Code: "internal", Message: "the tool service is temporarily unavailable"})
+		return
+	}
+	left := -1
+	if perDay > 0 {
+		left = perDay - resv.Requests
+		if left < 0 {
+			left = 0
+		}
+	}
+	if !resv.Allowed {
+		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "quota_exceeded", Message: "this visitor has reached today's request limit"})
+		return
+	}
+	toolSet, closeFn, err := s.deps.WebTools(r.Context(), sess.MCPToken)
+	if err != nil {
+		s.logger.Printf("webui: tools for playground: %v", err)
+		if sess.MCPToken != "" {
+			s.webAuthForget(r)
+		}
+		writeJSONError(w, http.StatusBadGateway, errorPayload{Code: "auth_unavailable", Message: "the tools are unavailable; retry shortly"})
+		return
+	}
+	if closeFn != nil {
+		defer closeFn()
+	}
+	var tool tools.Tool
+	for _, t := range toolSet {
+		if t.Name() == in.Name {
+			tool = t
+			break
+		}
+	}
+	if tool == nil {
+		// Unknown or non-allow-listed names are indistinguishable to the
+		// caller: the tool list is the allow-list.
+		writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "unknown_tool", Message: "no such tool"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), s.deps.TurnLimits.Timeout)
+	defer cancel()
+	out, err := tool.Execute(ctx, in.Arguments)
+	if err != nil {
+		if ctx.Err() != nil {
+			writeJSONError(w, http.StatusGatewayTimeout, errorPayload{Code: "timeout", Message: "the tool did not finish in time"})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": false, "error": err.Error(), "requests_left_today": left})
+		return
+	}
+	if len(out) > webToolOutputLimit {
+		out = out[:webToolOutputLimit] + "\n… (output truncated)"
+	}
+	writeJSON(w, map[string]any{"ok": true, "output": out, "requests_left_today": left})
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, p errorPayload) {
+	if status == http.StatusUnauthorized {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="go-agent-webui"`)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if p.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(p.RetryAfter))
+	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(p)
+}
+
+func webStatus(code string) int {
+	switch code {
+	case "bad_request":
+		return http.StatusBadRequest
+	case "rate_limited", "quota_exceeded":
+		return http.StatusTooManyRequests
+	case "busy":
+		return http.StatusServiceUnavailable
+	case "auth_unavailable":
+		return http.StatusBadGateway
+	case "timeout":
+		return http.StatusGatewayTimeout
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// conversationFromExternalChatID extracts the conversation part of
+// "<client>|<guest>|<conversation>"; the prefix is known, so a plain trim
+// suffices and the result is re-validated.
+func conversationFromExternalChatID(ext, prefix string) string {
+	conv := strings.TrimPrefix(ext, prefix)
+	if conv == ext || !validConversationID(conv) {
+		return ""
+	}
+	return conv
+}
+
+// sseWriter streams one ask response. Headers are written lazily on the first
+// event, so a failure that happens before any output can still be answered
+// with a plain JSON error and a real HTTP status.
+type sseWriter struct {
+	mu       sync.Mutex
+	w        http.ResponseWriter
+	flusher  http.Flusher
+	started_ bool
+	closed   bool
+	stop     chan struct{}
+}
+
+func newSSEWriter(w http.ResponseWriter) *sseWriter {
+	f, _ := w.(http.Flusher)
+	return &sseWriter{w: w, flusher: f}
+}
+
+// started reports whether the SSE headers have been written.
+func (s *sseWriter) started() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.started_
+}
+
+// open commits the event stream and starts the keepalive before the first
+// event, so a slow first token cannot leave the connection silent past an
+// intermediary's idle timeout. Safe to call more than once.
+func (s *sseWriter) open() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.startLocked()
+}
+
+// startLocked writes the SSE headers once and starts the keepalive loop.
+// Caller holds s.mu.
+func (s *sseWriter) startLocked() bool {
+	if s.closed {
+		return false
+	}
+	if s.started_ {
+		return true
+	}
+	h := s.w.Header()
+	h.Set("Content-Type", "text/event-stream; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
+	// Ask reverse proxies not to buffer the stream; Cloudflare and Caddy pass
+	// event streams through, nginx honors this header.
+	h.Set("X-Accel-Buffering", "no")
+	s.w.WriteHeader(http.StatusOK)
+	// A comment frame commits the response body immediately; SSE clients ignore
+	// it, while proxies see bytes before the first token arrives.
+	_, _ = io.WriteString(s.w, ": open\n\n")
+	if s.flusher != nil {
+		s.flusher.Flush()
+	}
+	s.started_ = true
+	s.stop = make(chan struct{})
+	go s.keepalive(s.stop)
+	return true
+}
+
+// keepalive keeps intermediaries (Cloudflare's 100-second idle timeout,
+// proxies' read timeouts) from closing a quiet stream; SSE comments are
+// ignored by every client.
+func (s *sseWriter) keepalive(stop chan struct{}) {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			s.mu.Lock()
+			if !s.closed && s.started_ {
+				_, _ = io.WriteString(s.w, ": keepalive\n\n")
+				if s.flusher != nil {
+					s.flusher.Flush()
+				}
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+// event writes one named SSE event, starting the stream when needed. It is
+// safe to call from the turn's goroutine.
+func (s *sseWriter) event(name string, payload any) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.startLocked() {
+		return
+	}
+	_, _ = fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, body)
+	if s.flusher != nil {
+		s.flusher.Flush()
+	}
+}
+
+// close stops the keepalive loop. It never writes anything.
+func (s *sseWriter) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	if s.stop != nil {
+		close(s.stop)
+		s.stop = nil
+	}
+}

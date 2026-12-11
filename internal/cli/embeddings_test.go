@@ -106,7 +106,7 @@ func TestBuildRegistryWiresSearcher(t *testing.T) {
 	}
 	defer func() { _ = rt.Close() }()
 
-	registry, _, _, err := rt.BuildRegistry(rt.WorkDir, nil, "", rt.ApprovalGuard(""), func() string { return "" }, nil, nil, false)
+	registry, _, _, err := rt.BuildRegistry(rt.WorkDir, nil, "", rt.ApprovalGuard(""), func() string { return "" }, nil, nil, false, false)
 	if err != nil {
 		t.Fatalf("BuildRegistry: %v", err)
 	}
@@ -128,7 +128,7 @@ func TestBuildRegistryWithoutEmbeddingsKeepsPlainSearch(t *testing.T) {
 	}
 	defer func() { _ = rt.Close() }()
 
-	registry, _, _, err := rt.BuildRegistry(rt.WorkDir, nil, "", rt.ApprovalGuard(""), func() string { return "" }, nil, nil, false)
+	registry, _, _, err := rt.BuildRegistry(rt.WorkDir, nil, "", rt.ApprovalGuard(""), func() string { return "" }, nil, nil, false, false)
 	if err != nil {
 		t.Fatalf("BuildRegistry: %v", err)
 	}
