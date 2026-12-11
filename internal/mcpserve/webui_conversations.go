@@ -75,7 +75,7 @@ func (s *Server) handleWebConversations(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
 		return
 	}
-	list, err := s.deps.Store.ListWebConversations(r.Context(), SessionSource, sess.Guest, webConversationsLimit)
+	list, err := s.deps.Store.ListWebConversations(r.Context(), SessionSource, WebUIClient, sess.Guest, webConversationsLimit)
 	if err != nil {
 		s.logger.Printf("webui: list conversations: %v", err)
 		writeJSONError(w, http.StatusInternalServerError, errorPayload{Code: "internal", Message: "the conversations are unavailable; retry shortly"})
@@ -120,7 +120,7 @@ func (s *Server) handleWebConversation(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, errorPayload{Code: "not_found", Message: "no such conversation"})
 		return
 	}
-	row, msgs, err := s.deps.Store.GetWebConversation(r.Context(), SessionSource, sess.Guest, conv)
+	row, msgs, err := s.deps.Store.GetWebConversation(r.Context(), SessionSource, WebUIClient, sess.Guest, conv)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, errorPayload{Code: "not_found", Message: "no such conversation"})
