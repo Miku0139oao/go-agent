@@ -171,7 +171,7 @@
 - **涉及檔案**：`internal/hooks/`（新增）、`internal/server/`（新增）、`.goreleaser.yaml`、`internal/cli/`
 - **實作規格**：
   - **Lifecycle Hooks**：於 `config.yaml` 支援 `on_tool_before`、`on_tool_after`、`on_cron_fail`、`on_budget_exceed` 觸發外部指令或 Webhook（透過 JSON stdin 傳入事件上下文；`on_tool_before` 若回傳非 0 可直接阻斷工具執行）。
-  - **純 Go 內嵌唯讀儀表板 + OpenAI 相容 API（選開）**：使用標準庫 `net/http` + `embed` 提供極簡本機頁面（預設僅綁定 `127.0.0.1`，檢視 Sessions、Cron 執行歷史、Usage 統計與記憶檔）及可選的 `/v1/chat/completions` 端點（非 loopback 綁定強制要求 Bearer Token）。
+  - **純 Go 內嵌唯讀儀表板 + OpenAI 相容 API（選開）**：使用標準庫 `net/http` + `embed` 提供極簡本機頁面（預設僅綁定 `127.0.0.1`，檢視 Sessions、Cron 執行歷史、Usage 統計與記憶檔）及可選的 `/v1/chat/completions` 端點（非 loopback 綁定強制要求 Bearer Token）。（2026-12-11 更新：對外的聊天介面改由 USER_GUIDE §10.7〈Browser UI API (webui)〉承擔——go-agent 只提供 `mcp_serve.webui` 的 JSON/SSE API port（身分、配額、聊天、工具），頁面 UI 由整合端（tos-ai.app 的 SvelteKit 站）擁有與部署，經同源代理呼叫；`/v1/chat/completions` 不再列入本里程碑，本機唯讀儀表板仍為獨立項目。）
   - **狀態備份與自動化發布**：實作 `go-agent backup`（產出 `.tar.gz` 並預設排除 `.env` 與 `whatsapp.db` 裝置金鑰），並補齊 `.goreleaser.yaml` 與 GitHub Actions，自動產出 `windows/amd64`、`linux/amd64`、`linux/arm64`、`darwin/arm64` 單檔與 `checksums.txt`。
 
 ---

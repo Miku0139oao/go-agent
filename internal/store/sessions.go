@@ -171,6 +171,48 @@ func (s *Store) FindLatestSessionByExternalChat(ctx context.Context, source, ext
 	return sess, nil
 }
 
+// FindLatestSessionByExternalChatPrefix returns the most recently updated
+// session whose external_chat_id starts with prefix, or ErrNotFound. The web
+// UI uses it to resume a signed-in member's latest conversation when the
+// browser sends no conversation id, so their memory follows the account across
+// devices.
+func (s *Store) FindLatestSessionByExternalChatPrefix(ctx context.Context, source, prefix string) (*Session, error) {
+	if strings.TrimSpace(prefix) == "" {
+		return nil, ErrNotFound
+	}
+	// A half-open range on the (source, external_chat_id) index beats LIKE:
+	// no wildcard escaping, and the bound is exact for ASCII prefixes.
+	lower, upper := prefix, prefixUpperBound(prefix)
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+sessionColumns+`
+		 FROM sessions
+		 WHERE source = ? AND external_chat_id >= ? AND external_chat_id < ?
+		 ORDER BY updated_at DESC, created_at DESC, id DESC
+		 LIMIT 1`,
+		source, lower, upper)
+	sess, err := scanSession(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("store: find session for chat prefix %s/%s: %w", source, prefix, err)
+	}
+	return sess, nil
+}
+
+// prefixUpperBound returns the smallest string greater than every string that
+// starts with the given ASCII prefix.
+func prefixUpperBound(prefix string) string {
+	b := []byte(prefix)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0x7f {
+			b[i]++
+			return string(b[:i+1])
+		}
+	}
+	return prefix + "\x7f"
+}
+
 // ListSessions returns sessions ordered by most recently updated first. A
 // non-positive limit means 50 and is capped at 500; a negative offset is zero.
 func (s *Store) ListSessions(ctx context.Context, limit, offset int) ([]*Session, error) {

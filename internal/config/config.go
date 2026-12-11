@@ -1026,6 +1026,75 @@ type MCPServeConfig struct {
 	Memory MCPServeMemory `yaml:"memory,omitempty"`
 	// MaxMessageChars caps one inbound message (default 4000 runes).
 	MaxMessageChars int `yaml:"max_message_chars,omitempty"`
+	// WebUI configures the optional browser-facing API port (chat + tool
+	// playground endpoints) consumed by the integrating site's own page.
+	// Disabled by default; the MCP endpoint is unaffected.
+	WebUI MCPServeWebUI `yaml:"webui,omitempty"`
+}
+
+// MCPServeWebUI configures the browser-facing API port served by
+// `go-agent mcp serve`: JSON/SSE endpoints (identity, chat turns and a tool
+// playground) that the integrating site's own page calls through its origin.
+// The UI itself belongs to that site; this repository only exposes the API.
+// The port is off unless Enabled is true, and /mcp and /healthz behave
+// identically either way.
+type MCPServeWebUI struct {
+	// Enabled serves the web UI API at /api/* on the same listener.
+	Enabled bool `yaml:"enabled,omitempty"`
+	// LoginURL is the integrating site's sign-in page, offered to visitors who
+	// are not signed in. Optional; omit to hide the sign-in affordance.
+	LoginURL string `yaml:"login_url,omitempty"`
+	// AllowAnonymous lets visitors use the page without the site's session
+	// cookie. Anonymous visitors are keyed by a per-browser cookie and should
+	// get a much smaller quota than signed-in members.
+	AllowAnonymous bool `yaml:"allow_anonymous,omitempty"`
+	// AnonymousPerDay and MemberPerDay override limits.per_guest_per_day for
+	// anonymous visitors and signed-in members respectively. AnonymousPerDay's
+	// default is 3; MemberPerDay's default (0) inherits the shared limit; a
+	// negative value disables that per-visitor daily limit.
+	AnonymousPerDay int `yaml:"anonymous_per_day,omitempty"`
+	MemberPerDay    int `yaml:"member_per_day,omitempty"`
+	// Auth verifies the integrating site's session cookie and resolves the
+	// signed-in user. The page never sees or stores a credential.
+	Auth MCPServeWebUIAuth `yaml:"auth,omitempty"`
+}
+
+// MCPServeWebUIAuth configures the session-cookie check against the
+// integrating site. The browser must send the site's session cookie to this
+// host, which for a sibling subdomain means the cookie is set with
+// Domain=.example.com (host-only cookies are invisible to other subdomains).
+type MCPServeWebUIAuth struct {
+	// CheckURL is the site's session-check endpoint. The visitor's cookies are
+	// forwarded there; an HTTP 200 with a JSON body containing the user id
+	// field means signed in, anything else means anonymous or signed out.
+	CheckURL string `yaml:"check_url,omitempty"`
+	// Cookies names which cookies to forward (default: the browser's whole
+	// Cookie header except this API's own visitor cookie).
+	Cookies []string `yaml:"cookies,omitempty"`
+	// UserIDField is the JSON field carrying the user id (default "user_id").
+	// String and numeric values are accepted. The id is hashed before storage;
+	// the raw value never appears in session keys, quota rows or logs.
+	UserIDField string `yaml:"user_id_field,omitempty"`
+	// NameField is an optional JSON field with a display name shown in the
+	// page header ("signed in as …"). Never persisted.
+	NameField string `yaml:"name_field,omitempty"`
+	// MCPTokenField is the JSON field carrying a short-lived MCP credential
+	// (default "mcp_token"; set to "-" to disable). When present, signed-in
+	// visitors' turns and playground calls use that token against the MCP
+	// servers, so the site's own per-token quotas and tool visibility apply;
+	// the visitor's tool set replaces the profile's shared MCP tools for that
+	// session. Successful checks are cached until the token's expiry (see
+	// MCPTokenExpiresField), so the check endpoint is not hit on every request.
+	MCPTokenField string `yaml:"mcp_token_field,omitempty"`
+	// MCPTokenExpiresField is the JSON field carrying the credential's RFC 3339
+	// expiry (default "mcp_token_expires_at"; set to "-" to disable). It bounds
+	// the identity cache for token-bearing checks; without it, cache_seconds
+	// applies.
+	MCPTokenExpiresField string `yaml:"mcp_token_expires_field,omitempty"`
+	// CacheSeconds caches a successful check per cookie value (default 60;
+	// negative disables). Token-bearing checks are cached until 30 seconds
+	// before their expiry instead.
+	CacheSeconds int `yaml:"cache_seconds,omitempty"`
 }
 
 // MCPServeClient names the environment variable holding one caller's token.
