@@ -17,6 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/store"
 	"github.com/Miku0139oao/go-agent/internal/tools"
 )
@@ -59,6 +60,10 @@ type TurnRequest struct {
 	// a per-visitor credential: that credential's tool set is then the entire
 	// MCP surface, so a tool it hides can never fall back to the service token.
 	ReplaceMCPTools bool
+	// Images are inline vision parts attached to this turn's user message.
+	// The web UI supplies decoded uploads; the agent persists only a short
+	// "[attached image: …]" marker, never the bytes.
+	Images []llm.ImagePart
 }
 
 // TurnFunc runs one guest turn. resumeID is empty for a fresh conversation;
@@ -129,6 +134,11 @@ type Server struct {
 	// visitor, so unauthenticated traffic cannot amplify 1:1 into requests to
 	// the site's check endpoint. Nil when the web UI is disabled.
 	webCheckSlots chan struct{}
+	// webAskSlots bounds concurrent /api/ask body reads and image decodes,
+	// independent of visitor identity (anonymous cookies are client-minted, so
+	// a cookie-keyed gate cannot bound this work). Nil when the web UI is
+	// disabled.
+	webAskSlots chan struct{}
 }
 
 // New validates the wiring and applies defaults for optional fields.
@@ -183,6 +193,7 @@ func New(d Deps) (*Server, error) {
 	}
 	if d.WebUI.Enabled {
 		srv.webCheckSlots = make(chan struct{}, webCheckConcurrency)
+		srv.webAskSlots = make(chan struct{}, webAskParseConcurrency)
 	}
 	return srv, nil
 }
@@ -347,6 +358,8 @@ type guestTurnOptions struct {
 	// servers only for requests that will actually run. A fault aborts the
 	// turn; a non-nil close func runs after it.
 	PrepareTools func(context.Context) ([]tools.Tool, func(), *errorPayload)
+	// Images are inline vision parts for this turn (web UI uploads only).
+	Images []llm.ImagePart
 }
 
 // runGuestTurn applies the whole guest policy — validation, per-minute rate,
@@ -354,7 +367,7 @@ type guestTurnOptions struct {
 // Callers wrap it with their own panic recovery because the two entry points
 // run on different goroutines.
 func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Identity, msg, conv string, opts guestTurnOptions) (*guestTurnResult, *errorPayload) {
-	if msg == "" {
+	if msg == "" && len(opts.Images) == 0 {
 		return nil, &errorPayload{Code: "bad_request", Message: "message must not be empty"}
 	}
 	if utf8.RuneCountInString(msg) > s.deps.MaxMessageChars {
@@ -449,6 +462,7 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 		Sink:            opts.Sink,
 		ExtraTools:      extraTools,
 		ReplaceMCPTools: opts.ReplaceMCPTools,
+		Images:          opts.Images,
 	})
 	if err != nil {
 		switch {

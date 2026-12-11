@@ -25,6 +25,7 @@ type recordedCall struct {
 	Message         string
 	ExtraTools      []string
 	ReplaceMCPTools bool
+	Images          []llm.ImagePart
 }
 
 // fakeTurn mimics the runtime side: it persists a session and both messages
@@ -43,7 +44,14 @@ func (f *fakeTurn) run(ctx context.Context, resumeID, ext string, req TurnReques
 		extra = append(extra, t.Name())
 	}
 	f.mu.Lock()
-	f.calls = append(f.calls, recordedCall{ResumeID: resumeID, Ext: ext, Message: req.Message, ExtraTools: extra, ReplaceMCPTools: req.ReplaceMCPTools})
+	f.calls = append(f.calls, recordedCall{
+		ResumeID:        resumeID,
+		Ext:             ext,
+		Message:         req.Message,
+		ExtraTools:      extra,
+		ReplaceMCPTools: req.ReplaceMCPTools,
+		Images:          append([]llm.ImagePart(nil), req.Images...),
+	})
 	fn := f.fn
 	f.mu.Unlock()
 	if fn != nil {
