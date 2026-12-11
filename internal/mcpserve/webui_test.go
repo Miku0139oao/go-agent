@@ -500,21 +500,142 @@ func TestWebUISSEForwardsOnlyTextDeltas(t *testing.T) {
 		t.Fatalf("stream leaked reasoning or tool traffic:\n%s", raw)
 	}
 	frames := parseSSE(t, raw)
-	if len(frames) != 3 {
-		t.Fatalf("frames = %d (%v), want delta, delta, done", len(frames), frames)
+	events := make([]string, 0, len(frames))
+	for _, f := range frames {
+		events = append(events, f.event)
 	}
-	if frames[0].event != "delta" || frames[0].data != `{"t":"Hel"}` {
-		t.Fatalf("frame 0 = %+v", frames[0])
+	// One status frame opens the turn, a fixed-label status accompanies the
+	// tool call (never the tool's own name), then the text and done frames.
+	want := "status,delta,status,delta,done"
+	if got := strings.Join(events, ","); got != want {
+		t.Fatalf("events = %s, want %s (%v)", got, want, frames)
 	}
-	if frames[1].event != "delta" || frames[1].data != `{"t":"lo"}` {
+	if frames[0].data != `{"t":"正在思考…"}` {
+		t.Fatalf("opening status = %s", frames[0].data)
+	}
+	if frames[2].data != `{"t":"正在查資料…"}` {
+		t.Fatalf("tool status = %s (unknown tools must get the generic label)", frames[2].data)
+	}
+	if frames[1].event != "delta" || frames[1].data != `{"t":"Hel"}` {
 		t.Fatalf("frame 1 = %+v", frames[1])
 	}
-	if frames[2].event != "done" {
-		t.Fatalf("last frame = %+v, want done", frames[2])
+	if frames[3].event != "delta" || frames[3].data != `{"t":"lo"}` {
+		t.Fatalf("frame 3 = %+v", frames[3])
 	}
-	done := decodeWebBody(t, []byte(frames[2].data))
+	if frames[4].event != "done" {
+		t.Fatalf("last frame = %+v, want done", frames[4])
+	}
+	done := decodeWebBody(t, []byte(frames[4].data))
 	if done["reply"] != "Hello" || done["conversation_id"] == "" || done["requests_left_today"] != float64(2) {
 		t.Fatalf("done = %v", done)
+	}
+}
+
+func TestWebStatusLabelUsesFixedLabels(t *testing.T) {
+	cases := map[string]string{
+		"mcp_shop_tos_search":          "正在查詢卡牌與攻略…",
+		"mcp_shop_tos_get_card":        "正在查閱卡片資料…",
+		"mcp_shop_tos_enemy_skills":    "正在查詢敵人技能…",
+		"mcp_shop_tos_checkup_profile": "正在查詢背包資料…",
+		"mystery_tool":                 "正在查資料…",
+	}
+	for name, want := range cases {
+		if got := webStatusLabel(name); got != want {
+			t.Errorf("webStatusLabel(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// TestWebUIPerIPQuotaIgnoresCookieRotation pins the abuse gate: anonymous
+// quota is keyed by a cookie the visitor mints for themselves, so a fresh
+// cookie (here: no cookie at all, a brand-new guest per request) must still
+// hit the per-address daily cap.
+func TestWebUIPerIPQuotaIgnoresCookieRotation(t *testing.T) {
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI = WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3, AnonymousPerIPPerDay: 2}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	ask := func(ip string) (int, map[string]any) {
+		t.Helper()
+		resp, body := webDo(t, http.DefaultClient, "POST", env.ts.URL+"/api/ask",
+			map[string]any{"message": "hi"}, withHeader("X-Forwarded-For", ip))
+		return resp.StatusCode, decodeWebBody(t, body)
+	}
+	for i := 0; i < 2; i++ {
+		if status, out := ask("203.0.113.7"); status != http.StatusOK || out["reply"] == nil {
+			t.Fatalf("ask %d from the same IP = %d %v", i+1, status, out)
+		}
+	}
+	if status, out := ask("203.0.113.7"); status != http.StatusTooManyRequests || out["code"] != "quota_exceeded" {
+		t.Fatalf("third ask from the same IP = %d %v, want 429 quota_exceeded", status, out)
+	}
+	// Another address has its own budget.
+	if status, out := ask("198.51.100.9"); status != http.StatusOK || out["reply"] == nil {
+		t.Fatalf("ask from another IP = %d %v", status, out)
+	}
+}
+
+// TestWebUIPerIPQuotaSeparatesMembers covers the member counter: members get
+// the larger per-IP cap, and exhausting it must not consume the anonymous
+// pool from the same address.
+func TestWebUIPerIPQuotaSeparatesMembers(t *testing.T) {
+	check := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"user_id":42,"username":"alice","mcp_token":"tok-42"}`)
+	}))
+	t.Cleanup(check.Close)
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI = WebUISettings{
+			Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3, MemberPerDay: 5,
+			AnonymousPerIPPerDay: 5, MemberPerIPPerDay: 1,
+			Auth: WebUIAuthSettings{
+				CheckURL:      check.URL,
+				Cookies:       []string{"tos_sess"},
+				UserIDField:   "user_id",
+				NameField:     "username",
+				MCPTokenField: "mcp_token",
+				Cache:         time.Minute,
+			},
+		}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	member := func(r *http.Request) {
+		r.AddCookie(&http.Cookie{Name: "tos_sess", Value: "s1"})
+		r.Header.Set("X-Forwarded-For", "192.0.2.5")
+	}
+	client := newJarClient(t)
+	resp, body := webDo(t, client, "POST", env.ts.URL+"/api/ask", map[string]any{"message": "hi"}, member)
+	if out := decodeWebBody(t, body); resp.StatusCode != http.StatusOK || out["logged_in"] != true {
+		t.Fatalf("member ask 1 = %d %s", resp.StatusCode, body)
+	}
+	resp, body = webDo(t, client, "POST", env.ts.URL+"/api/ask", map[string]any{"message": "hi"}, member)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("member ask 2 = %d %s, want 429 from the member IP cap", resp.StatusCode, body)
+	}
+	// The anonymous pool from the same address is independent.
+	resp, body = webDo(t, http.DefaultClient, "POST", env.ts.URL+"/api/ask",
+		map[string]any{"message": "hi"}, withHeader("X-Forwarded-For", "192.0.2.5"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("anonymous ask from the same IP = %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestWebRequestIP(t *testing.T) {
+	r := httptest.NewRequest("GET", "/api/meta", nil)
+	r.Header.Set("X-Forwarded-For", " 203.0.113.9 , 10.0.0.1")
+	if got := webRequestIP(r); got != "203.0.113.9" {
+		t.Fatalf("forwarded IP = %q, want the first entry", got)
+	}
+	r = httptest.NewRequest("GET", "/api/meta", nil)
+	r.RemoteAddr = "198.51.100.4:5555"
+	if got := webRequestIP(r); got != "198.51.100.4" {
+		t.Fatalf("remote IP = %q", got)
+	}
+	if webIPQuotaKey("198.51.100.4") == webIPQuotaKey("198.51.100.5") {
+		t.Fatal("distinct addresses must map to distinct quota keys")
+	}
+	if webIPQuotaKey("198.51.100.4") != webIPQuotaKey("198.51.100.4") {
+		t.Fatal("the quota key must be stable per address")
 	}
 }
 

@@ -1054,6 +1054,13 @@ type MCPServeWebUI struct {
 	// negative value disables that per-visitor daily limit.
 	AnonymousPerDay int `yaml:"anonymous_per_day,omitempty"`
 	MemberPerDay    int `yaml:"member_per_day,omitempty"`
+	// AnonymousPerIPPerDay and MemberPerIPPerDay cap requests per client IP
+	// per UTC day, keyed independently of the visitor cookie and of accounts:
+	// rotating the cookie or registering fresh accounts must not reset them.
+	// 0 disables the cap. Keep the anonymous cap well above the per-visitor
+	// quota so shared addresses (households, CGNAT) only see it under abuse.
+	AnonymousPerIPPerDay int `yaml:"anonymous_per_ip_per_day,omitempty"`
+	MemberPerIPPerDay    int `yaml:"member_per_ip_per_day,omitempty"`
 	// Auth verifies the integrating site's session cookie and resolves the
 	// signed-in user. The page never sees or stores a credential.
 	Auth MCPServeWebUIAuth `yaml:"auth,omitempty"`

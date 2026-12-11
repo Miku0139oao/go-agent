@@ -194,6 +194,12 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 			if settings.WebUI.AllowAnonymous {
 				access = fmt.Sprintf("anonymous allowed, %d/day", settings.WebUI.AnonymousPerDay)
 			}
+			if settings.WebUI.AnonymousPerIPPerDay > 0 {
+				access += fmt.Sprintf(", %d/ip/day anonymous", settings.WebUI.AnonymousPerIPPerDay)
+			}
+			if settings.WebUI.MemberPerIPPerDay > 0 {
+				access += fmt.Sprintf(", %d/ip/day member", settings.WebUI.MemberPerIPPerDay)
+			}
 			webuiText = "enabled, /api port, " + access
 			if settings.WebUI.Auth.CheckURL != "" {
 				webuiText += ", check " + settings.WebUI.Auth.CheckURL
