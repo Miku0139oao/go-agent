@@ -2089,14 +2089,35 @@ tool playground live in that site, not in this repository. The API:
 | Route | Purpose |
 |---|---|
 | `GET /api/meta` | `allow_anonymous`, `logged_in`, `login_required`, `login_url`, `max_message_chars`, and `display_name`/`auth_error` when relevant |
-| `POST /api/ask` | `{message, conversation_id?, new_conversation?}`. With `Accept: text/event-stream` it streams `delta` (`{"t":"…"}`), `done` (`{reply, conversation_id, requests_left_today, logged_in}`) and `error` events; otherwise it answers one JSON object with the same fields. Assistant text only — reasoning and tool traffic never leave the server |
+| `POST /api/ask` | `{message, conversation_id?, new_conversation?, images?}`. With `Accept: text/event-stream` it streams `delta` (`{"t":"…"}`), `done` (`{reply, conversation_id, requests_left_today, logged_in}`) and `error` events; otherwise it answers one JSON object with the same fields. Assistant text only — reasoning and tool traffic never leave the server |
 | `GET /api/tools` | the allow-listed tools (`name`, `description`, `read_only`, `parameters`) for the playground |
 | `POST /api/tool` | `{name, arguments}` → `{ok, output|error, requests_left_today}`. Unknown names are `400 unknown_tool`; the list endpoint is the allow-list |
 
 Every route answers JSON errors with `code`/`message`/`retry_after`
 (`bad_request`, `rate_limited`, `quota_exceeded`, `busy`, `timeout`,
 `internal`, `auth_unavailable`, `login_required`, `unknown_tool`,
-`unsupported_media_type`, `forbidden_origin`).
+`too_many_images`, `unsupported_image_type`, `image_too_large`,
+`invalid_image`, `body_too_large`, `unsupported_media_type`, `forbidden_origin`).
+
+Images: `/api/ask` accepts up to two inline images as
+`{"images":[{"media_type":"image/jpeg"|"image/png","data":"<standard base64, no data: prefix>"}]}`.
+Each decoded image must be at most 5 MiB (two images at the cap are 10 MiB
+total); the declared type is checked against the file signature. Violations
+answer 400 with the codes above, except an image over the cap (`400
+image_too_large`). The `/api/ask` body cap is 16 MiB: a request whose
+`Content-Length` already exceeds it is refused unread with `413
+body_too_large`, and a body sent without a declared length trips the same code
+when it crosses the cap while reading. The text limit is unchanged; a request
+may carry images with an empty `message`. Bodies are read and base64-decoded
+under a small global concurrency bound (independent of visitor identity,
+because anonymous visitor cookies are minted by the client), so an upload
+flood cannot force unbounded memory use; a saturated parse queue answers `503
+busy` with `Retry-After`. Body and attachment validation run **before** the
+event stream opens, so these failures always arrive as the real HTTP status
+with a JSON body, even when the client sent `Accept: text/event-stream`.
+Images ride as inline vision parts on that user message, so the profile's
+model must accept image input. Only an `[attached image: …]` marker is
+persisted — image bytes never enter `state.db`.
 
 `POST /api/ask` and `POST /api/tool` require `Content-Type: application/json`
 (other types get `415 unsupported_media_type`), and when an `Origin` header is
@@ -2114,7 +2135,9 @@ comment every 15 s. A streaming ask commits its headers and an `: open`
 comment before the turn runs, so a slow first token cannot leave the
 connection silent past a proxy's idle timeout. Because that commits HTTP 200,
 failures after the stream opens (rate, quota, auth, timeout) arrive as an SSE
-`error` event; non-streaming requests get the real status code.
+`error` event; non-streaming requests get the real status code, and body or
+attachment validation failures are answered before the stream opens with the
+real status for every client.
 
 Identity: the browser sends its site session cookie (for `chat.tos-ai.app`
 behind `tos-ai.app`, the site must set it with `Domain=.tos-ai.app`; a
@@ -2208,10 +2231,10 @@ When `mcp serve` runs on the same host as the integrating site's MCP server
 - point this profile's `mcp_servers` at the site's loopback MCP listener
   (`http://127.0.0.1:18080/mcp` for `tos-mcpd`), which is exempt from the
   site's public per-IP bucket while its per-user quotas still apply.
-- the session check may call the public `/api/session` from the same machine;
-  add the host's egress IP to the site's trusted-IP list (`TOS_TRUSTED_IPS`)
-  so the per-IP limit does not throttle checks, or use a loopback session
-  endpoint if one exists.
+- the session check should call the site's loopback session endpoint
+  (`http://127.0.0.1:18080/api/session` for `tos-mcpd`). 127.0.0.1 is trusted
+  by the site, so checks bypass its per-IP bucket and no `TOS_TRUSTED_IPS`
+  entry is needed.
 - give this public profile its own API key in the profile's `.env` (mode
   0600), e.g. `LLM_API_KEY=…` with `api_key_env: LLM_API_KEY` — never the
   operator's personal key. Key values are never logged or returned.

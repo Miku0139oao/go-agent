@@ -1,9 +1,11 @@
 package mcpserve
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
@@ -46,8 +49,26 @@ const (
 	webAuthCacheLimit = 4096
 	// webCheckTimeout bounds one session-check request to the site.
 	webCheckTimeout = 5 * time.Second
-	// webRequestBodyLimit bounds /api/ask and /api/tool bodies.
+	// webRequestBodyLimit bounds /api/tool bodies.
 	webRequestBodyLimit = 64 << 10
+	// webAskBodyLimit bounds /api/ask bodies. Images travel as base64, so the
+	// cap covers two 5 MiB images plus their encoding overhead and the text.
+	webAskBodyLimit = 16 << 20
+	// webMaxImages and webMaxImageBytes bound one ask's uploads, measured
+	// after base64 decoding. Two images at the per-image cap are 10 MiB total,
+	// so the per-image cap is also the combined budget.
+	webMaxImages     = 2
+	webMaxImageBytes = 5 << 20
+	// webAskParseConcurrency bounds how many /api/ask bodies are read and
+	// base64-decoded at once. The per-visitor rate, concurrency and quota gates
+	// live inside runGuestTurn and cannot protect this step: anonymous visitors
+	// mint their own go_agent_web cookie, so rotating it bypasses any
+	// cookie-keyed gate. Body parsing is therefore bounded globally, before the
+	// turn's own policy runs.
+	webAskParseConcurrency = 4
+	// webAskParseWait bounds how long a request queues for a parse slot. Parses
+	// are short; waiting longer only piles connections up behind a flood.
+	webAskParseWait = 10 * time.Second
 	// webToolOutputLimit caps one playground tool result shown to the page.
 	webToolOutputLimit = 256 << 10
 	// webTokenCacheSkew stops using a cached per-user credential this long
@@ -372,6 +393,36 @@ func (s *Server) releaseWebCheck() {
 	}
 }
 
+// acquireWebAskParse takes one body-parse slot, waiting briefly for a free
+// one. The slot covers only reading and decoding the body; the turn itself is
+// governed by the per-visitor gates in runGuestTurn.
+func (s *Server) acquireWebAskParse(ctx context.Context) bool {
+	if s.webAskSlots == nil {
+		return true
+	}
+	select {
+	case s.webAskSlots <- struct{}{}:
+		return true
+	default:
+	}
+	timer := time.NewTimer(webAskParseWait)
+	defer timer.Stop()
+	select {
+	case s.webAskSlots <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Server) releaseWebAskParse() {
+	if s.webAskSlots != nil {
+		<-s.webAskSlots
+	}
+}
+
 // hashID returns a stable pseudonym for quota keys and logs. The raw user id
 // (or cookie header) never reaches the database or the log. It is an unsalted
 // truncated SHA-256, not anonymization: low-entropy ids remain enumerable by
@@ -497,10 +548,139 @@ func (s *Server) webDailyQuota(loggedIn bool) int {
 	return s.deps.WebUI.AnonymousPerDay
 }
 
+// decodeWebImages validates and decodes the page's base64 uploads: at most two
+// JPEG or PNG images, 5 MiB each and 10 MiB in total after decoding, with the
+// declared media type matched against the file signature. The integrating
+// site's UI sends exactly this shape (no multipart), so failures are reported
+// with specific codes the page can show next to the attachment control.
+func decodeWebImages(in []webImageInput) ([]llm.ImagePart, *errorPayload) {
+	if len(in) > webMaxImages {
+		return nil, &errorPayload{Code: "too_many_images", Message: fmt.Sprintf("at most %d images are allowed", webMaxImages)}
+	}
+	if len(in) == 0 {
+		return nil, nil
+	}
+	out := make([]llm.ImagePart, 0, len(in))
+	for i, raw := range in {
+		mediaType := strings.ToLower(strings.TrimSpace(raw.MediaType))
+		var ext string
+		switch mediaType {
+		case "image/jpeg":
+			ext = ".jpg"
+		case "image/png":
+			ext = ".png"
+		default:
+			return nil, &errorPayload{Code: "unsupported_image_type", Message: "images must be image/jpeg or image/png"}
+		}
+		data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw.Data))
+		if err != nil || len(data) == 0 {
+			return nil, &errorPayload{Code: "invalid_image", Message: "image data must be non-empty standard base64 without a data: prefix"}
+		}
+		if len(data) > webMaxImageBytes {
+			return nil, &errorPayload{Code: "image_too_large", Message: fmt.Sprintf("each image must be at most %d MiB after decoding", webMaxImageBytes>>20)}
+		}
+		if !imageSignatureMatches(mediaType, data) {
+			return nil, &errorPayload{Code: "invalid_image", Message: "image content does not match its media_type"}
+		}
+		out = append(out, llm.ImagePart{
+			MIMEType: mediaType,
+			Data:     data,
+			Filename: fmt.Sprintf("image-%d%s", i+1, ext),
+		})
+	}
+	return out, nil
+}
+
+// imageSignatureMatches checks the leading bytes of a decoded upload against
+// its declared media type, so a mislabeled or non-image payload is rejected
+// before it reaches the model provider.
+func imageSignatureMatches(mediaType string, data []byte) bool {
+	switch mediaType {
+	case "image/png":
+		return len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	case "image/jpeg":
+		return len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
+	}
+	return false
+}
+
+type webImageInput struct {
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
+}
+
+// errTooManyImages lets the custom decoder surface the specific error code
+// through encoding/json.
+var errTooManyImages = errors.New("more than webMaxImages images")
+
+// webImageList decodes the images array element by element and stops at the
+// first image past the limit. Decoding the whole array first would let a
+// 16 MiB body of "{}" entries materialize millions of structs before the count
+// check rejects it.
+type webImageList []webImageInput
+
+func (l *webImageList) UnmarshalJSON(b []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '[' {
+		return errors.New("images must be an array")
+	}
+	list := make(webImageList, 0, webMaxImages)
+	for dec.More() {
+		if len(list) >= webMaxImages {
+			return errTooManyImages
+		}
+		var item webImageInput
+		if err := dec.Decode(&item); err != nil {
+			return err
+		}
+		list = append(list, item)
+	}
+	if _, err := dec.Token(); err != nil { // closing ']'
+		return err
+	}
+	*l = list
+	return nil
+}
+
 type webAskInput struct {
-	Message         string `json:"message"`
-	ConversationID  string `json:"conversation_id"`
-	NewConversation bool   `json:"new_conversation"`
+	Message         string       `json:"message"`
+	ConversationID  string       `json:"conversation_id"`
+	NewConversation bool         `json:"new_conversation"`
+	Images          webImageList `json:"images"`
+}
+
+// readWebAsk reads and decodes one /api/ask body, mapping size and shape
+// failures to the page's specific error codes. The caller bounds parse
+// concurrency; this function bounds size. Reading through MaxBytesReader and
+// then unmarshalling (rather than streaming json.Decoder) matches the webhook
+// handler and guarantees an over-cap body surfaces as *http.MaxBytesError.
+func readWebAsk(w http.ResponseWriter, r *http.Request) (*webAskInput, *errorPayload) {
+	tooLarge := &errorPayload{Code: "body_too_large", Message: fmt.Sprintf("request body must be at most %d MiB", webAskBodyLimit>>20)}
+	badBody := &errorPayload{Code: "bad_request", Message: "request body must be JSON with a message field"}
+	if r.ContentLength > webAskBodyLimit {
+		return nil, tooLarge
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, webAskBodyLimit)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, tooLarge
+		}
+		return nil, badBody
+	}
+	var in webAskInput
+	if err := json.Unmarshal(body, &in); err != nil {
+		if errors.Is(err, errTooManyImages) {
+			return nil, &errorPayload{Code: "too_many_images", Message: fmt.Sprintf("at most %d images are allowed", webMaxImages)}
+		}
+		return nil, badBody
+	}
+	return &in, nil
 }
 
 func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
@@ -523,10 +703,24 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, webRequestBodyLimit)
-	var in webAskInput
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "bad_request", Message: "request body must be JSON with a message field"})
+	// Parse under a global slot so a flood of image uploads cannot force
+	// unbounded body reads and base64 decodes. The per-visitor gates run later
+	// inside runGuestTurn; they cannot cover this step because anonymous
+	// visitors can rotate the client-supplied go_agent_web cookie.
+	if !s.acquireWebAskParse(r.Context()) {
+		writeJSONError(w, http.StatusServiceUnavailable, errorPayload{Code: "busy", Message: "too many uploads are being processed; retry shortly", RetryAfter: 2})
+		return
+	}
+	in, parseFault := readWebAsk(w, r)
+	if parseFault != nil {
+		s.releaseWebAskParse()
+		writeJSONError(w, webStatus(parseFault.Code), *parseFault)
+		return
+	}
+	images, imgFault := decodeWebImages(in.Images)
+	s.releaseWebAskParse()
+	if imgFault != nil {
+		writeJSONError(w, webStatus(imgFault.Code), *imgFault)
 		return
 	}
 	id := Identity{Client: WebUIClient, Guest: sess.Guest}
@@ -585,6 +779,7 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 		PerGuestPerDay:  perDay,
 		ReplaceMCPTools: replaceMCP,
 		PrepareTools:    prepare,
+		Images:          images,
 	})
 	if fault != nil {
 		if sw.started() {
@@ -787,8 +982,10 @@ func writeJSONError(w http.ResponseWriter, status int, p errorPayload) {
 
 func webStatus(code string) int {
 	switch code {
-	case "bad_request":
+	case "bad_request", "too_many_images", "unsupported_image_type", "image_too_large", "invalid_image":
 		return http.StatusBadRequest
+	case "body_too_large":
+		return http.StatusRequestEntityTooLarge
 	case "rate_limited", "quota_exceeded":
 		return http.StatusTooManyRequests
 	case "busy":

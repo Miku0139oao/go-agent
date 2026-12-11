@@ -3,6 +3,7 @@ package mcpserve
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -129,6 +130,10 @@ func parseSSE(t *testing.T, body string) []sseFrame {
 
 func withCookie(name, value string) func(*http.Request) {
 	return func(r *http.Request) { r.AddCookie(&http.Cookie{Name: name, Value: value}) }
+}
+
+func withHeader(name, value string) func(*http.Request) {
+	return func(r *http.Request) { r.Header.Set(name, value) }
 }
 
 func guestOf(t *testing.T, ext string) string {
@@ -940,6 +945,162 @@ func TestWebUIRateGatePrecedesSessionCheck(t *testing.T) {
 	}
 	if calls := env.turn.callsSnapshot(); len(calls) != 1 {
 		t.Fatalf("turns = %d, want 1", len(calls))
+	}
+}
+
+func testPNG() []byte {
+	return []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 0}
+}
+
+func testJPEG() []byte {
+	return []byte{0xFF, 0xD8, 0xFF, 0xE0, 0, 0}
+}
+
+func TestWebUIAskImages(t *testing.T) {
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI = WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 20}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	c := newJarClient(t)
+	ask := func(body map[string]any) (*http.Response, map[string]any) {
+		t.Helper()
+		resp, data := webDo(t, c, "POST", env.ts.URL+"/api/ask", body, nil)
+		return resp, decodeWebBody(t, data)
+	}
+
+	png := testPNG()
+	resp, out := ask(map[string]any{
+		"message": "what is this?",
+		"images":  []map[string]any{{"media_type": "image/png", "data": base64.StdEncoding.EncodeToString(png)}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("image ask = %d %v", resp.StatusCode, out)
+	}
+	calls := env.turn.callsSnapshot()
+	if len(calls) != 1 || len(calls[0].Images) != 1 {
+		t.Fatalf("turn images = %+v", calls)
+	}
+	if got := calls[0].Images[0]; got.MIMEType != "image/png" || !bytes.Equal(got.Data, png) || got.Filename == "" {
+		t.Fatalf("image part = %+v", got)
+	}
+
+	// A turn carrying only images (no text) is allowed.
+	resp, out = ask(map[string]any{
+		"images": []map[string]any{{"media_type": "image/jpeg", "data": base64.StdEncoding.EncodeToString(testJPEG())}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("image-only ask = %d %v", resp.StatusCode, out)
+	}
+	calls = env.turn.callsSnapshot()
+	if last := calls[len(calls)-1]; last.Message != "" || len(last.Images) != 1 {
+		t.Fatalf("image-only turn = %+v", last)
+	}
+
+	// The documented maximum: two images in one turn.
+	resp, out = ask(map[string]any{
+		"message": "compare",
+		"images": []map[string]any{
+			{"media_type": "image/png", "data": base64.StdEncoding.EncodeToString(png)},
+			{"media_type": "image/jpeg", "data": base64.StdEncoding.EncodeToString(testJPEG())},
+		},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("two-image ask = %d %v", resp.StatusCode, out)
+	}
+	calls = env.turn.callsSnapshot()
+	if last := calls[len(calls)-1]; len(last.Images) != 2 ||
+		last.Images[0].Filename != "image-1.png" || last.Images[1].Filename != "image-2.jpg" {
+		t.Fatalf("two-image turn = %+v", last.Images)
+	}
+
+	// Exactly the per-image cap is accepted, not only sizes below it.
+	atCap := make([]byte, webMaxImageBytes)
+	copy(atCap, png)
+	resp, out = ask(map[string]any{
+		"message": "cap",
+		"images":  []map[string]any{{"media_type": "image/png", "data": base64.StdEncoding.EncodeToString(atCap)}},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("image at cap = %d %v", resp.StatusCode, out)
+	}
+
+	manyEmpty := make([]map[string]any, 64)
+	for i := range manyEmpty {
+		manyEmpty[i] = map[string]any{}
+	}
+	for _, tc := range []struct {
+		name   string
+		images []map[string]any
+		code   string
+	}{
+		{
+			"too many",
+			[]map[string]any{
+				{"media_type": "image/png", "data": base64.StdEncoding.EncodeToString(png)},
+				{"media_type": "image/png", "data": base64.StdEncoding.EncodeToString(png)},
+				{"media_type": "image/png", "data": base64.StdEncoding.EncodeToString(png)},
+			},
+			"too_many_images",
+		},
+		{"many empty entries", manyEmpty, "too_many_images"},
+		{"bad type", []map[string]any{{"media_type": "image/gif", "data": base64.StdEncoding.EncodeToString(png)}}, "unsupported_image_type"},
+		{"bad base64", []map[string]any{{"media_type": "image/png", "data": "not base64!"}}, "invalid_image"},
+		{"data url prefix", []map[string]any{{"media_type": "image/png", "data": "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)}}, "invalid_image"},
+		{"signature mismatch", []map[string]any{{"media_type": "image/jpeg", "data": base64.StdEncoding.EncodeToString(png)}}, "invalid_image"},
+		{"empty data", []map[string]any{{"media_type": "image/png", "data": ""}}, "invalid_image"},
+	} {
+		resp, out := ask(map[string]any{"message": "x", "images": tc.images})
+		if resp.StatusCode != http.StatusBadRequest || out["code"] != tc.code {
+			t.Fatalf("%s = %d %v, want 400 %s", tc.name, resp.StatusCode, out, tc.code)
+		}
+	}
+
+	// One decoded image above 5 MiB is refused before the turn runs.
+	big := make([]byte, webMaxImageBytes+1)
+	copy(big, png)
+	resp, out = ask(map[string]any{
+		"message": "x",
+		"images":  []map[string]any{{"media_type": "image/png", "data": base64.StdEncoding.EncodeToString(big)}},
+	})
+	if resp.StatusCode != http.StatusBadRequest || out["code"] != "image_too_large" {
+		t.Fatalf("oversized image = %d %v, want 400 image_too_large", resp.StatusCode, out)
+	}
+
+	// Attachment validation happens before the stream opens, so even an SSE
+	// client gets the real HTTP status and the specific code as JSON.
+	resp, data := webDo(t, c, "POST", env.ts.URL+"/api/ask", map[string]any{
+		"message": "x",
+		"images":  []map[string]any{{"media_type": "image/gif", "data": base64.StdEncoding.EncodeToString(png)}},
+	}, withHeader("Accept", "text/event-stream"))
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("SSE invalid image = %d %s", resp.StatusCode, data)
+	}
+	if out := decodeWebBody(t, data); out["code"] != "unsupported_image_type" {
+		t.Fatalf("SSE invalid image code = %v", out)
+	}
+}
+
+func TestReadWebAskBodyLimits(t *testing.T) {
+	// A declared length over the cap is refused before the body is read. The
+	// actual body here is tiny; only the declared length is over the limit.
+	req := httptest.NewRequest("POST", "/api/ask", strings.NewReader(`{"message":"x"}`))
+	req.ContentLength = webAskBodyLimit + 1
+	if _, fault := readWebAsk(httptest.NewRecorder(), req); fault == nil || fault.Code != "body_too_large" {
+		t.Fatalf("declared oversize fault = %+v", fault)
+	}
+
+	// An undeclared (chunked) body that exceeds the cap maps to the same code.
+	// The unterminated string keeps the decoder reading until MaxBytesReader
+	// trips instead of failing on syntax.
+	body := io.MultiReader(
+		strings.NewReader(`{"message":"`),
+		bytes.NewReader(bytes.Repeat([]byte{'a'}, webAskBodyLimit)),
+	)
+	req = httptest.NewRequest("POST", "/api/ask", body)
+	req.ContentLength = -1
+	rec := httptest.NewRecorder()
+	if _, fault := readWebAsk(rec, req); fault == nil || fault.Code != "body_too_large" {
+		t.Fatalf("chunked oversize fault = %+v", fault)
 	}
 }
 

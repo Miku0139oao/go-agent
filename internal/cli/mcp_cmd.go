@@ -398,6 +398,11 @@ func mcpGuestTurn(rt *Runtime) mcpserve.TurnFunc {
 			cancel()
 			rt.releaseRunner(runner)
 		}()
+		if len(req.Images) > 0 {
+			// Inline vision parts ride with this turn's user message; the agent
+			// persists only a short "[attached image: …]" marker.
+			return runner.RunTurnWithMedia(ctx, req.Message, req.Images, req.Sink)
+		}
 		return runner.RunTurn(ctx, req.Message, req.Sink)
 	}
 }
