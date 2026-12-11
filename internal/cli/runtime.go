@@ -1188,6 +1188,25 @@ func (rt *Runtime) buildExtraTools(includeCron, allowDangerous bool) []tools.Too
 	return extras
 }
 
+// withoutTools returns extras minus every tool whose name appears in drop.
+// The order of the remaining tools is preserved.
+func withoutTools(extras, drop []tools.Tool) []tools.Tool {
+	if len(drop) == 0 {
+		return extras
+	}
+	names := make(map[string]bool, len(drop))
+	for _, t := range drop {
+		names[t.Name()] = true
+	}
+	kept := extras[:0]
+	for _, t := range extras {
+		if !names[t.Name()] {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}
+
 // extraToolsFor is ExtraTools restricted to the session's tool allow-list
 // (nil means unrestricted). Tools outside the list are dropped before the
 // registry filter runs, so restricted sessions (webhook, cron) are not left
@@ -1310,7 +1329,7 @@ func (rt *Runtime) recordSkillUse(name string) {
 // for this session (defaulting to rt.WorkDir when empty). The extra tools are
 // added to the runtime-wide extras (MCP, cron); a session may pass additional
 // tools such as per-connection MCP servers from an ACP client.
-func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model string, guard *tools.CommandGuard, excludeSessionID func() string, extra []tools.Tool, allowedTools []string, allowDangerous bool) (*tools.Registry, *tools.ProcessManager, *agent.AsyncAgentManager, error) {
+func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model string, guard *tools.CommandGuard, excludeSessionID func() string, extra []tools.Tool, allowedTools []string, allowDangerous bool, replaceMCPTools bool) (*tools.Registry, *tools.ProcessManager, *agent.AsyncAgentManager, error) {
 	cfg := rt.Cfg
 	workDir = strings.TrimSpace(workDir)
 	if workDir == "" {
@@ -1326,6 +1345,13 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 	}
 
 	extras := rt.extraToolsFor(allowDangerous, allowedTools)
+	if replaceMCPTools && rt.MCP != nil {
+		// The visitor-bound tools appended below are the whole MCP surface for
+		// this session. Drop every shared service tool first — including ones
+		// the visitor's credential cannot see — so none stays callable under
+		// the profile's credential.
+		extras = withoutTools(extras, rt.MCP.Tools())
+	}
 	if len(extra) > 0 {
 		extras = append(extras, extra...)
 	}
@@ -1515,6 +1541,11 @@ type RunnerOptions struct {
 	// ExtraTools are added to this session's registry only (for example MCP
 	// servers supplied by an ACP client).
 	ExtraTools []tools.Tool
+	// ReplaceMCPTools drops the runtime's shared MCP tools from this session;
+	// ExtraTools then supply its entire MCP surface. The web UI sets it for
+	// turns carrying a per-visitor credential, so a tool that credential
+	// cannot see never runs under the profile's service token.
+	ReplaceMCPTools bool
 	// AllowedTools, when non-nil, restricts this session's registry to the
 	// named tools (fail closed). Webhook and cron sessions use it.
 	AllowedTools []string
@@ -1601,7 +1632,7 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		}
 	}
 
-	registry, pm, agentJobs, err := rt.BuildRegistry(workDir, provider, model, guard, excludeSessionID, extra, allowedTools, allowDangerous)
+	registry, pm, agentJobs, err := rt.BuildRegistry(workDir, provider, model, guard, excludeSessionID, extra, allowedTools, allowDangerous, opts.ReplaceMCPTools)
 	if err != nil {
 		return nil, err
 	}

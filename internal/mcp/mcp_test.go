@@ -265,6 +265,8 @@ func TestIsNetworkTransport(t *testing.T) {
 		{ServerConfig{Transport: "stdio", Command: "srv"}, false},
 		{ServerConfig{Command: "srv"}, false},
 		{ServerConfig{Transport: "sse", URL: "https://x"}, true},
+		{ServerConfig{Transport: "streamable-http", URL: "https://x"}, true},
+		{ServerConfig{Transport: "streamable", URL: "https://x"}, true},
 	}
 	for i, tc := range cases {
 		if got := IsNetworkTransport(tc.cfg); got != tc.want {

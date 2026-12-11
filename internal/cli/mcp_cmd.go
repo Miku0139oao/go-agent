@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Miku0139oao/go-agent/internal/agent"
+	agentmcp "github.com/Miku0139oao/go-agent/internal/mcp"
 	"github.com/Miku0139oao/go-agent/internal/mcpserve"
 	"github.com/Miku0139oao/go-agent/internal/tools"
 )
@@ -74,6 +75,19 @@ global daily quota and concurrency cap across all visitors. Replies contain
 the assistant's final answer only — never intermediate reasoning or tool
 traces.
 
+An optional browser-facing API port (mcp_serve.webui, off by default) serves
+JSON/SSE endpoints under /api/* on the same listener for the integrating
+site's own chat + playground page; the UI itself is not served here. Signed-in
+visitors are recognized by forwarding their session cookie to
+mcp_serve.webui.auth.check_url (a server-to-server GET); the check may also
+return a short-lived per-visitor MCP credential (mcp_token_field, cached until
+mcp_token_expires_field), which is used for that visitor's turns and
+playground calls so the site's own quotas and tool visibility apply. Visitors
+without a valid session are served as anonymous under
+mcp_serve.webui.anonymous_per_day (default 3), or refused with 401 when
+allow_anonymous is false. The site's page should reach this API through a
+same-origin reverse proxy that flushes SSE chunks.
+
 A non-loopback listen address additionally requires mcp_serve.allow_external:
 true. The server itself serves plain HTTP and belongs behind a TLS proxy.
 Run it from a dedicated profile home as its own service:
@@ -115,6 +129,9 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 	printWarnings(cmd, rt.WarningsSnapshot())
 
 	settings := mcpserve.SettingsFrom(rt.Cfg.MCPServe)
+	if err := settings.ValidateWebUI(); err != nil {
+		return err
+	}
 	listen, err := mcpserve.ValidateListen(settings.Listen, settings.AllowExternal)
 	if err != nil {
 		return err
@@ -155,6 +172,8 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 		Memory:          settings.Memory,
 		MaxMessageChars: settings.MaxMessageChars,
 		Model:           rt.Cfg.Provider + "/" + rt.Cfg.Model,
+		WebUI:           settings.WebUI,
+		WebTools:        webUITools(rt),
 		// BaseContext is the SIGINT/SIGTERM context: when the process is asked
 		// to stop, in-flight guest turns are canceled instead of burning tokens
 		// through the remaining turn timeout.
@@ -169,15 +188,27 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 		if settings.Memory.IdleReset <= 0 {
 			idleText = "disabled"
 		}
+		webuiText := "disabled"
+		if settings.WebUI.Enabled {
+			access := "login required"
+			if settings.WebUI.AllowAnonymous {
+				access = fmt.Sprintf("anonymous allowed, %d/day", settings.WebUI.AnonymousPerDay)
+			}
+			webuiText = "enabled, /api port, " + access
+			if settings.WebUI.Auth.CheckURL != "" {
+				webuiText += ", check " + settings.WebUI.Auth.CheckURL
+			}
+		}
 		fmt.Fprintf(cmd.OutOrStdout(),
-			"mcp serve: configuration OK\n  listen: %s (allow_external=%t)\n  clients: %s\n  model: %s/%s\n  tools: %d (%s)\n  limits: %d/visitor/day, %d/visitor/min, %d/day global, concurrency %d/visitor, %d global\n  turn: %s, max %d iterations\n  memory: %d messages, %d chars, %s idle reset\n",
+			"mcp serve: configuration OK\n  listen: %s (allow_external=%t)\n  clients: %s\n  model: %s/%s\n  tools: %d (%s)\n  limits: %d/visitor/day, %d/visitor/min, %d/day global, concurrency %d/visitor, %d global\n  turn: %s, max %d iterations\n  memory: %d messages, %d chars, %s idle reset\n  webui: %s\n",
 			listen, settings.AllowExternal, strings.Join(clientNames, ", "),
 			rt.Cfg.Provider, rt.Cfg.Model,
 			len(rt.Cfg.Tools.Enabled), strings.Join(rt.Cfg.Tools.Enabled, ", "),
 			settings.Limits.PerGuestPerDay, settings.Limits.PerGuestPerMinute, settings.Limits.GlobalPerDay,
 			settings.Limits.PerGuestConcurrency, settings.Limits.GlobalConcurrency,
 			settings.Turn.Timeout, settings.Turn.MaxIterations,
-			settings.Memory.MaxMessages, settings.Memory.MaxChars, idleText)
+			settings.Memory.MaxMessages, settings.Memory.MaxChars, idleText,
+			webuiText)
 		return nil
 	}
 
@@ -347,6 +378,12 @@ func mcpGuestTurn(rt *Runtime) mcpserve.TurnFunc {
 			ExternalChatID: externalChatID,
 			ResumeID:       resumeID,
 			MaxIterations:  req.MaxIterations,
+			// Per-visitor MCP credentials arrive as extra tools. When the web UI
+			// supplies them, they replace the profile's shared MCP tools for this
+			// session: a tool hidden from the visitor's credential must never fall
+			// back to the service token.
+			ExtraTools:      req.ExtraTools,
+			ReplaceMCPTools: req.ReplaceMCPTools,
 		})
 		if err != nil {
 			return nil, err
@@ -361,6 +398,87 @@ func mcpGuestTurn(rt *Runtime) mcpserve.TurnFunc {
 			cancel()
 			rt.releaseRunner(runner)
 		}()
-		return runner.RunTurn(ctx, req.Message, nil)
+		return runner.RunTurn(ctx, req.Message, req.Sink)
+	}
+}
+
+// webUITools returns the allow-listed guest tools for the browser page. With a
+// visitor credential it dials the same servers again under that token, so the
+// site's per-user quotas and tool visibility apply; without one it returns the
+// profile's already-connected servers (the service credential).
+func webUITools(rt *Runtime) mcpserve.WebToolsFunc {
+	return func(ctx context.Context, token string) ([]tools.Tool, func(), error) {
+		if rt.Cfg == nil {
+			return nil, nil, errors.New("webui: configuration is not loaded")
+		}
+		allow := make(map[string]bool, len(rt.Cfg.Tools.Enabled))
+		for _, name := range rt.Cfg.Tools.Enabled {
+			allow[strings.TrimSpace(name)] = true
+		}
+		filter := func(in []tools.Tool) []tools.Tool {
+			out := make([]tools.Tool, 0, len(in))
+			for _, t := range in {
+				if allow[t.Name()] {
+					out = append(out, t)
+				}
+			}
+			return out
+		}
+		if strings.TrimSpace(token) == "" {
+			if rt.MCP == nil {
+				return nil, nil, nil
+			}
+			return filter(rt.MCP.Tools()), func() {}, nil
+		}
+		eager, lazy := rt.planMCP()
+		if len(lazy) > 0 {
+			// `mcp serve` refuses lazy servers at startup; keep the invariant
+			// here too, because a lazy server would bypass the per-visitor
+			// credential.
+			return nil, nil, errors.New("webui: lazy MCP servers cannot use a per-visitor credential")
+		}
+		// Only network transports can act on the visitor's credential. stdio
+		// servers know nothing about the visitor and would be a fresh child
+		// process per request, so they keep coming from the shared connection
+		// (their tool names are not overridden here).
+		conns := make([]agentmcp.ServerConfig, 0, len(eager))
+		for _, sc := range eager {
+			if !agentmcp.IsNetworkTransport(sc) {
+				continue
+			}
+			// Replace any operator-configured Authorization header, including a
+			// non-canonical spelling: two map entries would make Go's randomized
+			// iteration decide whether the visitor or the service token is sent.
+			headers := make(map[string]string, len(sc.Headers)+1)
+			for k, v := range sc.Headers {
+				if strings.EqualFold(k, "Authorization") {
+					continue
+				}
+				headers[k] = v
+			}
+			headers["Authorization"] = "Bearer " + token
+			sc.Headers = headers
+			conns = append(conns, sc)
+		}
+		if len(conns) == 0 {
+			// Fail closed: falling back to the shared service connections here
+			// would run a member's turn on the profile's credential, bypassing the
+			// site's per-user quotas and tool visibility.
+			return nil, nil, errors.New("webui: no network MCP servers can carry a per-visitor credential (stdio-only configuration)")
+		}
+		connectCtx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
+		defer cancel()
+		mgr := agentmcp.NewManager()
+		mgr.SetEnvResolver(rt.Env)
+		connectErrs := mgr.ConnectAll(connectCtx, conns)
+		connected := filter(mgr.Tools())
+		if len(connectErrs) > 0 && len(connected) == 0 {
+			// Nothing came up under the visitor's credential: surface it as an
+			// auth/tooling failure instead of quietly running on service-token
+			// tools. A partial failure keeps the servers that did connect.
+			_ = mgr.Close()
+			return nil, nil, errors.Join(connectErrs...)
+		}
+		return connected, func() { _ = mgr.Close() }, nil
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Miku0139oao/go-agent/internal/agent"
 	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 const (
@@ -45,12 +47,29 @@ func identityFrom(ctx context.Context) (Identity, bool) {
 type TurnRequest struct {
 	Message       string
 	MaxIterations int
+	// Sink, when non-nil, receives the turn's streaming events. The web UI
+	// forwards assistant text deltas; the MCP path leaves it nil.
+	Sink agent.EventSink
+	// ExtraTools are session-scoped tools that override same-named global MCP
+	// tools. The web UI passes tools bound to the visitor's own MCP credential
+	// so per-token quotas and tool visibility apply upstream.
+	ExtraTools []tools.Tool
+	// ReplaceMCPTools drops the profile's shared MCP tools from this session
+	// before ExtraTools are added. The web UI sets it whenever the visitor has
+	// a per-visitor credential: that credential's tool set is then the entire
+	// MCP surface, so a tool it hides can never fall back to the service token.
+	ReplaceMCPTools bool
 }
 
 // TurnFunc runs one guest turn. resumeID is empty for a fresh conversation;
 // externalChatID is "<client>|<guest>|<conversation>" and must be persisted
 // so the next call can find the session again.
 type TurnFunc func(ctx context.Context, resumeID, externalChatID string, req TurnRequest) (*agent.TurnResult, error)
+
+// WebToolsFunc returns the tools one web UI visitor may list and call. token
+// is the visitor's short-lived MCP credential ("" for anonymous visitors);
+// close releases anything bound to it and may be nil.
+type WebToolsFunc func(ctx context.Context, token string) (toolSet []tools.Tool, close func(), err error)
 
 // Deps is the host wiring. Tokens maps caller name to its bearer token value
 // (resolved from the environment by the CLI; values never reach logs).
@@ -65,6 +84,11 @@ type Deps struct {
 	Model           string
 	Logger          *log.Logger
 	Now             func() time.Time
+	// WebUI configures the optional browser page (chat + tool playground).
+	WebUI WebUISettings
+	// WebTools supplies the allow-listed tools for the browser page. Required
+	// when WebUI.Enabled.
+	WebTools WebToolsFunc
 	// BaseContext, when set, cancels in-flight turns when it is canceled
 	// (the CLI passes its SIGINT/SIGTERM context). This keeps a graceful
 	// shutdown from waiting out every turn's timeout.
@@ -97,6 +121,14 @@ type Server struct {
 	now      func() time.Time
 	limiter  *rateLimiter
 	inflight *concurrencyLimiter
+	// webAuth caches session-check outcomes (members, and brief negative
+	// results). Guarded by webAuthMu.
+	webAuthMu sync.Mutex
+	webAuth   map[string]webAuthEntry
+	// webCheckSlots bounds concurrent outbound session checks across every
+	// visitor, so unauthenticated traffic cannot amplify 1:1 into requests to
+	// the site's check endpoint. Nil when the web UI is disabled.
+	webCheckSlots chan struct{}
 }
 
 // New validates the wiring and applies defaults for optional fields.
@@ -125,6 +157,14 @@ func New(d Deps) (*Server, error) {
 		}
 		seenTokens[tok] = name
 	}
+	if d.WebUI.Enabled {
+		if _, ok := d.Tokens[WebUIClient]; ok {
+			return nil, fmt.Errorf("mcpserve: client name %q is reserved for the web UI; rename that MCP client", WebUIClient)
+		}
+		if d.WebTools == nil {
+			return nil, errors.New("mcpserve: WebTools is required when the web UI is enabled")
+		}
+	}
 	if d.Logger == nil {
 		d.Logger = log.Default()
 	}
@@ -134,13 +174,17 @@ func New(d Deps) (*Server, error) {
 	if d.MaxMessageChars <= 0 {
 		d.MaxMessageChars = DefaultMaxMessageChars
 	}
-	return &Server{
+	srv := &Server{
 		deps:     d,
 		logger:   d.Logger,
 		now:      d.Now,
 		limiter:  newRateLimiter(),
 		inflight: newConcurrencyLimiter(d.Limits.PerGuestConcurrency, d.Limits.GlobalConcurrency),
-	}, nil
+	}
+	if d.WebUI.Enabled {
+		srv.webCheckSlots = make(chan struct{}, webCheckConcurrency)
+	}
+	return srv, nil
 }
 
 // Handler returns the HTTP surface: POST /mcp (authenticated MCP streamable
@@ -173,6 +217,9 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
+	if s.deps.WebUI.Enabled {
+		s.mountWebUI(mux)
+	}
 	return mux
 }
 
@@ -269,44 +316,80 @@ func (s *Server) ask(ctx context.Context, id Identity, reqCtx context.Context, i
 			res, out, err = toolErr("internal", "the assistant failed; retry later", 0), AskOutput{}, nil
 		}
 	}()
-	msg := strings.TrimSpace(in.Message)
+	r, fault := s.runGuestTurn(ctx, reqCtx, id, strings.TrimSpace(in.Message), strings.TrimSpace(in.ConversationID), guestTurnOptions{PerGuestPerDay: s.deps.Limits.PerGuestPerDay})
+	if fault != nil {
+		return toolErr(fault.Code, fault.Message, fault.RetryAfter), AskOutput{}, nil
+	}
+	out = AskOutput{Reply: r.Reply, ConversationID: r.ConversationID, Quota: AskQuota{RequestsLeftToday: r.RequestsLeft}}
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: r.Reply}}}, out, nil
+}
+
+// guestTurnResult is the outcome of one policy-checked guest turn, shared by
+// the MCP tool and the browser page.
+type guestTurnResult struct {
+	Reply          string
+	ConversationID string
+	RequestsLeft   int
+}
+
+// guestTurnOptions carries the per-call policy of one guest turn.
+type guestTurnOptions struct {
+	// Sink, when non-nil, receives the turn's streaming events.
+	Sink agent.EventSink
+	// PerGuestPerDay is the effective per-visitor daily quota for this identity
+	// (the web UI uses different values for members and anonymous visitors).
+	PerGuestPerDay int
+	// ReplaceMCPTools drops the profile's shared MCP tools; the visitor-bound
+	// ExtraTools are then the session's entire MCP surface.
+	ReplaceMCPTools bool
+	// PrepareTools, when set, runs after the rate, concurrency and quota gates
+	// and before the turn. The web API uses it to dial the visitor's MCP
+	// servers only for requests that will actually run. A fault aborts the
+	// turn; a non-nil close func runs after it.
+	PrepareTools func(context.Context) ([]tools.Tool, func(), *errorPayload)
+}
+
+// runGuestTurn applies the whole guest policy — validation, per-minute rate,
+// concurrency, daily quota, memory trim, turn execution and reply shaping.
+// Callers wrap it with their own panic recovery because the two entry points
+// run on different goroutines.
+func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Identity, msg, conv string, opts guestTurnOptions) (*guestTurnResult, *errorPayload) {
 	if msg == "" {
-		return toolErr("bad_request", "message must not be empty", 0), AskOutput{}, nil
+		return nil, &errorPayload{Code: "bad_request", Message: "message must not be empty"}
 	}
 	if utf8.RuneCountInString(msg) > s.deps.MaxMessageChars {
-		return toolErr("bad_request", fmt.Sprintf("message must be at most %d characters", s.deps.MaxMessageChars), 0), AskOutput{}, nil
+		return nil, &errorPayload{Code: "bad_request", Message: fmt.Sprintf("message must be at most %d characters", s.deps.MaxMessageChars)}
 	}
-	conv := strings.TrimSpace(in.ConversationID)
 	if conv == "" {
 		conv = newConversationID()
 	} else if !validConversationID(conv) {
-		return toolErr("bad_request", "conversation_id must be 1-128 characters of [A-Za-z0-9._-]", 0), AskOutput{}, nil
+		return nil, &errorPayload{Code: "bad_request", Message: "conversation_id must be 1-128 characters of [A-Za-z0-9._-]"}
 	}
 
 	now := s.now()
 	if ok, retry := s.limiter.allow(id, now, s.deps.Limits.PerGuestPerMinute); !ok {
-		return toolErr("rate_limited", "too many requests; retry shortly", retry), AskOutput{}, nil
+		return nil, &errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry}
 	}
 	if !s.inflight.acquire(id) {
-		return toolErr("busy", "another request from this visitor is still running; retry shortly", 2), AskOutput{}, nil
+		return nil, &errorPayload{Code: "busy", Message: "another request from this visitor is still running; retry shortly", RetryAfter: 2}
 	}
 	defer s.inflight.release(id)
 
 	day := now.UTC().Format("2006-01-02")
-	resv, err := s.deps.Store.ReserveMCPQuota(ctx, id.Client, id.Guest, day, s.deps.Limits.PerGuestPerDay, s.deps.Limits.GlobalPerDay)
+	resv, err := s.deps.Store.ReserveMCPQuota(ctx, id.Client, id.Guest, day, opts.PerGuestPerDay, s.deps.Limits.GlobalPerDay)
 	if err != nil {
 		s.logger.Printf("quota reserve failed: %v", err)
-		return toolErr("internal", "the assistant is temporarily unavailable", 0), AskOutput{}, nil
+		return nil, &errorPayload{Code: "internal", Message: "the assistant is temporarily unavailable"}
 	}
 	left := -1
-	if s.deps.Limits.PerGuestPerDay > 0 {
-		left = s.deps.Limits.PerGuestPerDay - resv.Requests
+	if opts.PerGuestPerDay > 0 {
+		left = opts.PerGuestPerDay - resv.Requests
 		if left < 0 {
 			left = 0
 		}
 	}
 	if !resv.Allowed {
-		return toolErr("quota_exceeded", "this visitor has reached today's question limit", 0), AskOutput{}, nil
+		return nil, &errorPayload{Code: "quota_exceeded", Message: "this visitor has reached today's question limit"}
 	}
 
 	// The session key includes the authenticated client so one caller can
@@ -331,7 +414,7 @@ func (s *Server) ask(ctx context.Context, id Identity, reqCtx context.Context, i
 		// First turn of the conversation.
 	default:
 		s.logger.Printf("session lookup failed: %v", err)
-		return toolErr("internal", "the assistant is temporarily unavailable", 0), AskOutput{}, nil
+		return nil, &errorPayload{Code: "internal", Message: "the assistant is temporarily unavailable"}
 	}
 
 	tctx, cancel := context.WithTimeout(ctx, s.deps.TurnLimits.Timeout)
@@ -349,20 +432,34 @@ func (s *Server) ask(ctx context.Context, id Identity, reqCtx context.Context, i
 		}
 	}()
 	started := now
+	var extraTools []tools.Tool
+	if opts.PrepareTools != nil {
+		toolSet, closeFn, fault := opts.PrepareTools(tctx)
+		if closeFn != nil {
+			defer closeFn()
+		}
+		if fault != nil {
+			return nil, fault
+		}
+		extraTools = toolSet
+	}
 	result, err := s.deps.Turn(tctx, resumeID, ext, TurnRequest{
-		Message:       msg,
-		MaxIterations: s.deps.TurnLimits.MaxIterations,
+		Message:         msg,
+		MaxIterations:   s.deps.TurnLimits.MaxIterations,
+		Sink:            opts.Sink,
+		ExtraTools:      extraTools,
+		ReplaceMCPTools: opts.ReplaceMCPTools,
 	})
 	if err != nil {
 		switch {
 		case errors.Is(tctx.Err(), context.DeadlineExceeded):
 			s.logger.Printf("client=%s guest=%s conv=%s turn timed out after %s", id.Client, id.Guest, conv, s.deps.TurnLimits.Timeout)
-			return toolErr("timeout", "the assistant did not finish in time; simplify the question or retry", 0), AskOutput{}, nil
+			return nil, &errorPayload{Code: "timeout", Message: "the assistant did not finish in time; simplify the question or retry"}
 		case ctx.Err() != nil:
-			return toolErr("internal", "the request was canceled", 0), AskOutput{}, nil
+			return nil, &errorPayload{Code: "internal", Message: "the request was canceled"}
 		default:
 			s.logger.Printf("client=%s guest=%s conv=%s turn failed: %v", id.Client, id.Guest, conv, err)
-			return toolErr("internal", "the assistant failed; retry later", 0), AskOutput{}, nil
+			return nil, &errorPayload{Code: "internal", Message: "the assistant failed; retry later"}
 		}
 	}
 	reply := ""
@@ -379,8 +476,7 @@ func (s *Server) ask(ctx context.Context, id Identity, reqCtx context.Context, i
 		reply = "抱歉，這次沒有取得可以回答的內容，請換個方式再問一次。"
 	}
 	s.logger.Printf("client=%s guest=%s conv=%s ok in %s", id.Client, id.Guest, conv, s.now().Sub(started).Round(time.Millisecond))
-	out = AskOutput{Reply: reply, ConversationID: conv, Quota: AskQuota{RequestsLeftToday: left}}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: reply}}}, out, nil
+	return &guestTurnResult{Reply: reply, ConversationID: conv, RequestsLeft: left}, nil
 }
 
 // errorPayload is the isError body callers parse.

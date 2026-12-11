@@ -20,9 +20,11 @@ import (
 )
 
 type recordedCall struct {
-	ResumeID string
-	Ext      string
-	Message  string
+	ResumeID        string
+	Ext             string
+	Message         string
+	ExtraTools      []string
+	ReplaceMCPTools bool
 }
 
 // fakeTurn mimics the runtime side: it persists a session and both messages
@@ -36,8 +38,12 @@ type fakeTurn struct {
 }
 
 func (f *fakeTurn) run(ctx context.Context, resumeID, ext string, req TurnRequest) (*agent.TurnResult, error) {
+	extra := make([]string, 0, len(req.ExtraTools))
+	for _, t := range req.ExtraTools {
+		extra = append(extra, t.Name())
+	}
 	f.mu.Lock()
-	f.calls = append(f.calls, recordedCall{ResumeID: resumeID, Ext: ext, Message: req.Message})
+	f.calls = append(f.calls, recordedCall{ResumeID: resumeID, Ext: ext, Message: req.Message, ExtraTools: extra, ReplaceMCPTools: req.ReplaceMCPTools})
 	fn := f.fn
 	f.mu.Unlock()
 	if fn != nil {
