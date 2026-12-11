@@ -631,11 +631,67 @@ func TestWebRequestIP(t *testing.T) {
 	if got := webRequestIP(r); got != "198.51.100.4" {
 		t.Fatalf("remote IP = %q", got)
 	}
+	// A malformed forwarded entry must not become a quota identity of its own;
+	// the request falls back to the connection's address.
+	r = httptest.NewRequest("GET", "/api/meta", nil)
+	r.RemoteAddr = "198.51.100.4:5555"
+	r.Header.Set("X-Forwarded-For", "not-an-ip")
+	if got := webRequestIP(r); got != "198.51.100.4" {
+		t.Fatalf("malformed forwarded IP = %q, want the connection address", got)
+	}
 	if webIPQuotaKey("198.51.100.4") == webIPQuotaKey("198.51.100.5") {
 		t.Fatal("distinct addresses must map to distinct quota keys")
 	}
 	if webIPQuotaKey("198.51.100.4") != webIPQuotaKey("198.51.100.4") {
 		t.Fatal("the quota key must be stable per address")
+	}
+}
+
+func TestWebUIPerIPGateStopsCookieRotation(t *testing.T) {
+	var hits atomic.Int64
+	check := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(check.Close)
+	env := newTestEnv(t, func(d *Deps) {
+		d.Limits.PerGuestPerMinute = 1
+		d.WebUI = WebUISettings{
+			Enabled: true, AllowAnonymous: true, AnonymousPerDay: 5,
+			Auth: WebUIAuthSettings{CheckURL: check.URL, Cookies: []string{"tos_sess"}, UserIDField: "user_id"},
+		}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	resp, body := webDo(t, newJarClient(t), "POST", env.ts.URL+"/api/ask", map[string]any{"message": "one"}, withCookie("tos_sess", "a"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first ask = %d %s", resp.StatusCode, body)
+	}
+	// A fresh cookie jar is a new visitor for the per-cookie gate; the
+	// per-address gate must still reject before the outbound session check.
+	resp, body = webDo(t, newJarClient(t), "POST", env.ts.URL+"/api/ask", map[string]any{"message": "two"}, withCookie("tos_sess", "b"))
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second ask = %d %s, want 429 from the per-address gate", resp.StatusCode, body)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("session checks = %d, want 1 (the address gate runs before the check)", got)
+	}
+}
+
+func TestWebUIPlaygroundSharesPerIPQuota(t *testing.T) {
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI = WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 5, AnonymousPerIPPerDay: 1}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	resp, body := webDo(t, newJarClient(t), "POST", env.ts.URL+"/api/tool", map[string]any{"name": "echo"}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first tool call = %d %s", resp.StatusCode, body)
+	}
+	// A rotated cookie resets the per-visitor quota but not the address cap:
+	// anonymous playground calls run on the service credentials, so they share
+	// the same per-address budget as asks.
+	resp, body = webDo(t, newJarClient(t), "POST", env.ts.URL+"/api/tool", map[string]any{"name": "echo"}, nil)
+	if resp.StatusCode != http.StatusTooManyRequests || decodeWebBody(t, body)["code"] != "quota_exceeded" {
+		t.Fatalf("second tool call = %d %s, want 429 quota_exceeded", resp.StatusCode, body)
 	}
 }
 

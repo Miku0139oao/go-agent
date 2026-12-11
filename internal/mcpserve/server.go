@@ -341,6 +341,11 @@ type guestTurnResult struct {
 	Reply          string
 	ConversationID string
 	RequestsLeft   int
+	// Tokens and ToolCalls are observability only: they feed the turn log so
+	// abuse (long prompts, many tool round trips) is visible per request, and
+	// are not returned to callers.
+	Tokens    int
+	ToolCalls int
 }
 
 // guestTurnOptions carries the per-call policy of one guest turn.
@@ -402,6 +407,7 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 		}
 	}
 	if !resv.Allowed {
+		s.logger.Printf("client=%s guest=%s quota exceeded (per_guest_per_day=%d global=%d/%d)", id.Client, id.Guest, opts.PerGuestPerDay, resv.GlobalRequests, s.deps.Limits.GlobalPerDay)
 		return nil, &errorPayload{Code: "quota_exceeded", Message: "this visitor has reached today's question limit"}
 	}
 
@@ -477,10 +483,13 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 		}
 	}
 	reply := ""
+	tokens, toolCalls := 0, 0
 	if result != nil {
 		// FinalText only: any reasoning trace stays internal.
 		reply = strings.TrimSpace(result.FinalText)
-		if tokens := result.Usage.InputTokens + result.Usage.OutputTokens; tokens > 0 {
+		tokens = result.Usage.InputTokens + result.Usage.OutputTokens
+		toolCalls = result.ToolCallsExecuted
+		if tokens > 0 {
 			if terr := s.deps.Store.AddMCPQuotaTokens(context.WithoutCancel(ctx), id.Client, id.Guest, day, tokens); terr != nil {
 				s.logger.Printf("quota token update failed: %v", terr)
 			}
@@ -489,8 +498,8 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 	if reply == "" {
 		reply = "抱歉，這次沒有取得可以回答的內容，請換個方式再問一次。"
 	}
-	s.logger.Printf("client=%s guest=%s conv=%s ok in %s", id.Client, id.Guest, conv, s.now().Sub(started).Round(time.Millisecond))
-	return &guestTurnResult{Reply: reply, ConversationID: conv, RequestsLeft: left}, nil
+	s.logger.Printf("client=%s guest=%s conv=%s ok in %s tokens=%d tools=%d", id.Client, id.Guest, conv, s.now().Sub(started).Round(time.Millisecond), tokens, toolCalls)
+	return &guestTurnResult{Reply: reply, ConversationID: conv, RequestsLeft: left, Tokens: tokens, ToolCalls: toolCalls}, nil
 }
 
 // errorPayload is the isError body callers parse.

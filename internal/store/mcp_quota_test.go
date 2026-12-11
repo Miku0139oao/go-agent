@@ -70,6 +70,41 @@ func TestReserveMCPQuotaEnforcesGuestAndGlobalLimits(t *testing.T) {
 	}
 }
 
+func TestReserveMCPQuotaGlobalIgnoresPerIPRows(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	const day = "2026-12-11"
+	// The webui mirrors each accepted request into a per-address row
+	// (client "webui-ip-*"); those rows must not count toward the shared
+	// global budget or every web request would consume two units.
+	for i := 0; i < 2; i++ {
+		if res, err := s.ReserveMCPQuota(ctx, "webui-ip-anon", "deadbeef", day, 0, 0); err != nil || !res.Allowed {
+			t.Fatalf("ip row %d: %+v %v", i, res, err)
+		}
+	}
+	res, err := s.ReserveMCPQuota(ctx, "web", "alice", day, 5, 2)
+	if err != nil {
+		t.Fatalf("reserve alice: %v", err)
+	}
+	if !res.Allowed || res.GlobalRequests != 1 {
+		t.Fatalf("reserve alice = %+v, want allowed at global 1", res)
+	}
+	res, err = s.ReserveMCPQuota(ctx, "web", "bob", day, 5, 2)
+	if err != nil {
+		t.Fatalf("reserve bob: %v", err)
+	}
+	if !res.Allowed || res.GlobalRequests != 2 {
+		t.Fatalf("reserve bob = %+v, want allowed at global 2", res)
+	}
+	res, err = s.ReserveMCPQuota(ctx, "web", "carol", day, 5, 2)
+	if err != nil {
+		t.Fatalf("reserve carol: %v", err)
+	}
+	if res.Allowed {
+		t.Fatalf("carol = %+v, want refused at global 2", res)
+	}
+}
+
 func TestReserveMCPQuotaNegativeLimitsAreUnlimited(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()

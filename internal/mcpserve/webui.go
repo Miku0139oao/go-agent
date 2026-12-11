@@ -146,11 +146,11 @@ func webRequestIP(r *http.Request) string {
 		if i := strings.IndexByte(xff, ','); i >= 0 {
 			xff = xff[:i]
 		}
-		if ip := strings.TrimSpace(xff); ip != "" {
+		if ip := strings.TrimSpace(xff); ip != "" && net.ParseIP(ip) != nil {
 			return ip
 		}
 	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && net.ParseIP(host) != nil {
 		return host
 	}
 	return r.RemoteAddr
@@ -607,6 +607,15 @@ func (s *Server) resolveWebSession(w http.ResponseWriter, r *http.Request) (webS
 		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
 		return webSession{}, false
 	}
+	// The cookie key above resets whenever the visitor's browser drops its
+	// anonymous cookie, so charge the same gate per address too: without this,
+	// rotating cookies turns the visitor into a fresh bucket and one client can
+	// force one outbound check_url per request.
+	ipID := Identity{Client: webCheckClient + "-ip", Guest: webIPQuotaKey(webRequestIP(r))}
+	if ok, retry := s.limiter.allow(ipID, s.now(), s.deps.Limits.PerGuestPerMinute); !ok {
+		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
+		return webSession{}, false
+	}
 	sess, err := s.identifyWeb(r)
 	if err != nil {
 		s.logger.Printf("webui: %v", err)
@@ -630,6 +639,13 @@ func (s *Server) handleWebMeta(w http.ResponseWriter, r *http.Request) {
 	// not cached), so it shares the per-visitor rate limit with the APIs.
 	metaID := Identity{Client: WebUIClient, Guest: webAnonymousPrefix + guest}
 	if ok, retry := s.limiter.allow(metaID, s.now(), s.deps.Limits.PerGuestPerMinute); !ok {
+		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
+		return
+	}
+	// Same per-address gate as resolveWebSession: meta also reaches the site's
+	// session check, and a rotated cookie must not reset its budget.
+	metaIP := Identity{Client: webCheckClient + "-ip", Guest: webIPQuotaKey(webRequestIP(r))}
+	if ok, retry := s.limiter.allow(metaIP, s.now(), s.deps.Limits.PerGuestPerMinute); !ok {
 		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
 		return
 	}
@@ -1107,6 +1123,14 @@ func (s *Server) handleWebTool(w http.ResponseWriter, r *http.Request) {
 	in.Name = strings.TrimSpace(in.Name)
 	if in.Name == "" {
 		writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "bad_request", Message: "tool name must not be empty"})
+		return
+	}
+	// Anonymous playground calls run on the shared service credentials, so the
+	// endpoint is a free data API unless the per-address daily cap covers it
+	// too; the per-visitor quota below is only as durable as the visitor's
+	// self-minted cookie.
+	if fault := s.reserveWebIPQuota(r, sess.LoggedIn); fault != nil {
+		writeJSONError(w, webStatus(fault.Code), *fault)
 		return
 	}
 	// Take the concurrency slot and charge the daily quota before dialing the
