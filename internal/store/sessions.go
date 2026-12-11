@@ -172,10 +172,10 @@ func (s *Store) FindLatestSessionByExternalChat(ctx context.Context, source, ext
 }
 
 // FindLatestSessionByExternalChatPrefix returns the most recently updated
-// session whose external_chat_id starts with prefix, or ErrNotFound. The web
-// UI uses it to resume a signed-in member's latest conversation when the
-// browser sends no conversation id, so their memory follows the account across
-// devices.
+// unarchived session whose external_chat_id starts with prefix, or ErrNotFound.
+// The web UI uses it to resume a signed-in member's latest active conversation
+// when the browser sends no conversation id, so their memory follows the account
+// across devices without reviving archived chats.
 func (s *Store) FindLatestSessionByExternalChatPrefix(ctx context.Context, source, prefix string) (*Session, error) {
 	if strings.TrimSpace(prefix) == "" {
 		return nil, ErrNotFound
@@ -186,7 +186,7 @@ func (s *Store) FindLatestSessionByExternalChatPrefix(ctx context.Context, sourc
 	row := s.db.QueryRowContext(ctx,
 		`SELECT `+sessionColumns+`
 		 FROM sessions
-		 WHERE source = ? AND external_chat_id >= ? AND external_chat_id < ?
+		 WHERE source = ? AND external_chat_id >= ? AND external_chat_id < ? AND archived_at IS NULL
 		 ORDER BY updated_at DESC, created_at DESC, id DESC
 		 LIMIT 1`,
 		source, lower, upper)
@@ -334,6 +334,22 @@ func (s *Store) DeleteSession(ctx context.Context, id string) error {
 	return nil
 }
 
+// LastMessageID returns the largest stored message row id in sessionID, or 0
+// when the session has no messages. Callers snapshot it before a turn so a
+// failed turn rollback can distinguish its own messages from earlier ones.
+func (s *Store) LastMessageID(ctx context.Context, sessionID string) (int64, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return 0, nil
+	}
+	var lastID sql.NullInt64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT MAX(id) FROM messages WHERE session_id = ?`,
+		sessionID).Scan(&lastID); err != nil {
+		return 0, fmt.Errorf("store: last message id: %w", err)
+	}
+	return lastID.Int64, nil
+}
+
 // DeleteLastTurn removes the newest active turn from a session: the latest
 // uncompressed "user" message and every active message that follows it, which
 // covers the assistant's tool calls, the tool results and the final answer.
@@ -344,6 +360,18 @@ func (s *Store) DeleteSession(ctx context.Context, id string) error {
 // It returns the deleted user prompt and the exact number of message rows
 // removed, or ErrNotFound when the session has no active user turn.
 func (s *Store) DeleteLastTurn(ctx context.Context, sessionID string) (removedPrompt string, removedCount int, err error) {
+	return s.deleteLastTurnAfter(ctx, sessionID, 0)
+}
+
+// DeleteLastTurnAfter is like DeleteLastTurn but removes the newest active turn
+// only when its user message has id > afterID. Used to roll back an aborted or
+// timed-out turn without risking earlier completed turns if the turn failed
+// before persisting a new user message.
+func (s *Store) DeleteLastTurnAfter(ctx context.Context, sessionID string, afterID int64) (removedPrompt string, removedCount int, err error) {
+	return s.deleteLastTurnAfter(ctx, sessionID, afterID)
+}
+
+func (s *Store) deleteLastTurnAfter(ctx context.Context, sessionID string, afterID int64) (removedPrompt string, removedCount int, err error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return "", 0, ErrNotFound
 	}
@@ -399,6 +427,9 @@ func (s *Store) DeleteLastTurn(ctx context.Context, sessionID string) (removedPr
 		}
 		if scanErr != nil {
 			return scanErr
+		}
+		if afterID > 0 && lastID <= afterID {
+			return ErrNotFound
 		}
 
 		// Delete the anchor message itself (id >= lastID at the anchor seq)

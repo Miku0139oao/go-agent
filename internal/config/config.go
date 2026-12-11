@@ -1054,6 +1054,39 @@ type MCPServeWebUI struct {
 	// negative value disables that per-visitor daily limit.
 	AnonymousPerDay int `yaml:"anonymous_per_day,omitempty"`
 	MemberPerDay    int `yaml:"member_per_day,omitempty"`
+	// AnonymousPerIPPerDay and MemberPerIPPerDay cap requests per client IP
+	// per UTC day, keyed independently of the visitor cookie and of accounts:
+	// rotating the cookie or registering fresh accounts must not reset them.
+	// 0 disables the cap. Keep the anonymous cap well above the per-visitor
+	// quota so shared addresses (households, CGNAT) only see it under abuse.
+	AnonymousPerIPPerDay int `yaml:"anonymous_per_ip_per_day,omitempty"`
+	MemberPerIPPerDay    int `yaml:"member_per_ip_per_day,omitempty"`
+	// IPPerMinute bounds requests per client address per minute across the
+	// pre-identity session-check gates (default 60; negative disables). It is
+	// deliberately more generous than limits.per_guest_per_minute because one
+	// address may front a whole household, campus or carrier NAT.
+	IPPerMinute int `yaml:"ip_per_minute,omitempty"`
+	// ClientIPHeader names the trusted proxy header carrying the visitor
+	// address; it is only honoured when the connection itself comes from
+	// loopback (default X-Forwarded-For; the Caddy front overwrites it with
+	// the resolved client address).
+	ClientIPHeader string `yaml:"client_ip_header,omitempty"`
+	// AllowAnonymousPlayground lets visitors without a session use the tool
+	// playground. Off by default: anonymous playground calls run on the
+	// service credentials, which would otherwise be a free data API.
+	AllowAnonymousPlayground bool `yaml:"allow_anonymous_playground,omitempty"`
+	// InternalURL is the integrating site's internal event sink (its
+	// /internal/* endpoints, e.g. feedback and hot-question forwarding).
+	// Defaults to the co-located http://127.0.0.1:18080. Forwarding is enabled
+	// only when InternalTokenEnv resolves to a token; the endpoints are
+	// loopback-only on the site's side and never exposed through the proxy.
+	InternalURL string `yaml:"internal_url,omitempty"`
+	// InternalTokenEnv names the environment variable holding the machine
+	// token sent as X-Internal-Token to the internal endpoints (default
+	// TOS_INTERNAL_TOKEN). The value is read at startup from the environment
+	// or the profile's .env; without it, feedback forwarding answers 502 and
+	// question forwarding is skipped.
+	InternalTokenEnv string `yaml:"internal_token_env,omitempty"`
 	// Auth verifies the integrating site's session cookie and resolves the
 	// signed-in user. The page never sees or stores a credential.
 	Auth MCPServeWebUIAuth `yaml:"auth,omitempty"`

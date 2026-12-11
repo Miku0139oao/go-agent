@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,7 +52,7 @@ func (f *fakeWebTool) Execute(ctx context.Context, args json.RawMessage) (string
 }
 
 func staticWebTools(list ...tools.Tool) WebToolsFunc {
-	return func(context.Context, string) ([]tools.Tool, func(), error) {
+	return func(context.Context, string, string) ([]tools.Tool, func(), error) {
 		return list, func() {}, nil
 	}
 }
@@ -246,9 +248,11 @@ func TestWebUIAnonymousQuotaAndIdentity(t *testing.T) {
 func TestWebUIMemberSessionCheck(t *testing.T) {
 	var mu sync.Mutex
 	var forwarded []string
+	var checkXFF []string
 	check := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		forwarded = append(forwarded, r.Header.Get("Cookie"))
+		checkXFF = append(checkXFF, r.Header.Get("X-Forwarded-For"))
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"user_id":42,"username":"alice","mcp_token":"tok-42"}`)
@@ -257,6 +261,7 @@ func TestWebUIMemberSessionCheck(t *testing.T) {
 
 	var toolMu sync.Mutex
 	var tokens []string
+	var toolIPs []string
 	env := newTestEnv(t, func(d *Deps) {
 		d.WebUI = WebUISettings{
 			Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3, MemberPerDay: 5,
@@ -269,9 +274,10 @@ func TestWebUIMemberSessionCheck(t *testing.T) {
 				Cache:         time.Minute,
 			},
 		}
-		d.WebTools = func(_ context.Context, token string) ([]tools.Tool, func(), error) {
+		d.WebTools = func(_ context.Context, token, clientIP string) ([]tools.Tool, func(), error) {
 			toolMu.Lock()
 			tokens = append(tokens, token)
+			toolIPs = append(toolIPs, clientIP)
 			toolMu.Unlock()
 			return []tools.Tool{&fakeWebTool{name: "echo"}}, func() {}, nil
 		}
@@ -285,6 +291,7 @@ func TestWebUIMemberSessionCheck(t *testing.T) {
 		return func(r *http.Request) {
 			r.AddCookie(&http.Cookie{Name: "tos_sess", Value: sid})
 			r.AddCookie(&http.Cookie{Name: "irrelevant", Value: "x"})
+			r.Header.Set("X-Forwarded-For", "203.0.113.7")
 		}
 	}
 
@@ -301,6 +308,12 @@ func TestWebUIMemberSessionCheck(t *testing.T) {
 	mu.Unlock()
 	if gotCookie != "tos_sess=s1" {
 		t.Fatalf("check received Cookie %q, want only the selected cookie", gotCookie)
+	}
+	mu.Lock()
+	gotXFF := checkXFF[len(checkXFF)-1]
+	mu.Unlock()
+	if gotXFF != "203.0.113.7" {
+		t.Fatalf("check received X-Forwarded-For %q, want the validated visitor address", gotXFF)
 	}
 
 	resp, body = webDo(t, c, "POST", env.ts.URL+"/api/ask", map[string]any{"message": "hi"}, withSess("s1"))
@@ -319,6 +332,15 @@ func TestWebUIMemberSessionCheck(t *testing.T) {
 	toolMu.Unlock()
 	if lastToken != "tok-42" {
 		t.Fatalf("WebTools token = %q, want the per-user mcp_token", lastToken)
+	}
+	toolMu.Lock()
+	gotIP := ""
+	if len(toolIPs) > 0 {
+		gotIP = toolIPs[len(toolIPs)-1]
+	}
+	toolMu.Unlock()
+	if gotIP != "203.0.113.7" {
+		t.Fatalf("WebTools clientIP = %q, want the validated visitor address forwarded", gotIP)
 	}
 	// The check result (including the token) was cached, so the ask did not
 	// hit the site's session endpoint again.
@@ -373,6 +395,63 @@ func TestWebUIMemberSessionCheck(t *testing.T) {
 	if g := guestOf(t, calls[len(calls)-1].Ext); g != want {
 		t.Fatalf("second browser guest = %q, want the same member identity %q", g, want)
 	}
+	// This request carried no proxy header: nothing may be forwarded upstream.
+	toolMu.Lock()
+	lastIP := toolIPs[len(toolIPs)-1]
+	toolMu.Unlock()
+	if lastIP != "" {
+		t.Fatalf("WebTools clientIP without a proxy header = %q, want none", lastIP)
+	}
+}
+
+// TestWebUISessionCheckForwardsVisitorIP pins the outbound contract for the
+// session check: it carries the address webRequestIP validated as a single
+// value, and nothing at all when no valid address was reported.
+func TestWebUISessionCheckForwardsVisitorIP(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	check := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r.Header.Get("X-Forwarded-For"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"user_id":7,"username":"bob"}`)
+	}))
+	t.Cleanup(check.Close)
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI = WebUISettings{
+			Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3,
+			Auth: WebUIAuthSettings{CheckURL: check.URL, Cookies: []string{"tos_sess"}, UserIDField: "user_id"},
+		}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	cases := []struct {
+		name, header, want string
+	}{
+		{"valid address", "198.51.100.4", "198.51.100.4"},
+		{"rightmost valid wins", "garbage, 203.0.113.7", "203.0.113.7"},
+		{"ipv6 collapses to its /64", "garbage, 2001:db8:aaaa:bbbb:cccc::1", "2001:db8:aaaa:bbbb::"},
+		{"no header", "", ""},
+		{"invalid only", "not-an-ip", ""},
+	}
+	for i, tc := range cases {
+		mut := func(r *http.Request) {
+			r.AddCookie(&http.Cookie{Name: "tos_sess", Value: fmt.Sprintf("s%d", i)})
+			if tc.header != "" {
+				r.Header.Set("X-Forwarded-For", tc.header)
+			}
+		}
+		resp, _ := webDo(t, newJarClient(t), "GET", env.ts.URL+"/api/meta", nil, mut)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: meta = %d", tc.name, resp.StatusCode)
+		}
+		mu.Lock()
+		last := got[len(got)-1]
+		mu.Unlock()
+		if last != tc.want {
+			t.Fatalf("%s: check X-Forwarded-For = %q, want %q", tc.name, last, tc.want)
+		}
+	}
 }
 
 func TestWebUIMissingMCPTokenIsAnonymous(t *testing.T) {
@@ -389,7 +468,7 @@ func TestWebUIMissingMCPTokenIsAnonymous(t *testing.T) {
 			Enabled: true, AllowAnonymous: true, AnonymousPerDay: 4,
 			Auth: WebUIAuthSettings{CheckURL: check.URL, UserIDField: "user_id", MCPTokenField: "mcp_token"},
 		}
-		d.WebTools = func(_ context.Context, token string) ([]tools.Tool, func(), error) {
+		d.WebTools = func(_ context.Context, token, _ string) ([]tools.Tool, func(), error) {
 			mu.Lock()
 			tokens = append(tokens, token)
 			mu.Unlock()
@@ -479,6 +558,7 @@ func TestWebUISSEForwardsOnlyTextDeltas(t *testing.T) {
 		req.Sink(agent.Event{Type: agent.EventTextDelta, Text: "Hel"})
 		req.Sink(agent.Event{Type: agent.EventThinkingDelta, Text: "SECRET-THINKING"})
 		req.Sink(agent.Event{Type: agent.EventToolStart, ToolName: "SECRET-TOOL"})
+		req.Sink(agent.Event{Type: agent.EventToolEnd, ToolName: "SECRET-TOOL", ToolOutput: "SECRET-OUTPUT"})
 		req.Sink(agent.Event{Type: agent.EventTextDelta, Text: "lo"})
 		return &agent.TurnResult{FinalText: "Hello"}, nil
 	}
@@ -499,21 +579,283 @@ func TestWebUISSEForwardsOnlyTextDeltas(t *testing.T) {
 		t.Fatalf("stream leaked reasoning or tool traffic:\n%s", raw)
 	}
 	frames := parseSSE(t, raw)
-	if len(frames) != 3 {
-		t.Fatalf("frames = %d (%v), want delta, delta, done", len(frames), frames)
+	events := make([]string, 0, len(frames))
+	for _, f := range frames {
+		events = append(events, f.event)
 	}
-	if frames[0].event != "delta" || frames[0].data != `{"t":"Hel"}` {
-		t.Fatalf("frame 0 = %+v", frames[0])
+	// One status frame opens the turn, a fixed-label status accompanies the
+	// tool call (never the tool's own name), the tool's end restores the
+	// thinking label, then the remaining text and done frames.
+	want := "status,delta,status,status,delta,done"
+	if got := strings.Join(events, ","); got != want {
+		t.Fatalf("events = %s, want %s (%v)", got, want, frames)
 	}
-	if frames[1].event != "delta" || frames[1].data != `{"t":"lo"}` {
+	if frames[0].data != `{"t":"正在思考…"}` {
+		t.Fatalf("opening status = %s", frames[0].data)
+	}
+	if frames[2].data != `{"t":"正在查資料…"}` {
+		t.Fatalf("tool status = %s (unknown tools must get the generic label)", frames[2].data)
+	}
+	if frames[3].event != "status" || frames[3].data != `{"t":"正在思考…"}` {
+		t.Fatalf("post-tool status = %+v, want the thinking label again", frames[3])
+	}
+	if frames[1].event != "delta" || frames[1].data != `{"t":"Hel"}` {
 		t.Fatalf("frame 1 = %+v", frames[1])
 	}
-	if frames[2].event != "done" {
-		t.Fatalf("last frame = %+v, want done", frames[2])
+	if frames[4].event != "delta" || frames[4].data != `{"t":"lo"}` {
+		t.Fatalf("frame 4 = %+v", frames[4])
 	}
-	done := decodeWebBody(t, []byte(frames[2].data))
+	if frames[5].event != "done" {
+		t.Fatalf("last frame = %+v, want done", frames[5])
+	}
+	done := decodeWebBody(t, []byte(frames[5].data))
 	if done["reply"] != "Hello" || done["conversation_id"] == "" || done["requests_left_today"] != float64(2) {
 		t.Fatalf("done = %v", done)
+	}
+}
+
+func TestWebStatusLabelUsesFixedLabels(t *testing.T) {
+	cases := map[string]string{
+		"mcp_shop_tos_search":          "正在查詢卡牌與攻略…",
+		"mcp_shop_tos_get_card":        "正在查閱卡片資料…",
+		"mcp_shop_tos_enemy_skills":    "正在查詢敵人技能…",
+		"mcp_shop_tos_checkup_profile": "正在查詢背包資料…",
+		"mystery_tool":                 "正在查資料…",
+	}
+	for name, want := range cases {
+		if got := webStatusLabel(name); got != want {
+			t.Errorf("webStatusLabel(%q) = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// TestWebUIPerIPQuotaIgnoresCookieRotation pins the abuse gate: anonymous
+// quota is keyed by a cookie the visitor mints for themselves, so a fresh
+// cookie (here: no cookie at all, a brand-new guest per request) must still
+// hit the per-address daily cap.
+func TestWebUIPerIPQuotaIgnoresCookieRotation(t *testing.T) {
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI = WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3, AnonymousPerIPPerDay: 2}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	ask := func(ip string) (int, map[string]any) {
+		t.Helper()
+		resp, body := webDo(t, http.DefaultClient, "POST", env.ts.URL+"/api/ask",
+			map[string]any{"message": "hi"}, withHeader("X-Forwarded-For", ip))
+		return resp.StatusCode, decodeWebBody(t, body)
+	}
+	for i := 0; i < 2; i++ {
+		if status, out := ask("203.0.113.7"); status != http.StatusOK || out["reply"] == nil {
+			t.Fatalf("ask %d from the same IP = %d %v", i+1, status, out)
+		}
+	}
+	if status, out := ask("203.0.113.7"); status != http.StatusTooManyRequests || out["code"] != "quota_exceeded" {
+		t.Fatalf("third ask from the same IP = %d %v, want 429 quota_exceeded", status, out)
+	}
+	// Another address has its own budget.
+	if status, out := ask("198.51.100.9"); status != http.StatusOK || out["reply"] == nil {
+		t.Fatalf("ask from another IP = %d %v", status, out)
+	}
+}
+
+// TestWebUIPerIPQuotaSeparatesMembers covers the member counter: members get
+// the larger per-IP cap, and exhausting it must not consume the anonymous
+// pool from the same address.
+func TestWebUIPerIPQuotaSeparatesMembers(t *testing.T) {
+	check := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"user_id":42,"username":"alice","mcp_token":"tok-42"}`)
+	}))
+	t.Cleanup(check.Close)
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI = WebUISettings{
+			Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3, MemberPerDay: 5,
+			AnonymousPerIPPerDay: 5, MemberPerIPPerDay: 1,
+			Auth: WebUIAuthSettings{
+				CheckURL:      check.URL,
+				Cookies:       []string{"tos_sess"},
+				UserIDField:   "user_id",
+				NameField:     "username",
+				MCPTokenField: "mcp_token",
+				Cache:         time.Minute,
+			},
+		}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	member := func(r *http.Request) {
+		r.AddCookie(&http.Cookie{Name: "tos_sess", Value: "s1"})
+		r.Header.Set("X-Forwarded-For", "192.0.2.5")
+	}
+	client := newJarClient(t)
+	resp, body := webDo(t, client, "POST", env.ts.URL+"/api/ask", map[string]any{"message": "hi"}, member)
+	if out := decodeWebBody(t, body); resp.StatusCode != http.StatusOK || out["logged_in"] != true {
+		t.Fatalf("member ask 1 = %d %s", resp.StatusCode, body)
+	}
+	resp, body = webDo(t, client, "POST", env.ts.URL+"/api/ask", map[string]any{"message": "hi"}, member)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("member ask 2 = %d %s, want 429 from the member IP cap", resp.StatusCode, body)
+	}
+	// The anonymous pool from the same address is independent.
+	resp, body = webDo(t, http.DefaultClient, "POST", env.ts.URL+"/api/ask",
+		map[string]any{"message": "hi"}, withHeader("X-Forwarded-For", "192.0.2.5"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("anonymous ask from the same IP = %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestWebRequestIP(t *testing.T) {
+	srv := &Server{deps: Deps{WebUI: WebUISettings{}}}
+	loopback := func(header string) *http.Request {
+		r := httptest.NewRequest("GET", "/api/meta", nil)
+		r.RemoteAddr = "127.0.0.1:5555" // the local reverse proxy
+		if header != "" {
+			r.Header.Set("X-Forwarded-For", header)
+		}
+		return r
+	}
+	// The rightmost entry is the one the nearest proxy appended; a
+	// client-prepended value cannot impersonate another address.
+	if got, ok := srv.webRequestIP(loopback("1.2.3.4, 203.0.113.7")); !ok || got != "203.0.113.7" {
+		t.Fatalf("forwarded IP = %q ok=%t, want the rightmost entry", got, ok)
+	}
+	// IPv6 collapses to its /64 so one visitor cannot rotate identities
+	// inside their own prefix.
+	if got, ok := srv.webRequestIP(loopback("garbage, 2001:db8:aaaa:bbbb:cccc::1")); !ok || got != "2001:db8:aaaa:bbbb::" {
+		t.Fatalf("ipv6 IP = %q ok=%t, want the rightmost valid entry masked to /64", got, ok)
+	}
+	// A direct (non-proxy) connection's own address wins over any header it
+	// sent.
+	r := httptest.NewRequest("GET", "/api/meta", nil)
+	r.RemoteAddr = "198.51.100.4:5555"
+	r.Header.Set("X-Forwarded-For", "203.0.113.9")
+	if got, ok := srv.webRequestIP(r); !ok || got != "198.51.100.4" {
+		t.Fatalf("direct connection = %q ok=%t, want the connection address", got, ok)
+	}
+	// Loopback without a usable header resolves to nothing: callers fail open
+	// on the per-address gates rather than sharing one global bucket.
+	if _, ok := srv.webRequestIP(loopback("not-an-ip")); ok {
+		t.Fatal("malformed forwarded entry must not become a quota identity")
+	}
+	if _, ok := srv.webRequestIP(loopback("")); ok {
+		t.Fatal("missing forwarded entry must not become a quota identity")
+	}
+	// IPv4-mapped IPv6 normalizes to IPv4.
+	if got, ok := srv.webRequestIP(loopback("::ffff:203.0.113.9")); !ok || got != "203.0.113.9" {
+		t.Fatalf("mapped IPv6 = %q ok=%t, want 203.0.113.9", got, ok)
+	}
+	if webIPQuotaKey("198.51.100.4") == webIPQuotaKey("198.51.100.5") {
+		t.Fatal("distinct addresses must map to distinct quota keys")
+	}
+	if webIPQuotaKey("198.51.100.4") != webIPQuotaKey("198.51.100.4") {
+		t.Fatal("the quota key must be stable per address")
+	}
+	a, aok := normalizeWebIP("2001:db8:1:2::1")
+	b, bok := normalizeWebIP("2001:db8:1:2::2")
+	if !aok || !bok || a != b || webIPQuotaKey(a) != webIPQuotaKey(b) {
+		t.Fatalf("addresses within one IPv6 /64 must share a quota key (got %q vs %q)", a, b)
+	}
+}
+
+func TestWebUIPerIPGateStopsCookieRotation(t *testing.T) {
+	var hits atomic.Int64
+	check := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(check.Close)
+	env := newTestEnv(t, func(d *Deps) {
+		d.Limits.PerGuestPerMinute = 1
+		d.WebUI = WebUISettings{
+			Enabled: true, AllowAnonymous: true, AnonymousPerDay: 5,
+			IPPerMinute: 1,
+			Auth:        WebUIAuthSettings{CheckURL: check.URL, Cookies: []string{"tos_sess"}, UserIDField: "user_id"},
+		}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	ask := func(siteCookie string) (*http.Response, []byte) {
+		t.Helper()
+		return webDo(t, newJarClient(t), "POST", env.ts.URL+"/api/ask", map[string]any{"message": "q"}, func(r *http.Request) {
+			// The front proxy reports the visitor address; loopback test
+			// connections carry no real client identity otherwise.
+			r.Header.Set("X-Forwarded-For", "203.0.113.7")
+			withCookie("tos_sess", siteCookie)(r)
+		})
+	}
+	resp, body := ask("a")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first ask = %d %s", resp.StatusCode, body)
+	}
+	// A fresh cookie jar is a new visitor for the per-cookie gate; the
+	// per-address gate must still reject before the outbound session check.
+	resp, body = ask("b")
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second ask = %d %s, want 429 from the per-address gate", resp.StatusCode, body)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("session checks = %d, want 1 (the address gate runs before the check)", got)
+	}
+}
+
+func TestWebUIPlaygroundSharesPerIPQuota(t *testing.T) {
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI = WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 5, AnonymousPerIPPerDay: 1, AllowAnonymousPlayground: true}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	call := func() (*http.Response, []byte) {
+		t.Helper()
+		return webDo(t, newJarClient(t), "POST", env.ts.URL+"/api/tool", map[string]any{"name": "echo"}, withHeader("X-Forwarded-For", "203.0.113.44"))
+	}
+	resp, body := call()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first tool call = %d %s", resp.StatusCode, body)
+	}
+	// A rotated cookie resets the per-visitor quota but not the address cap:
+	// anonymous playground calls run on the service credentials, so they share
+	// the same per-address budget as asks.
+	resp, body = call()
+	if resp.StatusCode != http.StatusTooManyRequests || decodeWebBody(t, body)["code"] != "quota_exceeded" {
+		t.Fatalf("second tool call = %d %s, want 429 quota_exceeded", resp.StatusCode, body)
+	}
+}
+
+// TestWebUIPlaygroundAnonymousGate covers the members-only default: anonymous
+// playground calls run on the service credentials and are refused unless the
+// operator opts in; signed-in members are unaffected.
+func TestWebUIPlaygroundAnonymousGate(t *testing.T) {
+	check := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"user_id":42,"mcp_token":"tok-42"}`)
+	}))
+	t.Cleanup(check.Close)
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI = WebUISettings{
+			Enabled: true, AllowAnonymous: true, AnonymousPerDay: 5,
+			Auth: WebUIAuthSettings{CheckURL: check.URL, Cookies: []string{"tos_sess"}, UserIDField: "user_id", MCPTokenField: "mcp_token", Cache: time.Minute},
+		}
+		d.WebTools = staticWebTools(&fakeWebTool{name: "echo"})
+	})
+	resp, body := webDo(t, newJarClient(t), "POST", env.ts.URL+"/api/tool", map[string]any{"name": "echo"}, withHeader("X-Forwarded-For", "203.0.113.50"))
+	if resp.StatusCode != http.StatusForbidden || decodeWebBody(t, body)["code"] != "login_required" {
+		t.Fatalf("anonymous tool call = %d %s, want 403 login_required", resp.StatusCode, body)
+	}
+	// The tool list itself stays readable for anonymous visitors (metadata
+	// only; nothing executes, no data is returned).
+	if resp, body := webDo(t, newJarClient(t), "GET", env.ts.URL+"/api/tools", nil, withHeader("X-Forwarded-For", "203.0.113.50")); resp.StatusCode != http.StatusOK {
+		t.Fatalf("anonymous tools list = %d %s", resp.StatusCode, body)
+	}
+	// A signed-in member still runs tools.
+	member := func(r *http.Request) {
+		r.AddCookie(&http.Cookie{Name: "tos_sess", Value: "s1"})
+		r.Header.Set("X-Forwarded-For", "203.0.113.50")
+	}
+	resp, body = webDo(t, newJarClient(t), "POST", env.ts.URL+"/api/tool", map[string]any{"name": "echo"}, member)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("member tool call = %d %s", resp.StatusCode, body)
+	}
+	// /api/meta reports the playground policy so the page can hide the tab.
+	_, body = webDo(t, newJarClient(t), "GET", env.ts.URL+"/api/meta", nil, withHeader("X-Forwarded-For", "203.0.113.50"))
+	if decodeWebBody(t, body)["allow_anonymous_playground"] != false {
+		t.Fatalf("meta = %s, want allow_anonymous_playground=false", body)
 	}
 }
 
@@ -591,7 +933,7 @@ func TestWebUIToolsListAndPlayground(t *testing.T) {
 		schema: map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}}},
 	}
 	env := newTestEnv(t, func(d *Deps) {
-		d.WebUI = WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3}
+		d.WebUI = WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3, AllowAnonymousPlayground: true}
 		d.WebTools = staticWebTools(boom, echo) // deliberately unsorted
 	})
 	c := newJarClient(t)
@@ -658,7 +1000,7 @@ func TestWebUIToolTimeout(t *testing.T) {
 		return "", ctx.Err()
 	}}
 	env := newTestEnv(t, func(d *Deps) {
-		d.WebUI = WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3}
+		d.WebUI = WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3, AllowAnonymousPlayground: true}
 		d.WebTools = staticWebTools(slow)
 		d.TurnLimits.Timeout = 50 * time.Millisecond
 	})
@@ -750,7 +1092,7 @@ func TestWebUITokenCacheHonorsExpiry(t *testing.T) {
 				Cache: time.Minute,
 			},
 		}
-		d.WebTools = func(_ context.Context, token string) ([]tools.Tool, func(), error) {
+		d.WebTools = func(_ context.Context, token, _ string) ([]tools.Tool, func(), error) {
 			toolMu.Lock()
 			tokens = append(tokens, token)
 			toolMu.Unlock()
@@ -809,7 +1151,7 @@ func TestWebUITokenRevocationForgetsCache(t *testing.T) {
 			Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3,
 			Auth: WebUIAuthSettings{CheckURL: check.URL, UserIDField: "user_id", MCPTokenField: "mcp_token", Cache: time.Minute},
 		}
-		d.WebTools = func(_ context.Context, token string) ([]tools.Tool, func(), error) {
+		d.WebTools = func(_ context.Context, token, _ string) ([]tools.Tool, func(), error) {
 			if token == "tok-live" && revoked.Load() {
 				return nil, nil, errors.New("401 from the MCP server")
 			}
@@ -1087,6 +1429,80 @@ func TestWebUIAskImages(t *testing.T) {
 	}
 }
 
+// TestWebAskSurvivesReadTimeout pins a production failure: the upload read
+// window is re-armed on the last body read, which can land after the body has
+// hit EOF and net/http has started its background read; the deadline then
+// fires during the turn, net/http cancels the connection context, the stream
+// dies with "the request was canceled", and the still-open keep-alive
+// connection reuses the canceled context for the next request (which then dies
+// at the quota reservation). /api/ask must drop the deadline once the body is
+// parsed.
+func TestWebAskSurvivesReadTimeout(t *testing.T) {
+	idle := webAskReadIdle
+	webAskReadIdle = 200 * time.Millisecond
+	t.Cleanup(func() { webAskReadIdle = idle })
+
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	ft := &fakeTurn{st: st}
+	ft.fn = func(ctx context.Context, _, _ string, _ TurnRequest) (*agent.TurnResult, error) {
+		// Outlast the upload read window the way an image turn can.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(700 * time.Millisecond):
+		}
+		return &agent.TurnResult{FinalText: "slow-ok"}, nil
+	}
+	srv, err := New(Deps{
+		Store:           st,
+		Turn:            ft.run,
+		Tokens:          map[string]string{"web": "test-token"},
+		Limits:          Limits{PerGuestPerDay: 20, PerGuestPerMinute: 1000, GlobalPerDay: 200, PerGuestConcurrency: 1, GlobalConcurrency: 2},
+		TurnLimits:      TurnLimits{Timeout: 5 * time.Second, MaxIterations: 7},
+		Memory:          MemoryLimits{MaxMessages: 20, MaxChars: 8000, IdleReset: 24 * time.Hour},
+		WebUI:           WebUISettings{Enabled: true, AllowAnonymous: true, AnonymousPerDay: 3},
+		WebTools:        staticWebTools(&fakeWebTool{name: "echo"}),
+		MaxMessageChars: 100_000,
+		Logger:          log.New(io.Discard, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	// The body must declare more than webAskSmallBody so the upload window
+	// (the deadline this test is about) actually arms.
+	long := strings.Repeat("a", webAskSmallBody+4<<10)
+	client := &http.Client{Transport: &http.Transport{MaxConnsPerHost: 1, MaxIdleConnsPerHost: 1}}
+	ask := func(label string) {
+		t.Helper()
+		resp, body := webDo(t, client, "POST", ts.URL+"/api/ask",
+			map[string]any{"message": long}, withHeader("Accept", "text/event-stream"))
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: ask = %d %s", label, resp.StatusCode, body)
+		}
+		frames := parseSSE(t, string(body))
+		for _, f := range frames {
+			if f.event == "error" {
+				t.Fatalf("%s: stream failed: %s", label, body)
+			}
+		}
+		if len(frames) == 0 || frames[len(frames)-1].event != "done" {
+			t.Fatalf("%s: no done frame: %s", label, body)
+		}
+		if got := decodeWebBody(t, []byte(frames[len(frames)-1].data)); got["reply"] != "slow-ok" {
+			t.Fatalf("%s: done = %v", label, got)
+		}
+	}
+	ask("first")  // the slow turn must outlive the upload read window
+	ask("second") // the reused keep-alive connection must not be poisoned
+}
+
 func TestParseWebAskSmallBodyBypassesSlots(t *testing.T) {
 	srv := &Server{webAskSlots: make(chan struct{}, webAskParseConcurrency)}
 	for i := 0; i < webAskParseConcurrency; i++ {
@@ -1264,6 +1680,17 @@ func TestSettingsFromWebUI(t *testing.T) {
 			t.Fatalf("anonymous_per_day = %d, want -1 (unlimited)", s.WebUI.AnonymousPerDay)
 		}
 	})
+	t.Run("per-address defaults", func(t *testing.T) {
+		s := SettingsFrom(config.MCPServeConfig{})
+		if s.WebUI.IPPerMinute != DefaultWebUIPerIPPerMinute || s.WebUI.ClientIPHeader != DefaultWebUIClientIPHeader || s.WebUI.AllowAnonymousPlayground {
+			t.Fatalf("webui per-address defaults = %+v", s.WebUI)
+		}
+		// Negative disables the per-minute gate.
+		neg := SettingsFrom(config.MCPServeConfig{WebUI: config.MCPServeWebUI{IPPerMinute: -1}})
+		if neg.WebUI.IPPerMinute != -1 {
+			t.Fatalf("ip_per_minute = %d, want -1 (disabled)", neg.WebUI.IPPerMinute)
+		}
+	})
 }
 
 func TestValidateWebUI(t *testing.T) {
@@ -1283,5 +1710,62 @@ func TestValidateWebUI(t *testing.T) {
 	badCookie := Settings{WebUI: WebUISettings{Enabled: true, AllowAnonymous: true, Auth: WebUIAuthSettings{Cookies: []string{"a=b"}}}}
 	if err := badCookie.ValidateWebUI(); err == nil {
 		t.Fatalf("cookie name with '=' must fail")
+	}
+	badHeader := Settings{WebUI: WebUISettings{Enabled: true, AllowAnonymous: true, ClientIPHeader: "X Forwarded For"}}
+	if err := badHeader.ValidateWebUI(); err == nil {
+		t.Fatalf("header name with spaces must fail")
+	}
+}
+
+// Tool-result images saved under MediaDir become SSE image events with the
+// file bytes; anything outside MediaDir or not content-addressed is ignored.
+func TestEmitWebToolImages(t *testing.T) {
+	dir := t.TempDir()
+	name := "mcp_0123456789abcdef.svg"
+	data := []byte(`<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`)
+	if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+		t.Fatalf("write media file: %v", err)
+	}
+	srv := &Server{deps: Deps{MediaDir: dir}}
+
+	rec := httptest.NewRecorder()
+	sw := newSSEWriter(rec)
+	defer sw.close()
+	output := "[image: image/svg+xml, 0 KiB, saved to /srv/go-agent/profiles/shop/tmp/mcp_media/" + name + " — use vision_analyze to inspect it]"
+	if n := srv.emitWebToolImages(sw, output, webImagesPerTurn); n != 1 {
+		t.Fatalf("emitted = %d, want 1", n)
+	}
+	var got sseFrame
+	for _, f := range parseSSE(t, rec.Body.String()) {
+		if f.event == "image" {
+			got = f
+		}
+	}
+	if got.event == "" {
+		t.Fatalf("no image frame in %q", rec.Body.String())
+	}
+	var payload map[string]string
+	if err := json.Unmarshal([]byte(got.data), &payload); err != nil {
+		t.Fatalf("image payload: %v", err)
+	}
+	if payload["mime"] != "image/svg+xml" || payload["name"] != name {
+		t.Fatalf("payload = %+v", payload)
+	}
+	raw, err := base64.StdEncoding.DecodeString(payload["data"])
+	if err != nil || !bytes.Equal(raw, data) {
+		t.Fatalf("image bytes mismatch: %v", err)
+	}
+
+	// Arbitrary paths and non content-addressed names never reach the client.
+	for _, bad := range []string{
+		"[image: image/png, 1 KiB, saved to /etc/passwd — use vision_analyze to inspect it]",
+		"[image: image/png, 1 KiB, saved to /srv/go-agent/profiles/shop/tmp/mcp_media/../../etc/passwd — use vision_analyze to inspect it]",
+	} {
+		recBad := httptest.NewRecorder()
+		swBad := newSSEWriter(recBad)
+		if n := srv.emitWebToolImages(swBad, bad, webImagesPerTurn); n != 0 {
+			t.Fatalf("unsafe marker emitted %d images: %q", n, bad)
+		}
+		swBad.close()
 	}
 }
