@@ -151,6 +151,9 @@ type Server struct {
 	// low-volume abuse brake for a write path that fans out to the site's
 	// internal sink. Nil when the web UI is disabled.
 	webFeedbackGate *hourGate
+	// webTurns holds the server-held chat turns behind /api/ask plus their
+	// resume and cancel endpoints. Nil when the web UI is disabled.
+	webTurns *webTurnRegistry
 	// ipUnknownLog is the unix time of the last "client address unknown" log:
 	// a missing proxy header silently disables the per-address gates and must
 	// be visible without flooding the log.
@@ -211,6 +214,7 @@ func New(d Deps) (*Server, error) {
 		srv.webCheckSlots = make(chan struct{}, webCheckConcurrency)
 		srv.webAskSlots = make(chan struct{}, webAskParseConcurrency)
 		srv.webFeedbackGate = newHourGate(webFeedbackPerIPPerHour)
+		srv.webTurns = newWebTurnRegistry(d.Now)
 	}
 	return srv, nil
 }
