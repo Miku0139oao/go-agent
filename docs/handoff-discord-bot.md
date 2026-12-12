@@ -3,7 +3,7 @@
 > 日期：2026-12-13
 > 對象：peer thread `d749f89b-1246-43c8-9929-f8afe99bba58`（以及後續接手 go-agent gateway 的人）
 > 規格：`tos-auto/docs/discord-bot/spec.md`（已核定的 Q1–Q21 決策表）
-> 狀態：**兩邊實作已完成、commit 並 push**（2026-12-13；tos-auto master `053c392`、go-agent feat/webui `28469a2`，另補「配額只隨 tos 整合啟用」修正）；同日已在正式環境部署（`go-agent-gateway.service`、`thread_mentions: true`、per-turn user MCP token）
+> 狀態：**兩邊實作已完成、commit 並 push**（2026-12-13；tos-auto master `053c392`、go-agent feat/webui `28469a2`，另補「配額只隨 tos 整合啟用」修正）；同日已在正式環境部署（`go-agent-gateway.service`、`thread_mentions: true`、per-turn user MCP token；主機與 ID 等部署細節不進 repo）
 
 ## 1. 已完成（本 thread）
 
@@ -70,13 +70,12 @@ gateway:
 **不要**用 guild 當註冊閘門：未綁定者仍可用訪客額度；帳號一律由網站 Discord OAuth 建立。
 
 實際部署現況（2026-12-13）：
-- `/etc/agent/env`（0600）已含 `DISCORD_BOT_TOKEN`、`TOS_INTERNAL_TOKEN`、`TOS_SERVICE_TOKEN`
-  （唯讀 fallback，取自原本的 `SHOP_MCP_TOKEN`）。
-- gateway `config.yaml`：`access_mode: guild`、`guild_id: <guild id>`、`thread_mentions: true`、
-  `admin_channel_id: <admin channel id>`（#agent 頻道）、`anonymous_per_day: 3`、`member_per_day: 20`。
-- `TOS_DISCORD_ROLE_PLANS` **尚未設定**：guild 目前只有 `@everyone` 與 managed `tos-ai`，
-  沒有可映射的會員身分組；先在 Discord 建好身分組（如 pro/free）再補這條。
-- 舊 binary／staging 備份已依空間要求清除，只留 資料庫與 env 各一份備份。
+- 部署環境已補齊三把環境變數（bot token、internal token、service token；皆放 0600 的 EnvironmentFile）。
+- gateway 已開 `access_mode: guild`、`thread_mentions: true` 與 `admin_channel_id`；匿名/會員配額 3/20。
+- `TOS_DISCORD_ROLE_PLANS` **尚未設定**：該 guild 目前沒有可映射的會員身分組；
+  先在 Discord 建好身分組（如 pro/free）再補這條。
+- 舊 binary／staging 備份已清除，僅保留資料庫與 env 各一份備份。
+- 具體主機、guild/channel ID、路徑與備份檔名屬部署細節，**不寫進公開 repo**（見營運端私有紀錄）。
 
 ## 3. 待你接手的 M2（跨區、未動）
 
