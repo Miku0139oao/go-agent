@@ -542,6 +542,17 @@ func (h *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	for k, v := range h.headers {
 		clone.Header.Set(k, v)
 	}
+	// A context bearer (the current turn's own user token) replaces the
+	// configured Authorization header — but only where one was configured:
+	// the override never introduces credentials into a server that had none.
+	if tok, ok := BearerFromContext(req.Context()); ok {
+		for k := range h.headers {
+			if strings.EqualFold(k, "Authorization") {
+				clone.Header.Set(k, "Bearer "+tok)
+				break
+			}
+		}
+	}
 	base := h.base
 	if base == nil {
 		base = http.DefaultTransport

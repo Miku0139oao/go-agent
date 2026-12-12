@@ -588,6 +588,18 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 		return
 	}
 
+	// Turn-scoped MCP credentials: when the bridge knows this sender, the
+	// turn's MCP tool calls run under their own token (personal backpack,
+	// memories, quota) instead of the shared service token. The lookup rides
+	// the gate's 60s identity cache, so this costs no extra request.
+	var mcpBearer string
+	if strings.TrimSpace(a.cfg.TOSBaseURL) != "" {
+		if id, err := a.tosIdentityFor(ctx, userID, roles); err == nil && id.MCPToken != "" &&
+			(id.MCPTokenExp.IsZero() || time.Now().Before(id.MCPTokenExp)) {
+			mcpBearer = id.MCPToken
+		}
+	}
+
 	// Attachments are fetched before dispatch so the agent sees the image and
 	// voice data with the message. A message carrying only an attachment (or
 	// only a bare mention) is still delivered.
@@ -656,6 +668,7 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 		Timestamp:    timestamp,
 		Images:       images,
 		Quoted:       a.quotedMessage(ctx, msg),
+		TOSMCPBearer: mcpBearer,
 		RouteChatIDs: []string{channel},
 		RouteUserIDs: []string{userID},
 		sourceID:     sourceID,

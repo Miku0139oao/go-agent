@@ -17,6 +17,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/agent"
 	"github.com/Miku0139oao/go-agent/internal/config"
 	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/mcp"
 	"github.com/Miku0139oao/go-agent/internal/memory"
 	"github.com/Miku0139oao/go-agent/internal/redact"
 	"github.com/Miku0139oao/go-agent/internal/skills"
@@ -1222,6 +1223,11 @@ func (r *Router) trySteerActiveTurn(ctx context.Context, adapter Adapter, msg In
 func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg IncomingMessage, ch *chatState, text string) {
 	if ctx.Err() != nil {
 		return
+	}
+	// A turn sent by a linked tos-ai user runs its MCP tool calls under that
+	// user's own bearer token (personal data), not the shared service token.
+	if msg.TOSMCPBearer != "" {
+		ctx = mcp.WithBearer(ctx, msg.TOSMCPBearer)
 	}
 	// This message is the turn's trigger from here on: manage-tool message
 	// defaults resolve to it, immune to messages arriving mid-turn.

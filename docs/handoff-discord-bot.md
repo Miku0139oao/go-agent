@@ -3,7 +3,7 @@
 > 日期：2026-12-13
 > 對象：peer thread `d749f89b-1246-43c8-9929-f8afe99bba58`（以及後續接手 go-agent gateway 的人）
 > 規格：`tos-auto/docs/discord-bot/spec.md`（已核定的 Q1–Q21 決策表）
-> 狀態：**兩邊實作已完成、commit 並 push**（2026-12-13；tos-auto master `053c392`、go-agent feat/webui `28469a2`，另補「配額只隨 tos 整合啟用」修正）
+> 狀態：**兩邊實作已完成、commit 並 push**（2026-12-13；tos-auto master `053c392`、go-agent feat/webui `28469a2`，另補「配額只隨 tos 整合啟用」修正）；同日已在正式環境部署（`go-agent-gateway.service`、`thread_mentions: true`、per-turn user MCP token）
 
 ## 1. 已完成（本 thread）
 
@@ -69,9 +69,23 @@ gateway:
 `TOS_INTERNAL_TOKEN` 必須與 tos-mcpd 相同（放在 go-agent 的 `.env`，0600）。
 **不要**用 guild 當註冊閘門：未綁定者仍可用訪客額度；帳號一律由網站 Discord OAuth 建立。
 
+實際部署現況（2026-12-13）：
+- `/etc/agent/env`（0600）已含 `DISCORD_BOT_TOKEN`、`TOS_INTERNAL_TOKEN`、`TOS_SERVICE_TOKEN`
+  （唯讀 fallback，取自原本的 `SHOP_MCP_TOKEN`）。
+- gateway `config.yaml`：`access_mode: guild`、`guild_id: <guild id>`、`thread_mentions: true`、
+  `admin_channel_id: <admin channel id>`（#agent 頻道）、`anonymous_per_day: 3`、`member_per_day: 20`。
+- `TOS_DISCORD_ROLE_PLANS` **尚未設定**：guild 目前只有 `@everyone` 與 managed `tos-ai`，
+  沒有可映射的會員身分組；先在 Discord 建好身分組（如 pro/free）再補這條。
+- 舊 binary／staging 備份已依空間要求清除，只留 資料庫與 env 各一份備份。
+
 ## 3. 待你接手的 M2（跨區、未動）
 
-1. gateway agent turn 的 per-turn user MCP token（重用 `internal/mcpserve` 的 `ReplaceMCPTools` 模式）。
+1. ~~gateway agent turn 的 per-turn user MCP token~~ **已完成（2026-12-13）**：
+   `internal/mcp` 新增 context bearer（`WithBearer`／`BearerFromContext`；HTTP transport 只覆寫**已設定**
+   Authorization 的 server，stdio 與無憑證 server 不受影響）。Discord adapter 在 gate 後把 sender 的短效
+   `mcp_token` 放進 `IncomingMessage.TOSMCPBearer`，router 在回合 ctx 注入，因此同一條共用 MCP session 的
+   每次工具呼叫都以**當回合使用者**身分執行（個人背包 `tos_checkup_profile`／`tos_checkup_rank`、記憶 `tos_recall`）。
+   未綁定者仍用 `TOS_SERVICE_TOKEN` 或設定檔的靜態 token。
 2. DM ↔ 網站對話統一（member key `u_<sha256(user_id)>`）。
 3. ~~回饋按鈕轉送＋`/internal/feedback`、`/internal/question`（tos-mcpd 端）。~~ **已完成（2026-12-13，未 commit）**：
    tos-mcpd 端 `POST /internal/feedback`、`POST /internal/question`（loopback＋`X-Internal-Token`，共用 `internalAuthOK`）＋db＋測試；
@@ -79,7 +93,9 @@ gateway:
    只有提問者、只在原頻道可評），點擊寫入 state.db `gateway_feedback`（`internal/store/feedback.go`，lazy schema）
    並 best-effort 轉送 `/internal/feedback`（失敗記在 `forward_error`）；`/admin status` 多了今日 👍/👎 統計。
 4. ~~回饋儲存（store schema 變更，屬你的區）~~ **已完成**（同 3：`gateway_feedback` 表；`Store` 新增 `feedbackOnce/feedbackErr`）。
-5. 系統服務：`go-agent-gateway.service`（與現有 profile home 共用）、alert webhook、healthz timer。
+5. ~~系統服務：`go-agent-gateway.service`~~ **已完成（2026-12-13）**：systemd unit 跑 primary home `/home/agent`
+   （profile home 互斥，故不與 `mcp serve --profile shop` 共用；`.env`／`SOUL.md` symlink 到 shop profile）；
+   alert webhook、healthz timer 仍待補。
 
 回饋設計備註：按鈕不掛在回答本體上——回答走 delivery outbox（只存文字），評分改成回答後另發一則小訊息；
 同一則評分再點會覆寫（`rated_at`、統計只算最新評分），且重評會重置轉送記帳（`forwarded_at=NULL`）——

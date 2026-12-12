@@ -111,6 +111,12 @@ type IncomingMessage struct {
 	// the message to live in it. See prepareThread.
 	thread *threadRequest
 
+	// TOSMCPBearer, when set, is the sender's own tos-ai MCP token. The
+	// router scopes it to this turn's context so MCP servers configured with
+	// an Authorization header act on the sender's account (personal backpack,
+	// memories, quotas) instead of the shared service token.
+	TOSMCPBearer string
+
 	// RouteChatIDs and RouteUserIDs are the normalized profile-route
 	// candidates the adapter collected at event time: the actual chat and
 	// sender first, followed by aliases the adapter could verify (WhatsApp
