@@ -186,6 +186,15 @@ type ReplyAdapter interface {
 	SendTextReply(ctx context.Context, target Target, replyTo, text string) error
 }
 
+// AckAdapter is an optional adapter capability: marking a visitor's own
+// message with the gateway bot's reaction. The router uses it to acknowledge a
+// mid-turn steer immediately — the live progress message may be throttled,
+// hidden by a minimal live style, or never created at all, but the reaction
+// lands on the message the visitor just sent.
+type AckAdapter interface {
+	AckMessage(ctx context.Context, target Target, messageID, emoji string) error
+}
+
 // TextOptions carries the optional outbound decorations of one send_message
 // entry: a quoted reply and WhatsApp mention metadata.
 type TextOptions struct {

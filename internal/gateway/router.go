@@ -46,6 +46,10 @@ const (
 
 	// liveMaxSteerLines caps how many "↪ steer" lines the live view keeps.
 	liveMaxSteerLines = 3
+	// steerAckEmoji is the reaction the gateway adds to a visitor's steering
+	// message the moment the running turn adopts it (👀 reads "seen": the
+	// guidance is now part of the running turn).
+	steerAckEmoji = "👀"
 
 	// liveSummaryCells bounds one tool summary in the live view.
 	liveSummaryCells = 80
@@ -1149,8 +1153,16 @@ func (r *Router) commandSteer(ctx context.Context, adapter Adapter, msg Incoming
 			r.reply(ctx, adapter, msg.Target, "only the user who started the active turn can steer it — send a normal message to queue")
 			return
 		}
+		if steerWindowClosed(ch) {
+			// The active turn has already produced its answer; the guidance
+			// would be deferred to the next turn while that answer ignores
+			// it. Same rule as the no-active-turn case: run it as a prompt.
+			r.runTurn(ctx, adapter, msg, ch, text)
+			return
+		}
 	}
 	if ch.steerActive(text) {
+		r.ackSteerMessage(ctx, adapter, msg)
 		r.reply(ctx, adapter, msg.Target, "Steering the active turn.")
 		return
 	}
@@ -1202,6 +1214,14 @@ func (r *Router) trySteerActiveTurn(ctx context.Context, adapter Adapter, msg In
 	if text == "" || !ch.turnActive() {
 		return false
 	}
+	if steerWindowClosed(ch) {
+		// The turn's answer is already being delivered: its live view was
+		// closed by finish, and guidance injected now would sit in the
+		// runner's pending queue until the *next* turn while the answer the
+		// user is about to read ignores it. Treat this like "no active turn":
+		// the message becomes its own turn instead.
+		return false
+	}
 	active := ch.currentTarget()
 	if active.UserID == "" || msg.Target.UserID == "" || active.UserID != msg.Target.UserID {
 		return false
@@ -1216,7 +1236,44 @@ func (r *Router) trySteerActiveTurn(ctx context.Context, adapter Adapter, msg In
 		// can see the message was injected.
 		r.reply(ctx, adapter, msg.Target, "↪ steer · "+steerHead(text))
 	}
+	r.ackSteerMessage(ctx, adapter, msg)
 	return true
+}
+
+// ackSteerMessage marks the visitor's steering message with a reaction when
+// the adapter supports it (Discord). Best effort: the guidance is already in
+// the running turn, so a failed reaction only costs the receipt.
+func (r *Router) ackSteerMessage(ctx context.Context, adapter Adapter, msg IncomingMessage) {
+	ack, ok := adapter.(AckAdapter)
+	if !ok {
+		return
+	}
+	id := msg.ackID()
+	if id == "" {
+		return
+	}
+	if err := ack.AckMessage(ctx, msg.Target, id, steerAckEmoji); err != nil {
+		r.logf("gateway: steer ack reaction on %s failed: %v", msg.Target.Platform, err)
+	}
+}
+
+// steerWindowClosed reports whether the chat's active turn has already
+// produced its answer: liveTurn.finish closes the live view, and the runner
+// consumes a steer injected after its model loop only at the start of the
+// next turn. A message arriving in that window must not be swallowed as a
+// steer for an answer that can no longer include it. Adapters without a live
+// view cannot be checked here and keep the existing text-acknowledgement
+// behaviour.
+func steerWindowClosed(ch *chatState) bool {
+	live := ch.currentLive()
+	return live != nil && live.isClosed()
+}
+
+// isClosed reports whether the live view is finished, without l.mu.
+func (l *liveTurn) isClosed() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closed
 }
 
 // runTurnLocked executes a turn with ch.mu already held.
@@ -1582,11 +1639,15 @@ type liveTurn struct {
 	// seen records the ToolCallIDs observed in this turn. An end event for a
 	// call whose start already fell out of the capped window must not count
 	// (and display) the call a second time.
-	seen     map[string]bool
-	steers   []string
-	streamed strings.Builder
-	lastBody string
-	lastEdit time.Time
+	seen   map[string]bool
+	steers []string
+	// forceEdit asks the next publish to skip the edit interval once: a
+	// steering receipt must be visible right away, not on a later throttled
+	// tick. Guarded by mu.
+	forceEdit bool
+	streamed  strings.Builder
+	lastBody  string
+	lastEdit  time.Time
 	// backoff grows after a failed edit (typically a platform rate limit) and
 	// decays on the next success, so a throttled adapter is retried less and
 	// less aggressively instead of hammering the same bucket.
@@ -1798,6 +1859,7 @@ func (l *liveTurn) noteSteer(text string) {
 	if len(l.steers) > liveMaxSteerLines {
 		l.steers = append([]string(nil), l.steers[len(l.steers)-liveMaxSteerLines:]...)
 	}
+	l.forceEdit = true
 	l.mu.Unlock()
 	select {
 	case l.kick <- struct{}{}:
@@ -1821,20 +1883,39 @@ func (l *liveTurn) run() {
 		case <-ticker.C:
 		}
 
-		l.mu.Lock()
-		wait := l.interval + l.backoff - l.now().Sub(l.lastEdit)
-		closed := l.closed
-		l.mu.Unlock()
-		if closed {
-			return
-		}
-		if wait > 0 {
+		// An edit may be due now, or only after the throttle interval. The
+		// wait is interruptible: a steer arriving mid-wait sets forceEdit and
+		// kicks, and its receipt must not sit out the rest of the interval.
+	due:
+		for {
+			l.mu.Lock()
+			force := l.forceEdit
+			l.forceEdit = false
+			wait := l.interval + l.backoff - l.now().Sub(l.lastEdit)
+			if force && l.backoff == 0 {
+				// A steer receipt bypasses the throttle once. While backing
+				// off (the platform is rate-limiting us) the normal wait
+				// still holds.
+				wait = 0
+			}
+			closed := l.closed
+			l.mu.Unlock()
+			if closed {
+				return
+			}
+			if wait <= 0 {
+				break due
+			}
 			timer := time.NewTimer(wait)
 			select {
 			case <-l.done:
 				timer.Stop()
 				return
+			case <-l.kick:
+				timer.Stop()
+				continue due
 			case <-timer.C:
+				break due
 			}
 		}
 		l.publish()

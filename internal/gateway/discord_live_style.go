@@ -38,6 +38,7 @@ var tosToolLabels = map[string]string{
 //
 //	⏳ 查詢中 · 12s
 //	🔎 查卡片、查解盾
+//	👀 已收到補充：換個角度 · 會併入本次回答
 //
 //	──────────────
 //	<streamed answer tail, unchanged>
@@ -60,6 +61,7 @@ func minimalLiveText(text string) string {
 	first := strings.TrimSpace(lines[0])
 
 	var status string
+	finished := false
 	switch {
 	case strings.HasPrefix(first, "🧠 thinking · "):
 		status = "⏳ 查詢中 · " + strings.TrimPrefix(first, "🧠 thinking · ")
@@ -67,8 +69,10 @@ func minimalLiveText(text string) string {
 		status = "⏳ 查詢中" + liveWorkingSuffix(first)
 	case strings.HasPrefix(first, "✅ done · "):
 		status = "✅ 完成" + liveDoneSuffix(first)
+		finished = true
 	case strings.HasPrefix(first, "✗ failed · "):
 		status = "✗ 失敗 · " + strings.TrimPrefix(first, "✗ failed · ")
+		finished = true
 	default:
 		return text
 	}
@@ -76,9 +80,20 @@ func minimalLiveText(text string) string {
 	labels := make([]string, 0, 3)
 	seen := make(map[string]bool, 3)
 	more := false
+	steer := ""
 	for _, raw := range lines[1:] {
 		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "↪ steer") || strings.HasPrefix(line, "… +") {
+		if line == "" || strings.HasPrefix(line, "… +") {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "↪ steer · "); ok {
+			// The router's detailed steer trace. Minimal keeps only the
+			// newest steer, as a plain receipt line (and only while the turn
+			// is still running — a finished record saying "will be folded in"
+			// would be stale).
+			if rest = strings.TrimSpace(rest); rest != "" {
+				steer = rest
+			}
 			continue
 		}
 		name := liveToolName(line)
@@ -102,6 +117,9 @@ func minimalLiveText(text string) string {
 			line += "…"
 		}
 		status += "\n" + line
+	}
+	if steer != "" && !finished {
+		status += "\n👀 已收到補充：" + steer + " · 會併入本次回答"
 	}
 	if strings.TrimSpace(tail) != "" {
 		status += liveViewSeparator + tail
