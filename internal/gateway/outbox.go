@@ -192,14 +192,17 @@ func (r *Router) enqueueOutbox(ctx context.Context, e store.OutboxEntry) (int64,
 // deliverNow claims the row by id and performs one attempt, then records the
 // outcome. A claim miss (another claimer owns delivery) is a success no-op.
 func (r *Router) deliverNow(ctx context.Context, id int64) error {
-	_, err := r.deliverNowOutcome(ctx, id)
+	_, _, err := r.deliverNowOutcome(ctx, id)
 	return err
 }
 
-// deliverNowOutcome is deliverNow plus whether the row reached a final state:
-// sent, or failed with no retries left. Callers that would otherwise never hear
-// about the failure (replyFinal) use it to fall back to a direct send.
-func (r *Router) deliverNowOutcome(ctx context.Context, id int64) (terminal bool, err error) {
+// deliverNowOutcome is deliverNow plus whether this call claimed and attempted
+// the row, and whether it reached a final state: sent, or failed with no
+// retries left. Callers that would otherwise never hear about the failure
+// (replyFinal) use it to fall back to a direct send; callers that only care
+// whether the content is in the channel now (the feedback prompt gating) use
+// claimed together with err.
+func (r *Router) deliverNowOutcome(ctx context.Context, id int64) (claimed, terminal bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -207,15 +210,15 @@ func (r *Router) deliverNowOutcome(ctx context.Context, id int64) (terminal bool
 	entry, ok, err := r.deliveryStore.ClaimOutbox(pctx, id, r.instanceID, r.now())
 	cancel()
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if !ok {
-		return false, nil
+		return false, false, nil
 	}
 	actx, acancel := context.WithTimeout(ctx, outboxFirstAttemptTimeout)
 	attemptErr := r.attemptOutboxEntry(actx, entry)
 	acancel()
-	return r.finishAttempt(ctx, entry, attemptErr), attemptErr
+	return true, r.finishAttempt(ctx, entry, attemptErr), attemptErr
 }
 
 // attemptOutboxEntry performs one delivery attempt for a claimed row. A row
@@ -366,6 +369,14 @@ func (r *Router) maintainOutbox(ctx context.Context) {
 		r.logf("gateway: outbox: expire rows: %v", err)
 	} else if expired > 0 || pruned > 0 {
 		r.logf("gateway: outbox: expired %d row(s), pruned %d", expired, pruned)
+	}
+	// Feedback prompts share state.db with the outbox: prune rows past their
+	// retention so unrated prompts (and their question excerpts) do not grow
+	// forever in chats that never /clear.
+	if n, err := r.deliveryStore.PruneGatewayFeedback(pctx, now.Add(-gatewayFeedbackRetention)); err != nil {
+		r.logf("gateway: feedback: prune rows: %v", err)
+	} else if n > 0 {
+		r.logf("gateway: feedback: pruned %d row(s)", n)
 	}
 }
 
@@ -528,11 +539,14 @@ func (r *Router) closeLive(ctx context.Context, rowID int64, cleaned bool) {
 }
 
 // deliverFinal persists a final answer and performs the first delivery
-// attempt. It reports whether the row was enqueued; when it was, retries own
-// the outcome and nothing is sent twice here.
-func (r *Router) deliverFinal(ctx context.Context, adapter Adapter, target Target, text, replyTo string) bool {
+// attempt. enqueued reports whether the row was persisted; when it was,
+// retries own the outcome and nothing is sent twice here. deliveredNow reports
+// whether this call actually put the answer in the channel (a retryable first
+// failure schedules a retry and leaves it false), so callers that decorate the
+// answer — the feedback prompt — can wait until it exists.
+func (r *Router) deliverFinal(ctx context.Context, adapter Adapter, target Target, text, replyTo string) (enqueued, deliveredNow bool) {
 	if adapter == nil || !r.outboxEnabled() {
-		return false
+		return false, false
 	}
 	key := newOutboxKey(store.OutboxKindFinal)
 	if replyTo != "" {
@@ -551,24 +565,65 @@ func (r *Router) deliverFinal(ctx context.Context, adapter Adapter, target Targe
 	})
 	if err != nil {
 		r.logf("gateway: outbox: enqueue final: %v", err)
-		return false
+		return false, false
 	}
-	if terminal, err := r.deliverNowOutcome(ctx, id); err != nil {
+	if claimed, terminal, err := r.deliverNowOutcome(ctx, id); err != nil {
 		if terminal {
 			// No retry will follow, so the answer is lost unless the caller
 			// falls back to a direct send.
 			r.logf("gateway: outbox: final delivery failed permanently: %v", err)
-			return false
+			return false, false
 		}
 		r.logf("gateway: outbox: first final attempt failed (retry scheduled): %v", err)
+		return true, false
+	} else if claimed {
+		return true, true
 	}
-	return true
+	// Enqueued but not claimed here: the outbox worker may have taken the row
+	// between our enqueue and claim. Wait briefly for its outcome so that race
+	// does not cost the rating prompt on an answer that is about to land.
+	return true, r.waitOutboxSent(ctx, id)
+}
+
+// outboxPollAttempts/outboxPollInterval bound waitOutboxSent's poll for the
+// worker's outcome. Variables so tests can shorten the wait.
+var (
+	outboxPollAttempts = 15
+	outboxPollInterval = 200 * time.Millisecond
+)
+
+// waitOutboxSent polls a just-enqueued row whose claim was lost to the outbox
+// worker and reports whether it reached "sent". The wait is bounded and
+// strictly informational: false means "not in the channel now" (the prompt is
+// skipped), never that the answer failed — retries still own it.
+func (r *Router) waitOutboxSent(ctx context.Context, id int64) bool {
+	for i := 0; i < outboxPollAttempts; i++ {
+		status, err := r.deliveryStore.OutboxStatusByID(ctx, id)
+		if err != nil {
+			r.logf("gateway: outbox: poll final status: %v", err)
+			return false
+		}
+		switch status {
+		case store.OutboxSent:
+			return true
+		case store.OutboxFailed, store.OutboxPending:
+			// Failed rows keep a scheduled retry (or are terminal); either way
+			// the answer is not in the channel right now.
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(outboxPollInterval):
+		}
+	}
+	return false
 }
 
 // replyFinal sends a final answer through the outbox when it is available,
 // falling back to the fire-and-forget reply otherwise.
 func (r *Router) replyFinal(ctx context.Context, adapter Adapter, target Target, text, replyTo string) {
-	if r.deliverFinal(ctx, adapter, target, text, replyTo) {
+	if enqueued, _ := r.deliverFinal(ctx, adapter, target, text, replyTo); enqueued {
 		return
 	}
 	r.reply(ctx, adapter, target, text)

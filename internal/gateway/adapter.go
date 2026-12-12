@@ -147,6 +147,31 @@ type EditableAdapter interface {
 	EditText(ctx context.Context, target Target, messageID, text string) error
 }
 
+// FeedbackPromptAdapter is an optional adapter capability: posting the
+// 👍/👎 rating prompt that follows a successful turn's final answer. Discord
+// implements it; adapters without it simply never show feedback buttons.
+//
+// The adapter owns the whole prompt: it mints the short id, persists the row
+// in its state store and sends the message, so the router only supplies the
+// turn facts.
+type FeedbackPromptAdapter interface {
+	SendFeedbackPrompt(ctx context.Context, target Target, turn FeedbackTurn) error
+}
+
+// FeedbackTurn carries the facts a feedback prompt stores about its turn.
+type FeedbackTurn struct {
+	// Question is the user's incoming text. Implementations must redact and
+	// clip it before storing.
+	Question string
+	// SessionID is the agent session the turn ran in.
+	SessionID string
+	// Tools lists the distinct tool names the turn's recent calls used (the
+	// live view's window), in first-use order; may be empty.
+	Tools []string
+	// TurnMS is the wall-clock duration of the turn.
+	TurnMS int64
+}
+
 // ReplyAdapter is an optional adapter capability: sending a single message as
 // a reply to a specific incoming message (Discord's message_reference). The
 // router chunks long answers itself, so implementations send exactly one

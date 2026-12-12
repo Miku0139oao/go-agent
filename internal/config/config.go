@@ -1413,6 +1413,74 @@ type DiscordConfig struct {
 	// answer falls back to the channel itself. DMs, free-response channels
 	// and server commands are unaffected.
 	ThreadMentions bool `yaml:"thread_mentions,omitempty"`
+	// AccessMode selects who may use the bot: "allowlist" (default) admits the
+	// users in AllowedUserIDs; "guild" admits every member of GuildID, so a
+	// community server can self-serve without editing the config per member.
+	// Guild mode checks membership at message time through one cached REST
+	// lookup and fails closed when Discord cannot answer.
+	AccessMode string `yaml:"access_mode,omitempty"`
+	// GuildID is the Discord server served in guild access mode.
+	GuildID string `yaml:"guild_id,omitempty"`
+	// LiveStyle selects how the live progress message renders: "detailed"
+	// (default; tool names, arguments and steering lines) or "minimal"
+	// (humanized progress labels with the tool trace hidden, for public
+	// channels).
+	LiveStyle string `yaml:"live_style,omitempty"`
+	// PublicCommands registers only the member-facing command set (help, new,
+	// reset, stop, status plus the tos ask/card/stage/counter/extreme/admin
+	// commands) instead of every operator command.
+	PublicCommands bool `yaml:"public_commands,omitempty"`
+	// TOSBaseURL is the tos-mcpd origin (e.g. http://127.0.0.1:18080) used for
+	// the Discord identity bridge and direct slash-command queries. Empty
+	// disables the integration: the adapter keeps its plain allowlist
+	// behaviour and no quota accounting runs.
+	TOSBaseURL string `yaml:"tos_base_url,omitempty"`
+	// TOSInternalTokenEnv names the env var holding the internal bridge token
+	// (TOS_INTERNAL_TOKEN in tos-mcpd). Defaults to TOS_INTERNAL_TOKEN.
+	TOSInternalTokenEnv string `yaml:"tos_internal_token_env,omitempty"`
+	// TOSServiceTokenEnv names the env var holding a read-only MCP token used
+	// by the query commands when the caller has not linked an account.
+	// Defaults to TOS_SERVICE_TOKEN.
+	TOSServiceTokenEnv string `yaml:"tos_service_token_env,omitempty"`
+	// AnonymousPerDay and MemberPerDay cap Discord chat turns per UTC day for
+	// unlinked and linked users. Zero means the defaults (3 and 20); -1
+	// disables the per-user cap.
+	AnonymousPerDay int `yaml:"anonymous_per_day,omitempty"`
+	MemberPerDay    int `yaml:"member_per_day,omitempty"`
+	// LoginURL is shown when a guest runs out of quota, so they can link a
+	// website account. Empty omits the hint.
+	LoginURL string `yaml:"login_url,omitempty"`
+	// AdminChannelID receives /admin announce posts and operator notices.
+	AdminChannelID string `yaml:"admin_channel_id,omitempty"`
+}
+
+// GuildAccess reports whether guild membership is the entry gate. A guild
+// mode without a guild ID falls back to the allowlist (deny by default).
+func (c DiscordConfig) GuildAccess() bool {
+	return strings.EqualFold(strings.TrimSpace(c.AccessMode), "guild") && strings.TrimSpace(c.GuildID) != ""
+}
+
+// MinimalLive reports whether the live progress message uses the public,
+// tool-trace-free rendering.
+func (c DiscordConfig) MinimalLive() bool {
+	return strings.EqualFold(strings.TrimSpace(c.LiveStyle), "minimal")
+}
+
+// AnonymousDailyLimit is the per-day chat turn cap for unlinked users.
+func (c DiscordConfig) AnonymousDailyLimit() int {
+	if c.AnonymousPerDay == 0 {
+		return 3
+	}
+	return c.AnonymousPerDay
+}
+
+// MemberDailyLimit is the per-day chat turn cap for linked users whose plan
+// and role mappings do not set one.
+func (c DiscordConfig) MemberDailyLimit() int {
+	if c.MemberPerDay == 0 {
+		return 20
+	}
+	return c.MemberPerDay
 }
 
 // CatchUpEnabled reports whether offline catch-up is on. A nil pointer means

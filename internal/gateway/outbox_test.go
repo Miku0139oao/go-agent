@@ -323,7 +323,7 @@ func TestOutboxChunksAndReplies(t *testing.T) {
 	f.router.RegisterAdapter(ed)
 	long := strings.Repeat("長", 6000)
 
-	ok := f.router.deliverFinal(context.Background(), ed,
+	ok, _ := f.router.deliverFinal(context.Background(), ed,
 		Target{Platform: "discord", ChatID: "chat-long", UserID: "u"}, long, "msg-1")
 	if !ok {
 		t.Fatal("deliverFinal fell back to the direct path")
