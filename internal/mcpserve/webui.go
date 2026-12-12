@@ -158,6 +158,8 @@ type webSession struct {
 func (s *Server) mountWebUI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/meta", s.handleWebMeta)
 	mux.HandleFunc("POST /api/ask", s.handleWebAsk)
+	mux.HandleFunc("GET /api/ask/{id}/stream", s.handleWebAskStream)
+	mux.HandleFunc("POST /api/ask/{id}/cancel", s.handleWebAskCancel)
 	mux.HandleFunc("GET /api/tools", s.handleWebTools)
 	mux.HandleFunc("POST /api/tool", s.handleWebTool)
 	mux.HandleFunc("GET /api/conversations", s.handleWebConversations)
@@ -1072,8 +1074,8 @@ var webMediaFile = regexp.MustCompile(`^mcp_[0-9a-f]{16}\.(png|jpg|jpeg|webp|gif
 // events for the chat page. Only content-addressed files directly inside
 // MediaDir are read, so tool output can never point the browser at another
 // file. It returns how many images were emitted (at most remaining).
-func (s *Server) emitWebToolImages(sw *sseWriter, output string, remaining int) int {
-	if sw == nil || s.deps.MediaDir == "" || output == "" || remaining <= 0 {
+func (s *Server) emitWebToolImages(emit webEventEmitter, output string, remaining int) int {
+	if emit == nil || s.deps.MediaDir == "" || output == "" || remaining <= 0 {
 		return 0
 	}
 	emitted := 0
@@ -1095,7 +1097,7 @@ func (s *Server) emitWebToolImages(sw *sseWriter, output string, remaining int) 
 		if err != nil || len(data) == 0 || len(data) > webImageBytes {
 			continue
 		}
-		sw.event("image", map[string]string{
+		emit.event("image", map[string]string{
 			"mime": mimeType,
 			"name": name,
 			"data": base64.StdEncoding.EncodeToString(data),
@@ -1109,9 +1111,17 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	setWebHeaders(w)
 	sw := newSSEWriter(w)
 	defer sw.close()
+	var turn *webTurn
 	defer func() {
 		if p := recover(); p != nil {
 			s.logger.Printf("webui panic: %v\n%s", p, debug.Stack())
+			if turn != nil {
+				// Close the turn's log too, or a resuming client would wait
+				// on a stream that can never end.
+				turn.finish("error", errorPayload{Code: "internal", Message: "the assistant failed; retry later"})
+				s.webTurns.retire(turn, webTurnTTL)
+				return
+			}
 			if !sw.started() {
 				writeJSONError(w, http.StatusInternalServerError, errorPayload{Code: "internal", Message: "the assistant failed; retry later"})
 			}
@@ -1194,6 +1204,33 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stream := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+	turnCtx, reqCtx := r.Context(), r.Context()
+	var emit webEventEmitter = sw
+	if stream {
+		if r.Context().Err() != nil {
+			// The client vanished before the stream even opened; nobody can
+			// hold this turn's id, so running it would only burn quota.
+			return
+		}
+		// Detach the turn from the request: a dropped connection must not kill
+		// the generation. The turn keeps its own timeout (TurnLimits.Timeout)
+		// and still dies with the server's BaseContext — runGuestTurn watches
+		// both — and the visitor can cancel it via /api/ask/{id}/cancel.
+		var cancel context.CancelFunc
+		turnCtx, cancel = context.WithCancel(context.WithoutCancel(r.Context()))
+		defer cancel()
+		var ok bool
+		turn, ok = s.webTurns.begin(sess.Guest, cancel)
+		if !ok {
+			writeJSONError(w, http.StatusServiceUnavailable, errorPayload{Code: "busy", Message: "too many open turns; retry shortly", RetryAfter: 5})
+			return
+		}
+		// No request context: a disconnect must not cancel the turn.
+		reqCtx = nil
+		emit = &webTurnEmitter{t: turn}
+		// The id is the resume capability; hand it out before the stream opens.
+		w.Header().Set("X-Turn-Id", turn.id)
+	}
 	var sink agent.EventSink
 	if stream {
 		lastStatus := ""
@@ -1203,7 +1240,7 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			lastStatus = label
-			sw.event("status", map[string]string{"t": label})
+			emit.event("status", map[string]string{"t": label})
 		}
 		sink = func(ev agent.Event) {
 			// Assistant text plus fixed progress labels only: reasoning traces,
@@ -1212,7 +1249,7 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 			switch ev.Type {
 			case agent.EventTextDelta:
 				if ev.Text != "" {
-					sw.event("delta", map[string]string{"t": ev.Text})
+					emit.event("delta", map[string]string{"t": ev.Text})
 				}
 			case agent.EventToolStart:
 				sendStatus(webStatusLabel(ev.ToolName))
@@ -1220,23 +1257,36 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 				// Forward any images the tool produced (saved by the MCP media
 				// renderer under MediaDir) before the status label resets.
 				if imagesSent < webImagesPerTurn {
-					imagesSent += s.emitWebToolImages(sw, ev.ToolOutput, webImagesPerTurn-imagesSent)
+					imagesSent += s.emitWebToolImages(emit, ev.ToolOutput, webImagesPerTurn-imagesSent)
 				}
 				// The tool finished; the next model call may take a while, so
 				// replace the tool-specific label instead of letting it go stale.
 				sendStatus("正在思考…")
 			}
 		}
-		// Commit the stream before the turn so keepalives cover the wait for
+		// Open the original stream and make it the turn's live writer; a
+		// resumed stream takes over from it. Keepalives cover the wait for
 		// the first token; a quiet stream past a proxy's idle timeout would be
 		// cut. Failures from here on arrive as an SSE error event.
-		sw.open()
+		turn.attach(sw, 0)
+		// Stop feeding the original stream once its client disconnects; a
+		// resumed stream may take over in the meantime. Registered after
+		// attach so a connection already gone is detached (not left attached).
+		defer context.AfterFunc(r.Context(), func() { turn.detach(sw) })()
+		if r.Context().Err() != nil {
+			// The browser vanished between the body and the stream opening,
+			// so it never learned the turn id and nobody can resume it: end
+			// the turn now instead of charging quota for an orphan.
+			turn.finish("error", errorPayload{Code: "canceled", Message: "the client disconnected"})
+			s.webTurns.retire(turn, webTurnTTL)
+			return
+		}
 		// A turn can spend many seconds in model calls and tool round trips
 		// before the first text token; tell the page what is happening so the
 		// spinner never sits silent.
 		sendStatus("正在思考…")
 	}
-	res, fault := s.runGuestTurn(r.Context(), r.Context(), id, strings.TrimSpace(in.Message), conv, guestTurnOptions{
+	res, fault := s.runGuestTurn(turnCtx, reqCtx, id, strings.TrimSpace(in.Message), conv, guestTurnOptions{
 		Sink:            sink,
 		PerGuestPerDay:  perDay,
 		Kind:            kind,
@@ -1247,6 +1297,26 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 		PrepareTools:    prepare,
 		Images:          images,
 	})
+	if turn != nil {
+		if fault != nil {
+			if turn.canceled.Load() {
+				fault = &errorPayload{Code: "canceled", Message: "the turn was canceled"}
+			}
+			turn.finish("error", *fault)
+			s.webTurns.retire(turn, webTurnTTL)
+			return
+		}
+		done := map[string]any{
+			"reply":               res.Reply,
+			"conversation_id":     res.ConversationID,
+			"requests_left_today": res.RequestsLeft,
+			"logged_in":           sess.LoggedIn,
+			"turn_id":             turn.id,
+		}
+		turn.finish("done", done)
+		s.webTurns.retire(turn, webTurnTTL)
+		return
+	}
 	if fault != nil {
 		if sw.started() {
 			sw.event("error", fault)
@@ -1505,6 +1575,14 @@ type sseWriter struct {
 	stop     chan struct{}
 }
 
+// webEventEmitter is the surface the ask sink needs: a raw stream or a
+// server-held turn (which numbers and logs what it forwards).
+type webEventEmitter interface {
+	event(name string, payload any)
+}
+
+var _ webEventEmitter = (*sseWriter)(nil)
+
 func newSSEWriter(w http.ResponseWriter) *sseWriter {
 	f, _ := w.(http.Flusher)
 	return &sseWriter{w: w, flusher: f}
@@ -1606,6 +1684,21 @@ func (s *sseWriter) event(name string, payload any) {
 	}
 	s.armWriteDeadline()
 	_, _ = fmt.Fprintf(s.w, "event: %s\ndata: %s\n\n", name, body)
+	if s.flusher != nil {
+		s.flusher.Flush()
+	}
+}
+
+// writeEvent writes one numbered SSE event; the id lets the browser resume a
+// dropped stream with Last-Event-ID. data is already marshalled.
+func (s *sseWriter) writeEvent(id int64, name string, data []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.startLocked() {
+		return
+	}
+	s.armWriteDeadline()
+	_, _ = fmt.Fprintf(s.w, "id: %d\nevent: %s\ndata: %s\n\n", id, name, data)
 	if s.flusher != nil {
 		s.flusher.Flush()
 	}
