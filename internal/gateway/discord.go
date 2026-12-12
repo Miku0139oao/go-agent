@@ -1274,12 +1274,23 @@ func (a *DiscordAdapter) EditText(ctx context.Context, target Target, messageID,
 	return nil
 }
 
+// AckMessage implements AckAdapter: it marks the visitor's message with the
+// bot's own reaction. Used for steer receipts, where the live progress message
+// may not update (or even exist) the moment the guidance is folded in.
+func (a *DiscordAdapter) AckMessage(ctx context.Context, target Target, messageID, emoji string) error {
+	if strings.TrimSpace(messageID) == "" {
+		return errors.New("discord: ack needs a message id")
+	}
+	return a.DiscordAddReaction(ctx, target.ChatID, messageID, emoji)
+}
+
 // ReplyAdapter and DeleteAdapter are implemented by DiscordAdapter.
 var (
 	_ ReplyAdapter       = (*DiscordAdapter)(nil)
 	_ DeleteAdapter      = (*DiscordAdapter)(nil)
 	_ OptionsTextAdapter = (*DiscordAdapter)(nil)
 	_ EmbedAdapter       = (*DiscordAdapter)(nil)
+	_ AckAdapter         = (*DiscordAdapter)(nil)
 )
 
 // SendTextWithOptions implements OptionsTextAdapter: chunked text with an

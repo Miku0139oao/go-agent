@@ -239,6 +239,12 @@ type replyCall struct {
 	Text    string
 }
 
+// ackCall records one AckMessage call on the editable mock.
+type ackCall struct {
+	MessageID string
+	Emoji     string
+}
+
 // editableMockAdapter adds live-edit support to mockAdapter.
 type editableMockAdapter struct {
 	*mockAdapter
@@ -247,6 +253,7 @@ type editableMockAdapter struct {
 	created     []sentMessage
 	edits       []editCall
 	replies     []replyCall
+	acks        []ackCall
 	deletes     []editCall
 	nextID      int
 	failCreate  bool
@@ -300,6 +307,20 @@ func (a *editableMockAdapter) DeleteText(_ context.Context, _ Target, messageID 
 		return errors.New("editable mock: delete failed")
 	}
 	return nil
+}
+
+// AckMessage implements AckAdapter: the bot's reaction receipt on a steer.
+func (a *editableMockAdapter) AckMessage(_ context.Context, _ Target, messageID, emoji string) error {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	a.acks = append(a.acks, ackCall{MessageID: messageID, Emoji: emoji})
+	return nil
+}
+
+func (a *editableMockAdapter) ackCalls() []ackCall {
+	a.editMu.Lock()
+	defer a.editMu.Unlock()
+	return append([]ackCall(nil), a.acks...)
 }
 
 func (a *editableMockAdapter) setFailEdits(n int) {
@@ -1781,6 +1802,190 @@ func TestRouterSteerCommandRedirectsActiveTurn(t *testing.T) {
 	}
 	if !strings.Contains(joined, "steered answer") {
 		t.Fatalf("final steered answer missing: %q", texts)
+	}
+}
+
+// TestRouterSteerAckOnPlainMessage covers the mid-turn steer users hit by just
+// sending another message: the running turn adopts the text, the sender's
+// message gets the 👀 receipt, and the live view carries the steer line.
+func TestRouterSteerAckOnPlainMessage(t *testing.T) {
+	f := newRouterFixture(t)
+	adapter := newEditableMockAdapter("discord")
+	router := f.makeRouterWith(adapter, time.Millisecond)
+
+	started := make(chan struct{})
+	var startOnce sync.Once
+	var calls atomic.Int32
+	f.provider.setFn(func(ctx context.Context, _ llm.ChatRequest) (*llm.CompletionResponse, error) {
+		if calls.Add(1) == 1 {
+			startOnce.Do(func() { close(started) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return &llm.CompletionResponse{Content: "steered answer"}, nil
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendMessage(t, router, adapter, "chat-steer-ack", "user-1", "先看這關")
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first model call never started")
+	}
+
+	// A second message from the same user arrives mid-turn: it must steer the
+	// running turn rather than queue, and it must be visibly acknowledged.
+	const correction = "不對，應該是為歌姬獻上喝采"
+	sendMessage(t, router, adapter, "chat-steer-ack", "user-1", correction)
+
+	acks := adapter.ackCalls()
+	if len(acks) != 1 || acks[0].MessageID != "msg-"+correction || acks[0].Emoji != steerAckEmoji {
+		t.Fatalf("steer acknowledgements = %+v, want one %q on the correction", acks, steerAckEmoji)
+	}
+	waitForEdit(t, adapter, "↪ steer · "+correction)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn did not finish after steering")
+	}
+	requests := f.provider.snapshotRequests()
+	if len(requests) < 2 {
+		t.Fatalf("model calls = %d, want at least 2", len(requests))
+	}
+	if !strings.Contains(messagesText(requests[len(requests)-1]), "獻上喝采") {
+		t.Fatal("steered request did not carry the correction")
+	}
+}
+
+// TestRouterSteerCommandAckOnEditable pins the /steer command's receipt: an
+// AckAdapter receives exactly one reaction on the command message.
+func TestRouterSteerCommandAckOnEditable(t *testing.T) {
+	f := newRouterFixture(t)
+	adapter := newEditableMockAdapter("discord")
+	router := f.makeRouterWith(adapter, time.Millisecond)
+
+	started := make(chan struct{})
+	var startOnce sync.Once
+	var calls atomic.Int32
+	f.provider.setFn(func(ctx context.Context, _ llm.ChatRequest) (*llm.CompletionResponse, error) {
+		if calls.Add(1) == 1 {
+			startOnce.Do(func() { close(started) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return &llm.CompletionResponse{Content: "steered answer"}, nil
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendMessage(t, router, adapter, "chat-steer-cmd-ack", "user-1", "start working")
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first model call never started")
+	}
+
+	router.HandleMessage(context.Background(), adapter, IncomingMessage{
+		ID:     "msg-steer-cmd",
+		Target: Target{Platform: "discord", ChatID: "chat-steer-cmd-ack", UserID: "user-1"},
+		Text:   "/steer focus on tests",
+		IsDM:   true,
+	})
+
+	acks := adapter.ackCalls()
+	if len(acks) != 1 || acks[0].MessageID != "msg-steer-cmd" || acks[0].Emoji != steerAckEmoji {
+		t.Fatalf("steer command acknowledgements = %+v", acks)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn did not finish after steering")
+	}
+}
+
+// TestTrySteerRefusedAfterLiveClosed pins the finalization-window guard: once
+// the live view is closed (the turn's answer is built), a late message must
+// not be swallowed as a steer for an answer that ignores it — and it must not
+// be receipted as if it had been folded in.
+func TestTrySteerRefusedAfterLiveClosed(t *testing.T) {
+	f := newRouterFixture(t)
+	adapter := newEditableMockAdapter("discord")
+	router := f.makeRouterWith(adapter, time.Millisecond)
+
+	target := Target{Platform: "discord", ChatID: "chat-finalizing", UserID: "user-1", DisplayName: "Tester"}
+	ch := router.chatFor(target)
+	ch.setTarget(target)
+
+	live := newLiveTurn(adapter, adapter, target, time.Millisecond)
+	live.begin(context.Background())
+	live.finish(context.Background(), "answer", "msg-0", false, "")
+
+	ch.cancelMu.Lock()
+	ch.activeRunner = &agent.SessionRunner{}
+	ch.activeLive = live
+	ch.cancelMu.Unlock()
+
+	msg := IncomingMessage{ID: "msg-late", Target: target, Text: "還有 X", IsDM: true}
+	if router.trySteerActiveTurn(context.Background(), adapter, msg, ch, msg.Text) {
+		t.Fatal("steer accepted after the turn's answer was built")
+	}
+	if acks := adapter.ackCalls(); len(acks) != 0 {
+		t.Fatalf("acked a steer the answer ignores: %+v", acks)
+	}
+}
+
+// TestLiveTurnSteerBypassesEditThrottle proves the steering receipt skips the
+// normal edit interval once: with a one-hour throttle, only the steer can make
+// the live message update.
+func TestLiveTurnSteerBypassesEditThrottle(t *testing.T) {
+	adapter := newEditableMockAdapter("discord")
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat-1"}, time.Hour)
+	live.begin(context.Background())
+	defer live.stopWorker()
+
+	// Put the edit worker to sleep inside its throttle timer first: a steer
+	// arriving mid-wait must interrupt it, not sit out the interval.
+	live.handle(agent.Event{Type: agent.EventTextDelta, Text: "token"})
+	time.Sleep(20 * time.Millisecond)
+
+	start := time.Now()
+	live.noteSteer("換個角度")
+	waitForEdit(t, adapter, "↪ steer · 換個角度")
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("steer receipt took %s despite a one-hour edit interval", elapsed)
+	}
+}
+
+// TestLiveTurnSteerRespectsEditBackoff pins the other half of the throttle
+// rule: after a failed edit put the worker in rate-limit backoff, a steer must
+// NOT force an immediate edit into the same bucket.
+func TestLiveTurnSteerRespectsEditBackoff(t *testing.T) {
+	adapter := newEditableMockAdapter("discord")
+	live := newLiveTurn(adapter, adapter, Target{Platform: "discord", ChatID: "chat-backoff"}, time.Millisecond)
+	live.begin(context.Background())
+	defer live.stopWorker()
+
+	adapter.setFailEdits(1)
+	live.handle(agent.Event{Type: agent.EventTextDelta, Text: "token"})
+	deadline := time.Now().Add(2 * time.Second)
+	for len(adapter.editCalls()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if edits := adapter.editCalls(); len(edits) != 1 {
+		t.Fatalf("edits before the steer = %d, want the one failed attempt", len(edits))
+	}
+
+	live.noteSteer("換個角度")
+	time.Sleep(250 * time.Millisecond)
+	if edits := adapter.editCalls(); len(edits) != 1 {
+		t.Fatalf("steer forced an edit during failure backoff: %+v", edits)
 	}
 }
 

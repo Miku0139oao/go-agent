@@ -30,7 +30,7 @@ func TestMinimalLiveTextHidesToolTrace(t *testing.T) {
 		"\n──────────────\n" +
 		"## 結論\n青龍可以解這關。"
 	out := minimalLiveText(in)
-	for _, want := range []string{"⏳ 查詢中 · 12.3s", "🔎 查卡片、查解盾", "──────────────", "## 結論"} {
+	for _, want := range []string{"⏳ 查詢中 · 12.3s", "🔎 查卡片、查解盾", "──────────────", "## 結論", "👀 已收到補充：換個角度 · 會併入本次回答"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("minimal body missing %q:\n%s", want, out)
 		}
@@ -39,6 +39,28 @@ func TestMinimalLiveTextHidesToolTrace(t *testing.T) {
 		if strings.Contains(out, banned) {
 			t.Fatalf("minimal body leaked %q:\n%s", banned, out)
 		}
+	}
+}
+
+// TestMinimalLiveTextSteerReceipt pins the steer acknowledgement's exact
+// shape: only the newest steer shows, while the turn runs; a finished record
+// carries no stale "will be folded in" promise.
+func TestMinimalLiveTextSteerReceipt(t *testing.T) {
+	in := "⚙️ working · 9.2s · 2 tools\n" +
+		"↪ steer · 先查第 3 波\n" +
+		"↪ steer · 不對，應該是為歌姬獻上喝采\n" +
+		"🔧 tos_get_stage · `…` …"
+	out := minimalLiveText(in)
+	if !strings.Contains(out, "👀 已收到補充：不對，應該是為歌姬獻上喝采 · 會併入本次回答") {
+		t.Fatalf("steer receipt missing:\n%s", out)
+	}
+	if strings.Contains(out, "先查第 3 波") {
+		t.Fatalf("older steer kept in the minimal receipt:\n%s", out)
+	}
+
+	done := minimalLiveText("✅ done · 2 tools · 9.2s\n↪ steer · 不對，應該是為歌姬獻上喝采")
+	if strings.Contains(done, "已收到補充") {
+		t.Fatalf("finished record shows a stale steer receipt:\n%s", done)
 	}
 }
 
