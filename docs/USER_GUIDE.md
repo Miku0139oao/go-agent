@@ -2099,7 +2099,9 @@ tool playground live in that site, not in this repository. The API:
 | Route | Purpose |
 |---|---|
 | `GET /api/meta` | `allow_anonymous`, `logged_in`, `login_required`, `login_url`, `max_message_chars`, and `display_name`/`auth_error` when relevant |
-| `POST /api/ask` | `{message, conversation_id?, new_conversation?, images?}`. With `Accept: text/event-stream` it streams `delta` (`{"t":"…"}`), `done` (`{reply, conversation_id, requests_left_today, logged_in}`) and `error` events; otherwise it answers one JSON object with the same fields. Assistant text only — reasoning and tool traffic never leave the server |
+| `POST /api/ask` | `{message, conversation_id?, new_conversation?, images?}`. With `Accept: text/event-stream` it streams `delta` (`{"t":"…"}`), `done` (`{reply, conversation_id, requests_left_today, logged_in, turn_id}`) and `error` events; otherwise it answers one JSON object with the same fields. Streaming answers carry the `X-Turn-Id` response header and number every event (`id: <seq>`). Assistant text only — reasoning and tool traffic never leave the server |
+| `GET /api/ask/{turn_id}/stream` | resumes a detached streaming ask: replays every event after `?after=<seq>` (or the `Last-Event-ID` header) and then follows the turn live. A resume point before the log's latest snapshot first receives a `snapshot` event (`{"t":"reply text so far"}`) that replaces the page's buffer |
+| `POST /api/ask/{turn_id}/cancel` | cancels the visitor's running turn (`{"ok": true}`); its stream ends with an `error` event whose `code` is `canceled` |
 | `GET /api/tools` | the allow-listed tools (`name`, `description`, `read_only`, `parameters`) for the playground |
 | `POST /api/tool` | `{name, arguments}` → `{ok, output|error, requests_left_today}`. Unknown names are `400 unknown_tool`; the list endpoint is the allow-list |
 
@@ -2153,6 +2155,26 @@ failures after the stream opens (rate, quota, auth, timeout) arrive as an SSE
 `error` event; non-streaming requests get the real status code, and body or
 attachment validation failures are answered before the stream opens with the
 real status for every client.
+
+Streaming asks are **server-held**: the turn runs detached from its HTTP
+request (the request context's cancellation is dropped; only the turn timeout,
+an explicit cancel, or server shutdown ends it), so a dropped connection — a
+flaky mobile network, a backgrounded tab — no longer loses the answer. Every
+SSE event carries a monotonically increasing `id:` and the original response
+carries the `X-Turn-Id` header. A page that lost the stream resumes with
+`GET /api/ask/{turn_id}/stream`, passing the last id it saw as `?after=` or
+`Last-Event-ID`; the server replays everything newer and then keeps streaming
+live, so the buffer is restored without duplicates. The reply log is folded
+into a `snapshot` event once it grows large; when the resume point predates
+the fold, the snapshot arrives first and the page should **replace** its
+buffer with its `t` string before applying later deltas. Finished turns stay
+resumable for 10 minutes, then are forgotten. `POST /api/ask/{turn_id}/cancel`
+stops a running turn (the page's stop button); its terminal event is an
+`error` with `code: "canceled"`. Resume and cancel are owner-only — the same
+visitor identity that started the turn — and answer `404 not_found` for
+unknown, expired or foreign turn ids; the id is 128 random bits and doubles
+as the resume capability, so it must not be logged or shared. Non-streaming
+requests keep the plain JSON behavior and create no turn.
 
 Identity: the browser sends its site session cookie (for `chat.tos-ai.app`
 behind `tos-ai.app`, the site must set it with `Domain=.tos-ai.app`; a
