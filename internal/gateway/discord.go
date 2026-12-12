@@ -112,9 +112,10 @@ type DiscordAdapter struct {
 	metaMu       sync.Mutex
 	channelInfos map[string]discordChannelMeta
 
-	// quotaStore, when set, enforces the per-user daily chat quota (client
-	// "discord"). The CLI attaches the gateway store; nil disables accounting
-	// (local development, tests).
+	// quotaStore is the gateway store: it backs the turn feedback prompts and,
+	// once the tos integration is configured (tos_base_url), the per-user
+	// daily chat quota (client "discord"). The CLI attaches it; nil disables
+	// both (local development, tests).
 	quotaStore *store.Store
 	// envLookup resolves bridge tokens. Nil reads the process environment;
 	// tests replace it.

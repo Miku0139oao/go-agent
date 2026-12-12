@@ -361,23 +361,22 @@ func (a *DiscordAdapter) chatTurnLimit(id tosIdentity) int {
 }
 
 // chatTurnGate checks one user/bridge/quota and, when refused, returns the
-// user-facing notice. The bridge is consulted only when tos_base_url is set;
-// quota accounting only when a store is attached.
+// user-facing notice. The gate belongs to the tos integration: without
+// tos_base_url (a plain allowlist or guild deployment) every message is
+// admitted with no bridge lookup and no quota accounting, even when a store
+// is attached for the feedback prompts. With the bridge configured, quota
+// accounting runs when a store is attached.
 func (a *DiscordAdapter) chatTurnGate(ctx context.Context, userID string, roles []string) (bool, string) {
 	if a == nil {
 		return false, ""
 	}
-	if strings.TrimSpace(a.cfg.TOSBaseURL) == "" && a.quotaStore == nil {
+	if strings.TrimSpace(a.cfg.TOSBaseURL) == "" {
 		return true, ""
 	}
-	var id tosIdentity
-	if strings.TrimSpace(a.cfg.TOSBaseURL) != "" {
-		got, err := a.tosIdentityFor(ctx, userID, roles)
-		if err != nil {
-			a.logf("discord: identity bridge: %v", err)
-			return false, "⚠️ 目前無法確認你的網站帳號（身分服務暫時不可用），請稍後再試。"
-		}
-		id = got
+	id, err := a.tosIdentityFor(ctx, userID, roles)
+	if err != nil {
+		a.logf("discord: identity bridge: %v", err)
+		return false, "⚠️ 目前無法確認你的網站帳號（身分服務暫時不可用），請稍後再試。"
 	}
 	if id.Linked && id.Status != "" && id.Status != "active" {
 		return false, "⛔ 你的網站帳號已停用，請聯繫管理員。"

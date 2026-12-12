@@ -3,7 +3,7 @@
 > 日期：2026-12-13
 > 對象：peer thread `d749f89b-1246-43c8-9929-f8afe99bba58`（以及後續接手 go-agent gateway 的人）
 > 規格：`tos-auto/docs/discord-bot/spec.md`（已核定的 Q1–Q21 決策表）
-> 狀態：**兩邊實作已完成並 commit；尚未 push**（使用者指示不推 remote）
+> 狀態：**兩邊實作已完成、commit 並 push**（2026-12-13；tos-auto master `053c392`、go-agent feat/webui `28469a2`，另補「配額只隨 tos 整合啟用」修正）
 
 ## 1. 已完成（本 thread）
 
@@ -23,6 +23,8 @@
   - `access_mode: guild`：以 `GetMember` 驗成員資格（正快取 10 分／負快取 2 分），失敗即拒絕；未設 `guild_id` 時回落 allowlist。
   - chat 配額：store `mcp_quota`、`client="discord"`、guest `u:<user_id>`／`g:<discord_id>`；
     linked：`chat_daily_quota`（-1 無限、0 → gateway 預設 20）；unlinked：3。
+    只在設定 `tos_base_url` 時啟用；未設定的既有 allowlist／guild 部署不計配額
+    （回饋提示仍會發送，因其只依賴 store）。
 - `internal/gateway/discord_live_style.go`（新）：`live_style: minimal` 在 adapter 層把 live 訊息改寫成
   `⏳ 查詢中`＋最多 3 個人化進度標籤（查卡片／查解盾…），隱藏工具參數與 steer 行；
   `──` 分隔線以下的串流答案保留（Q20=c）。
@@ -102,7 +104,8 @@ tos-mcpd 端 `conversation_id` 先刪後插也收斂到最新值。轉送使用�
 （非公會成員）算「確認」，403／未知公會／逾時都維持未知（disgo 對非 2xx＋body `null` 會回 typed-nil error，
 同樣視為未知、不可 panic）。評分訊息送出失敗時**保留**未評分列（Discord 可能
 其實已建立訊息；未評分列不計統計、`/clear` 可清）；outbox worker 搶先 claim 新列時，回合會短暫輪詢列狀態
-（上限 3 秒）再決定要不要發評分訊息。
+（上限 3 秒）再決定要不要發評分訊息。回饋提示與配額的啟用條件互相獨立：提示只依賴 store
+（CLI 一律注入，所有 Discord 部署都會看到），配額則只在 `tos_base_url` 設定時生效。
 
 ## 4. 已知限制（v1 接受）
 

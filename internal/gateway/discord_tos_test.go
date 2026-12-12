@@ -17,6 +17,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/store"
 )
 
 func TestMinimalLiveTextHidesToolTrace(t *testing.T) {
@@ -329,6 +330,77 @@ func TestChatTurnGateWithoutBridgeOrStore(t *testing.T) {
 	ok, note := a.chatTurnGate(context.Background(), "42", nil)
 	if !ok || note != "" {
 		t.Fatalf("gate = %v %q", ok, note)
+	}
+}
+
+// TestChatTurnGateLegacyDeploymentSkipsQuota pins the compatibility contract:
+// a deployment without tos_base_url (the pre-integration allowlist/guild
+// setup) is never capped, even though the CLI attaches the gateway store for
+// the feedback prompts.
+func TestChatTurnGateLegacyDeploymentSkipsQuota(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	a := NewDiscordAdapter(config.DiscordConfig{}, "token")
+	a.SetQuotaStore(st)
+	for i := 1; i <= 5; i++ {
+		ok, note := a.chatTurnGate(context.Background(), "42", nil)
+		if !ok || note != "" {
+			t.Fatalf("turn %d gate = %v %q; without tos_base_url the gate must not cap", i, ok, note)
+		}
+	}
+	day := time.Now().UTC().Format("2006-01-02")
+	req, _, err := st.MCPQuotaFor(context.Background(), "discord", "g:42", day)
+	if err != nil {
+		t.Fatalf("MCPQuotaFor: %v", err)
+	}
+	if req != 0 {
+		t.Fatalf("quota requests = %d, want 0 (no accounting without tos_base_url)", req)
+	}
+}
+
+// TestChatTurnGateQuotaOnlyWithBridge pins the other half: with the bridge
+// configured, the per-identity cap still applies and refuses with the quota
+// notice.
+func TestChatTurnGateQuotaOnlyWithBridge(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"linked": true,
+			"user": map[string]any{
+				"id": 7, "username": "tester", "role": "user", "status": "active",
+			},
+			"chat_daily_quota": 1,
+		})
+	}))
+	defer srv.Close()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	a := NewDiscordAdapter(config.DiscordConfig{
+		TOSBaseURL:          srv.URL,
+		TOSInternalTokenEnv: "TEST_TOS_TOKEN",
+	}, "token")
+	a.SetEnvLookup(func(name string) string {
+		if name == "TEST_TOS_TOKEN" {
+			return "secret"
+		}
+		return ""
+	})
+	a.SetQuotaStore(st)
+	ok, note := a.chatTurnGate(context.Background(), "42", nil)
+	if !ok || note != "" {
+		t.Fatalf("first gate = %v %q, want allowed", ok, note)
+	}
+	ok, note = a.chatTurnGate(context.Background(), "42", nil)
+	if ok {
+		t.Fatal("second gate allowed past chat_daily_quota=1")
+	}
+	if !strings.Contains(note, "額度已用完") {
+		t.Fatalf("second gate note = %q, want quota notice", note)
 	}
 }
 

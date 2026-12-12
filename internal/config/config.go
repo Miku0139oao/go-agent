@@ -1443,8 +1443,9 @@ type DiscordConfig struct {
 	// Defaults to TOS_SERVICE_TOKEN.
 	TOSServiceTokenEnv string `yaml:"tos_service_token_env,omitempty"`
 	// AnonymousPerDay and MemberPerDay cap Discord chat turns per UTC day for
-	// unlinked and linked users. Zero means the defaults (3 and 20); -1
-	// disables the per-user cap.
+	// unlinked and linked users of the tos integration (tos_base_url set).
+	// Zero means the defaults (3 and 20); -1 disables the per-user cap.
+	// Deployments without tos_base_url are not capped at all.
 	AnonymousPerDay int `yaml:"anonymous_per_day,omitempty"`
 	MemberPerDay    int `yaml:"member_per_day,omitempty"`
 	// LoginURL is shown when a guest runs out of quota, so they can link a
