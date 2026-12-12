@@ -2260,7 +2260,8 @@ mcp_serve:
 #### Co-located deployment (beside the site's own MCP server)
 
 When `mcp serve` runs on the same host as the integrating site's MCP server
-(for `chat.tos-ai.app`, the gateway and the site's MCP server share one host), the simplest topology is:
+(for `chat.tos-ai.app`, the gateway and the site's MCP server share one host),
+the simplest topology is:
 
 - keep `mcp_serve.listen` on `127.0.0.1:8071`. The site's Caddy routes only
   `/api/ask`, `/api/meta`, `/api/tools` and `/api/tool` to it, with SSE
