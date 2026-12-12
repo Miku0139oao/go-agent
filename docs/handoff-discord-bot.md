@@ -92,7 +92,7 @@ gateway:
    只有提問者、只在原頻道可評），點擊寫入 state.db `gateway_feedback`（`internal/store/feedback.go`，lazy schema）
    並 best-effort 轉送 `/internal/feedback`（失敗記在 `forward_error`）；`/admin status` 多了今日 👍/👎 統計。
 4. ~~回饋儲存（store schema 變更，屬你的區）~~ **已完成**（同 3：`gateway_feedback` 表；`Store` 新增 `feedbackOnce/feedbackErr`）。
-5. ~~系統服務：`go-agent-gateway.service`~~ **已完成（2026-12-13）**：systemd unit 跑 primary home `/home/agent`
+5. ~~系統服務：`go-agent-gateway.service`~~ **已完成（2026-12-13）**：systemd unit 跑 primary home
    （profile home 互斥，故不與 `mcp serve --profile shop` 共用；`.env`／`SOUL.md` symlink 到 shop profile）；
    alert webhook、healthz timer 仍待補。
 
