@@ -111,6 +111,12 @@ type IncomingMessage struct {
 	// the message to live in it. See prepareThread.
 	thread *threadRequest
 
+	// TOSMCPBearer, when set, is the sender's own tos-ai MCP token. The
+	// router scopes it to this turn's context so MCP servers configured with
+	// an Authorization header act on the sender's account (personal backpack,
+	// memories, quotas) instead of the shared service token.
+	TOSMCPBearer string
+
 	// RouteChatIDs and RouteUserIDs are the normalized profile-route
 	// candidates the adapter collected at event time: the actual chat and
 	// sender first, followed by aliases the adapter could verify (WhatsApp
@@ -145,6 +151,31 @@ type EditableAdapter interface {
 	SendTextReturningID(ctx context.Context, target Target, text string) (messageID string, err error)
 	// EditText replaces the body of a previously sent message.
 	EditText(ctx context.Context, target Target, messageID, text string) error
+}
+
+// FeedbackPromptAdapter is an optional adapter capability: posting the
+// 👍/👎 rating prompt that follows a successful turn's final answer. Discord
+// implements it; adapters without it simply never show feedback buttons.
+//
+// The adapter owns the whole prompt: it mints the short id, persists the row
+// in its state store and sends the message, so the router only supplies the
+// turn facts.
+type FeedbackPromptAdapter interface {
+	SendFeedbackPrompt(ctx context.Context, target Target, turn FeedbackTurn) error
+}
+
+// FeedbackTurn carries the facts a feedback prompt stores about its turn.
+type FeedbackTurn struct {
+	// Question is the user's incoming text. Implementations must redact and
+	// clip it before storing.
+	Question string
+	// SessionID is the agent session the turn ran in.
+	SessionID string
+	// Tools lists the distinct tool names the turn's recent calls used (the
+	// live view's window), in first-use order; may be empty.
+	Tools []string
+	// TurnMS is the wall-clock duration of the turn.
+	TurnMS int64
 }
 
 // ReplyAdapter is an optional adapter capability: sending a single message as

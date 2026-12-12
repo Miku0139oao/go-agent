@@ -50,7 +50,7 @@ func discordSlashCommands() []discord.ApplicationCommandCreate {
 		}
 		return option
 	}
-	return []discord.ApplicationCommandCreate{
+	return append([]discord.ApplicationCommandCreate{
 		discord.SlashCommandCreate{Name: "help", Description: "List available commands"},
 		discord.SlashCommandCreate{Name: "status", Description: "Show this chat's session, model and usage status"},
 		discord.SlashCommandCreate{Name: "new", Description: "Start a fresh session"},
@@ -133,7 +133,7 @@ func discordSlashCommands() []discord.ApplicationCommandCreate {
 				stringOption("args", "Extra instructions for this run", false),
 			},
 		},
-	}
+	}, tosSlashCommands()...)
 }
 
 // discordCommandOptionOrder lists each command's options in the order they are
@@ -270,6 +270,17 @@ func (a *DiscordAdapter) handleApplicationCommand(ctx context.Context, e *events
 			Flags:   discord.MessageFlagEphemeral,
 		}, rest.WithCtx(nonNilCtx(ctx)))
 		return
+	}
+
+	// Public-mode tos commands answer here instead of being translated into
+	// gateway text. handleTOSSlash owns the channel ticket, so mark it
+	// released before handing off.
+	if a.cfg.PublicCommands {
+		if name := strings.ToLower(strings.TrimSpace(data.CommandName())); isTOSSlashCommand(name) {
+			released = true
+			a.handleTOSSlash(ctx, e, data, order, ticket)
+			return
+		}
 	}
 
 	a.mu.Lock()
@@ -485,6 +496,15 @@ func (a *DiscordAdapter) registerSlashCommands(ctx context.Context, appID snowfl
 		return false
 	}
 	commands := discordSlashCommands()
+	if a.cfg.PublicCommands {
+		// Public servers get the member-facing set only: operator commands
+		// (/steer, /yolo, /skill, …) stay off the picker.
+		commands = filterPublicCommands(commands)
+	} else {
+		// Public-command registration is opt-in: without it the tos commands
+		// must not appear at all.
+		commands = filterOperatorCommands(commands)
+	}
 	ok := true
 	if !a.publishCommands(ctx, "global", func(regCtx context.Context) error {
 		_, err := client.Rest.SetGlobalCommands(appID, commands, rest.WithCtx(regCtx))

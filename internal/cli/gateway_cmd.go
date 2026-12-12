@@ -251,6 +251,9 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		// Persist per-chat inbound cursors so a restart can replay messages
 		// users sent while the bot was offline, continuing the session.
 		adapter.SetInboundCursorStore(rt.Store)
+		// Per-user daily chat quota (client "discord") shares the gateway
+		// store, so Discord turns and web turns draw from one database.
+		adapter.SetQuotaStore(rt.Store)
 		router.RegisterAdapter(adapter)
 	}
 

@@ -24,6 +24,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/Miku0139oao/go-agent/internal/config"
+	"github.com/Miku0139oao/go-agent/internal/store"
 	"github.com/Miku0139oao/go-agent/internal/stt"
 	"github.com/Miku0139oao/go-agent/internal/tools"
 )
@@ -110,6 +111,22 @@ type DiscordAdapter struct {
 	// in a thread needs the parent for the allowlist check.
 	metaMu       sync.Mutex
 	channelInfos map[string]discordChannelMeta
+
+	// quotaStore is the gateway store: it backs the turn feedback prompts and,
+	// once the tos integration is configured (tos_base_url), the per-user
+	// daily chat quota (client "discord"). The CLI attaches it; nil disables
+	// both (local development, tests).
+	quotaStore *store.Store
+	// envLookup resolves bridge tokens. Nil reads the process environment;
+	// tests replace it.
+	envLookup func(string) string
+	// identityMu guards identities, the 60s cache of the tos identity bridge.
+	identityMu sync.Mutex
+	identities map[string]tosIdentityEntry
+	// memberMu guards guildMembers, the membership+roles cache used by guild
+	// access mode and role→plan mapping.
+	memberMu     sync.Mutex
+	guildMembers map[string]guildMemberEntry
 }
 
 // NewDiscordAdapter creates the adapter. It does not connect; Start does. The
@@ -121,6 +138,8 @@ func NewDiscordAdapter(cfg config.DiscordConfig, token string) *DiscordAdapter {
 		broker:             NewApprovalBroker(DefaultApprovalTimeout),
 		registerRetryDelay: time.Second,
 		channelInfos:       make(map[string]discordChannelMeta),
+		identities:         make(map[string]tosIdentityEntry),
+		guildMembers:       make(map[string]guildMemberEntry),
 	}
 	a.httpClient = a.newImageHTTPClient()
 	return a
@@ -182,6 +201,13 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 	}
 	if a.token == "" {
 		return errors.New("discord: empty bot token")
+	}
+	// The identity bridge is load-bearing: with tos_base_url set (the tos-ai
+	// deployment), every chat turn resolves the sender and charges quota. A
+	// missing internal token would make every turn fail closed at gate time,
+	// so refuse to start instead of running a bot that answers only errors.
+	if strings.TrimSpace(a.cfg.TOSBaseURL) != "" && a.tosInternalToken() == "" {
+		return fmt.Errorf("discord: tos_base_url 已設定但 %s 為空；請在環境或 env 檔提供內部橋接 token", tosDefaultInternalTokenEnv)
 	}
 
 	a.mu.Lock()
@@ -508,10 +534,12 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 	if author.ID == 0 && author.Username == "" {
 		return
 	}
-	// Cheap user gate before any channel-shape REST call: unlisted users and
-	// bots never earn a GetChannel lookup or a cache entry.
+	// Cheap user gate before any channel-shape REST call: bots and users the
+	// access gate refuses never earn a GetChannel lookup or a cache entry. In
+	// guild mode the gate is a cached membership check; otherwise the
+	// explicit allowlist.
 	userID := author.ID.String()
-	if author.Bot || !containsString(a.cfg.AllowedUserIDs, userID) || userID == a.BotUserID() {
+	if author.Bot || userID == a.BotUserID() || !a.userAllowed(ctx, userID) {
 		return
 	}
 	// A direct reply to one of the bot's messages is addressed to it even
@@ -534,7 +562,7 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 	if metaOK && meta.isThread() && meta.ownerID != 0 && meta.ownerID.String() == a.BotUserID() {
 		isAddressed = true
 	}
-	if !a.isAllowedIn(author, channel, isDM, isAddressed, meta, metaOK) {
+	if !a.isAllowedIn(ctx, author, channel, isDM, isAddressed, meta, metaOK) {
 		return
 	}
 	text := a.stripMention(msg.Content)
@@ -547,6 +575,30 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 	}
 
 	target := Target{Platform: "discord", ChatID: channel, UserID: userID, DisplayName: displayName(author)}
+
+	// Identity + quota gate (spec §5.4): resolve who the sender is on the
+	// website, sync role→plan, and charge one turn against today's quota
+	// before any attachment download. A refusal is answered once and ends the
+	// message here.
+	roles := a.tosRolesFor(ctx, msg.Member, userID)
+	if ok, note := a.chatTurnGate(ctx, userID, roles); !ok {
+		if note != "" {
+			_ = a.SendText(ctx, target, note)
+		}
+		return
+	}
+
+	// Turn-scoped MCP credentials: when the bridge knows this sender, the
+	// turn's MCP tool calls run under their own token (personal backpack,
+	// memories, quota) instead of the shared service token. The lookup rides
+	// the gate's 60s identity cache, so this costs no extra request.
+	var mcpBearer string
+	if strings.TrimSpace(a.cfg.TOSBaseURL) != "" {
+		if id, err := a.tosIdentityFor(ctx, userID, roles); err == nil && id.MCPToken != "" &&
+			(id.MCPTokenExp.IsZero() || time.Now().Before(id.MCPTokenExp)) {
+			mcpBearer = id.MCPToken
+		}
+	}
 
 	// Attachments are fetched before dispatch so the agent sees the image and
 	// voice data with the message. A message carrying only an attachment (or
@@ -616,6 +668,7 @@ func (a *DiscordAdapter) processMessage(ctx context.Context, msg discord.Message
 		Timestamp:    timestamp,
 		Images:       images,
 		Quoted:       a.quotedMessage(ctx, msg),
+		TOSMCPBearer: mcpBearer,
 		RouteChatIDs: []string{channel},
 		RouteUserIDs: []string{userID},
 		sourceID:     sourceID,
@@ -674,6 +727,10 @@ func (a *DiscordAdapter) onComponentInteractionCreate(e *events.ComponentInterac
 
 func (a *DiscordAdapter) handleComponentInteraction(e *events.ComponentInteractionCreate) {
 	customID := e.Data.CustomID()
+	if strings.HasPrefix(customID, feedbackCustomIDPrefix) {
+		a.handleFeedbackInteraction(e)
+		return
+	}
 	if !strings.HasPrefix(customID, approvalCustomIDPrefix) {
 		return
 	}
@@ -801,14 +858,14 @@ func (a *DiscordAdapter) isReplyToBot(msg discord.Message) bool {
 // bot-owned-thread relaxation (messages in threads the bot opened count as
 // addressed without a mention) already applied to isAddressed before this
 // check, in processMessage.
-func (a *DiscordAdapter) isAllowedIn(author discord.User, channelID string, isDM, isAddressed bool, meta discordChannelMeta, metaOK bool) bool {
-	if a.IsAllowed(author, channelID, isDM, isAddressed) {
+func (a *DiscordAdapter) isAllowedIn(ctx context.Context, author discord.User, channelID string, isDM, isAddressed bool, meta discordChannelMeta, metaOK bool) bool {
+	if a.isAllowedWithMode(ctx, author, channelID, isDM, isAddressed) {
 		return true
 	}
 	if isDM || !metaOK || !meta.isThread() || meta.parentID == 0 {
 		return false
 	}
-	if author.Bot || !containsString(a.cfg.AllowedUserIDs, author.ID.String()) {
+	if author.Bot || !a.userAllowed(ctx, author.ID.String()) {
 		return false
 	}
 	parent := meta.parentID.String()
@@ -818,11 +875,40 @@ func (a *DiscordAdapter) isAllowedIn(author discord.User, channelID string, isDM
 	return containsString(a.cfg.AllowedChannelIDs, parent) && isAddressed
 }
 
+// isAllowedWithMode is IsAllowed with the configured user gate: guild
+// membership in guild mode, the explicit allowlist otherwise. Channel and
+// addressed rules match IsAllowed.
+func (a *DiscordAdapter) isAllowedWithMode(ctx context.Context, author discord.User, channelID string, isDM, isAddressed bool) bool {
+	if a == nil {
+		return false
+	}
+	if author.Bot {
+		return false
+	}
+	userID := author.ID.String()
+	if botID := a.BotUserID(); botID != "" && userID == botID {
+		return false
+	}
+	if !a.userAllowed(ctx, userID) {
+		return false
+	}
+	if isDM {
+		return true
+	}
+	if containsString(a.cfg.FreeResponseChannelIDs, channelID) {
+		return true
+	}
+	if len(a.cfg.AllowedChannelIDs) > 0 && !containsString(a.cfg.AllowedChannelIDs, channelID) {
+		return false
+	}
+	return isAddressed
+}
+
 // allowedForCommand is the interaction (slash command) version of the
 // message allowlist: commands are always "addressed", and a command typed in
 // a thread gets the same parent-channel inheritance as a message.
 func (a *DiscordAdapter) allowedForCommand(ctx context.Context, user discord.User, channel string, isDM bool) bool {
-	if a.IsAllowed(user, channel, isDM, true) {
+	if a.isAllowedWithMode(ctx, user, channel, isDM, true) {
 		return true
 	}
 	if isDM || strings.TrimSpace(channel) == "" {
@@ -833,7 +919,7 @@ func (a *DiscordAdapter) allowedForCommand(ctx context.Context, user discord.Use
 		return false
 	}
 	meta, ok := a.channelMeta(ctx, id)
-	return a.isAllowedIn(user, channel, false, true, meta, ok)
+	return a.isAllowedIn(ctx, user, channel, false, true, meta, ok)
 }
 
 // discordChannelMeta is the slice of a channel's shape the message path
@@ -1144,6 +1230,9 @@ func (a *DiscordAdapter) SendTextReturningID(ctx context.Context, target Target,
 	if err != nil {
 		return "", err
 	}
+	if a.cfg.MinimalLive() {
+		text = minimalLiveText(text)
+	}
 	content := truncateDiscordText(text)
 	if strings.TrimSpace(content) == "" {
 		return "", errors.New("discord: empty message")
@@ -1171,6 +1260,9 @@ func (a *DiscordAdapter) EditText(ctx context.Context, target Target, messageID,
 	msgID, err := snowflake.Parse(strings.TrimSpace(messageID))
 	if err != nil {
 		return fmt.Errorf("discord: invalid message id %q: %w", messageID, err)
+	}
+	if a.cfg.MinimalLive() {
+		text = minimalLiveText(text)
 	}
 	content := truncateDiscordText(text)
 	if strings.TrimSpace(content) == "" {

@@ -17,6 +17,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/agent"
 	"github.com/Miku0139oao/go-agent/internal/config"
 	"github.com/Miku0139oao/go-agent/internal/llm"
+	"github.com/Miku0139oao/go-agent/internal/mcp"
 	"github.com/Miku0139oao/go-agent/internal/memory"
 	"github.com/Miku0139oao/go-agent/internal/redact"
 	"github.com/Miku0139oao/go-agent/internal/skills"
@@ -1223,6 +1224,11 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 	if ctx.Err() != nil {
 		return
 	}
+	// A turn sent by a linked tos-ai user runs its MCP tool calls under that
+	// user's own bearer token (personal data), not the shared service token.
+	if msg.TOSMCPBearer != "" {
+		ctx = mcp.WithBearer(ctx, msg.TOSMCPBearer)
+	}
 	// This message is the turn's trigger from here on: manage-tool message
 	// defaults resolve to it, immune to messages arriving mid-turn.
 	ch.pinInbound(msg)
@@ -1272,6 +1278,7 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		sink = live.handle
 	}
 
+	turnStarted := r.now()
 	result, runErr := r.runTurnWithRecovery(turnCtx, runner, text, imageParts(msg.Images), sink)
 
 	cancel() // stop the typing loop before replying
@@ -1309,7 +1316,19 @@ func (r *Router) runTurnLocked(ctx context.Context, adapter Adapter, msg Incomin
 		// A gone-session reset is a recovered outcome, not a failure: the
 		// reply explains what happened, so the progress record must not stay
 		// in its failed style.
-		live.finish(ctx, replyText, msg.ID, runErr != nil && !goneSession, failure)
+		delivered := live.finish(ctx, replyText, msg.ID, runErr != nil && !goneSession, failure)
+		// A successful answer gets the optional 👍/👎 prompt (Discord). The
+		// prompt is a separate message because the answer itself travels
+		// through the text-only delivery outbox; it waits until the answer is
+		// actually in the channel (a pending outbox retry is not).
+		if shouldPromptFeedback(runErr, goneSession, delivered) {
+			r.promptFeedback(ctx, adapter, msg.Target, FeedbackTurn{
+				Question:  text,
+				SessionID: runner.SessionID(),
+				Tools:     live.toolNames(),
+				TurnMS:    r.now().Sub(turnStarted).Milliseconds(),
+			})
+		}
 		return
 	}
 	r.replyFinal(ctx, adapter, msg.Target, replyText, msg.ID)
@@ -1535,7 +1554,7 @@ type liveToolStatus struct {
 type liveLedger interface {
 	recordLive(ctx context.Context, target Target, messageID string) int64
 	closeLive(ctx context.Context, rowID int64, cleaned bool)
-	deliverFinal(ctx context.Context, adapter Adapter, target Target, text, replyTo string) bool
+	deliverFinal(ctx context.Context, adapter Adapter, target Target, text, replyTo string) (enqueued, deliveredNow bool)
 }
 
 // liveTurn keeps one editable "working" message up to date while a turn runs.
@@ -1553,9 +1572,13 @@ type liveTurn struct {
 	messageID string
 	createErr error
 	tools     []liveToolStatus
-	// toolTotal counts every tool call in the turn, including the ones the
-	// capped window no longer shows.
-	toolTotal int
+	// toolSeen/toolSeenSet record every distinct tool name of the turn in
+	// first-use order, independent of the capped display window, for the
+	// feedback row. toolTotal counts every tool call in the turn, including
+	// the ones the capped window no longer shows.
+	toolSeen    []string
+	toolSeenSet map[string]bool
+	toolTotal   int
 	// seen records the ToolCallIDs observed in this turn. An end event for a
 	// call whose start already fell out of the capped window must not count
 	// (and display) the call a second time.
@@ -1633,6 +1656,11 @@ func (l *liveTurn) begin(ctx context.Context) {
 // handle consumes one agent event. It never blocks the turn on the network.
 func (l *liveTurn) handle(ev agent.Event) {
 	l.mu.Lock()
+	// Remember tool usage for the feedback row even when the live view never
+	// came up (createErr): the answer can still reach the channel later.
+	if ev.Type == agent.EventToolStart || ev.Type == agent.EventToolEnd {
+		l.noteToolNameLocked(ev.ToolName)
+	}
 	if l.closed || l.createErr != nil {
 		l.mu.Unlock()
 		return
@@ -1726,6 +1754,32 @@ func (l *liveTurn) appendToolLocked(status liveToolStatus) {
 	if len(l.tools) > liveToolLines {
 		l.tools = append([]liveToolStatus(nil), l.tools[len(l.tools)-liveToolLines:]...)
 	}
+}
+
+// noteToolNameLocked records one tool name in first-use order for the
+// feedback row, independent of the capped display window. l.mu must be held.
+func (l *liveTurn) noteToolNameLocked(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	if l.toolSeenSet == nil {
+		l.toolSeenSet = make(map[string]bool)
+	}
+	if l.toolSeenSet[name] || len(l.toolSeen) >= 20 {
+		return
+	}
+	l.toolSeenSet[name] = true
+	l.toolSeen = append(l.toolSeen, name)
+}
+
+// toolNames returns every distinct tool name the turn used, in first-use
+// order, capped at the feedback contract's 20-name limit. Post-turn
+// decoration uses it; safe after finish.
+func (l *liveTurn) toolNames() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.toolSeen...)
 }
 
 // noteSteer records one steering message for the live view. The caller has
@@ -2013,7 +2067,11 @@ func (l *liveTurn) stopWorker() {
 // reply to the triggering message when the adapter supports message
 // references. On a failed final edit the progress message is deleted or
 // replaced with a warning so no "working…" residue survives.
-func (l *liveTurn) finish(ctx context.Context, finalText, replyTo string, failed bool, reason string) {
+//
+// The return value reports whether the answer is in the channel now: a final
+// answer queued through the outbox whose first attempt failed only arrives on
+// a retry, and decorations (the feedback prompt) must wait for it.
+func (l *liveTurn) finish(ctx context.Context, finalText, replyTo string, failed bool, reason string) bool {
 	l.stopWorker()
 	l.mu.Lock()
 	messageID := l.messageID
@@ -2038,7 +2096,7 @@ func (l *liveTurn) finish(ctx context.Context, finalText, replyTo string, failed
 			l.closeLive(ctx, false)
 		}
 	}
-	l.sendFinal(ctx, finalText, replyTo)
+	return l.sendFinal(ctx, finalText, replyTo)
 }
 
 // closeLive marks the ledger's progress row done (cleaned=false) or cleaned
@@ -2097,9 +2155,14 @@ func (l *liveTurn) cleanupProgress(ctx context.Context, messageID string) bool {
 // support (or messages without an ID, such as cron pushes) fall back to a
 // normal SendText. With a ledger the answer goes through the outbox, which
 // retries when the platform send fails and never sends twice from here.
-func (l *liveTurn) sendFinal(ctx context.Context, text, replyTo string) {
-	if l.ledger != nil && l.ledger.deliverFinal(ctx, l.adapter, l.target, text, replyTo) {
-		return
+//
+// It reports whether the answer is in the channel after this call: false when
+// the outbox owns a pending retry (or the direct send failed).
+func (l *liveTurn) sendFinal(ctx context.Context, text, replyTo string) bool {
+	if l.ledger != nil {
+		if enqueued, deliveredNow := l.ledger.deliverFinal(ctx, l.adapter, l.target, text, replyTo); enqueued {
+			return deliveredNow
+		}
 	}
 	chunks := ChunkText(text, liveEditMaxRunes)
 	if len(chunks) == 0 {
@@ -2113,14 +2176,15 @@ func (l *liveTurn) sendFinal(ctx context.Context, text, replyTo string) {
 						continue
 					}
 					if err := l.adapter.SendText(ctx, l.target, chunk); err != nil {
-						return
+						// The head of the answer is already in the channel.
+						return true
 					}
 				}
-				return
+				return true
 			}
 		}
 	}
-	_ = l.adapter.SendText(ctx, l.target, text)
+	return l.adapter.SendText(ctx, l.target, text) == nil
 }
 
 // ensureRunner returns the chat's runner for a turn. On first use it resumes
@@ -2772,6 +2836,7 @@ func (r *Router) commandClear(ctx context.Context, adapter Adapter, msg Incoming
 	jobsCanceled := r.cancelChatJobs(ch)
 	ch.setDelegate(nil)
 	canceled, progressIDs := r.clearChatOutbox(ctx, ch)
+	feedbackCleared := r.clearChatFeedback(ctx, ch)
 	storeLine, cleared := r.clearStoredHistory(ctx, ch)
 	ch.mu.Unlock()
 	var b strings.Builder
@@ -2783,6 +2848,9 @@ func (r *Router) commandClear(ctx context.Context, adapter Adapter, msg Incoming
 	}
 	if canceled > 0 {
 		fmt.Fprintf(&b, "Pending deliveries canceled: %d (stored content deleted)\n", canceled)
+	}
+	if feedbackCleared > 0 {
+		fmt.Fprintf(&b, "Feedback ratings deleted: %d\n", feedbackCleared)
 	}
 	if cleared {
 		b.WriteString("A fresh session starts with your next message.")
@@ -2849,6 +2917,23 @@ func (r *Router) clearChatOutbox(ctx context.Context, ch *chatState) (int, []str
 		return 0, ids
 	}
 	return n, ids
+}
+
+// clearChatFeedback deletes the chat's stored rating prompts — including
+// their redacted question excerpts — so /clear scrubs them with the rest of
+// the chat's artifacts. It uses the delivery store, which in the standard
+// wiring (gateway_cmd) is the same state.db the adapter records feedback rows
+// in. ch.mu must be held.
+func (r *Router) clearChatFeedback(ctx context.Context, ch *chatState) int64 {
+	if r.deliveryStore == nil {
+		return 0
+	}
+	n, err := r.deliveryStore.DeleteGatewayFeedbackForChat(ctx, ch.platform, ch.chatID)
+	if err != nil {
+		r.logf("gateway: clear: delete feedback rows: %v", err)
+		return 0
+	}
+	return n
 }
 
 // deleteOutboxProgressMessages best-effort deletes the progress messages of

@@ -41,17 +41,17 @@ const (
 // redacted and byte-capped by the gateway; progress rows carry only the
 // platform message id.
 type OutboxEntry struct {
-	ID            int64
-	IdemKey       string
-	Platform      string
-	ChatID        string
-	UserID        string
-	Kind          OutboxKind
-	Body          string
-	ReplyTo       string
-	MessageID     string
-	Status        OutboxStatus
-	Attempts      int
+	ID        int64
+	IdemKey   string
+	Platform  string
+	ChatID    string
+	UserID    string
+	Kind      OutboxKind
+	Body      string
+	ReplyTo   string
+	MessageID string
+	Status    OutboxStatus
+	Attempts  int
 	// SentChunks counts how many leading chunks of Body have already been
 	// delivered. A retry resumes at SentChunks instead of resending the whole
 	// answer, so a failure on chunk 3 of 5 does not duplicate chunks 1-2.
@@ -260,6 +260,25 @@ func (s *Store) ClaimOutbox(ctx context.Context, id int64, instanceID string, no
 		return nil
 	})
 	return out, ok, err
+}
+
+// OutboxStatusByID reports one row's lifecycle status. deliverFinal polls it
+// after losing the claim race to the outbox worker, to learn whether the
+// answer actually reached the channel before deciding to skip the feedback
+// prompt.
+func (s *Store) OutboxStatusByID(ctx context.Context, id int64) (OutboxStatus, error) {
+	if err := s.ensureOutbox(ctx); err != nil {
+		return "", err
+	}
+	var status string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT status FROM gateway_outbox WHERE id = ?`, id).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("store: outbox row %d: %w", id, sql.ErrNoRows)
+		}
+		return "", fmt.Errorf("store: outbox status: %w", err)
+	}
+	return OutboxStatus(status), nil
 }
 
 // ClaimDueOutbox claims up to limit due pending final/deliver rows (ordered by

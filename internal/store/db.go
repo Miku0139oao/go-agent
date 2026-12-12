@@ -236,6 +236,10 @@ type Store struct {
 	// outside schemaStatements because the table is only needed by the gateway.
 	outboxOnce sync.Once
 	outboxErr  error
+	// feedbackOnce guards the lazily applied gateway feedback schema (also
+	// gateway-only, also outside schemaStatements).
+	feedbackOnce sync.Once
+	feedbackErr  error
 }
 
 // Open opens (or creates) the SQLite database at dbPath and runs the idempotent

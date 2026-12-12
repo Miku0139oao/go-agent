@@ -320,24 +320,24 @@ func TestDiscordThreadInheritsChannelAllowlist(t *testing.T) {
 	user := discord.User{ID: 42, Username: "alice"}
 
 	thread := discordChannelMeta{channelType: discord.ChannelTypeGuildPublicThread, parentID: 7777}
-	if !a.isAllowedIn(user, "8888", false, true, thread, true) {
+	if !a.isAllowedIn(context.Background(), user, "8888", false, true, thread, true) {
 		t.Fatal("an addressed message in a thread under an allowed parent must inherit the allowance")
 	}
 	// allowed_channel_ids is mention-only, and that must not change inside its
 	// threads: an unaddressed message is still refused.
-	if a.isAllowedIn(user, "8888", false, false, thread, true) {
+	if a.isAllowedIn(context.Background(), user, "8888", false, false, thread, true) {
 		t.Fatal("an unaddressed message in a thread under a mention-only parent must be refused")
 	}
 	// A free-response parent stays free-response inside its threads.
 	free := discordChannelMeta{channelType: discord.ChannelTypeGuildPublicThread, parentID: 6666}
-	if !a.isAllowedIn(user, "8890", false, false, free, true) {
+	if !a.isAllowedIn(context.Background(), user, "8890", false, false, free, true) {
 		t.Fatal("a thread under a free-response parent must answer without a mention")
 	}
 	other := discordChannelMeta{channelType: discord.ChannelTypeGuildPublicThread, parentID: 9999}
-	if a.isAllowedIn(user, "8889", false, true, other, true) {
+	if a.isAllowedIn(context.Background(), user, "8889", false, true, other, true) {
 		t.Fatal("a thread under an unlisted parent must still be refused")
 	}
-	if a.isAllowedIn(discord.User{ID: 77}, "8888", false, true, thread, true) {
+	if a.isAllowedIn(context.Background(), discord.User{ID: 77}, "8888", false, true, thread, true) {
 		t.Fatal("an unlisted user must be refused even in a thread under an allowed parent")
 	}
 }
