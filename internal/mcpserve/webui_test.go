@@ -1731,7 +1731,7 @@ func TestEmitWebToolImages(t *testing.T) {
 	rec := httptest.NewRecorder()
 	sw := newSSEWriter(rec)
 	defer sw.close()
-	output := "[image: image/svg+xml, 0 KiB, saved to /home/agent/profiles/shop/tmp/mcp_media/" + name + " — use vision_analyze to inspect it]"
+	output := "[image: image/svg+xml, 0 KiB, saved to /home/agent/profiles/demo/tmp/mcp_media/" + name + " — use vision_analyze to inspect it]"
 	if n := srv.emitWebToolImages(sw, output, webImagesPerTurn); n != 1 {
 		t.Fatalf("emitted = %d, want 1", n)
 	}
@@ -1759,7 +1759,7 @@ func TestEmitWebToolImages(t *testing.T) {
 	// Arbitrary paths and non content-addressed names never reach the client.
 	for _, bad := range []string{
 		"[image: image/png, 1 KiB, saved to /etc/passwd — use vision_analyze to inspect it]",
-		"[image: image/png, 1 KiB, saved to /home/agent/profiles/shop/tmp/mcp_media/../../etc/passwd — use vision_analyze to inspect it]",
+		"[image: image/png, 1 KiB, saved to /home/agent/profiles/demo/tmp/mcp_media/../../etc/passwd — use vision_analyze to inspect it]",
 	} {
 		recBad := httptest.NewRecorder()
 		swBad := newSSEWriter(recBad)
