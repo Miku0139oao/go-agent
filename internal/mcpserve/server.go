@@ -157,6 +157,10 @@ type Server struct {
 	// webTurns holds the server-held chat turns behind /api/ask plus their
 	// resume and cancel endpoints. Nil when the web UI is disabled.
 	webTurns *webTurnRegistry
+	// calibrateSlots bounds concurrent /internal/expert-calibrate runs: each
+	// is a billable completion on the provider the guest turns share. Always
+	// non-nil; the endpoint is always mounted.
+	calibrateSlots chan struct{}
 	// ipUnknownLog is the unix time of the last "client address unknown" log:
 	// a missing proxy header silently disables the per-address gates and must
 	// be visible without flooding the log.
@@ -207,11 +211,12 @@ func New(d Deps) (*Server, error) {
 		d.MaxMessageChars = DefaultMaxMessageChars
 	}
 	srv := &Server{
-		deps:     d,
-		logger:   d.Logger,
-		now:      d.Now,
-		limiter:  newRateLimiter(),
-		inflight: newConcurrencyLimiter(d.Limits.PerGuestConcurrency, d.Limits.GlobalConcurrency),
+		deps:           d,
+		logger:         d.Logger,
+		now:            d.Now,
+		limiter:        newRateLimiter(),
+		inflight:       newConcurrencyLimiter(d.Limits.PerGuestConcurrency, d.Limits.GlobalConcurrency),
+		calibrateSlots: make(chan struct{}, expertCalibrateConcurrency),
 	}
 	if d.WebUI.Enabled {
 		srv.webCheckSlots = make(chan struct{}, webCheckConcurrency)
