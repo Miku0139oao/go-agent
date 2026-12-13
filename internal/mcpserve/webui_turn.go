@@ -62,8 +62,10 @@ type webTurn struct {
 	// the turn's terminal error can say "canceled" instead of the generic
 	// request-canceled message.
 	canceled atomic.Bool
-	// finished closes when the terminal event is logged; handlers waiting on
-	// a live stream return and close their connection.
+	// finished closes once the terminal event has been written to the attached
+	// stream (see finish). Handlers waiting on a live stream return on it and
+	// let net/http close the connection, so it must never fire before the
+	// terminal frame is on the wire.
 	finished chan struct{}
 	// done and expiresAt (unix nanos, 0 = not retired yet) are atomics so
 	// registry sweeps can read them without locking every turn's mutex.
@@ -178,11 +180,16 @@ func (t *webTurn) finish(name string, payload any) {
 	t.attached = nil
 	t.kick = nil
 	t.done.Store(true)
-	close(t.finished)
 	t.mu.Unlock()
+	// Deliver the terminal frame before releasing streams that wait on
+	// finished: a waiting handler returns on that signal and net/http closes
+	// the response, so closing first races the teardown and the client can see
+	// EOF where the "done" event belongs. attach never publishes a writer once
+	// done is set, so w is the only stream that needs the frame.
 	if w != nil {
 		w.writeEvent(ev.seq, ev.name, ev.data)
 	}
+	close(t.finished)
 }
 
 // attach opens w as a stream, replays everything newer than after, and — when

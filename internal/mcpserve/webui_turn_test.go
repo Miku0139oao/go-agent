@@ -543,3 +543,102 @@ func TestWebTurnSlowWriterHoldsNoLocks(t *testing.T) {
 		t.Fatalf("ids = %v, want strictly increasing", ids)
 	}
 }
+
+// armableBlockingWriter lets the stream open, then stalls every further body
+// write until release.
+type armableBlockingWriter struct {
+	header  http.Header
+	armed   chan struct{}
+	blocked chan struct{}
+	release chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	body    bytes.Buffer
+}
+
+func (w *armableBlockingWriter) Header() http.Header { return w.header }
+func (w *armableBlockingWriter) WriteHeader(int)     {}
+func (w *armableBlockingWriter) Write(p []byte) (int, error) {
+	select {
+	case <-w.armed:
+		w.once.Do(func() { close(w.blocked) })
+		<-w.release
+	default:
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.body.Write(p)
+}
+func (w *armableBlockingWriter) Flush() {}
+
+// TestWebTurnFinishedWaitsForTerminalWrite is the regression test for the
+// disconnect/resume flake: finish() must write the terminal event before it
+// closes the finished signal. The signal wakes a resumed stream's handler,
+// which returns and lets net/http close the response — closing it first races
+// that teardown, and the client can read EOF where the "done" event belongs.
+func TestWebTurnFinishedWaitsForTerminalWrite(t *testing.T) {
+	bw := &armableBlockingWriter{
+		header:  http.Header{},
+		armed:   make(chan struct{}),
+		blocked: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sw := newSSEWriter(bw)
+	tr := &webTurn{id: "turn_terminal", finished: make(chan struct{})}
+	if _, live := tr.attach(sw, 0); !live {
+		t.Fatal("attach on a running turn must be live")
+	}
+	close(bw.armed)
+
+	finishDone := make(chan struct{})
+	go func() {
+		defer close(finishDone)
+		tr.finish("done", map[string]string{"reply": "x"})
+	}()
+
+	select {
+	case <-bw.blocked: // finish is parked inside the terminal write
+	case <-time.After(2 * time.Second):
+		t.Fatal("finish never reached the terminal write")
+	}
+	select {
+	case <-tr.finished:
+		t.Fatal("finished closed before the terminal frame was written")
+	default:
+	}
+
+	// The terminal write must stay outside t.mu (the package's "no network
+	// write under the lock" rule): while it is parked, another turn operation
+	// must still take the lock promptly. The event itself is dropped (done is
+	// already set); only the lock wait is under test.
+	emitDone := make(chan struct{})
+	go func() {
+		defer close(emitDone)
+		tr.emit("delta", map[string]string{"t": "late"})
+	}()
+	select {
+	case <-emitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("emit blocked while finish held the lock during the terminal write")
+	}
+
+	close(bw.release)
+	select {
+	case <-finishDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("finish did not return after the terminal write drained")
+	}
+	select {
+	case <-tr.finished:
+	default:
+		t.Fatal("finished did not close after the terminal write")
+	}
+
+	bw.mu.Lock()
+	raw := bw.body.String()
+	bw.mu.Unlock()
+	if !strings.Contains(raw, "event: done") || !strings.Contains(raw, `{"reply":"x"}`) {
+		t.Fatalf("terminal frame missing from the stream: %q", raw)
+	}
+	sw.close()
+}
