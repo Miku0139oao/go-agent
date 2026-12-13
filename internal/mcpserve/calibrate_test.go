@@ -214,8 +214,8 @@ func TestExpertCalibrateShapesModelOutput(t *testing.T) {
 			t.Fatalf("user prompt missing %q: %q", needle, user)
 		}
 	}
-	// The upstream call must be bounded by the request context, within the
-	// caller's 55 s budget.
+	// The upstream call must be bounded by the request context, inside the
+	// endpoint's own timeout budget.
 	if deadline <= 0 || deadline > expertCalibrateTimeout {
 		t.Fatalf("stub deadline = %s, want (0, %s]", deadline, expertCalibrateTimeout)
 	}
