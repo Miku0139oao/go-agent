@@ -102,6 +102,9 @@ type Deps struct {
 	// tmp/mcp_media). The web UI reads images back from here to show them to
 	// the visitor; empty disables image delivery.
 	MediaDir string
+	// Calibrate runs one one-shot expert-article calibration for the
+	// /internal/expert-calibrate endpoint. Nil disables the endpoint.
+	Calibrate ExpertCalibrateFunc
 	// BaseContext, when set, cancels in-flight turns when it is canceled
 	// (the CLI passes its SIGINT/SIGTERM context). This keeps a graceful
 	// shutdown from waiting out every turn's timeout.
@@ -249,6 +252,9 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
+	// The internal calibration endpoint is always mounted: the token check
+	// fails closed, and an unwired LLM answers 503 after authentication.
+	mux.HandleFunc("POST "+ExpertCalibratePath, s.withInternalToken(s.handleExpertCalibrate))
 	if s.deps.WebUI.Enabled {
 		s.mountWebUI(mux)
 	}
