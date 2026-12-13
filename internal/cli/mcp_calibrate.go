@@ -47,8 +47,13 @@ func expertCalibrateLLM(rt *Runtime) mcpserve.ExpertCalibrateFunc {
 			Model:        model,
 			SystemPrompt: systemPrompt,
 			Messages:     []llm.Message{{Role: llm.RoleUser, Content: userPrompt}},
-			MaxTokens:    2000,
+			MaxTokens:    4096,
 			Temperature:  &temperature,
+			// Calibration is a bounded review, not a reasoning task: low
+			// effort keeps hidden thinking from eating the token budget
+			// (reasoning models otherwise truncate the JSON reply), and the
+			// 4096 cap leaves room for the object itself.
+			ReasoningEffort: "low",
 			// One-shot request: never pay cache-write prices.
 			CacheTTL: "off",
 		}, nil)
