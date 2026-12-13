@@ -133,11 +133,12 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 	printWarnings(cmd, rt.WarningsSnapshot())
 
 	settings := mcpserve.SettingsFrom(rt.Cfg.MCPServe)
-	// Resolve the machine token for the site's internal event sink (feedback
-	// and hot-question forwarding, admin-console contract §7). The token comes
-	// from the environment/.env; without it those features stay off and the
-	// rest of the API is unaffected.
-	if settings.WebUI.Enabled && settings.WebUI.InternalToken == "" {
+	// Resolve the machine token shared with the co-located site backend: it
+	// authorizes the outbound feedback/question forwarding and the inbound
+	// /internal/expert-calibrate endpoint. The token comes from the
+	// environment/.env; without it those features stay off and the rest of the
+	// API is unaffected.
+	if settings.WebUI.InternalToken == "" {
 		settings.WebUI.InternalToken = strings.TrimSpace(rt.Env.Get(settings.WebUI.InternalTokenEnv))
 	}
 	if err := settings.ValidateWebUI(); err != nil {
@@ -186,6 +187,7 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 		WebUI:           settings.WebUI,
 		WebTools:        webUITools(rt),
 		MediaDir:        filepath.Join(rt.Paths.TmpDir, "mcp_media"),
+		Calibrate:       expertCalibrateLLM(rt),
 		// BaseContext is the SIGINT/SIGTERM context: when the process is asked
 		// to stop, in-flight guest turns are canceled instead of burning tokens
 		// through the remaining turn timeout.
