@@ -37,10 +37,15 @@ const (
 	expertCalibrateMaxQuoteRunes = 120
 	expertCalibrateMaxIssueRunes = 200
 	expertCalibrateMaxFixRunes   = 300
-	// expertCalibrateTimeout matches the caller's 55 s request budget; the
+	// expertCalibrateTimeout bounds the upstream completion. Measured
+	// deepseek-v4.1-flash calibrations finish in 30–42 s, but provider
+	// latency has been observed to blow past 55 s, so the budget is 120 s —
+	// comfortably inside the caller's 150 s request timeout, which must stay
+	// strictly larger so the caller hears this endpoint's classified error
+	// (502 upstream_error → quota refund) rather than its own timeout. The
 	// upstream call is bounded by the request context, so a hung provider can
 	// never hold the handler past it.
-	expertCalibrateTimeout = 55 * time.Second
+	expertCalibrateTimeout = 120 * time.Second
 	// expertCalibrateBodyLimit bounds the whole JSON request. The 20000-rune
 	// article is at most 80 KB of UTF-8, so 256 KB leaves ample room for the
 	// other fields.
