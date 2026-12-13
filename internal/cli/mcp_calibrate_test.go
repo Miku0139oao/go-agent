@@ -58,8 +58,8 @@ func TestExpertCalibrateChatRequest(t *testing.T) {
 	if len(req.Messages) != 1 || req.Messages[0].Role != llm.RoleUser || req.Messages[0].Content != "user" {
 		t.Fatalf("messages = %+v", req.Messages)
 	}
-	if req.MaxTokens != 4096 {
-		t.Fatalf("MaxTokens = %d, want 4096", req.MaxTokens)
+	if req.MaxTokens != 8192 {
+		t.Fatalf("MaxTokens = %d, want 8192", req.MaxTokens)
 	}
 	if req.Temperature == nil || *req.Temperature != 0.2 {
 		t.Fatalf("Temperature = %v, want 0.2", req.Temperature)
@@ -67,8 +67,8 @@ func TestExpertCalibrateChatRequest(t *testing.T) {
 	if req.CacheTTL != "off" {
 		t.Fatalf("CacheTTL = %q, want off", req.CacheTTL)
 	}
-	if len(req.Tools) != 0 || req.ReasoningEffort != "" {
-		t.Fatalf("one-shot request must carry no tools or effort override: %+v", req)
+	if len(req.Tools) != 0 || req.ReasoningEffort != "low" {
+		t.Fatalf("request must carry no tools and low reasoning effort: %+v", req)
 	}
 }
 
@@ -136,7 +136,7 @@ func TestExpertCalibrateLLMReportsServedModel(t *testing.T) {
 	if fn == nil {
 		t.Fatal("expertCalibrateLLM returned nil with a provider configured")
 	}
-	content, model, err := fn(context.Background(), "sys", "user")
+	content, model, _, err := fn(context.Background(), "sys", "user")
 	if err != nil {
 		t.Fatalf("calibrate: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestExpertCalibrateLLMReportsServedModel(t *testing.T) {
 	if calls != 1 || len(reqs) != 1 {
 		t.Fatalf("provider calls = %d", calls)
 	}
-	if reqs[0].Model != "main-model" || reqs[0].MaxTokens != 4096 || reqs[0].CacheTTL != "off" {
+	if reqs[0].Model != "main-model" || reqs[0].MaxTokens != 8192 || reqs[0].CacheTTL != "off" || reqs[0].ReasoningEffort != "low" {
 		t.Fatalf("provider request = %+v", reqs[0])
 	}
 }
@@ -175,7 +175,7 @@ func TestExpertCalibrateLLMRespectsSpendBudget(t *testing.T) {
 	rt.Cfg.Budget = config.BudgetConfig{DailyUSDLimit: 1, OnExceed: config.BudgetPause}
 
 	fn := expertCalibrateLLM(rt)
-	if _, _, err := fn(context.Background(), "sys", "user"); !errors.Is(err, agent.ErrBudgetExceeded) {
+	if _, _, _, err := fn(context.Background(), "sys", "user"); !errors.Is(err, agent.ErrBudgetExceeded) {
 		t.Fatalf("err = %v, want ErrBudgetExceeded", err)
 	}
 	if calls, _ := fp.snapshot(); calls != 0 {
@@ -183,7 +183,7 @@ func TestExpertCalibrateLLMRespectsSpendBudget(t *testing.T) {
 	}
 
 	rt.Cfg.Budget.OnExceed = config.BudgetWarn
-	if _, _, err := fn(context.Background(), "sys", "user"); err != nil {
+	if _, _, _, err := fn(context.Background(), "sys", "user"); err != nil {
 		t.Fatalf("warn mode must still run: %v", err)
 	}
 	if calls, _ := fp.snapshot(); calls != 1 {

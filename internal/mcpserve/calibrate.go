@@ -32,6 +32,11 @@ const (
 	expertCalibrateMaxSuggestions = 10
 	// expertCalibrateMaxSummaryRunes keeps the summary within the contract.
 	expertCalibrateMaxSummaryRunes = 1200
+	// Prompt-budget limits for one suggestion (the prompt asks for these; the
+	// shaper enforces them so an overshooting model cannot bloat the reply).
+	expertCalibrateMaxQuoteRunes = 120
+	expertCalibrateMaxIssueRunes = 200
+	expertCalibrateMaxFixRunes   = 300
 	// expertCalibrateTimeout matches the caller's 55 s request budget; the
 	// upstream call is bounded by the request context, so a hung provider can
 	// never hold the handler past it.
@@ -74,25 +79,27 @@ type ExpertCalibrateOutput struct {
 }
 
 // ExpertCalibrateFunc runs one one-shot calibration completion against the
-// profile's LLM pipeline and returns the raw model text plus the model
-// identifier that answered. The server owns prompt construction, JSON
-// extraction and response shaping; the host owns the provider, credentials
-// and model choice, so tests can substitute a stub. Nil disables the
-// endpoint (503 after authentication).
-type ExpertCalibrateFunc func(ctx context.Context, systemPrompt, userPrompt string) (content, model string, err error)
+// profile's LLM pipeline and returns the raw model text, the model
+// identifier that answered, and the completion's token usage (for the log
+// and, in the host adapter, the usage ledger). The server owns prompt
+// construction, JSON extraction and response shaping; the host owns the
+// provider, credentials and model choice, so tests can substitute a stub.
+// Nil disables the endpoint (503 after authentication).
+type ExpertCalibrateFunc func(ctx context.Context, systemPrompt, userPrompt string) (content, model string, usage llm.Usage, err error)
 
-// expertCalibrateSystemPrompt steers the model toward concrete, quotable,
-// zh-TW review notes and a strict JSON object. The parser tolerates noise
-// around the object anyway, but the prompt asks for none.
+// expertCalibrateSystemPrompt steers the model toward compact, concrete,
+// quotable zh-TW review notes and a strict JSON object. The parser tolerates
+// noise around the object anyway, but the prompt asks for none.
 const expertCalibrateSystemPrompt = `你是神魔之塔的資深攻略編輯，負責校準已認證達人撰寫的專欄文章。請逐項檢查：
 1. 卡片、敵技與機制名稱是否有事實錯誤（依你的遊戲知識謹慎判斷；不確定就不要指稱錯誤）。
 2. 機制解說是否正確、是否有會誤導玩家的說法。
 3. 結構與可讀性（缺乏段落、重點被埋沒）。
 4. 是否缺漏重要資訊（替換方案、注意事項）。
 只提出具體、可改進的問題；quote 必須是原文的實際片段；每個問題都要附上 fix（建議改法）。
-以繁體中文（zh-TW）輸出嚴格 JSON，格式為：
+輸出務求精簡：summary 不超過 500 字；suggestions 最多 6 筆；quote 不超過 120 字、issue 不超過 200 字、fix 不超過 300 字。
+先在心中整理重點，但只輸出嚴格 JSON，格式為：
 {"summary":"整體評語","suggestions":[{"severity":"high|medium|low","quote":"原文片段","issue":"問題","fix":"建議改法"}]}
-severity 只能是 high、medium 或 low；沒有問題時 suggestions 可以是空陣列；summary 不超過 1200 字。
+severity 只能是 high、medium 或 low；沒有問題時 suggestions 可以是空陣列。
 不要輸出 JSON 以外的任何文字，不要使用 markdown code fence。`
 
 // withInternalToken authorizes an /internal/* handler with the machine token
@@ -176,7 +183,7 @@ func (s *Server) handleExpertCalibrate(w http.ResponseWriter, r *http.Request) {
 		stop := context.AfterFunc(s.deps.BaseContext, cancel)
 		defer stop()
 	}
-	content, model, err := s.deps.Calibrate(ctx, expertCalibrateSystemPrompt, expertCalibrateUserPrompt(in))
+	content, model, usage, err := s.deps.Calibrate(ctx, expertCalibrateSystemPrompt, expertCalibrateUserPrompt(in))
 	elapsed := s.now().Sub(start)
 	if err != nil {
 		// The article never enters the log, and neither does the provider's
@@ -188,7 +195,7 @@ func (s *Server) handleExpertCalibrate(w http.ResponseWriter, r *http.Request) {
 	}
 	parsed, err := parseExpertCalibrateOutput(content)
 	if err != nil {
-		s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s unparseable model output", bodyRunes, elapsed.Round(time.Millisecond), model)
+		s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s tokens=%d/%d unparseable model output", bodyRunes, elapsed.Round(time.Millisecond), model, usage.InputTokens, usage.OutputTokens)
 		writeJSONError(w, http.StatusBadGateway, errorPayload{Code: "upstream_error", Message: "calibration model returned an unusable reply; retry later"})
 		return
 	}
@@ -201,11 +208,11 @@ func (s *Server) handleExpertCalibrate(w http.ResponseWriter, r *http.Request) {
 	// an error object) is a failed calibration, not a clean bill of health:
 	// answer non-200 so the caller refunds the visitor's quota.
 	if out.Summary == "" && len(out.Suggestions) == 0 {
-		s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s unusable empty result", bodyRunes, elapsed.Round(time.Millisecond), model)
+		s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s tokens=%d/%d unusable empty result", bodyRunes, elapsed.Round(time.Millisecond), model, usage.InputTokens, usage.OutputTokens)
 		writeJSONError(w, http.StatusBadGateway, errorPayload{Code: "upstream_error", Message: "calibration model returned an empty review; retry later"})
 		return
 	}
-	s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s suggestions=%d", bodyRunes, elapsed.Round(time.Millisecond), model, len(out.Suggestions))
+	s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s tokens=%d/%d suggestions=%d", bodyRunes, elapsed.Round(time.Millisecond), model, usage.InputTokens, usage.OutputTokens, len(out.Suggestions))
 	writeJSON(w, out)
 }
 
@@ -256,18 +263,49 @@ type parsedExpertCalibrate struct {
 
 // parseExpertCalibrateOutput extracts the first { through the last } of the
 // reply and parses it, so prose or code fences around the object do not fail
-// an otherwise usable answer.
+// an otherwise usable answer. A reply cut off mid-structure — the model hit
+// its completion budget — is salvaged by closing the last completed
+// suggestion, because a truncation should cost the tail, not the review.
 func parseExpertCalibrateOutput(content string) (parsedExpertCalibrate, error) {
 	start := strings.IndexByte(content, '{')
-	end := strings.LastIndexByte(content, '}')
-	if start < 0 || end <= start {
-		return parsedExpertCalibrate{}, errors.New("no JSON object in model output")
+	if start >= 0 {
+		if end := strings.LastIndexByte(content, '}'); end > start {
+			var parsed parsedExpertCalibrate
+			if err := json.Unmarshal([]byte(content[start:end+1]), &parsed); err == nil {
+				return parsed, nil
+			}
+		}
+		if parsed, ok := repairTruncatedCalibrateOutput(content[start:]); ok {
+			return parsed, nil
+		}
 	}
-	var parsed parsedExpertCalibrate
-	if err := json.Unmarshal([]byte(content[start:end+1]), &parsed); err != nil {
-		return parsedExpertCalibrate{}, err
+	return parsedExpertCalibrate{}, errors.New("no usable JSON object in model output")
+}
+
+// repairTruncatedCalibrateOutput walks back from the end of a truncated reply
+// to the last structurally complete object and closes the enclosing array and
+// object around it, keeping the suggestions that did finish. Complete JSON is
+// never touched (the caller parses strictly first), and the candidate scan is
+// bounded so a pathological reply cannot spin.
+func repairTruncatedCalibrateOutput(raw string) (parsedExpertCalibrate, bool) {
+	const maxCandidates = 64
+	tried := 0
+	for i := len(raw) - 1; i > 0 && tried < maxCandidates; i-- {
+		if raw[i] != '}' {
+			continue
+		}
+		tried++
+		var parsed parsedExpertCalibrate
+		// The cut may have landed inside the suggestions array (close it), or
+		// right after a complete object with the outer structure intact.
+		if err := json.Unmarshal([]byte(raw[:i+1]+"]}"), &parsed); err == nil {
+			return parsed, true
+		}
+		if err := json.Unmarshal([]byte(raw[:i+1]), &parsed); err == nil {
+			return parsed, true
+		}
 	}
-	return parsed, nil
+	return parsedExpertCalibrate{}, false
 }
 
 // shapeExpertSuggestions normalizes severities, drops entries that carry
@@ -276,9 +314,9 @@ func shapeExpertSuggestions(in []ExpertCalibrateSuggestion) []ExpertCalibrateSug
 	out := make([]ExpertCalibrateSuggestion, 0, len(in))
 	for _, s := range in {
 		s.Severity = normalizeExpertSeverity(s.Severity)
-		s.Quote = strings.TrimSpace(s.Quote)
-		s.Issue = strings.TrimSpace(s.Issue)
-		s.Fix = strings.TrimSpace(s.Fix)
+		s.Quote = clipRunes(strings.TrimSpace(s.Quote), expertCalibrateMaxQuoteRunes)
+		s.Issue = clipRunes(strings.TrimSpace(s.Issue), expertCalibrateMaxIssueRunes)
+		s.Fix = clipRunes(strings.TrimSpace(s.Fix), expertCalibrateMaxFixRunes)
 		if s.Issue == "" && s.Fix == "" {
 			continue
 		}

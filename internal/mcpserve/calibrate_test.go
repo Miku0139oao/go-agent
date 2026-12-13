@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Miku0139oao/go-agent/internal/llm"
 )
 
 const calibrateTestToken = "internal-secret"
@@ -30,7 +32,7 @@ type calibrateStub struct {
 	err      error
 }
 
-func (c *calibrateStub) run(ctx context.Context, system, user string) (string, string, error) {
+func (c *calibrateStub) run(ctx context.Context, system, user string) (string, string, llm.Usage, error) {
 	c.mu.Lock()
 	c.calls++
 	c.system, c.user = system, user
@@ -38,7 +40,7 @@ func (c *calibrateStub) run(ctx context.Context, system, user string) (string, s
 		c.deadline = time.Until(dl)
 	}
 	c.mu.Unlock()
-	return c.content, "stub-model", c.err
+	return c.content, "stub-model", llm.Usage{}, c.err
 }
 
 func (c *calibrateStub) snapshot() (calls int, system, user string, deadline time.Duration) {
@@ -193,8 +195,19 @@ func TestExpertCalibrateShapesModelOutput(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("stub calls = %d, want 1", calls)
 	}
-	if !strings.Contains(system, "嚴格 JSON") || !strings.Contains(system, "quote 必須是原文的實際片段") {
-		t.Fatalf("system prompt lost its calibration instructions: %q", system)
+	for _, needle := range []string{
+		"嚴格 JSON",
+		"quote 必須是原文的實際片段",
+		"summary 不超過 500 字",
+		"suggestions 最多 6 筆",
+		"quote 不超過 120 字",
+		"issue 不超過 200 字",
+		"fix 不超過 300 字",
+		"先在心中整理重點",
+	} {
+		if !strings.Contains(system, needle) {
+			t.Fatalf("system prompt missing %q: %q", needle, system)
+		}
 	}
 	for _, needle := range []string{"狂三攻略", "攻略", "隊伍,刻印", "數字正確性", "十二之彈的增傷計算包含施放者本身。"} {
 		if !strings.Contains(user, needle) {
@@ -304,10 +317,10 @@ func TestExpertCalibrateMethodNotAllowed(t *testing.T) {
 func TestExpertCalibrateConcurrencyGate(t *testing.T) {
 	release := make(chan struct{})
 	started := make(chan struct{}, expertCalibrateConcurrency)
-	fn := func(ctx context.Context, system, user string) (string, string, error) {
+	fn := func(ctx context.Context, system, user string) (string, string, llm.Usage, error) {
 		started <- struct{}{}
 		<-release
-		return `{"summary":"ok","suggestions":[]}`, "stub-model", nil
+		return `{"summary":"ok","suggestions":[]}`, "stub-model", llm.Usage{}, nil
 	}
 	env := calibrateEnv(t, calibrateTestToken, fn)
 	article := ExpertCalibrateInput{Body: "正文"}
@@ -369,10 +382,10 @@ func TestExpertCalibrateObservesBaseContext(t *testing.T) {
 	base, cancelBase := context.WithCancel(context.Background())
 	defer cancelBase()
 	started := make(chan struct{})
-	fn := func(ctx context.Context, system, user string) (string, string, error) {
+	fn := func(ctx context.Context, system, user string) (string, string, llm.Usage, error) {
 		close(started)
 		<-ctx.Done()
-		return "", "stub-model", ctx.Err()
+		return "", "stub-model", llm.Usage{}, ctx.Err()
 	}
 	env := newTestEnv(t, func(d *Deps) {
 		d.WebUI.InternalToken = calibrateTestToken
@@ -491,5 +504,74 @@ func TestExpertCalibrateEmptyObjectIsUpstreamError(t *testing.T) {
 		if resp.StatusCode != http.StatusBadGateway {
 			t.Fatalf("content %q: status = %d, want 502 (body %q)", content, resp.StatusCode, body)
 		}
+	}
+}
+
+// TestParseExpertCalibrateRepairsTruncatedOutput pins the salvage path for a
+// model reply cut off by its completion budget: completed suggestions survive,
+// the incomplete tail is dropped, and a cut before any usable field still
+// fails.
+func TestParseExpertCalibrateRepairsTruncatedOutput(t *testing.T) {
+	complete := `{"summary":"好","suggestions":[` +
+		`{"severity":"high","quote":"片段","issue":"問題","fix":"改法"}]}`
+
+	parsed, err := parseExpertCalibrateOutput(complete)
+	if err != nil || parsed.Summary != "好" || len(parsed.Suggestions) != 1 {
+		t.Fatalf("complete reply: %+v, %v", parsed, err)
+	}
+
+	// Cut inside the second suggestion's string value.
+	truncated := `{"summary":"好","suggestions":[` +
+		`{"severity":"high","quote":"片段","issue":"問題","fix":"改法"},` +
+		`{"severity":"medium","quote":"第二個片段被截`
+	parsed, err = parseExpertCalibrateOutput(truncated)
+	if err != nil {
+		t.Fatalf("truncated reply must be repaired, got %v", err)
+	}
+	if parsed.Summary != "好" || len(parsed.Suggestions) != 1 || parsed.Suggestions[0].Issue != "問題" {
+		t.Fatalf("repaired = %+v", parsed)
+	}
+
+	// Cut right after a complete suggestion with the array still open.
+	truncated = `{"summary":"好","suggestions":[` +
+		`{"severity":"high","quote":"片段","issue":"問題","fix":"改法"},`
+	parsed, err = parseExpertCalibrateOutput(truncated)
+	if err != nil || len(parsed.Suggestions) != 1 {
+		t.Fatalf("trailing-comma cut: %+v, %v", parsed, err)
+	}
+
+	// Cut inside the summary, before anything usable.
+	if _, err := parseExpertCalibrateOutput(`{"summary":"被截斷的評`); err == nil {
+		t.Fatal("a reply cut inside the summary must not parse")
+	}
+}
+
+// TestShapeExpertSuggestionsClipsFields pins the per-field prompt budgets:
+// overshooting fields are clipped (with an ellipsis), not passed through.
+func TestShapeExpertSuggestionsClipsFields(t *testing.T) {
+	out := shapeExpertSuggestions([]ExpertCalibrateSuggestion{{
+		Severity: "HIGH",
+		Quote:    strings.Repeat("引", expertCalibrateMaxQuoteRunes+50),
+		Issue:    strings.Repeat("問", expertCalibrateMaxIssueRunes+50),
+		Fix:      strings.Repeat("改", expertCalibrateMaxFixRunes+50),
+	}})
+	if len(out) != 1 {
+		t.Fatalf("suggestions = %d", len(out))
+	}
+	for _, tc := range []struct {
+		name string
+		got  string
+		max  int
+	}{
+		{"quote", out[0].Quote, expertCalibrateMaxQuoteRunes},
+		{"issue", out[0].Issue, expertCalibrateMaxIssueRunes},
+		{"fix", out[0].Fix, expertCalibrateMaxFixRunes},
+	} {
+		if utf8.RuneCountInString(tc.got) != tc.max || !strings.HasSuffix(tc.got, "…") {
+			t.Fatalf("%s = %d runes, want clipped to %d with ellipsis", tc.name, utf8.RuneCountInString(tc.got), tc.max)
+		}
+	}
+	if out[0].Severity != "high" {
+		t.Fatalf("severity = %q", out[0].Severity)
 	}
 }

@@ -46,18 +46,19 @@ func resolveExpertCalibrateModel(getenv func(string) string, providerKind, mainM
 }
 
 // expertCalibrateChatRequest builds the one-shot completion: one user
-// message, no tools, low temperature, cache writes off.
+// message, no tools, low temperature and reasoning effort, cache writes off.
 func expertCalibrateChatRequest(model, systemPrompt, userPrompt string) llm.ChatRequest {
 	temperature := 0.2
 	return llm.ChatRequest{
 		Model:        model,
 		SystemPrompt: systemPrompt,
 		Messages:     []llm.Message{{Role: llm.RoleUser, Content: userPrompt}},
-		// 4096 leaves room for a full-size review (1200-char summary plus up
-		// to ten suggestions); at 2000 a legitimate zh-TW answer can be cut
-		// off mid-JSON, which would surface as a spurious 502.
-		MaxTokens:   4096,
-		Temperature: &temperature,
+		// Production feedback (deepseek-v4.1-flash): hidden reasoning ate a
+		// 4096-token completion budget and truncated the JSON, so the cap is
+		// 8192 and effort is pinned low to leave room for the answer itself.
+		MaxTokens:       8192,
+		Temperature:     &temperature,
+		ReasoningEffort: "low",
 		// One-shot request: never pay cache-write prices.
 		CacheTTL: "off",
 	}
@@ -73,21 +74,21 @@ func expertCalibrateLLM(rt *Runtime) mcpserve.ExpertCalibrateFunc {
 	if provider == nil || model == "" {
 		return nil
 	}
-	return func(ctx context.Context, systemPrompt, userPrompt string) (string, string, error) {
+	return func(ctx context.Context, systemPrompt, userPrompt string) (string, string, llm.Usage, error) {
 		// The endpoint spends outside the agent loop; enforce the profile's
 		// budget gate so pause mode stops it like guest turns.
 		if exceeded, msg := agent.CheckSpendBudget(ctx, rt.Store, rt.Cfg.Budget, "", time.Now()); exceeded &&
 			!strings.EqualFold(strings.TrimSpace(rt.Cfg.Budget.OnExceed), config.BudgetWarn) {
-			return "", model, fmt.Errorf("expert-calibrate: %w: %s", agent.ErrBudgetExceeded, msg)
+			return "", model, llm.Usage{}, fmt.Errorf("expert-calibrate: %w: %s", agent.ErrBudgetExceeded, msg)
 		}
 		resp, err := llm.Collect(ctx, provider, expertCalibrateChatRequest(model, systemPrompt, userPrompt), nil)
 		if err != nil {
-			return "", model, err
+			return "", model, llm.Usage{}, err
 		}
 		rt.recordUsage("expert-calibrate", "", provider.Name(), model, resp.Usage)
 		// Report the model that actually answered, which a fallback provider
 		// may have changed.
 		_, served := resp.Usage.Serving(provider.Name(), model)
-		return resp.Content, served, nil
+		return resp.Content, served, resp.Usage, nil
 	}
 }
