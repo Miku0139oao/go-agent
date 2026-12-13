@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -131,17 +132,18 @@ func TestExpertCalibrateUnavailableWithoutLLM(t *testing.T) {
 }
 
 func TestExpertCalibrateShapesModelOutput(t *testing.T) {
-	// The model wraps its JSON in prose and a code fence, uses mixed-case and
-	// unknown severities, emits one empty suggestion, and overruns both the
-	// summary length and the suggestion cap.
+	// The model wraps its JSON in prose and a code fence, emits an empty
+	// suggestion first (which must be dropped before the cap applies), uses
+	// mixed-case and unknown severities, and overruns both the summary length
+	// and the suggestion cap.
 	var suggestions []string
+	suggestions = append(suggestions, `{"severity":"high"}`) // no issue/fix: dropped
 	severities := []string{"HIGH", "Medium", "low", "severe"}
 	for i := 0; i < 12; i++ {
 		suggestions = append(suggestions, fmt.Sprintf(
 			`{"severity":%q,"quote":"片段%d","issue":"問題%d","fix":"改法%d"}`,
 			severities[i%len(severities)], i, i, i))
 	}
-	suggestions = append(suggestions, `{"severity":"high"}`)
 	modelReply := "以下是校準結果：\n\n```json\n" +
 		`{"summary":"` + strings.Repeat("評", 1500) + `","suggestions":[` +
 		strings.Join(suggestions, ",") + `]}` + "\n```\n希望有幫助。"
@@ -175,11 +177,12 @@ func TestExpertCalibrateShapesModelOutput(t *testing.T) {
 	if len(out.Suggestions) != expertCalibrateMaxSuggestions {
 		t.Fatalf("suggestions = %d, want capped at %d", len(out.Suggestions), expertCalibrateMaxSuggestions)
 	}
-	for i, s := range out.Suggestions {
-		switch s.Severity {
-		case "high", "medium", "low":
-		default:
-			t.Fatalf("suggestion %d severity = %q, want high|medium|low", i, s.Severity)
+	// The empty first entry was dropped, so the cap kept originals 0-9, and
+	// the exact severity mapping is pinned (unknown values become medium).
+	wantSeverities := []string{"high", "medium", "low", "medium"}
+	for i, want := range wantSeverities {
+		if out.Suggestions[i].Severity != want {
+			t.Fatalf("suggestion %d severity = %q, want %q", i, out.Suggestions[i].Severity, want)
 		}
 	}
 	if out.Suggestions[0].Quote != "片段0" || out.Suggestions[0].Issue != "問題0" || out.Suggestions[0].Fix != "改法0" {
@@ -292,5 +295,201 @@ func TestExpertCalibrateMethodNotAllowed(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want 405", resp.StatusCode)
+	}
+}
+
+// TestExpertCalibrateConcurrencyGate pins that simultaneous calibrations are
+// bounded: each one is a billable completion on the shared provider, so a
+// third concurrent request must be refused instead of stacking.
+func TestExpertCalibrateConcurrencyGate(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{}, expertCalibrateConcurrency)
+	fn := func(ctx context.Context, system, user string) (string, string, error) {
+		started <- struct{}{}
+		<-release
+		return `{"summary":"ok","suggestions":[]}`, "stub-model", nil
+	}
+	env := calibrateEnv(t, calibrateTestToken, fn)
+	article := ExpertCalibrateInput{Body: "正文"}
+
+	statuses := make(chan int, expertCalibrateConcurrency)
+	for i := 0; i < expertCalibrateConcurrency; i++ {
+		go func() {
+			raw, _ := json.Marshal(article)
+			req, err := http.NewRequest(http.MethodPost, env.ts.URL+ExpertCalibratePath, bytes.NewReader(raw))
+			if err != nil {
+				statuses <- -1
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Internal-Token", calibrateTestToken)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				statuses <- -1
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			statuses <- resp.StatusCode
+		}()
+	}
+	for i := 0; i < expertCalibrateConcurrency; i++ {
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("calibrations never started")
+		}
+	}
+
+	resp, body := postExpertCalibrate(t, env, calibrateTestToken, "application/json", article)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status while saturated = %d, want 429 (body %q)", resp.StatusCode, body)
+	}
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("429 must carry a Retry-After hint")
+	}
+
+	close(release)
+	for i := 0; i < expertCalibrateConcurrency; i++ {
+		if code := <-statuses; code != http.StatusOK {
+			t.Fatalf("concurrent request status = %d, want 200", code)
+		}
+	}
+
+	// The slots free up again once the in-flight calls finish.
+	resp, body = postExpertCalibrate(t, env, calibrateTestToken, "application/json", article)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status after release = %d, want 200 (body %q)", resp.StatusCode, body)
+	}
+}
+
+// TestExpertCalibrateObservesBaseContext pins that SIGINT/SIGTERM cancels an
+// in-flight calibration instead of letting graceful shutdown wait it out.
+func TestExpertCalibrateObservesBaseContext(t *testing.T) {
+	base, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+	started := make(chan struct{})
+	fn := func(ctx context.Context, system, user string) (string, string, error) {
+		close(started)
+		<-ctx.Done()
+		return "", "stub-model", ctx.Err()
+	}
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI.InternalToken = calibrateTestToken
+		d.Calibrate = fn
+		d.BaseContext = base
+	})
+
+	statuses := make(chan int, 1)
+	go func() {
+		raw, _ := json.Marshal(ExpertCalibrateInput{Body: "正文"})
+		req, err := http.NewRequest(http.MethodPost, env.ts.URL+ExpertCalibratePath, bytes.NewReader(raw))
+		if err != nil {
+			statuses <- -1
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Internal-Token", calibrateTestToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			statuses <- -1
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		statuses <- resp.StatusCode
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("calibration never started")
+	}
+	cancelBase()
+	select {
+	case code := <-statuses:
+		if code != http.StatusBadGateway {
+			t.Fatalf("status after BaseContext cancel = %d, want 502", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("request did not finish after BaseContext was canceled")
+	}
+}
+
+type lockedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLogBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLogBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// TestExpertCalibrateDoesNotLogArticleOrUpstreamText pins the log allow-list:
+// the article body must never be logged, and neither may the upstream error
+// text (provider error bodies can echo the prompt).
+func TestExpertCalibrateDoesNotLogArticleOrUpstreamText(t *testing.T) {
+	const article = "十二之彈的增傷計算包含施放者本身。"
+	logs := &lockedLogBuffer{}
+	stub := &calibrateStub{err: errors.New("PROMPT-ECHO " + article)}
+	env := newTestEnv(t, func(d *Deps) {
+		d.WebUI.InternalToken = calibrateTestToken
+		d.Calibrate = stub.run
+		d.Logger = log.New(logs, "", 0)
+	})
+
+	resp, body := postExpertCalibrate(t, env, calibrateTestToken, "application/json", ExpertCalibrateInput{Body: article})
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want 502 (body %q)", resp.StatusCode, body)
+	}
+	logged := logs.String()
+	for _, needle := range []string{"十二之彈", "PROMPT-ECHO"} {
+		if strings.Contains(logged, needle) {
+			t.Fatalf("log leaked %q: %q", needle, logged)
+		}
+	}
+	if !strings.Contains(logged, "upstream error") || !strings.Contains(logged, "provider error") {
+		t.Fatalf("log lacks the error classification: %q", logged)
+	}
+}
+
+// TestExpertCalibrateOversizedBodyIs413 follows the package convention for
+// MaxBytesReader failures instead of reporting them as malformed JSON.
+func TestExpertCalibrateOversizedBodyIs413(t *testing.T) {
+	stub := &calibrateStub{content: `{"summary":"ok","suggestions":[]}`}
+	env := calibrateEnv(t, calibrateTestToken, stub.run)
+	resp, body := postExpertCalibrate(t, env, calibrateTestToken, "application/json", ExpertCalibrateInput{
+		Title: strings.Repeat("a", expertCalibrateBodyLimit+1),
+		Body:  "x",
+	})
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413 (body %q)", resp.StatusCode, body)
+	}
+	var p errorPayload
+	if err := json.Unmarshal(body, &p); err != nil || p.Code != "body_too_large" {
+		t.Fatalf("error payload = %q (%v)", body, err)
+	}
+	if calls, _, _, _ := stub.snapshot(); calls != 0 {
+		t.Fatalf("stub called %d times for an oversized body", calls)
+	}
+}
+
+// TestExpertCalibrateEmptyObjectIsUpstreamError pins that a JSON object
+// without the expected fields is a failed calibration, not a clean result.
+func TestExpertCalibrateEmptyObjectIsUpstreamError(t *testing.T) {
+	for _, content := range []string{`{}`, `{"error":"content policy"}`, `{"summary":"   ","suggestions":[]}`} {
+		stub := &calibrateStub{content: content}
+		env := calibrateEnv(t, calibrateTestToken, stub.run)
+		resp, body := postExpertCalibrate(t, env, calibrateTestToken, "application/json", ExpertCalibrateInput{Body: "正文"})
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("content %q: status = %d, want 502 (body %q)", content, resp.StatusCode, body)
+		}
 	}
 }

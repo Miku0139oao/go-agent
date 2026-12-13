@@ -8,9 +8,13 @@ import (
 	"fmt"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/Miku0139oao/go-agent/internal/agent"
+	"github.com/Miku0139oao/go-agent/internal/llm"
 )
 
 const (
@@ -36,6 +40,13 @@ const (
 	// article is at most 80 KB of UTF-8, so 256 KB leaves ample room for the
 	// other fields.
 	expertCalibrateBodyLimit = 256 << 10
+	// expertCalibrateConcurrency bounds simultaneous calibrations. Each is a
+	// billable 55 s completion on the provider the guest turns share, so a
+	// token holder — or the caller retrying its own 502s — must not be able to
+	// stack them past the provider's rate budget.
+	expertCalibrateConcurrency = 2
+	// expertCalibrateBusyRetrySeconds is the Retry-After hint sent with 429.
+	expertCalibrateBusyRetrySeconds = 5
 )
 
 // ExpertCalibrateInput is the request body of POST /internal/expert-calibrate.
@@ -115,6 +126,14 @@ func (s *Server) handleExpertCalibrate(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, expertCalibrateBodyLimit)
 	var in ExpertCalibrateInput
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, errorPayload{
+				Code:    "body_too_large",
+				Message: fmt.Sprintf("request body exceeds %d bytes", expertCalibrateBodyLimit),
+			})
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "bad_request", Message: "request body must be a JSON calibration object"})
 		return
 	}
@@ -133,20 +152,43 @@ func (s *Server) handleExpertCalibrate(w http.ResponseWriter, r *http.Request) {
 	}
 	in.Body = body
 
+	// One calibration per slot: these are billable 55 s completions on the
+	// same provider the guest turns use, so unbounded parallelism from a
+	// token holder would surface as provider rate limits on real traffic.
+	select {
+	case s.calibrateSlots <- struct{}{}:
+		defer func() { <-s.calibrateSlots }()
+	default:
+		writeJSONError(w, http.StatusTooManyRequests, errorPayload{
+			Code:       "rate_limited",
+			Message:    "another calibration is already running; retry shortly",
+			RetryAfter: expertCalibrateBusyRetrySeconds,
+		})
+		return
+	}
+
 	start := s.now()
 	ctx, cancel := context.WithTimeout(r.Context(), expertCalibrateTimeout)
 	defer cancel()
+	// SIGINT/SIGTERM must end an in-flight calibration too, or a graceful
+	// shutdown waits out the handler while the completion keeps billing.
+	if s.deps.BaseContext != nil {
+		stop := context.AfterFunc(s.deps.BaseContext, cancel)
+		defer stop()
+	}
 	content, model, err := s.deps.Calibrate(ctx, expertCalibrateSystemPrompt, expertCalibrateUserPrompt(in))
 	elapsed := s.now().Sub(start)
 	if err != nil {
-		// The article never enters the log: length, timing, model, outcome.
-		s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s upstream error: %v", bodyRunes, elapsed.Round(time.Millisecond), model, err)
+		// The article never enters the log, and neither does the provider's
+		// error text: an error body can echo the request (see
+		// llm.HTTPStatusError), which would mean the article.
+		s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s upstream error (%s)", bodyRunes, elapsed.Round(time.Millisecond), model, calibrateErrorKind(err))
 		writeJSONError(w, http.StatusBadGateway, errorPayload{Code: "upstream_error", Message: "calibration failed upstream; retry later"})
 		return
 	}
 	parsed, err := parseExpertCalibrateOutput(content)
 	if err != nil {
-		s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s unparseable output: %v", bodyRunes, elapsed.Round(time.Millisecond), model, err)
+		s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s unparseable model output", bodyRunes, elapsed.Round(time.Millisecond), model)
 		writeJSONError(w, http.StatusBadGateway, errorPayload{Code: "upstream_error", Message: "calibration model returned an unusable reply; retry later"})
 		return
 	}
@@ -155,8 +197,34 @@ func (s *Server) handleExpertCalibrate(w http.ResponseWriter, r *http.Request) {
 		Suggestions: shapeExpertSuggestions(parsed.Suggestions),
 		Model:       model,
 	}
+	// A syntactically valid object with none of the expected fields ("{}" or
+	// an error object) is a failed calibration, not a clean bill of health:
+	// answer non-200 so the caller refunds the visitor's quota.
+	if out.Summary == "" && len(out.Suggestions) == 0 {
+		s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s unusable empty result", bodyRunes, elapsed.Round(time.Millisecond), model)
+		writeJSONError(w, http.StatusBadGateway, errorPayload{Code: "upstream_error", Message: "calibration model returned an empty review; retry later"})
+		return
+	}
 	s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s suggestions=%d", bodyRunes, elapsed.Round(time.Millisecond), model, len(out.Suggestions))
 	writeJSON(w, out)
+}
+
+// calibrateErrorKind classifies an upstream failure for the log without
+// copying its message: provider error bodies can echo the prompt.
+func calibrateErrorKind(err error) string {
+	var status *llm.HTTPStatusError
+	switch {
+	case errors.As(err, &status):
+		return "http " + strconv.Itoa(status.StatusCode)
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, agent.ErrBudgetExceeded):
+		return "budget paused"
+	default:
+		return "provider error"
+	}
 }
 
 // expertCalibrateUserPrompt renders the article as the one user message. The
