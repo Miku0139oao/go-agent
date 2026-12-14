@@ -39,14 +39,15 @@ const (
 	expertCalibrateMaxFixRunes     = 300
 	expertCalibrateMaxReplaceRunes = 1200
 	// expertCalibrateTimeout bounds the upstream calibration: the model may
-	// call read-only TOS lookup tools (a few rounds) before answering, so the
-	// budget sits above the observed 30–42 s single-shot latency. It stays
-	// comfortably inside the caller's 180 s request timeout, which must stay
-	// strictly larger so the caller hears this endpoint's classified error
-	// (502 upstream_error → quota refund) rather than its own timeout. The
-	// upstream call is bounded by the request context, so a hung provider can
-	// never hold the handler past it.
-	expertCalibrateTimeout = 150 * time.Second
+	// call read-only TOS lookup tools (a few rounds) before answering. A large
+	// article spends most of its time writing the final JSON (a 734-char
+	// article producing five suggestions took ~93 s end to end), so the budget
+	// sits below — but close to — the caller's 180 s request timeout, which
+	// must stay strictly larger so the caller hears this endpoint's classified
+	// error (502 upstream_error → quota refund) rather than its own timeout.
+	// The upstream call is bounded by the request context, so a hung provider
+	// can never hold the handler past it.
+	expertCalibrateTimeout = 165 * time.Second
 	// expertCalibrateBodyLimit bounds the whole JSON request. The 20000-rune
 	// article is at most 80 KB of UTF-8, so 256 KB leaves ample room for the
 	// other fields.
@@ -107,6 +108,7 @@ type ExpertCalibrateFunc func(ctx context.Context, systemPrompt, userPrompt stri
 // noise around the object anyway, but the prompt asks for none.
 const expertCalibrateSystemPrompt = `你是神魔之塔的資深攻略編輯，負責校準已認證達人撰寫的專欄文章。
 如果提供了神魔之塔資料庫查詢工具（mcp_ 開頭的 tos_ 工具），核對卡片、技能、敵技、關卡或機制前先用工具查證，不要憑記憶斷定；查不到或工具結果不確定時，不要寫成斷言，寧可略過該點。
+工具只用來核對文章裡實際提到的具體事實：最多查證 3 輪、總呼叫不超過 6 次（同一輪可並行查詢多個項目）；資料夠了就停止呼叫工具、直接輸出 JSON，不要把工具結果整段抄回覆。
 
 請逐項檢查：
 1. 事實錯誤：卡片、敵技與機制名稱、效果、數值是否與查到的資料一致。
@@ -218,7 +220,7 @@ func (s *Server) handleExpertCalibrate(w http.ResponseWriter, r *http.Request) {
 	}
 	parsed, err := parseExpertCalibrateOutput(content)
 	if err != nil {
-		s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s tokens=%d/%d unparseable model output", bodyRunes, elapsed.Round(time.Millisecond), model, usage.InputTokens, usage.OutputTokens)
+		s.logger.Printf("expert-calibrate: body=%d chars elapsed=%s model=%s tokens=%d/%d unparseable model output (%s)", bodyRunes, elapsed.Round(time.Millisecond), model, usage.InputTokens, usage.OutputTokens, calibrateOutputShape(content))
 		writeJSONError(w, http.StatusBadGateway, errorPayload{Code: "upstream_error", Message: "calibration model returned an unusable reply; retry later"})
 		return
 	}
@@ -286,23 +288,113 @@ type parsedExpertCalibrate struct {
 
 // parseExpertCalibrateOutput extracts the first { through the last } of the
 // reply and parses it, so prose or code fences around the object do not fail
-// an otherwise usable answer. A reply cut off mid-structure — the model hit
-// its completion budget — is salvaged by closing the last completed
-// suggestion, because a truncation should cost the tail, not the review.
+// an otherwise usable answer. Raw control characters inside string literals
+// (models routinely write multi-line replace text with literal newlines, which
+// strict JSON rejects) are escaped and the parse retried. A reply cut off
+// mid-structure — the model hit its completion budget — is salvaged by closing
+// the last completed suggestion, because a truncation should cost the tail,
+// not the review.
 func parseExpertCalibrateOutput(content string) (parsedExpertCalibrate, error) {
 	start := strings.IndexByte(content, '{')
 	if start >= 0 {
-		if end := strings.LastIndexByte(content, '}'); end > start {
-			var parsed parsedExpertCalibrate
-			if err := json.Unmarshal([]byte(content[start:end+1]), &parsed); err == nil {
+		tail := content[start:]
+		if end := strings.LastIndexByte(tail, '}'); end > 0 {
+			if parsed, ok := unmarshalCalibrateObject(tail[:end+1]); ok {
 				return parsed, nil
 			}
 		}
-		if parsed, ok := repairTruncatedCalibrateOutput(content[start:]); ok {
+		if parsed, ok := repairTruncatedCalibrateOutput(tail); ok {
 			return parsed, nil
 		}
 	}
 	return parsedExpertCalibrate{}, errors.New("no usable JSON object in model output")
+}
+
+// unmarshalCalibrateObject parses one whole JSON object strictly, then retries
+// once with raw control characters inside string literals escaped.
+func unmarshalCalibrateObject(candidate string) (parsedExpertCalibrate, bool) {
+	var parsed parsedExpertCalibrate
+	if err := json.Unmarshal([]byte(candidate), &parsed); err == nil {
+		return parsed, true
+	}
+	fixed, escaped := escapeJSONStringControls(candidate)
+	if escaped == 0 {
+		return parsedExpertCalibrate{}, false
+	}
+	if err := json.Unmarshal([]byte(fixed), &parsed); err != nil {
+		return parsedExpertCalibrate{}, false
+	}
+	return parsed, true
+}
+
+// escapeJSONStringControls rewrites raw control characters inside JSON string
+// literals (newline, carriage return, tab and any other byte below 0x20) into
+// their \n, \r, \t or \u00XX escapes, returning the rewritten text and how
+// many characters were escaped. Whitespace between tokens and everything
+// outside strings is left untouched, so valid JSON stays valid and the input
+// is returned unchanged when nothing needed escaping.
+func escapeJSONStringControls(s string) (string, int) {
+	var b strings.Builder
+	escaped := 0
+	inString, backslash := false, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if backslash {
+			backslash = false
+			b.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '\\':
+			backslash = true
+			b.WriteByte(c)
+		case '"':
+			inString = false
+			b.WriteByte(c)
+		case '\n':
+			b.WriteString(`\n`)
+			escaped++
+		case '\r':
+			b.WriteString(`\r`)
+			escaped++
+		case '\t':
+			b.WriteString(`\t`)
+			escaped++
+		default:
+			if c < 0x20 {
+				fmt.Fprintf(&b, `\u%04x`, c)
+				escaped++
+				continue
+			}
+			b.WriteByte(c)
+		}
+	}
+	if escaped == 0 {
+		return s, 0
+	}
+	return b.String(), escaped
+}
+
+// calibrateOutputShape summarizes an unparseable reply for the log without
+// copying any of its text: length, brace balance, fence markers and how many
+// raw control characters sit inside string literals are enough to tell a
+// truncation from prose wrapping or a malformed string.
+func calibrateOutputShape(content string) string {
+	_, rawControls := escapeJSONStringControls(content)
+	fences := strings.Count(content, "```")
+	return fmt.Sprintf("runes=%d open=%d close=%d fences=%d rawctl=%d",
+		utf8.RuneCountInString(content),
+		strings.Count(content, "{"),
+		strings.Count(content, "}"),
+		fences,
+		rawControls)
 }
 
 // repairTruncatedCalibrateOutput walks back from the end of a truncated reply
@@ -318,13 +410,12 @@ func repairTruncatedCalibrateOutput(raw string) (parsedExpertCalibrate, bool) {
 			continue
 		}
 		tried++
-		var parsed parsedExpertCalibrate
 		// The cut may have landed inside the suggestions array (close it), or
 		// right after a complete object with the outer structure intact.
-		if err := json.Unmarshal([]byte(raw[:i+1]+"]}"), &parsed); err == nil {
+		if parsed, ok := unmarshalCalibrateObject(raw[:i+1] + "]}"); ok {
 			return parsed, true
 		}
-		if err := json.Unmarshal([]byte(raw[:i+1]), &parsed); err == nil {
+		if parsed, ok := unmarshalCalibrateObject(raw[:i+1]); ok {
 			return parsed, true
 		}
 	}

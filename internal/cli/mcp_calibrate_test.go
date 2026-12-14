@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Miku0139oao/go-agent/internal/agent"
 	"github.com/Miku0139oao/go-agent/internal/config"
@@ -66,11 +69,11 @@ func TestExpertCalibrateChatRequest(t *testing.T) {
 	if req.Temperature == nil || *req.Temperature != 0.2 {
 		t.Fatalf("Temperature = %v, want 0.2", req.Temperature)
 	}
-	if req.CacheTTL != "off" {
-		t.Fatalf("CacheTTL = %q, want off", req.CacheTTL)
+	if req.CacheTTL != "" {
+		t.Fatalf("CacheTTL = %q, want provider default (multi-round loop reuses the prefix)", req.CacheTTL)
 	}
-	if len(req.Tools) != 0 || req.ReasoningEffort != "low" {
-		t.Fatalf("request must carry no tools and low reasoning effort: %+v", req)
+	if len(req.Tools) != 0 || req.ReasoningEffort != "off" {
+		t.Fatalf("request must carry no tools and reasoning effort off: %+v", req)
 	}
 }
 
@@ -152,8 +155,31 @@ func TestExpertCalibrateLLMReportsServedModel(t *testing.T) {
 	if calls != 1 || len(reqs) != 1 {
 		t.Fatalf("provider calls = %d", calls)
 	}
-	if reqs[0].Model != "main-model" || reqs[0].MaxTokens != 8192 || reqs[0].CacheTTL != "off" || reqs[0].ReasoningEffort != "low" {
+	if reqs[0].Model != "main-model" || reqs[0].MaxTokens != 8192 || reqs[0].CacheTTL != "" || reqs[0].ReasoningEffort != "off" {
 		t.Fatalf("provider request = %+v", reqs[0])
+	}
+	if reqs[0].PromptCacheKey == "" {
+		t.Fatal("calibration request must carry a stable prompt_cache_key so relay routing sticks to one cache")
+	}
+}
+
+// TestExpertCalibrateCacheKey pins the routing key: a short opaque token that
+// depends on the model (and provider/profile) but never on the article, so
+// every round of one calibration and repeated calibrations stick to the same
+// cache and reuse the shared system-prompt + tool-defs prefix.
+func TestExpertCalibrateCacheKey(t *testing.T) {
+	rt := calibrateTestRuntime(t, &fakeCalibrateProvider{})
+	rt.Paths.Home = "/home/demo/profiles/sample"
+	got := expertCalibrateCacheKey(rt, "openai", "deepseek-v4.1-flash-cc")
+	again := expertCalibrateCacheKey(rt, "openai", "deepseek-v4.1-flash-cc")
+	if len(got) != 16 || got != again {
+		t.Fatalf("key = %q / %q, want stable 16-hex-char key", got, again)
+	}
+	if other := expertCalibrateCacheKey(rt, "openai", "other-model"); other == got {
+		t.Fatalf("key must change with the model: %q", other)
+	}
+	if strings.Contains(got, "sample") || got == "expert-calibrate" {
+		t.Fatalf("key leaked raw input: %q", got)
 	}
 }
 
@@ -194,12 +220,15 @@ func TestExpertCalibrateLLMRespectsSpendBudget(t *testing.T) {
 }
 
 // fakeCalibrateTool is a scripted read-only lookup tool for the calibration
-// tool loop tests.
+// tool loop tests. It is safe for the loop's parallel tool execution: calls
+// are recorded under a mutex and onExec (when set) runs outside it.
 type fakeCalibrateTool struct {
 	name     string
 	readOnly bool
 	out      string
 	err      error
+	onExec   func(ctx context.Context, args json.RawMessage)
+	mu       sync.Mutex
 	calls    []string
 }
 
@@ -209,9 +238,19 @@ func (f *fakeCalibrateTool) ParametersSchema() map[string]any {
 	return map[string]any{"type": "object"}
 }
 func (f *fakeCalibrateTool) IsReadOnly() bool { return f.readOnly }
-func (f *fakeCalibrateTool) Execute(_ context.Context, args json.RawMessage) (string, error) {
+func (f *fakeCalibrateTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	f.mu.Lock()
 	f.calls = append(f.calls, string(args))
+	f.mu.Unlock()
+	if f.onExec != nil {
+		f.onExec(ctx, args)
+	}
 	return f.out, f.err
+}
+func (f *fakeCalibrateTool) callList() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
 }
 
 func TestSelectCalibrateTools(t *testing.T) {
@@ -271,7 +310,7 @@ func (s *scriptedCalibrateProvider) Stream(ctx context.Context, req llm.ChatRequ
 	if step.err != nil {
 		return nil, step.err
 	}
-	ch := make(chan llm.StreamEvent, 8)
+	ch := make(chan llm.StreamEvent, 4+len(step.toolCalls))
 	if step.thinking != "" {
 		ch <- llm.StreamEvent{Type: llm.EventThinkingDelta, Text: step.thinking}
 	}
@@ -322,11 +361,11 @@ func TestExpertCalibrateLoopRunsLookupTools(t *testing.T) {
 	if usage.InputTokens != 250 || usage.OutputTokens != 50 {
 		t.Fatalf("usage = %+v, want summed 250/50", usage)
 	}
-	if len(cardTool.calls) != 1 || cardTool.calls[0] != `{"query":"司波深雪"}` {
-		t.Fatalf("cardTool calls = %v", cardTool.calls)
+	if calls := cardTool.callList(); len(calls) != 1 || calls[0] != `{"query":"司波深雪"}` {
+		t.Fatalf("cardTool calls = %v", calls)
 	}
-	if len(imgTool.calls) != 0 {
-		t.Fatalf("tool outside the request's defs was called: %v", imgTool.calls)
+	if calls := imgTool.callList(); len(calls) != 0 {
+		t.Fatalf("tool outside the request's defs was called: %v", calls)
 	}
 	if len(sp.reqs) != 2 {
 		t.Fatalf("provider calls = %d, want 2", len(sp.reqs))
@@ -371,8 +410,8 @@ func TestExpertCalibrateLoopFallsBackWithoutTools(t *testing.T) {
 	if len(sp.reqs) != 2 || len(sp.reqs[0].Tools) != 1 || len(sp.reqs[1].Tools) != 0 {
 		t.Fatalf("requests = %d, tools = %d then %d (want 1 then 0)", len(sp.reqs), len(sp.reqs[0].Tools), len(sp.reqs[1].Tools))
 	}
-	if len(tool.calls) != 0 {
-		t.Fatalf("tool called after fallback: %v", tool.calls)
+	if calls := tool.callList(); len(calls) != 0 {
+		t.Fatalf("tool called after fallback: %v", calls)
 	}
 
 	// The final no-tool round answering with a tool call is a failure.
@@ -380,5 +419,149 @@ func TestExpertCalibrateLoopFallsBackWithoutTools(t *testing.T) {
 	sp2.steps[1].err = nil
 	if _, _, _, err := runExpertCalibrateLoop(context.Background(), rt, sp2, "m", base, byName); err == nil {
 		t.Fatal("tool call in the final no-tool round must error")
+	}
+}
+
+// TestExpertCalibrateLoopCapsToolCalls pins the total tool-call budget: a
+// round asking for more calls than remain only executes the rest of the
+// budget, tells the model the overflow was refused, and the loop then goes
+// straight to the final tool-free answer instead of opening another round.
+func TestExpertCalibrateLoopCapsToolCalls(t *testing.T) {
+	tool := &fakeCalibrateTool{name: "mcp_shop_tos_get_card", readOnly: true, out: "卡"}
+	calls := make([]llm.ToolCall, 0, expertCalibrateMaxToolCalls+2)
+	for i := 0; i < expertCalibrateMaxToolCalls+2; i++ {
+		calls = append(calls, llm.ToolCall{
+			ID:        fmt.Sprintf("c%d", i),
+			Name:      tool.Name(),
+			Arguments: fmt.Sprintf(`{"i":%d}`, i),
+		})
+	}
+	sp := &scriptedCalibrateProvider{steps: []calibrateStep{
+		{toolCalls: calls, usage: llm.Usage{InputTokens: 10, OutputTokens: 5}},
+		{content: `{"summary":"ok","suggestions":[]}`, usage: llm.Usage{InputTokens: 20, OutputTokens: 5}},
+	}}
+	rt := calibrateTestRuntime(t, sp)
+	base := expertCalibrateChatRequest("m", "sys", "user")
+	base.Tools = []llm.ToolDef{{Name: tool.Name()}}
+	byName := map[string]tools.Tool{tool.Name(): tool}
+
+	content, _, _, err := runExpertCalibrateLoop(context.Background(), rt, sp, "m", base, byName)
+	if err != nil {
+		t.Fatalf("loop: %v", err)
+	}
+	if content != `{"summary":"ok","suggestions":[]}` {
+		t.Fatalf("content = %q", content)
+	}
+	if got := len(tool.callList()); got != expertCalibrateMaxToolCalls {
+		t.Fatalf("tool executed %d times, want cap %d", got, expertCalibrateMaxToolCalls)
+	}
+	if len(sp.reqs) != 2 {
+		t.Fatalf("provider calls = %d, want 2 (one tool round + final)", len(sp.reqs))
+	}
+	if len(sp.reqs[1].Tools) != 0 {
+		t.Fatalf("final request must carry no tools: %d", len(sp.reqs[1].Tools))
+	}
+	// messages: user + assistant + one tool result per call, in call order.
+	msgs := sp.reqs[1].Messages
+	if len(msgs) != 2+len(calls) {
+		t.Fatalf("final request messages = %d, want %d", len(msgs), 2+len(calls))
+	}
+	for i, tc := range calls {
+		m := msgs[2+i]
+		if m.Role != llm.RoleTool || m.ToolCallID != tc.ID {
+			t.Fatalf("tool message %d = %+v, want ToolCallID %s", i, m, tc.ID)
+		}
+		refused := i >= expertCalibrateMaxToolCalls
+		if refused == (m.Content == "卡") {
+			t.Fatalf("tool message %d content = %q, refused=%v", i, m.Content, refused)
+		}
+	}
+}
+
+// TestExpertCalibrateLoopRunsRoundToolsInParallel pins that tool calls of one
+// round execute concurrently (two tools that wait for each other only finish
+// if they overlap) while results still line up with the original call order
+// regardless of completion order.
+func TestExpertCalibrateLoopRunsRoundToolsInParallel(t *testing.T) {
+	aStarted := make(chan struct{})
+	bStarted := make(chan struct{})
+	var aErr, bErr error
+	toolA := &fakeCalibrateTool{
+		name: "mcp_shop_tos_get_card", readOnly: true, out: "A-result",
+		onExec: func(context.Context, json.RawMessage) {
+			close(aStarted)
+			select {
+			case <-bStarted:
+			case <-time.After(2 * time.Second):
+				aErr = errors.New("A timed out waiting for B")
+			}
+			time.Sleep(30 * time.Millisecond) // finish after B to test ordering
+		},
+	}
+	toolB := &fakeCalibrateTool{
+		name: "mcp_shop_tos_get_skill", readOnly: true, out: "B-result",
+		onExec: func(context.Context, json.RawMessage) {
+			close(bStarted)
+			select {
+			case <-aStarted:
+			case <-time.After(2 * time.Second):
+				bErr = errors.New("B timed out waiting for A")
+			}
+		},
+	}
+	sp := &scriptedCalibrateProvider{steps: []calibrateStep{
+		{toolCalls: []llm.ToolCall{
+			{ID: "c1", Name: toolA.Name(), Arguments: `{"q":"a"}`},
+			{ID: "c2", Name: toolB.Name(), Arguments: `{"q":"b"}`},
+		}},
+		{content: `{"summary":"ok","suggestions":[]}`},
+	}}
+	rt := calibrateTestRuntime(t, sp)
+	base := expertCalibrateChatRequest("m", "sys", "user")
+	base.Tools = []llm.ToolDef{{Name: toolA.Name()}, {Name: toolB.Name()}}
+	byName := map[string]tools.Tool{toolA.Name(): toolA, toolB.Name(): toolB}
+
+	if _, _, _, err := runExpertCalibrateLoop(context.Background(), rt, sp, "m", base, byName); err != nil {
+		t.Fatalf("loop: %v", err)
+	}
+	if aErr != nil || bErr != nil {
+		t.Fatalf("tools did not overlap (aErr=%v, bErr=%v)", aErr, bErr)
+	}
+	msgs := sp.reqs[1].Messages
+	if len(msgs) != 4 {
+		t.Fatalf("second request messages = %d, want 4", len(msgs))
+	}
+	if msgs[2].ToolCallID != "c1" || msgs[2].Content != "A-result" || msgs[3].ToolCallID != "c2" || msgs[3].Content != "B-result" {
+		t.Fatalf("tool results out of order: %+v / %+v", msgs[2], msgs[3])
+	}
+}
+
+// TestExpertCalibrateLoopSkipsToolRoundsNearDeadline pins that once less than
+// the final-answer reserve remains before the context deadline, the loop skips
+// further tool rounds and makes a single tool-free final call.
+func TestExpertCalibrateLoopSkipsToolRoundsNearDeadline(t *testing.T) {
+	tool := &fakeCalibrateTool{name: "mcp_shop_tos_get_card", readOnly: true, out: "x"}
+	sp := &scriptedCalibrateProvider{steps: []calibrateStep{
+		{content: `{"summary":"ok","suggestions":[]}`, usage: llm.Usage{InputTokens: 10, OutputTokens: 5}},
+	}}
+	rt := calibrateTestRuntime(t, sp)
+	base := expertCalibrateChatRequest("m", "sys", "user")
+	base.Tools = []llm.ToolDef{{Name: tool.Name()}}
+	byName := map[string]tools.Tool{tool.Name(): tool}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second) // < expertCalibrateFinalReserve
+	defer cancel()
+	content, _, _, err := runExpertCalibrateLoop(ctx, rt, sp, "m", base, byName)
+	if err != nil {
+		t.Fatalf("loop: %v", err)
+	}
+	if content != `{"summary":"ok","suggestions":[]}` {
+		t.Fatalf("content = %q", content)
+	}
+	if len(sp.reqs) != 1 || len(sp.reqs[0].Tools) != 0 {
+		t.Fatalf("requests = %d, tools = %d; want one tool-free final call", len(sp.reqs), len(sp.reqs[0].Tools))
+	}
+	if calls := tool.callList(); len(calls) != 0 {
+		t.Fatalf("tool called near deadline: %v", calls)
 	}
 }

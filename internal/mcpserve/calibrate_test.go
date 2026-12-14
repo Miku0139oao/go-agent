@@ -207,6 +207,8 @@ func TestExpertCalibrateShapesModelOutput(t *testing.T) {
 		"issue 不超過 200 字",
 		"fix 不超過 300 字",
 		"先用工具查證",
+		"最多查證 3 輪",
+		"總呼叫不超過 6 次",
 	} {
 		if !strings.Contains(system, needle) {
 			t.Fatalf("system prompt missing %q: %q", needle, system)
@@ -546,6 +548,63 @@ func TestParseExpertCalibrateRepairsTruncatedOutput(t *testing.T) {
 	// Cut inside the summary, before anything usable.
 	if _, err := parseExpertCalibrateOutput(`{"summary":"被截斷的評`); err == nil {
 		t.Fatal("a reply cut inside the summary must not parse")
+	}
+}
+
+// TestParseExpertCalibrateToleratesRawNewlinesInStrings pins the lenient retry
+// for replies that embed multi-line replacement text as literal newlines (or
+// tabs) inside JSON strings — strict JSON rejects those, and the model writes
+// them routinely for long Chinese paragraphs.
+func TestParseExpertCalibrateToleratesRawNewlinesInStrings(t *testing.T) {
+	raw := "{\"summary\":\"好\",\"suggestions\":[{\"severity\":\"high\",\"quote\":\"片段\"," +
+		"\"replace\":\"第一段\n第二段\t補述\r\n第三段\",\"issue\":\"問題\",\"fix\":\"改法\"}]}"
+	parsed, err := parseExpertCalibrateOutput(raw)
+	if err != nil {
+		t.Fatalf("raw newline inside string must parse: %v", err)
+	}
+	if len(parsed.Suggestions) != 1 {
+		t.Fatalf("suggestions = %d", len(parsed.Suggestions))
+	}
+	if want := "第一段\n第二段\t補述\r\n第三段"; parsed.Suggestions[0].Replace != want {
+		t.Fatalf("replace = %q, want %q", parsed.Suggestions[0].Replace, want)
+	}
+
+	// A truncated reply whose completed suggestion already contains a raw
+	// newline is still salvaged.
+	truncated := "{\"summary\":\"好\",\"suggestions\":[{\"severity\":\"high\",\"quote\":\"片段\"," +
+		"\"replace\":\"第一段\n第二段\",\"issue\":\"問題\",\"fix\":\"改法\"},{\"severity\":\"low\",\"quote\":\"被截"
+	parsed, err = parseExpertCalibrateOutput(truncated)
+	if err != nil || len(parsed.Suggestions) != 1 || parsed.Suggestions[0].Replace != "第一段\n第二段" {
+		t.Fatalf("truncated with raw newline: %+v, %v", parsed, err)
+	}
+
+	// Valid JSON is returned untouched by the escaper, and escaped quotes or
+	// backslashes inside strings are not mistaken for structural characters.
+	if fixed, n := escapeJSONStringControls(`{"a":"x\"y\\z"}`); n != 0 || fixed != `{"a":"x\"y\\z"}` {
+		t.Fatalf("valid JSON rewritten: %q (n=%d)", fixed, n)
+	}
+	fixed := "{\"a\":\"x\"\n\"y\"}"
+	if out, n := escapeJSONStringControls(fixed); n != 0 || out != fixed {
+		t.Fatalf("newline outside string must not be touched: %q (n=%d)", out, n)
+	}
+	fixed = "{\"a\":\"x\ny\"}"
+	if out, n := escapeJSONStringControls(fixed); n != 1 || out != `{"a":"x\ny"}` {
+		t.Fatalf("newline inside string must be escaped: %q (n=%d)", out, n)
+	}
+
+	// The unparseable diagnostic reports shape only, never content.
+	shape := calibrateOutputShape("抱歉，我無法完成\n```json\n{\"summary\":\n\"x\"\n")
+	for _, needle := range []string{"fences=1", "rawctl=0", "runes="} {
+		if !strings.Contains(shape, needle) {
+			t.Fatalf("shape %q lacks %q", shape, needle)
+		}
+	}
+	if strings.Contains(shape, "抱歉") || strings.Contains(shape, "summary") {
+		t.Fatalf("shape leaked reply text: %q", shape)
+	}
+	shape = calibrateOutputShape("{\"a\":\"x\ny\"}")
+	if !strings.Contains(shape, "rawctl=1") {
+		t.Fatalf("shape %q lacks rawctl=1", shape)
 	}
 }
 
