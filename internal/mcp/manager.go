@@ -41,6 +41,11 @@ type ServerConfig struct {
 	// name). Exclude wins; an empty Include list allows everything.
 	Include []string
 	Exclude []string
+	// RequireUserBearer lists remote tool names (or exposed
+	// mcp_<server>_<tool> names / globs) that may only run when the call
+	// carries a per-request user bearer (WithBearer). Without it the tool
+	// fails closed instead of falling back to the server's shared headers.
+	RequireUserBearer []string
 	// OAuth enables the OAuth 2.1 authorization-code (PKCE) flow for HTTP.
 	OAuth *OAuthConfig
 	// TokenFile is the OAuth token cache (default <home>/.go-agent/
@@ -341,13 +346,14 @@ func (m *Manager) dialTransport(ctx context.Context, cfg ServerConfig, transport
 			continue
 		}
 		conn.tools = append(conn.tools, &remoteTool{
-			name:        toolName(cfg.Name, rt.Name),
-			description: rt.Description,
-			schema:      schemaMap(rt.InputSchema),
-			readOnly:    rt.Annotations != nil && rt.Annotations.ReadOnlyHint,
-			server:      cfg.Name,
-			remoteName:  rt.Name,
-			manager:     m,
+			name:              toolName(cfg.Name, rt.Name),
+			description:       rt.Description,
+			schema:            schemaMap(rt.InputSchema),
+			readOnly:          rt.Annotations != nil && rt.Annotations.ReadOnlyHint,
+			requireUserBearer: matchesAnyPattern(cfg.RequireUserBearer, rt.Name, toolName(cfg.Name, rt.Name)),
+			server:            cfg.Name,
+			remoteName:        rt.Name,
+			manager:           m,
 		})
 	}
 	return conn, nil
@@ -644,9 +650,13 @@ type remoteTool struct {
 	description string
 	schema      map[string]any
 	readOnly    bool
-	server      string
-	remoteName  string
-	manager     *Manager
+	// requireUserBearer rejects calls that do not carry a per-request user
+	// bearer (mcp_servers.<name>.require_user_bearer), so the shared service
+	// Authorization is never used for those tools.
+	requireUserBearer bool
+	server            string
+	remoteName        string
+	manager           *Manager
 }
 
 func (t *remoteTool) Name() string                     { return t.name }
@@ -654,10 +664,27 @@ func (t *remoteTool) Description() string              { return t.description }
 func (t *remoteTool) ParametersSchema() map[string]any { return t.schema }
 func (t *remoteTool) IsReadOnly() bool                 { return t.readOnly }
 
+// errUserBearerRequired is returned when a tool restricted by
+// require_user_bearer is called without a per-request user token.
+var errUserBearerRequired = errors.New("此工具需要先綁定網站帳號（每次呼叫帶使用者本人權杖）才能使用，不能用共用服務金鑰呼叫；請先登入並連結網站帳號後再試")
+
+// checkUserBearer enforces require_user_bearer against the call context.
+func checkUserBearer(ctx context.Context) error {
+	if tok, ok := BearerFromContext(ctx); ok && strings.TrimSpace(tok) != "" {
+		return nil
+	}
+	return errUserBearerRequired
+}
+
 // Execute implements tools.Tool. It resolves the tool's current session
 // through the manager, so a background reconnect replaces the session under
 // existing tool values.
 func (t *remoteTool) Execute(ctx context.Context, args json.RawMessage) (string, error) {
+	if t.requireUserBearer {
+		if err := checkUserBearer(ctx); err != nil {
+			return "", err
+		}
+	}
 	return t.manager.callTool(ctx, t.name, args)
 }
 
