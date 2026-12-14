@@ -164,6 +164,55 @@ func TestManagerDiscoverWrapExecute(t *testing.T) {
 	}
 }
 
+// require_user_bearer: tools that write per-user state must fail closed when
+// the call would fall back to the server's shared Authorization header, and
+// run normally once the turn supplies the user's own bearer token.
+func TestRequireUserBearerGuardsSharedCredentialTools(t *testing.T) {
+	ctx := context.Background()
+	mgr := NewManager()
+	connectInMemory(t, mgr, "shop")
+
+	var echo *remoteTool
+	for _, tl := range mgr.Tools() {
+		if rt, ok := tl.(*remoteTool); ok && rt.name == "mcp_shop_echo" {
+			rt.requireUserBearer = true
+			echo = rt
+		}
+	}
+	if echo == nil {
+		t.Fatal("echo tool not wrapped as remoteTool")
+	}
+
+	// No per-request bearer: both the direct tool entry point and the
+	// manager's live path (used by lazy mcp_call) reject without dialing.
+	if _, err := echo.Execute(ctx, json.RawMessage(`{"text":"hi"}`)); !errors.Is(err, errUserBearerRequired) {
+		t.Fatalf("Execute without bearer err = %v, want errUserBearerRequired", err)
+	}
+	if _, err := mgr.callTool(ctx, "mcp_shop_echo", json.RawMessage(`{"text":"hi"}`)); !errors.Is(err, errUserBearerRequired) {
+		t.Fatalf("callTool without bearer err = %v, want errUserBearerRequired", err)
+	}
+
+	// A turn carrying the linked user's own token runs the tool.
+	userCtx := WithBearer(ctx, "user-token")
+	if out, err := echo.Execute(userCtx, json.RawMessage(`{"text":"hi"}`)); err != nil || out != "echo: hi" {
+		t.Fatalf("Execute with bearer = %q, %v", out, err)
+	}
+	if out, err := mgr.callTool(userCtx, "mcp_shop_echo", json.RawMessage(`{"text":"hi"}`)); err != nil || out != "echo: hi" {
+		t.Fatalf("callTool with bearer = %q, %v", out, err)
+	}
+
+	// Config matching accepts either the remote name or the exposed name.
+	if !matchesAnyPattern([]string{"tos_remember"}, "tos_remember", "mcp_shop_tos_remember") {
+		t.Fatal("remote name should match require_user_bearer")
+	}
+	if !matchesAnyPattern([]string{"mcp_shop_tos_*"}, "tos_remember", "mcp_shop_tos_remember") {
+		t.Fatal("exposed name should match require_user_bearer")
+	}
+	if matchesAnyPattern([]string{"tos_remember"}, "tos_recall", "mcp_shop_tos_recall") {
+		t.Fatal("unrelated tool must not match require_user_bearer")
+	}
+}
+
 func isReadOnlyTool(v any) bool {
 	if ro, ok := v.(interface{ IsReadOnly() bool }); ok {
 		return ro.IsReadOnly()

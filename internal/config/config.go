@@ -1014,6 +1014,14 @@ type MCPServerConfig struct {
 	// mcp_<server>_<tool> name. Exclude wins; empty Include allows all.
 	Include []string `yaml:"include"`
 	Exclude []string `yaml:"exclude"`
+	// RequireUserBearer lists remote tool names (or exposed
+	// mcp_<server>_<tool> names / globs) that may only run when the call
+	// carries a per-request user bearer (a gateway turn from a linked user).
+	// Calls that would fall back to the server's shared configured
+	// Authorization are rejected client-side, so a shared service credential
+	// can never write into (or read back from) one account on behalf of every
+	// guest. Matched like Include/Exclude.
+	RequireUserBearer []string `yaml:"require_user_bearer,omitempty"`
 	// Enabled defaults to true when omitted.
 	Enabled *bool `yaml:"enabled"`
 	// Lazy defers connecting this server until a session first uses one of

@@ -472,11 +472,12 @@ func (m *Manager) maybeDropLazyConn(conn *serverConn) {
 func (m *Manager) tryCallLive(ctx context.Context, exposedName string, args json.RawMessage) (string, error, bool) {
 	m.mu.RLock()
 	var (
-		session  *sdk.ClientSession
-		remote   string
-		server   string
-		mediaDir string
-		dead     bool
+		session           *sdk.ClientSession
+		remote            string
+		server            string
+		mediaDir          string
+		dead              bool
+		requireUserBearer bool
 	)
 	for _, t := range m.tools {
 		rt, ok := t.(*remoteTool)
@@ -489,12 +490,18 @@ func (m *Manager) tryCallLive(ctx context.Context, exposedName string, args json
 			server = rt.server
 			mediaDir = m.mediaDir
 			dead = conn.dead
+			requireUserBearer = rt.requireUserBearer
 		}
 		break
 	}
 	m.mu.RUnlock()
 	if session == nil || dead {
 		return "", nil, false
+	}
+	if requireUserBearer {
+		if err := checkUserBearer(ctx); err != nil {
+			return "", err, true
+		}
 	}
 	out, err := callSession(ctx, session, exposedName, server, remote, args, mediaDir)
 	return out, err, true

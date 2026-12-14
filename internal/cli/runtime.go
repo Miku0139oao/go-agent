@@ -958,12 +958,13 @@ func (rt *Runtime) planMCP() (eager, lazyServers []mcp.ServerConfig) {
 			Args:      cfg.Args,
 			// References resolve against this home's .env before the process
 			// environment, so a profile never inherits the primary's values.
-			Env:       rt.Env.ExpandMap(cfg.Env),
-			URL:       rt.Env.Expand(cfg.URL),
-			Headers:   rt.Env.ExpandMap(cfg.Headers),
-			Include:   cfg.Include,
-			Exclude:   cfg.Exclude,
-			TokenFile: filepath.Join(rt.Paths.Home, "mcp_tokens.json"),
+			Env:               rt.Env.ExpandMap(cfg.Env),
+			URL:               rt.Env.Expand(cfg.URL),
+			Headers:           rt.Env.ExpandMap(cfg.Headers),
+			Include:           cfg.Include,
+			Exclude:           cfg.Exclude,
+			RequireUserBearer: cfg.RequireUserBearer,
+			TokenFile:         filepath.Join(rt.Paths.Home, "mcp_tokens.json"),
 		}
 		if rt.Cfg.Security.NetworkOff() && mcp.IsNetworkTransport(serverCfg) {
 			// The network policy must reach MCP too: an HTTP server would be an
