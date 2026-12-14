@@ -43,11 +43,35 @@ func TestGatewayToolsEnabledAllowList(t *testing.T) {
 		}
 	}
 	for _, banned := range []string{
-		"terminal", "read_file", "write_file", "patch_file", "search_files",
+		"terminal", "read_file", "write_file", "patch", "search_files",
 		"web_search", "web_extract", "memory", "session_search", "vision_analyze",
 	} {
 		if names[banned] {
 			t.Fatalf("tool %s leaked past tools.enabled: %v", banned, names)
+		}
+	}
+}
+
+// TestGatewayToolsDisabledOnly pins that tools.disabled alone (without
+// tools.enabled) removes the named tools from gateway sessions while keeping
+// the rest of the standard surface and MCP extras.
+func TestGatewayToolsDisabledOnly(t *testing.T) {
+	f := newRouterFixture(t, namedExtraTool("mcp_shop_tos_search"))
+	f.cfg.Tools.Disabled = []string{"terminal", "patch"}
+	f.send("chat-disabled", "hello")
+	reqs := f.provider.snapshotRequests()
+	if len(reqs) == 0 {
+		t.Fatal("no provider requests recorded")
+	}
+	names := toolsInRequest(reqs[0])
+	for _, banned := range []string{"terminal", "patch"} {
+		if names[banned] {
+			t.Fatalf("disabled tool %s still exposed: %v", banned, names)
+		}
+	}
+	for _, want := range []string{"read_file", "web_search", "mcp_shop_tos_search"} {
+		if !names[want] {
+			t.Fatalf("tools.disabled removed %s too: %v", want, names)
 		}
 	}
 }

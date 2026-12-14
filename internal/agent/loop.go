@@ -381,6 +381,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 			// the explicit local-tools opt-in (they are not the remote files).
 			AllowUnconfinedFileTools: cfg.Config.Sandbox.SSH.AllowUnconfinedFileTools,
 			MaxConcurrent:            cfg.Config.Subagent.MaxConcurrent,
+			DisallowedTools:          cfg.Config.Tools.Disabled,
 		})
 		r.registry = registry
 		if cfg.Config.Subagent.MaxDepth > 0 {
@@ -401,11 +402,13 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 				Budget:           cfg.Config.Budget,
 				Guardrails:       cfg.Config.Guardrails,
 			}, 0)
-			registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Config.Subagent.MaxConcurrent))
+			if cfg.Config.Tools.Allows("delegate_task") {
+				registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Config.Subagent.MaxConcurrent))
+			}
 			if r.agentJobs == nil {
 				r.agentJobs = sub.AgentJobs()
 			}
-			if r.agentJobs != nil {
+			if r.agentJobs != nil && cfg.Config.Tools.Allows("agent_manage") {
 				registry.Register(tools.NewAgentManageTool(r.agentJobs))
 			}
 		}

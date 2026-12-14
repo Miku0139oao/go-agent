@@ -90,7 +90,9 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		return err
 	}
 	defer func() { _ = rt.Close() }()
-	printWarnings(cmd, rt.WarningsSnapshot())
+	if err := validateGatewayToolAllowList(rt.Cfg); err != nil {
+		return err
+	}
 	// A structurally corrupt state.db makes every later write fail with
 	// "database disk image is malformed"; the 2026-12-11 incident ran like that
 	// until the bot noticed. Fail fast with the recovery path instead of
@@ -141,6 +143,9 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 		}
 		return fmt.Errorf("gateway: MCP servers did not finish connecting: %w", waitErr)
 	}
+	// Connect failures are recorded as runtime warnings while WaitMCPReady
+	// runs, so snapshot them after the wait (printing earlier drops them).
+	printWarnings(cmd, rt.WarningsSnapshot())
 	rt.StartCurator(ctx)
 
 	cfg := rt.Cfg
@@ -412,6 +417,41 @@ func gatewayBaseHome(cmd *cobra.Command) (string, error) {
 		return "", fmt.Errorf("gateway: %s is the %q profile home; run the gateway from the base home and route chats with gateway.profile_routes", home, name)
 	}
 	return home, nil
+}
+
+// validateGatewayToolAllowList refuses a configuration whose tools.enabled
+// names concrete per-tool MCP tools while MCP tools are exposed lazily (the
+// default): lazy mode only registers mcp_search/mcp_describe/mcp_call, so the
+// named tools do not exist and the allow-list would silently strip every MCP
+// tool. Mirrors validateGuestRuntime's lazy check for mcp serve.
+func validateGatewayToolAllowList(cfg *config.Config) error {
+	if cfg == nil || len(cfg.Tools.Enabled) == 0 {
+		return nil
+	}
+	lazy := cfg.MCP.Lazy()
+	if !lazy {
+		for _, sc := range cfg.MCPServers {
+			if sc.Lazy {
+				lazy = true
+				break
+			}
+		}
+	}
+	if !lazy {
+		return nil
+	}
+	var concrete []string
+	for _, name := range cfg.Tools.Enabled {
+		if strings.HasPrefix(name, "mcp_") && name != "mcp_search" && name != "mcp_describe" && name != "mcp_call" {
+			concrete = append(concrete, name)
+		}
+	}
+	if len(concrete) == 0 {
+		return nil
+	}
+	return fmt.Errorf("gateway: tools.enabled names per-tool MCP tools (%s) but MCP tools are lazy (mcp.lazy_tools defaults to true, or an mcp_servers entry has lazy: true); "+
+		"set mcp.lazy_tools: false and remove lazy: true so those tools are exposed individually, or allow-list the meta tools instead",
+		strings.Join(concrete, ", "))
 }
 
 // gatewaySurfaces reports which surfaces `gateway start` should bring up.

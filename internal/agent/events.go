@@ -179,8 +179,12 @@ type StandardRegistryOpts struct {
 	SubagentCallDepth int
 	// AllowedTools, when non-nil, is the complete tool allow-list for this
 	// registry: tools not named here are omitted (fail closed). An empty,
-	// non-nil slice means no tools. nil disables filtering.
+	// non-nil slice means no tools. nil disables allow-list filtering.
 	AllowedTools []string
+	// DisallowedTools removes these tool names after the allow-list filter.
+	// It is how tools.disabled applies when tools.enabled is empty (AllowList
+	// returns nil then, because MCP tool names are dynamic).
+	DisallowedTools []string
 	// FileSafety carries the protected-instruction settings for the file
 	// tools. The zero value keeps the always-ask gate on.
 	FileSafety tools.FileSafetyOptions
@@ -331,6 +335,17 @@ func BuildStandardRegistry(opts StandardRegistryOpts) *tools.Registry {
 		}
 		for _, name := range r.Names() {
 			if !allowed[name] {
+				r.Unregister(name)
+			}
+		}
+	}
+	if len(opts.DisallowedTools) > 0 {
+		disallowed := make(map[string]bool, len(opts.DisallowedTools))
+		for _, name := range opts.DisallowedTools {
+			disallowed[name] = true
+		}
+		for _, name := range r.Names() {
+			if disallowed[name] {
 				r.Unregister(name)
 			}
 		}

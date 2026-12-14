@@ -40,7 +40,7 @@ func TestToolsetValidationFailsClosed(t *testing.T) {
 
 // TestKnownToolName pins the matcher itself.
 func TestKnownToolName(t *testing.T) {
-	for _, name := range []string{"terminal", "read_file", "cronjob_manage", "vision_analyze", "mcp_search", "mcp_anything"} {
+	for _, name := range []string{"terminal", "read_file", "patch", "cronjob_manage", "vision_analyze", "send_media", "mcp_search", "mcp_anything"} {
 		if !KnownToolName(name) {
 			t.Fatalf("KnownToolName(%q) = false", name)
 		}
@@ -224,5 +224,23 @@ func TestToolsAllowList(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("AllowList = %v, want %v", got, want)
 		}
+	}
+
+	// tools.disabled alone must still remove tools: AllowList stays nil (no
+	// enabled restriction), so callers use Allows / DisallowedTools.
+	disabledOnly := ToolsConfig{Disabled: []string{"terminal", "patch"}}
+	if got := disabledOnly.AllowList(); got != nil {
+		t.Fatalf("disabled-only AllowList = %v, want nil", got)
+	}
+	if disabledOnly.Allows("terminal") || disabledOnly.Allows("patch") {
+		t.Fatal("Allows accepted a disabled tool")
+	}
+	if !disabledOnly.Allows("read_file") || !disabledOnly.Allows("mcp_shop_tos_search") {
+		t.Fatal("Allows rejected a non-disabled tool")
+	}
+	// Enabled restricts to its names minus disabled; disabled wins over enabled.
+	both := ToolsConfig{Enabled: []string{"read_file", "terminal"}, Disabled: []string{"terminal"}}
+	if !both.Allows("read_file") || both.Allows("terminal") || both.Allows("write_file") {
+		t.Fatalf("Allows mismatch for enabled+disabled config")
 	}
 }

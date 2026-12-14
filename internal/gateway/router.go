@@ -2541,17 +2541,7 @@ func (r *Router) buildRegistry(ch *chatState, res *Resources, provider llm.Provi
 	// it here as well as in mcp serve, so a gateway chat restricted to e.g. its
 	// MCP tools does not silently keep terminal/file/web tools registered.
 	allowed := cfg.Tools.AllowList()
-	allow := func(name string) bool {
-		if allowed == nil {
-			return true
-		}
-		for _, n := range allowed {
-			if n == name {
-				return true
-			}
-		}
-		return false
-	}
+	allow := cfg.Tools.Allows
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
 		WorkDir:        res.WorkingDir,
 		Guard:          ch.guard,
@@ -2582,6 +2572,7 @@ func (r *Router) buildRegistry(ch *chatState, res *Resources, provider llm.Provi
 		Extra:                    res.ExtraTools,
 		MaxConcurrent:            cfg.Subagent.MaxConcurrent,
 		AllowedTools:             allowed,
+		DisallowedTools:          cfg.Tools.Disabled,
 	})
 	// The chat-bound media tool must be present even when subagents are
 	// disabled (MaxDepth <= 0 returns early below), so register it first.

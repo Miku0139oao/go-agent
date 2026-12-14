@@ -53,6 +53,23 @@ func TestBuildStandardRegistryAllowedTools(t *testing.T) {
 		t.Fatalf("empty allow-list registry = %v, want none", names)
 	}
 
+	// DisallowedTools removes names after any allow-list filter, so
+	// tools.disabled works even when tools.enabled is empty (AllowedTools nil).
+	reg = BuildStandardRegistry(StandardRegistryOpts{
+		WorkDir:         dir,
+		Extra:           []tools.Tool{extra},
+		DisallowedTools: []string{"terminal", "ext_custom"},
+	})
+	if _, ok := reg.Get("terminal"); ok {
+		t.Fatal("DisallowedTools did not drop terminal")
+	}
+	if _, ok := reg.Get("ext_custom"); ok {
+		t.Fatal("DisallowedTools did not drop an extra tool")
+	}
+	if _, ok := reg.Get("read_file"); !ok {
+		t.Fatal("DisallowedTools dropped read_file too")
+	}
+
 	// Naming a tool that this registry cannot register is not an error; the
 	// name is simply absent.
 	reg = BuildStandardRegistry(StandardRegistryOpts{
