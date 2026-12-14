@@ -28,7 +28,7 @@ func TestSessionToolPolicyWebhookDefaults(t *testing.T) {
 	if allowDangerous {
 		t.Fatal("webhook sessions must not enable allow_dangerous by default")
 	}
-	for _, forbidden := range []string{"terminal", "write_file", "patch_file", "cronjob_manage", "memory"} {
+	for _, forbidden := range []string{"terminal", "write_file", "patch", "cronjob_manage", "memory"} {
 		if containsName(allowed, forbidden) {
 			t.Fatalf("webhook default exposes state-changing tool %q", forbidden)
 		}

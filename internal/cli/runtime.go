@@ -1356,6 +1356,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		extras = append(extras, extra...)
 	}
 	allowed := resolvedAllowedTools(cfg, allowedTools)
+	globalAllows := cfg.Tools.Allows
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
 		WorkDir:             workDir,
 		Guard:               guard,
@@ -1383,6 +1384,7 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 		Extra:                    extras,
 		MaxConcurrent:            cfg.Subagent.MaxConcurrent,
 		AllowedTools:             allowed,
+		DisallowedTools:          cfg.Tools.Disabled,
 		FileSafety: tools.FileSafetyOptions{
 			DisableInstructionGate: !cfg.Security.ProtectInstructionFilesEnabled(),
 			InstructionPatterns:    cfg.Security.ProtectedInstructionExtraPatterns,
@@ -1394,12 +1396,12 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 	// inherit it through BaseRegistry below. A session tool allow-list
 	// (webhook/cron) also applies here, since this registration happens after
 	// the registry filter.
-	visionAllowed := true
+	visionAllowed := globalAllows("vision_analyze")
 	if allowed != nil {
 		visionAllowed = false
 		for _, name := range allowed {
 			if name == "vision_analyze" {
-				visionAllowed = true
+				visionAllowed = globalAllows(name)
 				break
 			}
 		}
@@ -1488,9 +1490,11 @@ func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model st
 			rt.recordUsage("subagent", sessionID, providerName, usedModel, usage)
 		},
 	}, 0)
-	registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
+	if globalAllows("delegate_task") {
+		registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
+	}
 	jobs := sub.AgentJobs()
-	if jobs != nil {
+	if jobs != nil && globalAllows("agent_manage") {
 		registry.Register(tools.NewAgentManageTool(jobs))
 	}
 	return registry, pm, jobs, nil

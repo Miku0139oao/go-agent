@@ -363,10 +363,35 @@ func (t ToolsConfig) SyntaxCheckEnabled() bool {
 	return t.SyntaxCheck == nil || *t.SyntaxCheck
 }
 
+// Allows reports whether name survives the global tools.enabled/disabled
+// switches. tools.disabled always wins; when tools.enabled is empty every name
+// is allowed unless disabled.
+func (t ToolsConfig) Allows(name string) bool {
+	for _, disabled := range t.Disabled {
+		if disabled == name {
+			return false
+		}
+	}
+	if len(t.Enabled) == 0 {
+		return true
+	}
+	for _, enabled := range t.Enabled {
+		if enabled == name {
+			return true
+		}
+	}
+	return false
+}
+
 // AllowList returns the global tool allow-list derived from tools.enabled and
-// tools.disabled, or nil when tools.enabled is empty (no global restriction).
+// tools.disabled, or nil when tools.enabled is empty (not enabled-restricted).
 // Gateway sessions intersect their registry with this list; mcp serve applies
 // the same enabled/disabled switches through resolvedAllowedTools.
+//
+// A nil result does NOT mean "nothing is disabled": when tools.disabled is set
+// without tools.enabled, callers must still apply Disabled (ToolsConfig.Allows
+// or agent.StandardRegistryOpts.DisallowedTools). Returning an allow-list of
+// every known name would be impossible here because MCP tool names are dynamic.
 func (t ToolsConfig) AllowList() []string {
 	if len(t.Enabled) == 0 {
 		return nil
@@ -424,7 +449,7 @@ type CronConfig struct {
 // The list is used to validate tools.enabled/disabled/webhook/cron fail-closed.
 var BuiltinToolNames = []string{
 	"terminal", "run_go", "process_manage", "read_file", "write_file",
-	"patch_file", "search_files", "web_search", "web_extract", "memory",
+	"patch", "search_files", "web_search", "web_extract", "memory",
 	"skills_list", "skill_view", "skill_manage", "session_search",
 	"mcp_search", "mcp_describe", "mcp_call",
 	"vision_analyze", "delegate_task", "agent_manage", "cronjob_manage",
