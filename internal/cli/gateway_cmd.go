@@ -128,6 +128,19 @@ func runGatewayStart(cmd *cobra.Command, cronOnly, noWebhook bool) error {
 			"  This is not necessarily corruption (another process may hold a lock, or the check was interrupted).\n"+
 			"  Inspect it directly with `go-agent db check`, then start the gateway again.", rt.Paths.StateDB, checkErr)
 	}
+	// LoadRuntime connects eager MCP servers in the background. The gateway's
+	// primary resources below take a one-time snapshot of rt.ExtraTools(), so
+	// without waiting here the gateway can start before the MCP tools exist and
+	// then serve sessions without any of them for the rest of the process.
+	waitCtx, cancelWait := context.WithTimeout(ctx, mcpConnectTimeout+5*time.Second)
+	waitErr := rt.WaitMCPReady(waitCtx)
+	cancelWait()
+	if waitErr != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("gateway: MCP servers did not finish connecting: %w", waitErr)
+	}
 	rt.StartCurator(ctx)
 
 	cfg := rt.Cfg

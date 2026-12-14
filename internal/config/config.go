@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -362,6 +363,29 @@ func (t ToolsConfig) SyntaxCheckEnabled() bool {
 	return t.SyntaxCheck == nil || *t.SyntaxCheck
 }
 
+// AllowList returns the global tool allow-list derived from tools.enabled and
+// tools.disabled, or nil when tools.enabled is empty (no global restriction).
+// Gateway sessions intersect their registry with this list; mcp serve applies
+// the same enabled/disabled switches through resolvedAllowedTools.
+func (t ToolsConfig) AllowList() []string {
+	if len(t.Enabled) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(t.Enabled))
+	for _, name := range t.Enabled {
+		allowed[name] = true
+	}
+	for _, name := range t.Disabled {
+		delete(allowed, name)
+	}
+	out := make([]string, 0, len(allowed))
+	for name := range allowed {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // ScriptBridgeConfig controls the run_go script bridge. The bridge always
 // exposes read_file and search_files to a program that references agentBridge;
 // Network additionally exposes the web tools.
@@ -404,7 +428,7 @@ var BuiltinToolNames = []string{
 	"skills_list", "skill_view", "skill_manage", "session_search",
 	"mcp_search", "mcp_describe", "mcp_call",
 	"vision_analyze", "delegate_task", "agent_manage", "cronjob_manage",
-	"send_message", "discord_manage", "whatsapp_manage",
+	"send_media", "send_message", "discord_manage", "whatsapp_manage",
 }
 
 // KnownToolName reports whether name is a standard tool or an MCP tool name

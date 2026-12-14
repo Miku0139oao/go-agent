@@ -2537,6 +2537,21 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 // touching the turn mutex.
 func (r *Router) buildRegistry(ch *chatState, res *Resources, provider llm.Provider, model string, sessionID func() string) (*tools.Registry, *agent.AsyncAgentManager, tools.DelegateFunc, error) {
 	cfg := r.configFor(res)
+	// tools.enabled/disabled is the global allow-list for every session: apply
+	// it here as well as in mcp serve, so a gateway chat restricted to e.g. its
+	// MCP tools does not silently keep terminal/file/web tools registered.
+	allowed := cfg.Tools.AllowList()
+	allow := func(name string) bool {
+		if allowed == nil {
+			return true
+		}
+		for _, n := range allowed {
+			if n == name {
+				return true
+			}
+		}
+		return false
+	}
 	registry := agent.BuildStandardRegistry(agent.StandardRegistryOpts{
 		WorkDir:        res.WorkingDir,
 		Guard:          ch.guard,
@@ -2566,24 +2581,25 @@ func (r *Router) buildRegistry(ch *chatState, res *Resources, provider llm.Provi
 		AllowUnconfinedFileTools: cfg.Sandbox.SSH.AllowUnconfinedFileTools,
 		Extra:                    res.ExtraTools,
 		MaxConcurrent:            cfg.Subagent.MaxConcurrent,
+		AllowedTools:             allowed,
 	})
 	// The chat-bound media tool must be present even when subagents are
 	// disabled (MaxDepth <= 0 returns early below), so register it first.
-	if tool := r.mediaToolFor(ch); tool != nil {
+	if tool := r.mediaToolFor(ch); tool != nil && allow(tool.Name()) {
 		registry.Register(tool)
 	}
 	// send_message widens that to multi-message, multi-attachment batches
 	// and to the operator-configured gateway.send_targets destinations.
-	if tool := r.sendMessageToolFor(ch, res); tool != nil {
+	if tool := r.sendMessageToolFor(ch, res); tool != nil && allow(tool.Name()) {
 		registry.Register(tool)
 	}
 	// The manage tools change the bot's public platform state (identity,
 	// presence, channels, groups). They are gated on the session profile
 	// enabling the platform gateway, so guest profiles never get them.
-	if tool := r.discordManageToolFor(ch, res); tool != nil {
+	if tool := r.discordManageToolFor(ch, res); tool != nil && allow(tool.Name()) {
 		registry.Register(tool)
 	}
-	if tool := r.whatsappManageToolFor(ch, res); tool != nil {
+	if tool := r.whatsappManageToolFor(ch, res); tool != nil && allow(tool.Name()) {
 		registry.Register(tool)
 	}
 	// vision_analyze: analyze image files or URLs with this session's model.
@@ -2593,7 +2609,7 @@ func (r *Router) buildRegistry(ch *chatState, res *Resources, provider llm.Provi
 	// the tool only with the explicit local-tools opt-in, confined to the
 	// workspace. MCP tool results save images under the home's MCP media
 	// directory, so a confined tool allows that directory as a root too.
-	if vision := r.visionToolFor(ch, res, provider, model, sessionID); vision != nil {
+	if vision := r.visionToolFor(ch, res, provider, model, sessionID); vision != nil && allow(vision.Name()) {
 		registry.Register(vision)
 	}
 	if cfg.Subagent.MaxDepth <= 0 {
@@ -2631,9 +2647,11 @@ func (r *Router) buildRegistry(ch *chatState, res *Resources, provider llm.Provi
 			r.recordUsage(res, "subagent", sessionID, providerName, usedModel, usage)
 		},
 	}, 0)
-	registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
+	if allow("delegate_task") {
+		registry.Register(tools.NewDelegateTool(sub.RunTasks, cfg.Subagent.MaxConcurrent))
+	}
 	jobs := sub.AgentJobs()
-	if jobs != nil {
+	if jobs != nil && allow("agent_manage") {
 		registry.Register(tools.NewAgentManageTool(jobs))
 	}
 	return registry, jobs, tools.DelegateFunc(sub.RunTasks), nil
