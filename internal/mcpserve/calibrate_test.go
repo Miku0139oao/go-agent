@@ -143,8 +143,8 @@ func TestExpertCalibrateShapesModelOutput(t *testing.T) {
 	severities := []string{"HIGH", "Medium", "low", "severe"}
 	for i := 0; i < 12; i++ {
 		suggestions = append(suggestions, fmt.Sprintf(
-			`{"severity":%q,"quote":"片段%d","issue":"問題%d","fix":"改法%d"}`,
-			severities[i%len(severities)], i, i, i))
+			`{"severity":%q,"quote":"片段%d","replace":"定稿%d","issue":"問題%d","fix":"理由%d"}`,
+			severities[i%len(severities)], i, i, i, i))
 	}
 	modelReply := "以下是校準結果：\n\n```json\n" +
 		`{"summary":"` + strings.Repeat("評", 1500) + `","suggestions":[` +
@@ -187,7 +187,7 @@ func TestExpertCalibrateShapesModelOutput(t *testing.T) {
 			t.Fatalf("suggestion %d severity = %q, want %q", i, out.Suggestions[i].Severity, want)
 		}
 	}
-	if out.Suggestions[0].Quote != "片段0" || out.Suggestions[0].Issue != "問題0" || out.Suggestions[0].Fix != "改法0" {
+	if out.Suggestions[0].Quote != "片段0" || out.Suggestions[0].Replace != "定稿0" || out.Suggestions[0].Issue != "問題0" || out.Suggestions[0].Fix != "理由0" {
 		t.Fatalf("suggestion 0 = %+v", out.Suggestions[0])
 	}
 
@@ -198,12 +198,15 @@ func TestExpertCalibrateShapesModelOutput(t *testing.T) {
 	for _, needle := range []string{
 		"嚴格 JSON",
 		"quote 必須是原文的實際片段",
+		"replace 是直接取代 quote 的最終定稿文字",
+		"佔位符",
 		"summary 不超過 500 字",
 		"suggestions 最多 6 筆",
 		"quote 不超過 120 字",
+		"replace 不超過 1200 字",
 		"issue 不超過 200 字",
 		"fix 不超過 300 字",
-		"先在心中整理重點",
+		"先用工具查證",
 	} {
 		if !strings.Contains(system, needle) {
 			t.Fatalf("system prompt missing %q: %q", needle, system)
@@ -552,6 +555,7 @@ func TestShapeExpertSuggestionsClipsFields(t *testing.T) {
 	out := shapeExpertSuggestions([]ExpertCalibrateSuggestion{{
 		Severity: "HIGH",
 		Quote:    strings.Repeat("引", expertCalibrateMaxQuoteRunes+50),
+		Replace:  strings.Repeat("替", expertCalibrateMaxReplaceRunes+50),
 		Issue:    strings.Repeat("問", expertCalibrateMaxIssueRunes+50),
 		Fix:      strings.Repeat("改", expertCalibrateMaxFixRunes+50),
 	}})
@@ -564,6 +568,7 @@ func TestShapeExpertSuggestionsClipsFields(t *testing.T) {
 		max  int
 	}{
 		{"quote", out[0].Quote, expertCalibrateMaxQuoteRunes},
+		{"replace", out[0].Replace, expertCalibrateMaxReplaceRunes},
 		{"issue", out[0].Issue, expertCalibrateMaxIssueRunes},
 		{"fix", out[0].Fix, expertCalibrateMaxFixRunes},
 	} {

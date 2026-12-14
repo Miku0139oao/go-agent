@@ -34,18 +34,19 @@ const (
 	expertCalibrateMaxSummaryRunes = 1200
 	// Prompt-budget limits for one suggestion (the prompt asks for these; the
 	// shaper enforces them so an overshooting model cannot bloat the reply).
-	expertCalibrateMaxQuoteRunes = 120
-	expertCalibrateMaxIssueRunes = 200
-	expertCalibrateMaxFixRunes   = 300
-	// expertCalibrateTimeout bounds the upstream completion. Measured
-	// deepseek-v4.1-flash calibrations finish in 30–42 s, but provider
-	// latency has been observed to blow past 55 s, so the budget is 120 s —
-	// comfortably inside the caller's 150 s request timeout, which must stay
+	expertCalibrateMaxQuoteRunes   = 120
+	expertCalibrateMaxIssueRunes   = 200
+	expertCalibrateMaxFixRunes     = 300
+	expertCalibrateMaxReplaceRunes = 1200
+	// expertCalibrateTimeout bounds the upstream calibration: the model may
+	// call read-only TOS lookup tools (a few rounds) before answering, so the
+	// budget sits above the observed 30–42 s single-shot latency. It stays
+	// comfortably inside the caller's 180 s request timeout, which must stay
 	// strictly larger so the caller hears this endpoint's classified error
 	// (502 upstream_error → quota refund) rather than its own timeout. The
 	// upstream call is bounded by the request context, so a hung provider can
 	// never hold the handler past it.
-	expertCalibrateTimeout = 120 * time.Second
+	expertCalibrateTimeout = 150 * time.Second
 	// expertCalibrateBodyLimit bounds the whole JSON request. The 20000-rune
 	// article is at most 80 KB of UTF-8, so 256 KB leaves ample room for the
 	// other fields.
@@ -69,9 +70,14 @@ type ExpertCalibrateInput struct {
 }
 
 // ExpertCalibrateSuggestion is one concrete improvement found in the article.
+// Quote and Replace form a direct edit: Replace is the finished text that
+// takes the place of Quote in the article body, so the editor can apply the
+// suggestion in one click. Issue states the problem, Fix explains why the
+// replacement is better.
 type ExpertCalibrateSuggestion struct {
 	Severity string `json:"severity"`
 	Quote    string `json:"quote"`
+	Replace  string `json:"replace"`
 	Issue    string `json:"issue"`
 	Fix      string `json:"fix"`
 }
@@ -92,18 +98,30 @@ type ExpertCalibrateOutput struct {
 // Nil disables the endpoint (503 after authentication).
 type ExpertCalibrateFunc func(ctx context.Context, systemPrompt, userPrompt string) (content, model string, usage llm.Usage, err error)
 
-// expertCalibrateSystemPrompt steers the model toward compact, concrete,
-// quotable zh-TW review notes and a strict JSON object. The parser tolerates
+// expertCalibrateSystemPrompt steers the model toward grounded, directly
+// applicable zh-TW review notes and a strict JSON object. The host may give
+// the model read-only TOS lookup tools (cards, skills, stages, enemy skills,
+// terms); the prompt tells it to verify facts with them first instead of
+// guessing, and forbids placeholder text in Replace: a suggestion the editor
+// cannot apply verbatim is worse than no suggestion. The parser tolerates
 // noise around the object anyway, but the prompt asks for none.
-const expertCalibrateSystemPrompt = `你是神魔之塔的資深攻略編輯，負責校準已認證達人撰寫的專欄文章。請逐項檢查：
-1. 卡片、敵技與機制名稱是否有事實錯誤（依你的遊戲知識謹慎判斷；不確定就不要指稱錯誤）。
+const expertCalibrateSystemPrompt = `你是神魔之塔的資深攻略編輯，負責校準已認證達人撰寫的專欄文章。
+如果提供了神魔之塔資料庫查詢工具（mcp_ 開頭的 tos_ 工具），核對卡片、技能、敵技、關卡或機制前先用工具查證，不要憑記憶斷定；查不到或工具結果不確定時，不要寫成斷言，寧可略過該點。
+
+請逐項檢查：
+1. 事實錯誤：卡片、敵技與機制名稱、效果、數值是否與查到的資料一致。
 2. 機制解說是否正確、是否有會誤導玩家的說法。
-3. 結構與可讀性（缺乏段落、重點被埋沒）。
-4. 是否缺漏重要資訊（替換方案、注意事項）。
-只提出具體、可改進的問題；quote 必須是原文的實際片段；每個問題都要附上 fix（建議改法）。
-輸出務求精簡：summary 不超過 500 字；suggestions 最多 6 筆；quote 不超過 120 字、issue 不超過 200 字、fix 不超過 300 字。
-先在心中整理重點，但只輸出嚴格 JSON，格式為：
-{"summary":"整體評語","suggestions":[{"severity":"high|medium|low","quote":"原文片段","issue":"問題","fix":"建議改法"}]}
+3. 結構與可讀性（缺乏段落、重點被埋沒、語意不清）。
+4. 是否缺漏重要資訊（替換方案、注意事項、機制說明）。
+
+只提出具體、可改進的問題；每筆建議都必須能一鍵套用：
+- quote 必須是原文的實際片段，逐字照抄（不可改寫、不可加刪節號），且能在正文中明確定位。
+- replace 是直接取代 quote 的最終定稿文字，會原樣寫回文章（沿用原文的 Markdown 格式與語氣）。必須是可發布的完整內容：禁止「……」「…」「（略）」「XX」「（自行補充）」等任何佔位符，也不要把建議寫成「補上…」「改為…」的指令句，直接寫出改好的文字。
+- issue 是問題是什麼（一句話）；fix 是為什麼這樣改（一句話說明理由，不是重複 replace）。
+若無法寫出可直接取代的定稿文字，就不要列這一筆。
+輸出務求精簡：summary 不超過 500 字；suggestions 最多 6 筆；quote 不超過 120 字、replace 不超過 1200 字、issue 不超過 200 字、fix 不超過 300 字。
+需要時先呼叫工具查證，最後只輸出嚴格 JSON，格式為：
+{"summary":"整體評語","suggestions":[{"severity":"high|medium|low","quote":"原文片段","replace":"取代後的定稿文字","issue":"問題","fix":"修改理由"}]}
 severity 只能是 high、medium 或 low；沒有問題時 suggestions 可以是空陣列。
 不要輸出 JSON 以外的任何文字，不要使用 markdown code fence。`
 
@@ -320,9 +338,10 @@ func shapeExpertSuggestions(in []ExpertCalibrateSuggestion) []ExpertCalibrateSug
 	for _, s := range in {
 		s.Severity = normalizeExpertSeverity(s.Severity)
 		s.Quote = clipRunes(strings.TrimSpace(s.Quote), expertCalibrateMaxQuoteRunes)
+		s.Replace = clipRunes(strings.TrimSpace(s.Replace), expertCalibrateMaxReplaceRunes)
 		s.Issue = clipRunes(strings.TrimSpace(s.Issue), expertCalibrateMaxIssueRunes)
 		s.Fix = clipRunes(strings.TrimSpace(s.Fix), expertCalibrateMaxFixRunes)
-		if s.Issue == "" && s.Fix == "" {
+		if s.Issue == "" && s.Fix == "" && s.Replace == "" {
 			continue
 		}
 		out = append(out, s)
