@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/Miku0139oao/go-agent/internal/config"
 	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/store"
+	"github.com/Miku0139oao/go-agent/internal/tools"
 )
 
 func TestExpertCalibrateModel(t *testing.T) {
@@ -114,12 +116,12 @@ func (f *fakeCalibrateProvider) snapshot() (calls int, reqs []llm.ChatRequest) {
 	return f.calls, append([]llm.ChatRequest(nil), f.reqs...)
 }
 
-func calibrateTestRuntime(t *testing.T, fp *fakeCalibrateProvider) *Runtime {
+func calibrateTestRuntime(t *testing.T, p llm.Provider) *Runtime {
 	t.Helper()
 	return &Runtime{
 		Cfg:      &config.Config{Provider: "fake-provider", Model: "main-model"},
 		Env:      config.NewEnvResolverWithProc(nil, func(string) (string, bool) { return "", false }),
-		Provider: fp,
+		Provider: p,
 	}
 }
 
@@ -188,5 +190,195 @@ func TestExpertCalibrateLLMRespectsSpendBudget(t *testing.T) {
 	}
 	if calls, _ := fp.snapshot(); calls != 1 {
 		t.Fatalf("provider calls = %d, want 1 in warn mode", calls)
+	}
+}
+
+// fakeCalibrateTool is a scripted read-only lookup tool for the calibration
+// tool loop tests.
+type fakeCalibrateTool struct {
+	name     string
+	readOnly bool
+	out      string
+	err      error
+	calls    []string
+}
+
+func (f *fakeCalibrateTool) Name() string        { return f.name }
+func (f *fakeCalibrateTool) Description() string { return "lookup " + f.name }
+func (f *fakeCalibrateTool) ParametersSchema() map[string]any {
+	return map[string]any{"type": "object"}
+}
+func (f *fakeCalibrateTool) IsReadOnly() bool { return f.readOnly }
+func (f *fakeCalibrateTool) Execute(_ context.Context, args json.RawMessage) (string, error) {
+	f.calls = append(f.calls, string(args))
+	return f.out, f.err
+}
+
+func TestSelectCalibrateTools(t *testing.T) {
+	all := []tools.Tool{
+		&fakeCalibrateTool{name: "mcp_shop_tos_get_card", readOnly: true},
+		&fakeCalibrateTool{name: "mcp_shop_tos_enemy_skills", readOnly: true},
+		&fakeCalibrateTool{name: "mcp_shop_tos_render_image", readOnly: true}, // allow-listed? no
+		&fakeCalibrateTool{name: "mcp_shop_tos_get_card_mutating", readOnly: false},
+		&fakeCalibrateTool{name: "mcp_shop_tos_search", readOnly: false}, // unannotated counts as mutating
+	}
+	got := selectCalibrateTools(all, nil)
+	if len(got) != 2 || got[0].Name() != "mcp_shop_tos_enemy_skills" || got[1].Name() != "mcp_shop_tos_get_card" {
+		t.Fatalf("selected = %v", toolNames(got))
+	}
+	// tools.enabled narrows the set further when configured.
+	got = selectCalibrateTools(all, []string{"mcp_shop_tos_get_card", "mcp_shop_tos_render_image"})
+	if len(got) != 1 || got[0].Name() != "mcp_shop_tos_get_card" {
+		t.Fatalf("enabled-filtered = %v", toolNames(got))
+	}
+}
+
+func toolNames(ts []tools.Tool) []string {
+	out := make([]string, 0, len(ts))
+	for _, t := range ts {
+		out = append(out, t.Name())
+	}
+	return out
+}
+
+// scriptedCalibrateProvider answers each Stream call with the next step in its
+// script: optional text, tool calls, usage and an optional error.
+type scriptedCalibrateProvider struct {
+	mu    sync.Mutex
+	steps []calibrateStep
+	reqs  []llm.ChatRequest
+}
+
+type calibrateStep struct {
+	content   string
+	thinking  string
+	toolCalls []llm.ToolCall
+	usage     llm.Usage
+	err       error
+}
+
+func (s *scriptedCalibrateProvider) Name() string { return "fake" }
+
+func (s *scriptedCalibrateProvider) Stream(ctx context.Context, req llm.ChatRequest) (<-chan llm.StreamEvent, error) {
+	s.mu.Lock()
+	idx := len(s.reqs)
+	s.reqs = append(s.reqs, req)
+	s.mu.Unlock()
+	if idx >= len(s.steps) {
+		return nil, errors.New("script exhausted")
+	}
+	step := s.steps[idx]
+	if step.err != nil {
+		return nil, step.err
+	}
+	ch := make(chan llm.StreamEvent, 8)
+	if step.thinking != "" {
+		ch <- llm.StreamEvent{Type: llm.EventThinkingDelta, Text: step.thinking}
+	}
+	if step.content != "" {
+		ch <- llm.StreamEvent{Type: llm.EventTextDelta, Text: step.content}
+	}
+	for i := range step.toolCalls {
+		tc := step.toolCalls[i]
+		ch <- llm.StreamEvent{Type: llm.EventToolCallDone, ToolCall: &tc}
+	}
+	usage := step.usage
+	ch <- llm.StreamEvent{Type: llm.EventUsage, Usage: &usage}
+	ch <- llm.StreamEvent{Type: llm.EventDone}
+	close(ch)
+	return ch, nil
+}
+
+// TestExpertCalibrateLoopRunsLookupTools pins the tool-using calibration
+// loop: the model's tool call reaches the allow-listed lookup tool, the result
+// is fed back as a tool message, the next round answers, usage is summed and
+// tools not on the list are never executed.
+func TestExpertCalibrateLoopRunsLookupTools(t *testing.T) {
+	cardTool := &fakeCalibrateTool{name: "mcp_shop_tos_get_card", readOnly: true, out: "司波深雪：主動技…"}
+	imgTool := &fakeCalibrateTool{name: "mcp_shop_tos_render_image", readOnly: true, out: "nope"}
+	sp := &scriptedCalibrateProvider{steps: []calibrateStep{
+		{
+			thinking:  "先查卡片",
+			toolCalls: []llm.ToolCall{{ID: "c1", Name: "mcp_shop_tos_get_card", Arguments: `{"query":"司波深雪"}`}},
+			usage:     llm.Usage{InputTokens: 100, OutputTokens: 20},
+		},
+		{
+			content: `{"summary":"ok","suggestions":[]}`,
+			usage:   llm.Usage{InputTokens: 150, OutputTokens: 30},
+		},
+	}}
+	rt := calibrateTestRuntime(t, sp)
+	base := expertCalibrateChatRequest("m", "sys", "user")
+	base.Tools = []llm.ToolDef{{Name: cardTool.Name()}, {Name: imgTool.Name()}}
+	byName := map[string]tools.Tool{cardTool.Name(): cardTool, imgTool.Name(): imgTool}
+
+	content, model, usage, err := runExpertCalibrateLoop(context.Background(), rt, sp, "m", base, byName)
+	if err != nil {
+		t.Fatalf("loop: %v", err)
+	}
+	if content != `{"summary":"ok","suggestions":[]}` || model != "m" {
+		t.Fatalf("content = %q, model = %q", content, model)
+	}
+	if usage.InputTokens != 250 || usage.OutputTokens != 50 {
+		t.Fatalf("usage = %+v, want summed 250/50", usage)
+	}
+	if len(cardTool.calls) != 1 || cardTool.calls[0] != `{"query":"司波深雪"}` {
+		t.Fatalf("cardTool calls = %v", cardTool.calls)
+	}
+	if len(imgTool.calls) != 0 {
+		t.Fatalf("tool outside the request's defs was called: %v", imgTool.calls)
+	}
+	if len(sp.reqs) != 2 {
+		t.Fatalf("provider calls = %d, want 2", len(sp.reqs))
+	}
+	if len(sp.reqs[0].Tools) != 2 || len(sp.reqs[1].Tools) != 2 {
+		t.Fatalf("tools must stay attached across tool rounds: %+v / %+v", sp.reqs[0].Tools, sp.reqs[1].Tools)
+	}
+	msgs := sp.reqs[1].Messages
+	if len(msgs) != 3 {
+		t.Fatalf("second request messages = %d, want 3: %+v", len(msgs), msgs)
+	}
+	if msgs[1].Role != llm.RoleAssistant || len(msgs[1].ToolCalls) != 1 || msgs[1].ToolCalls[0].ID != "c1" || msgs[1].Reasoning != "先查卡片" {
+		t.Fatalf("assistant tool-call message = %+v", msgs[1])
+	}
+	if msgs[2].Role != llm.RoleTool || msgs[2].ToolCallID != "c1" || msgs[2].ToolName != "mcp_shop_tos_get_card" || msgs[2].Content != "司波深雪：主動技…" {
+		t.Fatalf("tool result message = %+v", msgs[2])
+	}
+}
+
+// TestExpertCalibrateLoopFallsBackWithoutTools pins that a relay rejecting the
+// tools field (HTTP 400) triggers one plain no-tool retry instead of a failed
+// calibration, and that a model still calling tools after the final round is
+// an error rather than a bogus answer.
+func TestExpertCalibrateLoopFallsBackWithoutTools(t *testing.T) {
+	tool := &fakeCalibrateTool{name: "mcp_shop_tos_get_card", readOnly: true, out: "x"}
+	sp := &scriptedCalibrateProvider{steps: []calibrateStep{
+		{err: &llm.HTTPStatusError{StatusCode: 400, Status: "400 Bad Request"}},
+		{content: `{"summary":"ok","suggestions":[]}`, usage: llm.Usage{InputTokens: 10, OutputTokens: 5}},
+	}}
+	rt := calibrateTestRuntime(t, sp)
+	base := expertCalibrateChatRequest("m", "sys", "user")
+	base.Tools = []llm.ToolDef{{Name: tool.Name()}}
+	byName := map[string]tools.Tool{tool.Name(): tool}
+
+	content, _, _, err := runExpertCalibrateLoop(context.Background(), rt, sp, "m", base, byName)
+	if err != nil {
+		t.Fatalf("fallback loop: %v", err)
+	}
+	if content != `{"summary":"ok","suggestions":[]}` {
+		t.Fatalf("content = %q", content)
+	}
+	if len(sp.reqs) != 2 || len(sp.reqs[0].Tools) != 1 || len(sp.reqs[1].Tools) != 0 {
+		t.Fatalf("requests = %d, tools = %d then %d (want 1 then 0)", len(sp.reqs), len(sp.reqs[0].Tools), len(sp.reqs[1].Tools))
+	}
+	if len(tool.calls) != 0 {
+		t.Fatalf("tool called after fallback: %v", tool.calls)
+	}
+
+	// The final no-tool round answering with a tool call is a failure.
+	sp2 := &scriptedCalibrateProvider{steps: []calibrateStep{{err: &llm.HTTPStatusError{StatusCode: 422}}, {toolCalls: []llm.ToolCall{{ID: "c9", Name: tool.Name()}}}}}
+	sp2.steps[1].err = nil
+	if _, _, _, err := runExpertCalibrateLoop(context.Background(), rt, sp2, "m", base, byName); err == nil {
+		t.Fatal("tool call in the final no-tool round must error")
 	}
 }
