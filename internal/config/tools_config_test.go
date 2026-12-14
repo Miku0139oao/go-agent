@@ -202,3 +202,27 @@ func TestProtectedInstructionFileConfig(t *testing.T) {
 		t.Fatalf("extra patterns = %q", cfg2.Security.ProtectedInstructionExtraPatterns)
 	}
 }
+
+// TestToolsAllowList pins the global allow-list derived from
+// tools.enabled/tools.disabled: nil when nothing is enabled, otherwise the
+// enabled names minus disabled ones, sorted.
+func TestToolsAllowList(t *testing.T) {
+	var empty ToolsConfig
+	if got := empty.AllowList(); got != nil {
+		t.Fatalf("empty AllowList = %v, want nil", got)
+	}
+	cfg := ToolsConfig{
+		Enabled:  []string{"terminal", "send_media", "mcp_shop_tos_search", "read_file"},
+		Disabled: []string{"read_file"},
+	}
+	want := []string{"mcp_shop_tos_search", "send_media", "terminal"}
+	got := cfg.AllowList()
+	if len(got) != len(want) {
+		t.Fatalf("AllowList = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("AllowList = %v, want %v", got, want)
+		}
+	}
+}
