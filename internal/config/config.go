@@ -1185,6 +1185,9 @@ type MCPServeWebUIAuth struct {
 	// negative disables). Token-bearing checks are cached until 30 seconds
 	// before their expiry instead.
 	CacheSeconds int `yaml:"cache_seconds,omitempty"`
+	// RoleField is the JSON field carrying the account role (default "role").
+	// The admin debug endpoint (POST /api/admin/ask) requires "admin".
+	RoleField string `yaml:"role_field,omitempty"`
 }
 
 // MCPServeClient names the environment variable holding one caller's token.

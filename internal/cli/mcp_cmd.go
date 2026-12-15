@@ -186,6 +186,7 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 		Model:           rt.Cfg.Provider + "/" + rt.Cfg.Model,
 		WebUI:           settings.WebUI,
 		WebTools:        webUITools(rt),
+		AdminTools:      adminAskTools(rt),
 		MediaDir:        filepath.Join(rt.Paths.TmpDir, "mcp_media"),
 		Calibrate:       expertCalibrateLLM(rt),
 		// BaseContext is the SIGINT/SIGTERM context: when the process is asked
@@ -442,6 +443,9 @@ func validateGuestRuntime(rt *Runtime, settings mcpserve.Settings) error {
 // runner state.
 func mcpGuestTurn(rt *Runtime) mcpserve.TurnFunc {
 	return func(ctx context.Context, resumeID, externalChatID string, req mcpserve.TurnRequest) (*agent.TurnResult, error) {
+		if req.Ephemeral {
+			return runAdminEphemeralTurn(rt, ctx, req)
+		}
 		runner, err := rt.NewSessionRunner(ctx, RunnerOptions{
 			Source:         mcpserve.SessionSource,
 			ExternalChatID: externalChatID,
@@ -534,62 +538,133 @@ func webUITools(rt *Runtime) mcpserve.WebToolsFunc {
 			}
 			return out
 		}
-		if strings.TrimSpace(token) == "" {
-			// Anonymous visitors ride the profile's shared service connections.
-			// Their headers were fixed at connect time and cannot carry a
-			// per-visitor address; the session check (/api/session) still
-			// forwards the address upstream, so the account center's log is
-			// not stuck on loopback.
-			if rt.MCP == nil {
-				return nil, nil, nil
-			}
-			return filter(rt.MCP.Tools()), func() {}, nil
-		}
-		eager, lazy := rt.planMCP()
-		if len(lazy) > 0 {
-			// `mcp serve` refuses lazy servers at startup; keep the invariant
-			// here too, because a lazy server would bypass the per-visitor
-			// credential.
-			return nil, nil, errors.New("webui: lazy MCP servers cannot use a per-visitor credential")
-		}
-		// Only network transports can act on the visitor's credential. stdio
-		// servers know nothing about the visitor and would be a fresh child
-		// process per request, so they keep coming from the shared connection
-		// (their tool names are not overridden here).
-		conns := make([]agentmcp.ServerConfig, 0, len(eager))
-		for _, sc := range eager {
-			if !agentmcp.IsNetworkTransport(sc) {
-				continue
-			}
-			// Replace any operator-configured Authorization header, including a
-			// non-canonical spelling: two map entries would make Go's randomized
-			// iteration decide whether the visitor or the service token is sent.
-			headers := webVisitorServerHeaders(sc.Headers, token, clientIP)
-			sc.Headers = headers
-			conns = append(conns, sc)
-		}
-		if len(conns) == 0 {
-			// Fail closed: falling back to the shared service connections here
-			// would run a member's turn on the profile's credential, bypassing the
-			// site's per-user quotas and tool visibility.
-			return nil, nil, errors.New("webui: no network MCP servers can carry a per-visitor credential (stdio-only configuration)")
-		}
-		connectCtx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
-		defer cancel()
-		mgr := agentmcp.NewManager()
-		mgr.SetEnvResolver(rt.Env)
-		// Same media directory as the service manager, so image tool results on
-		// the member path become files + markers (and SSE image events) too.
-		mgr.SetMediaDir(filepath.Join(rt.Paths.TmpDir, "mcp_media"))
-		connectErrs := mgr.ConnectAll(connectCtx, conns)
-		connected := filter(mgr.Tools())
-		if len(connectErrs) > 0 && len(connected) == 0 {
-			// Nothing came up under the visitor's credential: surface it as an
-			// auth/tooling failure instead of quietly running on service-token
-			// tools. A partial failure keeps the servers that did connect.
-			_ = mgr.Close()
-			return nil, nil, errors.Join(connectErrs...)
-		}
-		return connected, func() { _ = mgr.Close() }, nil
+		return dialVisitorTools(rt, ctx, token, clientIP, filter, true, false)
 	}
+}
+
+// dialVisitorTools dials the profile's network MCP servers under the
+// visitor's short-lived credential and filters the resulting tools. When
+// allowService is true and token is empty it returns the profile's shared
+// service-connection tools instead (anonymous web UI visitors). Callers with
+// a stricter allow-list (the admin debug assistant) pass their own filter.
+// clearServerFilters drops the profile's mcp_servers include/exclude globs
+// for this dial only: the admin debug endpoint must see AdminOnly tools even
+// when include enumerates only the guest surface (its own filter is the
+// surface).
+func dialVisitorTools(rt *Runtime, ctx context.Context, token, clientIP string, filter func([]tools.Tool) []tools.Tool, allowService, clearServerFilters bool) ([]tools.Tool, func(), error) {
+	if rt.Cfg == nil {
+		return nil, nil, errors.New("webui: configuration is not loaded")
+	}
+	if strings.TrimSpace(token) == "" {
+		if !allowService {
+			return nil, nil, errors.New("webui: a per-user credential is required")
+		}
+		// Anonymous visitors ride the profile's shared service connections.
+		// Their headers were fixed at connect time and cannot carry a
+		// per-visitor address; the session check (/api/session) still
+		// forwards the address upstream, so the account center's log is
+		// not stuck on loopback.
+		if rt.MCP == nil {
+			return nil, nil, nil
+		}
+		return filter(rt.MCP.Tools()), func() {}, nil
+	}
+	eager, lazy := rt.planMCP()
+	if len(lazy) > 0 {
+		// `mcp serve` refuses lazy servers at startup; keep the invariant
+		// here too, because a lazy server would bypass the per-visitor
+		// credential.
+		return nil, nil, errors.New("webui: lazy MCP servers cannot use a per-visitor credential")
+	}
+	// Only network transports can act on the visitor's credential. stdio
+	// servers know nothing about the visitor and would be a fresh child
+	// process per request, so they keep coming from the shared connection
+	// (their tool names are not overridden here).
+	conns := visitorMCPConns(eager, token, clientIP, clearServerFilters)
+	if len(conns) == 0 {
+		// Fail closed: falling back to the shared service connections here
+		// would run a member's turn on the profile's credential, bypassing the
+		// site's per-user quotas and tool visibility.
+		return nil, nil, errors.New("webui: no network MCP servers can carry a per-visitor credential (stdio-only configuration)")
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, mcpConnectTimeout)
+	defer cancel()
+	mgr := agentmcp.NewManager()
+	mgr.SetEnvResolver(rt.Env)
+	// Same media directory as the service manager, so image tool results on
+	// the member path become files + markers (and SSE image events) too.
+	mgr.SetMediaDir(filepath.Join(rt.Paths.TmpDir, "mcp_media"))
+	connectErrs := mgr.ConnectAll(connectCtx, conns)
+	connected := filter(mgr.Tools())
+	if len(connectErrs) > 0 && len(connected) == 0 {
+		// Nothing came up under the visitor's credential: surface it as an
+		// auth/tooling failure instead of quietly running on service-token
+		// tools. A partial failure keeps the servers that did connect.
+		_ = mgr.Close()
+		return nil, nil, errors.Join(connectErrs...)
+	}
+	return connected, func() { _ = mgr.Close() }, nil
+}
+
+// visitorMCPConns adapts the profile's planned servers for a visitor-bound
+// dial: network transports only, with the visitor credential substituted.
+// clearServerFilters drops the profile's include/exclude globs for this dial
+// only; an empty Include allows every tool the credential can see, and
+// adminAskTools' read-only tos_admin_* filter is then the real surface.
+func visitorMCPConns(eager []agentmcp.ServerConfig, token, clientIP string, clearServerFilters bool) []agentmcp.ServerConfig {
+	conns := make([]agentmcp.ServerConfig, 0, len(eager))
+	for _, sc := range eager {
+		if !agentmcp.IsNetworkTransport(sc) {
+			continue
+		}
+		if clearServerFilters {
+			sc.Include = nil
+			sc.Exclude = nil
+		}
+		// Replace any operator-configured Authorization header, including a
+		// non-canonical spelling: two map entries would make Go's randomized
+		// iteration decide whether the visitor or the service token is sent.
+		sc.Headers = webVisitorServerHeaders(sc.Headers, token, clientIP)
+		conns = append(conns, sc)
+	}
+	return conns
+}
+
+// adminAskTools returns the read-only admin debug tools for the admin debug
+// assistant: only tools whose MCP name carries the tos_admin_ family and
+// declare readOnlyHint, dialed with the admin's own short-lived credential.
+// The profile's tools.enabled list and mcp_servers include globs do not need
+// to name them: upstream visibility is what grants them (AdminOnly tools are
+// visible only to admin tokens), so a non-admin credential can never see them
+// here.
+func adminAskTools(rt *Runtime) mcpserve.WebToolsFunc {
+	return func(ctx context.Context, token, clientIP string) ([]tools.Tool, func(), error) {
+		filter := func(in []tools.Tool) []tools.Tool {
+			out := make([]tools.Tool, 0, 8)
+			for _, t := range in {
+				if t != nil && isAdminDebugToolName(t.Name()) && tools.IsReadOnly(t) {
+					out = append(out, t)
+				}
+			}
+			return out
+		}
+		set, closeFn, err := dialVisitorTools(rt, ctx, strings.TrimSpace(token), clientIP, filter, false, true)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(set) == 0 {
+			if closeFn != nil {
+				closeFn()
+			}
+			return nil, nil, errors.New("webui: the admin credential advertised no tos_admin_* read-only tools")
+		}
+		return set, closeFn, nil
+	}
+}
+
+// isAdminDebugToolName reports whether an MCP tool name belongs to the admin
+// debug family (tos_admin_*), tolerating the mcp_<server>_ prefix the agent
+// MCP manager adds.
+func isAdminDebugToolName(name string) bool {
+	return strings.Contains(strings.TrimSpace(name), "tos_admin_")
 }

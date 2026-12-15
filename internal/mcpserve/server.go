@@ -65,6 +65,23 @@ type TurnRequest struct {
 	// The web UI supplies decoded uploads; the agent persists only a short
 	// "[attached image: …]" marker, never the bytes.
 	Images []llm.ImagePart
+	// Ephemeral marks a turn that must not persist anything: the admin debug
+	// endpoint runs each request against a per-request in-memory store and
+	// never creates a conversation or transcript on disk.
+	Ephemeral bool
+	// History carries browser-held prior messages for an ephemeral turn,
+	// oldest first. The final user message travels in Message.
+	History []TurnHistoryMessage
+	// SoulOverride, when non-empty, replaces the profile soul prompt for this
+	// turn with a minimal system prompt (soul + runtime context).
+	SoulOverride string
+}
+
+// TurnHistoryMessage is one browser-held message replayed into an ephemeral
+// turn (the admin debug assistant keeps the conversation in the browser).
+type TurnHistoryMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
 }
 
 // TurnFunc runs one guest turn. resumeID is empty for a fresh conversation;
@@ -98,6 +115,10 @@ type Deps struct {
 	// WebTools supplies the allow-listed tools for the browser page. Required
 	// when WebUI.Enabled.
 	WebTools WebToolsFunc
+	// AdminTools supplies the admin debug assistant's read-only tools using
+	// the admin's own short-lived MCP credential. When nil, POST
+	// /api/admin/ask fails closed instead of falling back to WebTools.
+	AdminTools WebToolsFunc
 	// MediaDir is where MCP tool-result images are saved (the profile's
 	// tmp/mcp_media). The web UI reads images back from here to show them to
 	// the visitor; empty disables image delivery.
@@ -154,6 +175,9 @@ type Server struct {
 	// low-volume abuse brake for a write path that fans out to the site's
 	// internal sink. Nil when the web UI is disabled.
 	webFeedbackGate *hourGate
+	// webAdminAskGate is the per-admin hourly turn gate on /api/admin/ask
+	// (60 turns/hour/admin). Nil when the web UI is disabled.
+	webAdminAskGate *hourGate
 	// webTurns holds the server-held chat turns behind /api/ask plus their
 	// resume and cancel endpoints. Nil when the web UI is disabled.
 	webTurns *webTurnRegistry
@@ -222,6 +246,7 @@ func New(d Deps) (*Server, error) {
 		srv.webCheckSlots = make(chan struct{}, webCheckConcurrency)
 		srv.webAskSlots = make(chan struct{}, webAskParseConcurrency)
 		srv.webFeedbackGate = newHourGate(webFeedbackPerIPPerHour)
+		srv.webAdminAskGate = newHourGate(webAdminAskPerHour)
 		srv.webTurns = newWebTurnRegistry(d.Now)
 	}
 	return srv, nil

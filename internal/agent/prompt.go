@@ -72,6 +72,11 @@ type PromptInputs struct {
 	// SoulPath optionally points at a custom SOUL.md. Missing files fall back
 	// to DefaultSoulPrompt.
 	SoulPath string
+	// SoulOverride, when non-empty, replaces the loaded soul prompt entirely
+	// and builds a minimal system prompt (soul + runtime context only). Used
+	// by ephemeral admin turns that must not inherit profile memory, skills or
+	// project instructions.
+	SoulOverride string
 	// WorkingDir is the workspace root used for AGENTS.md and runtime context.
 	WorkingDir string
 	// Memory provides the frozen snapshot injected into the prompt.
@@ -91,6 +96,15 @@ type PromptInputs struct {
 //
 // Layout: soul → memory snapshot → skills index → runtime context → AGENTS.md.
 func BuildSystemPrompt(in PromptInputs) (string, error) {
+	if override := strings.TrimSpace(in.SoulOverride); override != "" {
+		sections := make([]string, 0, 2)
+		for _, s := range []string{override, runtimeContext(in.WorkingDir)} {
+			if strings.TrimSpace(s) != "" {
+				sections = append(sections, s)
+			}
+		}
+		return strings.Join(sections, "\n\n"), nil
+	}
 	soul, err := loadSoul(in.SoulPath)
 	if err != nil {
 		return "", err

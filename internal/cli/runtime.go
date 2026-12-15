@@ -1331,7 +1331,15 @@ func (rt *Runtime) recordSkillUse(name string) {
 // added to the runtime-wide extras (MCP, cron); a session may pass additional
 // tools such as per-connection MCP servers from an ACP client.
 func (rt *Runtime) BuildRegistry(workDir string, provider llm.Provider, model string, guard *tools.CommandGuard, excludeSessionID func() string, extra []tools.Tool, allowedTools []string, allowDangerous bool, replaceMCPTools bool) (*tools.Registry, *tools.ProcessManager, *agent.AsyncAgentManager, error) {
-	cfg := rt.Cfg
+	return rt.buildRegistryWithConfig(rt.Cfg, workDir, provider, model, guard, excludeSessionID, extra, allowedTools, allowDangerous, replaceMCPTools)
+}
+
+// buildRegistryWithConfig is BuildRegistry against an explicit config, so a
+// session-scoped config override (ephemeral admin turns) never mutates rt.Cfg.
+func (rt *Runtime) buildRegistryWithConfig(cfg *config.Config, workDir string, provider llm.Provider, model string, guard *tools.CommandGuard, excludeSessionID func() string, extra []tools.Tool, allowedTools []string, allowDangerous bool, replaceMCPTools bool) (*tools.Registry, *tools.ProcessManager, *agent.AsyncAgentManager, error) {
+	if cfg == nil {
+		cfg = rt.Cfg
+	}
 	workDir = strings.TrimSpace(workDir)
 	if workDir == "" {
 		workDir = rt.WorkDir
@@ -1562,6 +1570,22 @@ type RunnerOptions struct {
 	// DeferPersist mints the session id now but stores the row only on the
 	// first turn; ACP uses it so session/new probes leave no empty rows.
 	DeferPersist bool
+	// StoreOverride replaces rt.Store for this session. Ephemeral admin turns
+	// pass a per-request in-memory store so no transcript reaches disk.
+	StoreOverride *store.Store
+	// ConfigOverride replaces rt.Cfg for this session's registry and
+	// iteration cap (nil keeps rt.Cfg). The shared runtime config is never
+	// mutated.
+	ConfigOverride *config.Config
+	// SoulOverride replaces the profile soul prompt for this session with a
+	// minimal system prompt (soul + runtime context).
+	SoulOverride string
+	// DisableToolOutputSpill keeps tool output in memory instead of writing
+	// oversized results under Paths.TmpDir (ephemeral admin turns).
+	DisableToolOutputSpill bool
+	// DisableTitleGeneration skips the auxiliary title-model call for this
+	// session (ephemeral admin turns must not bill background model calls).
+	DisableTitleGeneration bool
 }
 
 // NewSessionRunner opens a new (or resumed) session wired with the full tool
@@ -1570,6 +1594,14 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 	guard := opts.Guard
 	if guard == nil {
 		guard = rt.ApprovalGuard("")
+	}
+	runStore := rt.Store
+	if opts.StoreOverride != nil {
+		runStore = opts.StoreOverride
+	}
+	baseCfg := rt.Cfg
+	if opts.ConfigOverride != nil {
+		baseCfg = opts.ConfigOverride
 	}
 	workDir := strings.TrimSpace(opts.WorkDir)
 	if workDir == "" {
@@ -1591,7 +1623,7 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 	provider := rt.Provider
 	model := rt.Cfg.Model
 	if resumeID := strings.TrimSpace(opts.ResumeID); resumeID != "" {
-		if sess, err := rt.Store.GetSession(ctx, resumeID); err == nil {
+		if sess, err := runStore.GetSession(ctx, resumeID); err == nil {
 			kind := firstNonEmpty(sess.Provider, rt.Cfg.Provider)
 			model = firstNonEmpty(sess.Model, model)
 			if !strings.EqualFold(kind, rt.Cfg.Provider) {
@@ -1637,28 +1669,36 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		}
 	}
 
-	registry, pm, agentJobs, err := rt.BuildRegistry(workDir, provider, model, guard, excludeSessionID, extra, allowedTools, allowDangerous, opts.ReplaceMCPTools)
+	registry, pm, agentJobs, err := rt.buildRegistryWithConfig(baseCfg, workDir, provider, model, guard, excludeSessionID, extra, allowedTools, allowDangerous, opts.ReplaceMCPTools)
 	if err != nil {
 		return nil, err
 	}
 
+	titleProvider := rt.TitleProvider
+	titleModel := rt.TitleModel
+	if opts.DisableTitleGeneration {
+		titleProvider = nil
+		titleModel = ""
+	}
 	runner, err := agent.NewSessionRunner(ctx, agent.RunnerConfig{
-		Config:              cfgForRunner(rt.Cfg, opts.MaxIterations),
-		Paths:               rt.Paths,
-		Store:               rt.Store,
-		Memory:              rt.Memory,
-		SkillsLoader:        rt.SkillsLoader,
-		SkillsManager:       rt.SkillsManager,
-		ReviewMemory:        rt.ReviewMemoryWriter(),
-		ReviewSkillsManager: rt.ReviewSkillsManager(),
-		Provider:            provider,
-		SummaryProvider:     rt.SummaryProvider,
-		Hooks:               rt.Hooks,
+		Config:                 cfgForRunner(baseCfg, opts.MaxIterations),
+		Paths:                  rt.Paths,
+		Store:                  runStore,
+		Memory:                 rt.Memory,
+		SkillsLoader:           rt.SkillsLoader,
+		SkillsManager:          rt.SkillsManager,
+		ReviewMemory:           rt.ReviewMemoryWriter(),
+		ReviewSkillsManager:    rt.ReviewSkillsManager(),
+		Provider:               provider,
+		SummaryProvider:        rt.SummaryProvider,
+		Hooks:                  rt.Hooks,
+		SoulOverride:           opts.SoulOverride,
+		DisableToolOutputSpill: opts.DisableToolOutputSpill,
 
 		CompressionProvider: rt.CompressionProvider,
 		CompressionModel:    rt.CompressionModel,
-		TitleProvider:       rt.TitleProvider,
-		TitleModel:          rt.TitleModel,
+		TitleProvider:       titleProvider,
+		TitleModel:          titleModel,
 		ReviewProvider:      rt.ReviewProvider,
 		ReviewModel:         rt.ReviewModel,
 		Registry:            registry,

@@ -138,6 +138,9 @@ type webSession struct {
 	LoggedIn bool
 	// Name is the display name from the session check; never persisted.
 	Name string
+	// Role is the account role from the session check ("admin"/"user"),
+	// checked by the admin debug endpoint. Never persisted or returned.
+	Role string
 	// UserID is the site's raw user id from the session check, used only to
 	// attribute feedback forwarded to the site's internal sink. Never
 	// persisted, logged, or returned to the browser.
@@ -167,6 +170,7 @@ func (s *Server) mountWebUI(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/conversations/{id}", s.handleWebConversationUpdate)
 	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleWebConversationDelete)
 	mux.HandleFunc("POST /api/feedback", s.handleWebFeedback)
+	mux.HandleFunc("POST "+WebAdminAskPath, s.handleWebAdminAsk)
 }
 
 // webRequestIP resolves the visitor address the trusted front proxy reported.
@@ -419,7 +423,7 @@ func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
 		if e.denied {
 			return webSession{}, nil
 		}
-		return webSession{Guest: webMemberPrefix + hashID(e.id), LoggedIn: true, Name: e.name, UserID: e.id, Plan: e.plan, ChatDailyQuota: e.chatDailyQuota, MCPToken: e.token}, nil
+		return webSession{Guest: webMemberPrefix + hashID(e.id), LoggedIn: true, Name: e.name, Role: e.role, UserID: e.id, Plan: e.plan, ChatDailyQuota: e.chatDailyQuota, MCPToken: e.token}, nil
 	}
 	// Bound outbound checks globally: a flood of invalid or rotated session
 	// cookies must not turn this API into an unbounded amplifier for the site's
@@ -491,6 +495,11 @@ func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
 	if auth.NameField != "" {
 		name = jsonFieldString(body, auth.NameField)
 	}
+	roleField := strings.TrimSpace(auth.RoleField)
+	if roleField == "" {
+		roleField = "role"
+	}
+	role := strings.ToLower(jsonFieldString(body, roleField))
 	// The admin-console contract extends the session response with the plan
 	// label and the per-user daily chat quota (0 = use this service's default,
 	// negative = unlimited). Both are optional: sites that do not send them
@@ -516,8 +525,8 @@ func (s *Server) identifyWeb(r *http.Request) (webSession, error) {
 			}
 		}
 	}
-	s.webAuthCacheStore(cacheKey, webAuthEntry{id: id, name: name, plan: plan, chatDailyQuota: quota, token: token}, s.webAuthTTL(auth, token, expiry))
-	return webSession{Guest: webMemberPrefix + hashID(id), LoggedIn: true, Name: name, UserID: id, Plan: plan, ChatDailyQuota: quota, MCPToken: token}, nil
+	s.webAuthCacheStore(cacheKey, webAuthEntry{id: id, name: name, role: role, plan: plan, chatDailyQuota: quota, token: token}, s.webAuthTTL(auth, token, expiry))
+	return webSession{Guest: webMemberPrefix + hashID(id), LoggedIn: true, Name: name, Role: role, UserID: id, Plan: plan, ChatDailyQuota: quota, MCPToken: token}, nil
 }
 
 // webAuthTTL decides how long one successful check is reused. Identity-only
@@ -544,6 +553,7 @@ func (s *Server) webAuthTTL(auth WebUIAuthSettings, token string, expiry time.Ti
 
 type webAuthEntry struct {
 	id, name string
+	role     string
 	token    string
 	// plan and chatDailyQuota carry the site's per-user quota contract
 	// through the identity cache so cached turns see the same limits.
@@ -723,20 +733,17 @@ func selectedCookieHeader(r *http.Request, names []string) string {
 	return strings.Join(parts, "; ")
 }
 
-// resolveWebSession applies the login policy shared by every API handler. It
-// returns ok=false after writing an error response when the visitor may not
-// proceed.
-func (s *Server) resolveWebSession(w http.ResponseWriter, r *http.Request) (webSession, bool) {
-	anonID := s.ensureWebGuest(w, r)
-	// Charge an anti-amplification gate before the outbound identity check. It
-	// is keyed by the browser's anonymous cookie, not the site session, so a
-	// flood of invalid or rotated session cookies cannot force one check_url
-	// request per call. The per-identity limiter still applies after the member
-	// is resolved, on a separate bucket.
+// allowWebCheck charges the anti-amplification gate before the outbound
+// identity check. It is keyed by the browser's anonymous cookie, not the site
+// session, so a flood of invalid or rotated session cookies cannot force one
+// check_url request per call. The per-identity limiter still applies after the
+// member is resolved, on a separate bucket. It returns false after writing a
+// 429 response when the caller must stop.
+func (s *Server) allowWebCheck(w http.ResponseWriter, r *http.Request, anonID string) bool {
 	preID := Identity{Client: webCheckClient, Guest: webAnonymousPrefix + anonID}
 	if ok, retry := s.limiter.allow(preID, s.now(), s.deps.Limits.PerGuestPerMinute); !ok {
 		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
-		return webSession{}, false
+		return false
 	}
 	// The cookie key above resets whenever the visitor's browser drops its
 	// anonymous cookie, so charge the same gate per address too: without this,
@@ -749,11 +756,22 @@ func (s *Server) resolveWebSession(w http.ResponseWriter, r *http.Request) (webS
 			ipID := Identity{Client: webCheckClient + "-ip", Guest: webIPQuotaKey(ip)}
 			if ok, retry := s.limiter.allow(ipID, s.now(), limit); !ok {
 				writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
-				return webSession{}, false
+				return false
 			}
 		} else {
 			s.noteWebIPUnknown(r)
 		}
+	}
+	return true
+}
+
+// resolveWebSession applies the login policy shared by every API handler. It
+// returns ok=false after writing an error response when the visitor may not
+// proceed.
+func (s *Server) resolveWebSession(w http.ResponseWriter, r *http.Request) (webSession, bool) {
+	anonID := s.ensureWebGuest(w, r)
+	if !s.allowWebCheck(w, r, anonID) {
+		return webSession{}, false
 	}
 	sess, err := s.identifyWeb(r)
 	if err != nil {
