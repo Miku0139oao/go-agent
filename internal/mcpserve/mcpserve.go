@@ -130,6 +130,9 @@ type WebUIAuthSettings struct {
 	UserIDField   string
 	NameField     string
 	MCPTokenField string
+	// RoleField names the JSON field carrying the account role (default
+	// "role"). The admin debug endpoint requires "admin".
+	RoleField string
 	// ExpiryField names the JSON field carrying the MCP token's RFC 3339
 	// expiry; it bounds the identity cache for token-bearing checks.
 	ExpiryField string
@@ -204,6 +207,10 @@ func SettingsFrom(c config.MCPServeConfig) Settings {
 	if userIDField == "" {
 		userIDField = "user_id"
 	}
+	roleField := strings.TrimSpace(auth.RoleField)
+	if roleField == "" {
+		roleField = "role"
+	}
 	mcpTokenField := strings.TrimSpace(auth.MCPTokenField)
 	switch mcpTokenField {
 	case "":
@@ -256,6 +263,7 @@ func SettingsFrom(c config.MCPServeConfig) Settings {
 			Cookies:       cookies,
 			UserIDField:   userIDField,
 			NameField:     strings.TrimSpace(auth.NameField),
+			RoleField:     roleField,
 			MCPTokenField: mcpTokenField,
 			ExpiryField:   expiryField,
 			Cache:         cache,

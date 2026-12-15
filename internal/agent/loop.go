@@ -126,6 +126,10 @@ type RunnerConfig struct {
 	// speculatively (health probes, IDE tabs) avoid accumulating empty
 	// session rows this way.
 	DeferPersist bool
+	// SoulOverride, when non-empty, replaces the profile soul prompt with a
+	// minimal system prompt (soul + runtime context). Ephemeral admin turns
+	// use it so they never inherit profile memory, skills or project files.
+	SoulOverride string
 	// AgentJobs, when non-nil, exposes background subagent jobs (agent_manage
 	// and the /agents view) for this session's registry.
 	AgentJobs *AsyncAgentManager
@@ -345,6 +349,7 @@ func NewSessionRunner(ctx context.Context, cfg RunnerConfig, resumeSessionID str
 
 	prompt, err := BuildSystemPrompt(PromptInputs{
 		SoulPath:        cfg.Paths.SoulFile,
+		SoulOverride:    cfg.SoulOverride,
 		WorkingDir:      cfg.WorkingDir,
 		Memory:          cfg.Memory,
 		Skills:          cfg.SkillsLoader,
