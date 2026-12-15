@@ -1580,6 +1580,9 @@ type RunnerOptions struct {
 	// SoulOverride replaces the profile soul prompt for this session with a
 	// minimal system prompt (soul + runtime context).
 	SoulOverride string
+	// DisableToolOutputSpill keeps tool output in memory instead of writing
+	// oversized results under Paths.TmpDir (ephemeral admin turns).
+	DisableToolOutputSpill bool
 }
 
 // NewSessionRunner opens a new (or resumed) session wired with the full tool
@@ -1669,18 +1672,19 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 	}
 
 	runner, err := agent.NewSessionRunner(ctx, agent.RunnerConfig{
-		Config:              cfgForRunner(baseCfg, opts.MaxIterations),
-		Paths:               rt.Paths,
-		Store:               runStore,
-		Memory:              rt.Memory,
-		SkillsLoader:        rt.SkillsLoader,
-		SkillsManager:       rt.SkillsManager,
-		ReviewMemory:        rt.ReviewMemoryWriter(),
-		ReviewSkillsManager: rt.ReviewSkillsManager(),
-		Provider:            provider,
-		SummaryProvider:     rt.SummaryProvider,
-		Hooks:               rt.Hooks,
-		SoulOverride:        opts.SoulOverride,
+		Config:                 cfgForRunner(baseCfg, opts.MaxIterations),
+		Paths:                  rt.Paths,
+		Store:                  runStore,
+		Memory:                 rt.Memory,
+		SkillsLoader:           rt.SkillsLoader,
+		SkillsManager:          rt.SkillsManager,
+		ReviewMemory:           rt.ReviewMemoryWriter(),
+		ReviewSkillsManager:    rt.ReviewSkillsManager(),
+		Provider:               provider,
+		SummaryProvider:        rt.SummaryProvider,
+		Hooks:                  rt.Hooks,
+		SoulOverride:           opts.SoulOverride,
+		DisableToolOutputSpill: opts.DisableToolOutputSpill,
 
 		CompressionProvider: rt.CompressionProvider,
 		CompressionModel:    rt.CompressionModel,

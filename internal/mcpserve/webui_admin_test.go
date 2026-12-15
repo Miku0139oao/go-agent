@@ -67,7 +67,9 @@ func newAdminAskEnv(t *testing.T, checkURL string, auditURL, auditToken string, 
 				Cache:         time.Minute,
 			},
 		}
-		d.WebTools = staticWebTools(&fakeWebTool{name: "mcp_shop_tos_admin_health"})
+		toolsFn := staticWebTools(&fakeWebTool{name: "mcp_shop_tos_admin_health"})
+		d.WebTools = toolsFn
+		d.AdminTools = toolsFn
 		if mutate != nil {
 			mutate(d)
 		}
@@ -79,6 +81,61 @@ func adminAskBody(messages ...map[string]string) map[string]any {
 		messages = []map[string]string{{"role": "user", "content": "hi"}}
 	}
 	return map[string]any{"messages": messages}
+}
+
+// TestWebAdminAskMissingAdminToolsFailsClosed pins the dependency contract:
+// without AdminTools the endpoint refuses instead of falling back to the
+// general WebTools surface (which may include non-admin or mutating tools).
+func TestWebAdminAskMissingAdminToolsFailsClosed(t *testing.T) {
+	check := adminCheckServer(t)
+	env := newAdminAskEnv(t, check.URL, "http://127.0.0.1:1", "", func(d *Deps) {
+		d.AdminTools = nil
+		d.WebTools = staticWebTools(&fakeWebTool{name: "mcp_shop_tos_admin_health"})
+	})
+	resp, body := webDo(t, http.DefaultClient, "POST", env.ts.URL+WebAdminAskPath, adminAskBody(), withCookie("tos_sess", "admin"))
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("missing AdminTools = %d %s, want 503", resp.StatusCode, body)
+	}
+	if got := decodeWebBody(t, body); got["code"] != "internal" {
+		t.Fatalf("missing AdminTools body = %v", got)
+	}
+	if len(env.turn.callsSnapshot()) != 0 {
+		t.Fatal("turn ran without AdminTools")
+	}
+}
+
+// TestWebAdminAskChargesPreIdentityGate pins that the admin endpoint runs the
+// shared pre-identity limiter before reaching /api/session, matching
+// resolveWebSession.
+func TestWebAdminAskChargesPreIdentityGate(t *testing.T) {
+	check := adminCheckServer(t)
+	env := newAdminAskEnv(t, check.URL, "http://127.0.0.1:1", "", func(d *Deps) {
+		d.Limits.PerGuestPerMinute = 1
+	})
+	env.turn.mu.Lock()
+	env.turn.fn = func(ctx context.Context, resumeID, ext string, req TurnRequest) (*agent.TurnResult, error) {
+		return &agent.TurnResult{FinalText: "ok"}, nil
+	}
+	env.turn.mu.Unlock()
+	guest := newWebGuestID()
+	mutate := func(r *http.Request) {
+		withCookie("tos_sess", "admin")(r)
+		withCookie(webGuestCookie, guest)(r)
+	}
+	resp, body := webDo(t, http.DefaultClient, "POST", env.ts.URL+WebAdminAskPath, adminAskBody(), mutate)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("first request = %d %s, want 200", resp.StatusCode, body)
+	}
+	resp, body = webDo(t, http.DefaultClient, "POST", env.ts.URL+WebAdminAskPath, adminAskBody(), mutate)
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second request = %d %s, want 429", resp.StatusCode, body)
+	}
+	if got := decodeWebBody(t, body); got["code"] != "rate_limited" {
+		t.Fatalf("pre-identity 429 body = %v", got)
+	}
+	if len(env.turn.callsSnapshot()) != 1 {
+		t.Fatalf("turns = %d, want 1 (pre-identity gate must stop before the turn)", len(env.turn.callsSnapshot()))
+	}
 }
 
 func TestWebAdminAskAuthAndRoles(t *testing.T) {

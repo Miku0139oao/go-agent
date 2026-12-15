@@ -116,8 +116,8 @@ type Deps struct {
 	// when WebUI.Enabled.
 	WebTools WebToolsFunc
 	// AdminTools supplies the admin debug assistant's read-only tools using
-	// the admin's own short-lived MCP credential. Optional: when nil the
-	// admin debug endpoint falls back to WebTools (tests and small hosts).
+	// the admin's own short-lived MCP credential. When nil, POST
+	// /api/admin/ask fails closed instead of falling back to WebTools.
 	AdminTools WebToolsFunc
 	// MediaDir is where MCP tool-result images are saved (the profile's
 	// tmp/mcp_media). The web UI reads images back from here to show them to

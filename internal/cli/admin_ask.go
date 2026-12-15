@@ -89,16 +89,17 @@ func runAdminEphemeralTurn(rt *Runtime, ctx context.Context, req mcpserve.TurnRe
 	cfgCopy.Memory.BackgroundReview = false
 
 	runner, err := rt.NewSessionRunner(ctx, RunnerOptions{
-		Source:          "admin-ask",
-		ExternalChatID:  sess.ExternalChatID,
-		ResumeID:        sess.ID,
-		MaxIterations:   req.MaxIterations,
-		ExtraTools:      req.ExtraTools,
-		ReplaceMCPTools: true,
-		AllowedTools:    allowed,
-		StoreOverride:   st,
-		ConfigOverride:  &cfgCopy,
-		SoulOverride:    req.SoulOverride,
+		Source:                 "admin-ask",
+		ExternalChatID:         sess.ExternalChatID,
+		ResumeID:               sess.ID,
+		MaxIterations:          req.MaxIterations,
+		ExtraTools:             req.ExtraTools,
+		ReplaceMCPTools:        true,
+		AllowedTools:           allowed,
+		StoreOverride:          st,
+		ConfigOverride:         &cfgCopy,
+		SoulOverride:           req.SoulOverride,
+		DisableToolOutputSpill: true,
 	})
 	if err != nil {
 		return nil, err

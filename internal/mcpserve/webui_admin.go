@@ -187,6 +187,12 @@ func (s *Server) handleWebAdminAsk(w http.ResponseWriter, r *http.Request) {
 	if !webPostAllowed(w, r) {
 		return
 	}
+	// The admin endpoint reaches the site's session check just like the other
+	// API handlers, so it must charge the same anti-amplification gate first.
+	anonID := s.ensureWebGuest(w, r)
+	if !s.allowWebCheck(w, r, anonID) {
+		return
+	}
 	sess, err := s.identifyWeb(r)
 	if err != nil {
 		s.logger.Printf("webui admin ask: %v", err)
@@ -236,29 +242,31 @@ func (s *Server) handleWebAdminAsk(w http.ResponseWriter, r *http.Request) {
 	}
 	userID, _ := strconv.ParseInt(strings.TrimSpace(sess.UserID), 10, 64)
 
-	// The admin's own short-lived MCP credential supplies the read-only tools
-	// (AdminOnly tools become visible upstream; no bypass authorization).
+	// The admin's own short-lived MCP credential supplies the read-only
+	// tos_admin_* tools (AdminOnly tools become visible upstream; no bypass
+	// authorization). Fail closed when AdminTools was not wired: falling back
+	// to the general WebTools would expose non-admin or mutating tools.
 	toolFn := s.deps.AdminTools
 	if toolFn == nil {
-		toolFn = s.deps.WebTools
+		s.logger.Printf("webui admin ask: AdminTools is not configured")
+		writeJSONError(w, http.StatusServiceUnavailable, errorPayload{Code: "internal", Message: "AI 除錯助手暫時無法使用，請稍後再試。"})
+		return
 	}
 	var (
 		toolSet    []tools.Tool
 		closeTools func()
 	)
-	if toolFn != nil {
-		var terr error
-		webIP, _ := s.webRequestIP(r)
-		toolSet, closeTools, terr = toolFn(r.Context(), sess.MCPToken, webIP)
-		if closeTools != nil {
-			defer closeTools()
-		}
-		if terr != nil {
-			s.logger.Printf("webui admin ask: tools: %v", terr)
-			s.webAuthForget(r)
-			writeJSONError(w, http.StatusBadGateway, errorPayload{Code: "auth_unavailable", Message: "工具憑證無法使用，請重新整理頁面後再試。"})
-			return
-		}
+	var terr error
+	webIP, _ := s.webRequestIP(r)
+	toolSet, closeTools, terr = toolFn(r.Context(), sess.MCPToken, webIP)
+	if closeTools != nil {
+		defer closeTools()
+	}
+	if terr != nil {
+		s.logger.Printf("webui admin ask: tools: %v", terr)
+		s.webAuthForget(r)
+		writeJSONError(w, http.StatusBadGateway, errorPayload{Code: "auth_unavailable", Message: "工具憑證無法使用，請重新整理頁面後再試。"})
+		return
 	}
 	toolSet = limitAdminAskTools(toolSet, webAdminAskMaxToolCalls)
 

@@ -733,20 +733,17 @@ func selectedCookieHeader(r *http.Request, names []string) string {
 	return strings.Join(parts, "; ")
 }
 
-// resolveWebSession applies the login policy shared by every API handler. It
-// returns ok=false after writing an error response when the visitor may not
-// proceed.
-func (s *Server) resolveWebSession(w http.ResponseWriter, r *http.Request) (webSession, bool) {
-	anonID := s.ensureWebGuest(w, r)
-	// Charge an anti-amplification gate before the outbound identity check. It
-	// is keyed by the browser's anonymous cookie, not the site session, so a
-	// flood of invalid or rotated session cookies cannot force one check_url
-	// request per call. The per-identity limiter still applies after the member
-	// is resolved, on a separate bucket.
+// allowWebCheck charges the anti-amplification gate before the outbound
+// identity check. It is keyed by the browser's anonymous cookie, not the site
+// session, so a flood of invalid or rotated session cookies cannot force one
+// check_url request per call. The per-identity limiter still applies after the
+// member is resolved, on a separate bucket. It returns false after writing a
+// 429 response when the caller must stop.
+func (s *Server) allowWebCheck(w http.ResponseWriter, r *http.Request, anonID string) bool {
 	preID := Identity{Client: webCheckClient, Guest: webAnonymousPrefix + anonID}
 	if ok, retry := s.limiter.allow(preID, s.now(), s.deps.Limits.PerGuestPerMinute); !ok {
 		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
-		return webSession{}, false
+		return false
 	}
 	// The cookie key above resets whenever the visitor's browser drops its
 	// anonymous cookie, so charge the same gate per address too: without this,
@@ -759,11 +756,22 @@ func (s *Server) resolveWebSession(w http.ResponseWriter, r *http.Request) (webS
 			ipID := Identity{Client: webCheckClient + "-ip", Guest: webIPQuotaKey(ip)}
 			if ok, retry := s.limiter.allow(ipID, s.now(), limit); !ok {
 				writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
-				return webSession{}, false
+				return false
 			}
 		} else {
 			s.noteWebIPUnknown(r)
 		}
+	}
+	return true
+}
+
+// resolveWebSession applies the login policy shared by every API handler. It
+// returns ok=false after writing an error response when the visitor may not
+// proceed.
+func (s *Server) resolveWebSession(w http.ResponseWriter, r *http.Request) (webSession, bool) {
+	anonID := s.ensureWebGuest(w, r)
+	if !s.allowWebCheck(w, r, anonID) {
+		return webSession{}, false
 	}
 	sess, err := s.identifyWeb(r)
 	if err != nil {
