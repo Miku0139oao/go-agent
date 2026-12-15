@@ -1583,6 +1583,9 @@ type RunnerOptions struct {
 	// DisableToolOutputSpill keeps tool output in memory instead of writing
 	// oversized results under Paths.TmpDir (ephemeral admin turns).
 	DisableToolOutputSpill bool
+	// DisableTitleGeneration skips the auxiliary title-model call for this
+	// session (ephemeral admin turns must not bill background model calls).
+	DisableTitleGeneration bool
 }
 
 // NewSessionRunner opens a new (or resumed) session wired with the full tool
@@ -1671,6 +1674,12 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		return nil, err
 	}
 
+	titleProvider := rt.TitleProvider
+	titleModel := rt.TitleModel
+	if opts.DisableTitleGeneration {
+		titleProvider = nil
+		titleModel = ""
+	}
 	runner, err := agent.NewSessionRunner(ctx, agent.RunnerConfig{
 		Config:                 cfgForRunner(baseCfg, opts.MaxIterations),
 		Paths:                  rt.Paths,
@@ -1688,8 +1697,8 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 
 		CompressionProvider: rt.CompressionProvider,
 		CompressionModel:    rt.CompressionModel,
-		TitleProvider:       rt.TitleProvider,
-		TitleModel:          rt.TitleModel,
+		TitleProvider:       titleProvider,
+		TitleModel:          titleModel,
 		ReviewProvider:      rt.ReviewProvider,
 		ReviewModel:         rt.ReviewModel,
 		Registry:            registry,

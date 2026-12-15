@@ -84,7 +84,8 @@ func runAdminEphemeralTurn(rt *Runtime, ctx context.Context, req mcpserve.TurnRe
 	}
 	cfgCopy := *rt.Cfg
 	cfgCopy.Tools.Enabled = append([]string(nil), allowed...)
-	// Ephemeral admin turns never spawn subagents or background reviewers.
+	// Ephemeral admin turns never spawn subagents, background reviewers or an
+	// auxiliary title model; the human's own profile keeps those settings.
 	cfgCopy.Subagent.MaxDepth = 0
 	cfgCopy.Memory.BackgroundReview = false
 
@@ -100,6 +101,7 @@ func runAdminEphemeralTurn(rt *Runtime, ctx context.Context, req mcpserve.TurnRe
 		ConfigOverride:         &cfgCopy,
 		SoulOverride:           req.SoulOverride,
 		DisableToolOutputSpill: true,
+		DisableTitleGeneration: true,
 	})
 	if err != nil {
 		return nil, err

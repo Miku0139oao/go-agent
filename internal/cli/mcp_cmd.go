@@ -547,10 +547,11 @@ func webUITools(rt *Runtime) mcpserve.WebToolsFunc {
 // allowService is true and token is empty it returns the profile's shared
 // service-connection tools instead (anonymous web UI visitors). Callers with
 // a stricter allow-list (the admin debug assistant) pass their own filter.
-// clearServerInclude drops the profile's mcp_servers include globs for this
-// dial only: the admin debug endpoint must see AdminOnly tools even when
-// include enumerates only the guest surface (its own filter is the surface).
-func dialVisitorTools(rt *Runtime, ctx context.Context, token, clientIP string, filter func([]tools.Tool) []tools.Tool, allowService, clearServerInclude bool) ([]tools.Tool, func(), error) {
+// clearServerFilters drops the profile's mcp_servers include/exclude globs
+// for this dial only: the admin debug endpoint must see AdminOnly tools even
+// when include enumerates only the guest surface (its own filter is the
+// surface).
+func dialVisitorTools(rt *Runtime, ctx context.Context, token, clientIP string, filter func([]tools.Tool) []tools.Tool, allowService, clearServerFilters bool) ([]tools.Tool, func(), error) {
 	if rt.Cfg == nil {
 		return nil, nil, errors.New("webui: configuration is not loaded")
 	}
@@ -579,7 +580,7 @@ func dialVisitorTools(rt *Runtime, ctx context.Context, token, clientIP string, 
 	// servers know nothing about the visitor and would be a fresh child
 	// process per request, so they keep coming from the shared connection
 	// (their tool names are not overridden here).
-	conns := visitorMCPConns(eager, token, clientIP, clearServerInclude)
+	conns := visitorMCPConns(eager, token, clientIP, clearServerFilters)
 	if len(conns) == 0 {
 		// Fail closed: falling back to the shared service connections here
 		// would run a member's turn on the profile's credential, bypassing the
@@ -607,17 +608,18 @@ func dialVisitorTools(rt *Runtime, ctx context.Context, token, clientIP string, 
 
 // visitorMCPConns adapts the profile's planned servers for a visitor-bound
 // dial: network transports only, with the visitor credential substituted.
-// clearServerInclude drops the profile's include globs for this dial only;
-// an empty Include allows every tool the credential can see, and
+// clearServerFilters drops the profile's include/exclude globs for this dial
+// only; an empty Include allows every tool the credential can see, and
 // adminAskTools' read-only tos_admin_* filter is then the real surface.
-func visitorMCPConns(eager []agentmcp.ServerConfig, token, clientIP string, clearServerInclude bool) []agentmcp.ServerConfig {
+func visitorMCPConns(eager []agentmcp.ServerConfig, token, clientIP string, clearServerFilters bool) []agentmcp.ServerConfig {
 	conns := make([]agentmcp.ServerConfig, 0, len(eager))
 	for _, sc := range eager {
 		if !agentmcp.IsNetworkTransport(sc) {
 			continue
 		}
-		if clearServerInclude {
+		if clearServerFilters {
 			sc.Include = nil
+			sc.Exclude = nil
 		}
 		// Replace any operator-configured Authorization header, including a
 		// non-canonical spelling: two map entries would make Go's randomized

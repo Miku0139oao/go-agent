@@ -74,6 +74,9 @@ func TestRunAdminEphemeralTurnReplaysHistoryAndTools(t *testing.T) {
 		},
 	}}
 	rt := adminTurnTestRuntime(t, sp)
+	titleProv := &scriptedCalibrateProvider{steps: []calibrateStep{{content: "不應呼叫的標題"}}}
+	rt.TitleProvider = titleProv
+	rt.TitleModel = "fake-model"
 
 	var events []agent.Event
 	sink := func(ev agent.Event) { events = append(events, ev) }
@@ -150,6 +153,9 @@ func TestRunAdminEphemeralTurnReplaysHistoryAndTools(t *testing.T) {
 	}
 	if !gotDelta {
 		t.Fatalf("no text delta reached the sink: %+v", events)
+	}
+	if len(titleProv.reqs) != 0 {
+		t.Fatalf("ephemeral admin turn called the title model %d times", len(titleProv.reqs))
 	}
 	// Nothing reached the persistent runtime store (no session/transcript).
 	if sess, err := rt.Store.FindLatestSessionByExternalChat(context.Background(), "admin-ask", "admin-ask|ephemeral"); err == nil && sess != nil {
@@ -318,6 +324,7 @@ func TestVisitorMCPConnsAdminClearsInclude(t *testing.T) {
 			URL:       "http://127.0.0.1:1/mcp",
 			Headers:   map[string]string{"Authorization": "Bearer service-token"},
 			Include:   []string{"mcp_shop_tos_search"},
+			Exclude:   []string{"mcp_shop_tos_admin_health"},
 		},
 		{Name: "stdio", Command: "helper"},
 	}
@@ -325,8 +332,8 @@ func TestVisitorMCPConnsAdminClearsInclude(t *testing.T) {
 	if len(admin) != 1 || admin[0].Name != "shop" {
 		t.Fatalf("admin conns = %+v, want only the network server", admin)
 	}
-	if len(admin[0].Include) != 0 {
-		t.Fatalf("admin conn kept the guest include globs: %v", admin[0].Include)
+	if len(admin[0].Include) != 0 || len(admin[0].Exclude) != 0 {
+		t.Fatalf("admin conn kept the guest filters: include=%v exclude=%v", admin[0].Include, admin[0].Exclude)
 	}
 	auth := ""
 	for k, v := range admin[0].Headers {
@@ -341,8 +348,9 @@ func TestVisitorMCPConnsAdminClearsInclude(t *testing.T) {
 		t.Fatalf("admin conn headers = %v, want X-Forwarded-For", admin[0].Headers)
 	}
 	guest := visitorMCPConns(eager, "user-token", "", false)
-	if len(guest) != 1 || len(guest[0].Include) != 1 || guest[0].Include[0] != "mcp_shop_tos_search" {
-		t.Fatalf("guest conn lost its include filter: %+v", guest)
+	if len(guest) != 1 || len(guest[0].Include) != 1 || guest[0].Include[0] != "mcp_shop_tos_search" ||
+		len(guest[0].Exclude) != 1 || guest[0].Exclude[0] != "mcp_shop_tos_admin_health" {
+		t.Fatalf("guest conn lost its filters: %+v", guest)
 	}
 }
 
