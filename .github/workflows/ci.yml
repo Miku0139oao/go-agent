@@ -36,6 +36,12 @@ jobs:
       - name: Test (race)
         run: go test -count=1 -race ./...
 
+      - name: Vet (tos)
+        run: go vet -tags tos ./...
+
+      - name: Test (tos, race)
+        run: go test -tags tos -count=1 -race ./...
+
   cross-build:
     name: build ${{ matrix.goos }}/${{ matrix.goarch }}
     runs-on: ubuntu-latest

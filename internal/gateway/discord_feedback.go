@@ -1,3 +1,5 @@
+//go:build tos
+
 // Discord 👍/👎 feedback prompts for final answers (spec §5.8, Q19; M2).
 //
 // A successful turn's answer is followed by a small rating message carrying
@@ -196,6 +198,20 @@ func (a *DiscordAdapter) SendFeedbackPrompt(ctx context.Context, target Target, 
 		return fmt.Errorf("discord: send feedback prompt: %w", err)
 	}
 	return nil
+}
+
+// handleTOSComponent handles the component interactions owned by the TOS
+// integration — the 👍/👎 feedback buttons. Approval buttons stay in the
+// core handler. Reports whether the interaction was consumed.
+func (a *DiscordAdapter) handleTOSComponent(e *events.ComponentInteractionCreate) bool {
+	if e == nil {
+		return false
+	}
+	if strings.HasPrefix(e.Data.CustomID(), feedbackCustomIDPrefix) {
+		a.handleFeedbackInteraction(e)
+		return true
+	}
+	return false
 }
 
 // handleFeedbackInteraction serves one button click off disgo's event loop.

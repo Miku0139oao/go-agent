@@ -1,3 +1,5 @@
+//go:build tos
+
 package gateway
 
 import (
@@ -436,7 +438,7 @@ func TestFilterCommandSets(t *testing.T) {
 		return out
 	}
 	pub := names(filterPublicCommands(all))
-	for _, want := range []string{"help", "ask", "card", "stage", "counter", "extreme", "admin", "new", "stop"} {
+	for _, want := range []string{"help", "ask", "card", "stage", "counter", "extreme", "checkup", "admin", "new", "stop"} {
 		if !pub[want] {
 			t.Fatalf("public set missing %q: %v", want, pub)
 		}
@@ -447,7 +449,7 @@ func TestFilterCommandSets(t *testing.T) {
 		}
 	}
 	ops := names(filterOperatorCommands(all))
-	for _, banned := range []string{"ask", "card", "stage", "counter", "extreme", "admin"} {
+	for _, banned := range []string{"ask", "card", "stage", "counter", "extreme", "checkup", "admin"} {
 		if ops[banned] {
 			t.Fatalf("operator set leaked tos command %q", banned)
 		}

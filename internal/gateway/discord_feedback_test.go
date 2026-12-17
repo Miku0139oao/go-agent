@@ -1,3 +1,5 @@
+//go:build tos
+
 package gateway
 
 import (

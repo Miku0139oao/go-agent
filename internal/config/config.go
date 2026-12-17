@@ -1493,7 +1493,8 @@ type DiscordConfig struct {
 	// TOSBaseURL is the tos-mcpd origin (e.g. http://127.0.0.1:18080) used for
 	// the Discord identity bridge and direct slash-command queries. Empty
 	// disables the integration: the adapter keeps its plain allowlist
-	// behaviour and no quota accounting runs.
+	// behaviour and no quota accounting runs. The integration is compiled in
+	// only with `-tags tos`; a default build refuses to start with it set.
 	TOSBaseURL string `yaml:"tos_base_url,omitempty"`
 	// TOSInternalTokenEnv names the env var holding the internal bridge token
 	// (TOS_INTERNAL_TOKEN in tos-mcpd). Defaults to TOS_INTERNAL_TOKEN.
