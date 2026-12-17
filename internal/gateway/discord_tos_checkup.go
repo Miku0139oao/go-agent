@@ -9,7 +9,10 @@
 //     consent to store the activity code encrypted for up to 30 days.
 //   - The notifier polls tos-mcpd for expired bindings that have not been
 //     announced yet, DMs each linked Discord user once, and reports the
-//     delivered user IDs back. A user with closed DMs is retried hourly.
+//     handled user IDs back. It only runs when public_commands is on (the DM
+//     points at /checkup). Transient DM failures back off exponentially and
+//     recipients that permanently cannot be messaged are acknowledged and
+//     skipped so they cannot fill the server's pending window.
 //
 // The activity code is forwarded straight to tos-mcpd's internal endpoint; it
 // is never logged, echoed in a reply, or persisted by the gateway.
@@ -23,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -39,18 +43,35 @@ const (
 	// tosCheckupStatusTimeout bounds one status round trip; the bind call
 	// logs in to the checkup center upstream, so it gets the longer budget.
 	tosCheckupStatusTimeout = 10 * time.Second
-	tosCheckupBindTimeout   = 45 * time.Second
+	// tosCheckupBindTimeout must exceed tos-mcpd's 60s bind budget (login and
+	// import can each take up to 30s), so the server finishes and returns its
+	// import warning before the gateway gives up.
+	tosCheckupBindTimeout = 75 * time.Second
 	// tosCheckupPollInterval is how often the DM notifier asks tos-mcpd for
 	// expired bindings awaiting a notification.
 	tosCheckupPollInterval = 3 * time.Minute
-	// tosCheckupDMRetryDelay is how long a failed DM (closed DMs, etc.) is
-	// left alone before the next attempt.
-	tosCheckupDMRetryDelay = time.Hour
+	// tosCheckupDMRetryDelay is the initial delay before a failed DM (closed
+	// DMs, etc.) is tried again; each further failure doubles it up to
+	// tosCheckupDMMaxRetryDelay.
+	tosCheckupDMRetryDelay    = time.Hour
+	tosCheckupDMMaxRetryDelay = 24 * time.Hour
+	// tosCheckupDMMaxAttempts is how many failed DM attempts a recipient gets
+	// before the notifier acknowledges the row anyway and stops retrying, so
+	// a permanently unreachable recipient cannot hold one of the server's 100
+	// pending slots forever.
+	tosCheckupDMMaxAttempts = 8
 )
 
 // taipeiZone renders timestamps for the zh-TW audience; the API returns UTC
 // RFC3339 values.
 var taipeiZone = time.FixedZone("UTC+8", 8*60*60)
+
+// tosInternalHTTPClient refuses redirects so the X-Internal-Token header (and
+// a 307/308 body) can never be replayed to a Location host; matches
+// feedbackHTTPClient.
+var tosInternalHTTPClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 // tosCheckupWire mirrors the /internal/discord/checkup response: the linked
 // flag, the optional import warning and the account checkup DTO.
@@ -91,7 +112,7 @@ func (a *DiscordAdapter) startTOSBackground(ctx context.Context) {
 	if a == nil || ctx == nil {
 		return
 	}
-	if strings.TrimSpace(a.cfg.TOSBaseURL) == "" || a.tosInternalToken() == "" {
+	if !a.checkupNotifierEnabled() {
 		return
 	}
 	a.wg.Add(1)
@@ -101,16 +122,45 @@ func (a *DiscordAdapter) startTOSBackground(ctx context.Context) {
 	}()
 }
 
+// checkupNotifierEnabled reports whether the expiry DM notifier should run.
+// Besides the TOS internal bridge it needs the public command set: the DM
+// tells users to run /checkup, which is only registered and routed when
+// public_commands is on (operator mode strips it).
+func (a *DiscordAdapter) checkupNotifierEnabled() bool {
+	if a == nil || !a.cfg.PublicCommands {
+		return false
+	}
+	return strings.TrimSpace(a.cfg.TOSBaseURL) != "" && a.tosInternalToken() != ""
+}
+
+// checkupNotifierState is the notifier's in-memory bookkeeping. Only the
+// checkupNotifyLoop goroutine touches it.
+type checkupNotifierState struct {
+	// dmFailed maps a Discord user ID to the earliest next DM attempt after a
+	// transient failure; dmTries counts consecutive failures for the backoff.
+	dmFailed map[string]time.Time
+	dmTries  map[string]int
+	// ackPending holds site user IDs that were already handled (DM delivered
+	// or recipient permanently undeliverable) but whose /checkup-notified
+	// report has not succeeded yet, so a failed report never re-sends a DM.
+	ackPending map[int64]bool
+}
+
+func newCheckupNotifierState() *checkupNotifierState {
+	return &checkupNotifierState{
+		dmFailed:   make(map[string]time.Time),
+		dmTries:    make(map[string]int),
+		ackPending: make(map[int64]bool),
+	}
+}
+
 // checkupNotifyLoop polls for expired checkup bindings and DMs their owners.
 func (a *DiscordAdapter) checkupNotifyLoop(ctx context.Context) {
-	// dmFailed remembers Discord user IDs whose DM just failed so one
-	// unreachable user cannot be retried on every tick. Only this goroutine
-	// touches the map.
-	dmFailed := make(map[string]time.Time)
+	st := newCheckupNotifierState()
 	ticker := time.NewTicker(tosCheckupPollInterval)
 	defer ticker.Stop()
 	for {
-		a.checkupNotifyOnce(ctx, dmFailed)
+		a.checkupNotifyOnce(ctx, st)
 		select {
 		case <-ctx.Done():
 			return
@@ -120,8 +170,8 @@ func (a *DiscordAdapter) checkupNotifyLoop(ctx context.Context) {
 }
 
 // checkupNotifyOnce runs one poll→DM→acknowledge pass.
-func (a *DiscordAdapter) checkupNotifyOnce(ctx context.Context, dmFailed map[string]time.Time) {
-	if ctx.Err() != nil {
+func (a *DiscordAdapter) checkupNotifyOnce(ctx context.Context, st *checkupNotifierState) {
+	if ctx.Err() != nil || st == nil {
 		return
 	}
 	items, err := a.tosCheckupPending(ctx)
@@ -131,38 +181,96 @@ func (a *DiscordAdapter) checkupNotifyOnce(ctx context.Context, dmFailed map[str
 		}
 		return
 	}
-	if len(items) == 0 {
-		return
-	}
 	now := time.Now()
-	var delivered []int64
+	delivered, skipped, deferred := 0, 0, 0
 	for _, item := range items {
 		if ctx.Err() != nil {
 			break
 		}
-		if until, bad := dmFailed[item.DiscordID]; bad {
-			if now.Before(until) {
-				continue
-			}
-			delete(dmFailed, item.DiscordID)
-		}
-		if _, err := a.DiscordSendDM(ctx, item.DiscordID, tosCheckupExpiredDM(item)); err != nil {
-			a.logf("discord: checkup notify: DM to %s failed: %v", item.DiscordID, err)
-			dmFailed[item.DiscordID] = now.Add(tosCheckupDMRetryDelay)
+		if st.ackPending[item.UserID] {
 			continue
 		}
-		delivered = append(delivered, item.UserID)
+		if until, bad := st.dmFailed[item.DiscordID]; bad && now.Before(until) {
+			deferred++
+			continue
+		}
+		if _, err := a.DiscordSendDM(ctx, item.DiscordID, tosCheckupExpiredDM(item)); err != nil {
+			tries := st.dmTries[item.DiscordID] + 1
+			st.dmTries[item.DiscordID] = tries
+			// Recipients who blocked the bot, left every shared guild or
+			// deleted their account fail forever, and so do recipients
+			// Discord keeps refusing. Give up and acknowledge the row so it
+			// cannot occupy one of the server's 100 pending slots for good.
+			if checkupDMPermanentFailure(err) || tries >= tosCheckupDMMaxAttempts {
+				a.logf("discord: checkup notify: 無法私訊 %s（嘗試 %d 次），略過：%v", item.DiscordID, tries, err)
+				delete(st.dmFailed, item.DiscordID)
+				delete(st.dmTries, item.DiscordID)
+				st.ackPending[item.UserID] = true
+				skipped++
+				continue
+			}
+			delay := tosCheckupDMRetryDelay << (tries - 1)
+			if delay > tosCheckupDMMaxRetryDelay || delay <= 0 {
+				delay = tosCheckupDMMaxRetryDelay
+			}
+			a.logf("discord: checkup notify: DM to %s failed (attempt %d): %v", item.DiscordID, tries, err)
+			st.dmFailed[item.DiscordID] = now.Add(delay)
+			deferred++
+			continue
+		}
+		delete(st.dmFailed, item.DiscordID)
+		delete(st.dmTries, item.DiscordID)
+		st.ackPending[item.UserID] = true
+		delivered++
 	}
-	if len(delivered) == 0 {
+	if deferred > 0 {
+		a.logf("discord: checkup notify: %d 位待通知使用者暫時無法私訊，稍後重試", deferred)
+	}
+	a.flushCheckupAcks(ctx, st, delivered, skipped)
+}
+
+// flushCheckupAcks reports every handled user ID to tos-mcpd. The report uses
+// a detached context so a shutdown mid-batch still records the DMs that went
+// out, and failed IDs stay in ackPending (skipping their DM next tick) until
+// the report succeeds.
+func (a *DiscordAdapter) flushCheckupAcks(ctx context.Context, st *checkupNotifierState, delivered, skipped int) {
+	if len(st.ackPending) == 0 {
 		return
 	}
-	if err := a.tosCheckupNotified(ctx, delivered); err != nil {
-		// The DMs went out; a failed acknowledgement means the next tick
-		// retries the batch rather than losing the notification.
-		a.logf("discord: checkup notify: mark notified: %v", err)
+	ids := make([]int64, 0, len(st.ackPending))
+	for id := range st.ackPending {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(nonNilCtx(ctx)), tosCheckupStatusTimeout)
+	defer cancel()
+	if err := a.tosCheckupNotified(ackCtx, ids); err != nil {
+		a.logf("discord: checkup notify: mark notified: %v（將在下次輪詢重試，不重複私訊）", err)
 		return
 	}
-	a.logf("discord: checkup notify: 已私訊 %d 位綁定失效的使用者", len(delivered))
+	for _, id := range ids {
+		delete(st.ackPending, id)
+	}
+	a.logf("discord: checkup notify: 已處理 %d 位綁定失效的使用者（本次私訊 %d、無法私訊 %d）", len(ids), delivered, skipped)
+}
+
+// checkupDMPermanentFailure reports whether a DM error will never succeed on
+// retry: the recipient blocked the bot, disabled server DMs, shares no guild
+// with the bot any more or no longer exists.
+func checkupDMPermanentFailure(err error) bool {
+	var restErr *rest.Error
+	if !errors.As(err, &restErr) {
+		return false
+	}
+	switch restErr.Code {
+	case rest.JSONErrorCodeCannotSendMessagesToThisUser,
+		rest.JSONErrorCodeCannotSendMessagesToThisUserDueToHavingNoMutualGuilds,
+		rest.JSONErrorCodeMissingAccess,
+		rest.JSONErrorCodeUnknownUser,
+		rest.JSONErrorCodeUnknownChannel:
+		return true
+	}
+	return restErr.Response != nil && restErr.Response.StatusCode == http.StatusForbidden
 }
 
 // tosCheckupExpiredDM is the private message sent once when a checkup
@@ -413,14 +521,20 @@ func (a *DiscordAdapter) tosInternalPost(ctx context.Context, path string, body 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Internal-Token", token)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := tosInternalHTTPClient.Do(req)
 	if err != nil {
-		return err
+		// Transport errors embed the loopback base URL; keep the detail in
+		// the log and show users a stable message instead.
+		if !errors.Is(err, context.Canceled) {
+			a.logf("discord: tos internal %s: %v", path, err)
+		}
+		return errors.New("健檢服務暫時無法使用，請稍後再試。")
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
-		return err
+		a.logf("discord: tos internal %s: read response: %v", path, err)
+		return errors.New("健檢服務暫時無法使用，請稍後再試。")
 	}
 	if resp.StatusCode != http.StatusOK {
 		var e struct {

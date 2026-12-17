@@ -172,6 +172,13 @@ no-op 對照（`tosStartupCheck`、`handleTOSComponent`、`onModalSubmit`、`sta
 - 失效私訊：`startTOSBackground` 在 gateway 開啟後啟動 goroutine（每 3 分鐘）輪詢
   `POST /internal/discord/checkup-pending`，對每筆用 `DiscordSendDM` 私訊一次（含 UID 與
   `/checkup action:update` 指引），成功後 `POST /internal/discord/checkup-notified` 標記；
-  私訊失敗（例如關閉私訊）在記憶體中 backoff 1 小時再試；`runCtx` 取消即停。
+  只在 `public_commands` 開啟且 `tos_base_url`／內部 token 已設定時啟動（operator 模式沒有 `/checkup`）。
+  暫時性私訊失敗以指數 backoff 重試（1 小時起、上限 24 小時、最多 8 次）；永久無法送達（封鎖機器人、
+  關閉私訊、無共同伺服器、帳號不存在等 403／50007／50278／50001／10013）或逾重試上限者仍回報
+  `checkup-notified` 略過，避免佔滿 server 端 100 筆 pending 視窗；`checkup-notified` 失敗時把已處理的
+  user_id 記在記憶體、下次只重送通知不重複私訊（回報用脫離 shutdown 取消的 ctx）；`runCtx` 取消即停。
+- `action:bind` 的 client 逾時 75 秒，大於 tos-mcpd bind handler 的 60 秒預算（登入＋匯入各 30 秒），
+  避免 server 已保存綁定卻回報逾時失敗；對外只顯示制式錯誤訊息，原始 transport 錯誤（含 loopback URL）
+  只寫日誌；內部 HTTP client 拒絕 redirect，避免 `X-Internal-Token` 被帶到其他主機。
 - `/help` 與 `public_commands` 指令集都已含 `/checkup`（operator 指令集不含）。
 - 未連結網站帳號者 `/checkup` 只回「尚未連結」＋`login_url`。
