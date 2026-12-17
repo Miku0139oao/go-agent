@@ -1,3 +1,5 @@
+//go:build tos
+
 // Minimal live-progress rendering for the Discord gateway (spec Q20=c).
 //
 // The router's live message is operator-grade: tool names, argument summaries

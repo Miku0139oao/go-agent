@@ -136,6 +136,11 @@ tos-mcpd 端 `conversation_id` 先刪後插也收斂到最新值。轉送使用�
 go build ./...
 go test ./internal/gateway ./internal/config -count=1
 
+# go-agent（TOS 整合，部署建置一律加 -tags tos）
+go build -tags tos ./...
+go vet -tags tos ./...
+go test -tags tos ./internal/gateway ./internal/config -count=1
+
 # tos-auto
 go build ./...
 go test ./internal/httpapi ./internal/db -count=1
@@ -144,3 +149,36 @@ go test ./internal/httpapi ./internal/db -count=1
 合併順序：先 tos-mcpd（端點在 gateway 打過來之前必須存在），再 gateway。
 兩邊的 `internal/gateway/discord.go`、`discord_commands.go`、`internal/config/config.go`、
 `internal/cli/gateway_cmd.go` 已有本 thread 的未提交改動，請避免同時改這幾個檔以免衝突。
+
+## 6. TOS build tag 與 Discord `/checkup`（2026-12-18）
+
+**可選編譯**：go-agent 預設建置不含 TOS 整合。TOS 專屬的 gateway 檔案都加了 `//go:build tos`：
+`discord_tos_commands.go`、`discord_tos_identity.go`、`discord_feedback.go`、`discord_live_style.go`、
+`discord_tos_checkup.go`（新）與對應測試；`tos_off.go`（`//go:build !tos`）提供核心 gateway 參照的
+no-op 對照（`tosStartupCheck`、`handleTOSComponent`、`onModalSubmit`、`startTOSBackground`、
+`tosSlashCommands`、`filterPublicCommands`／`filterOperatorCommands`、`minimalLiveText`、
+`shouldPromptFeedback`／`promptFeedback`、`gatewayFeedbackRetention`、`SetQuotaStore`／`SetEnvLookup` 等）。
+預設建置若設定 `tos_base_url`／`access_mode: guild`／`live_style: minimal`，會在啟動時直接報錯要求改用
+`-tags tos` 重編（不默默忽略）。TOS 部署以 `go build -tags tos ./cmd/agent` 建置；CI 會跑
+有無 `tos` tag 兩種 `go vet` 與 `go test -race`。`config.DiscordConfig` 的 TOS 欄位與
+`internal/store/feedback.go`（`gateway_feedback` 表）仍留在核心（預設建置不會寫入任何列）。
+
+**`/checkup`（`discord_tos_checkup.go`，public_commands 模式）**：
+- `/checkup`（預設 `action:status`）→ 打 tos-mcpd `POST /internal/discord/checkup`（`X-Internal-Token`），
+  ephemeral 回覆綁定狀態：UID、狀態、保存的活動驗證碼（到期時間轉台灣時間）、上次同步、最近錯誤。
+- `/checkup action:update` → 直接開 modal（`custom_id: tos_checkup_bind`，僅使用者與機器人可見、不經 LLM）：
+  遊戲 UID＋活動驗證碼；表單欄位標題明載「送出即同意加密保存最多 30 天，可隨時清除」。
+  送出即呼叫 `action:bind`、`consent:true`；驗證碼只轉送、不寫日誌、不回顯、不落 state.db。
+- 失效私訊：`startTOSBackground` 在 gateway 開啟後啟動 goroutine（每 3 分鐘）輪詢
+  `POST /internal/discord/checkup-pending`，對每筆用 `DiscordSendDM` 私訊一次（含 UID 與
+  `/checkup action:update` 指引），成功後 `POST /internal/discord/checkup-notified` 標記；
+  只在 `public_commands` 開啟且 `tos_base_url`／內部 token 已設定時啟動（operator 模式沒有 `/checkup`）。
+  暫時性私訊失敗以指數 backoff 重試（1 小時起、上限 24 小時、最多 8 次）；永久無法送達（封鎖機器人、
+  關閉私訊、無共同伺服器、帳號不存在等 403／50007／50278／50001／10013）或逾重試上限者仍回報
+  `checkup-notified` 略過，避免佔滿 server 端 100 筆 pending 視窗；`checkup-notified` 失敗時把已處理的
+  user_id 記在記憶體、下次只重送通知不重複私訊（回報用脫離 shutdown 取消的 ctx）；`runCtx` 取消即停。
+- `action:bind` 的 client 逾時 75 秒，大於 tos-mcpd bind handler 的 60 秒預算（登入＋匯入各 30 秒），
+  避免 server 已保存綁定卻回報逾時失敗；對外只顯示制式錯誤訊息，原始 transport 錯誤（含 loopback URL）
+  只寫日誌；內部 HTTP client 拒絕 redirect，避免 `X-Internal-Token` 被帶到其他主機。
+- `/help` 與 `public_commands` 指令集都已含 `/checkup`（operator 指令集不含）。
+- 未連結網站帳號者 `/checkup` 只回「尚未連結」＋`login_url`。

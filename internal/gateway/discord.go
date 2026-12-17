@@ -202,12 +202,13 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 	if a.token == "" {
 		return errors.New("discord: empty bot token")
 	}
-	// The identity bridge is load-bearing: with tos_base_url set (the tos-ai
-	// deployment), every chat turn resolves the sender and charges quota. A
-	// missing internal token would make every turn fail closed at gate time,
-	// so refuse to start instead of running a bot that answers only errors.
-	if strings.TrimSpace(a.cfg.TOSBaseURL) != "" && a.tosInternalToken() == "" {
-		return fmt.Errorf("discord: tos_base_url 已設定但 %s 為空；請在環境或 env 檔提供內部橋接 token", tosDefaultInternalTokenEnv)
+	// TOS-only startup checks live behind the tos build tag. With the
+	// integration compiled in, a tos_base_url without the internal bridge
+	// token refuses to start (the identity bridge is load-bearing: every chat
+	// turn fails closed at gate time). In a default build the same config is
+	// an error telling the operator to rebuild with -tags tos.
+	if err := a.tosStartupCheck(); err != nil {
+		return err
 	}
 
 	a.mu.Lock()
@@ -252,6 +253,7 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 		bot.WithEventListenerFunc(a.onComponentInteractionCreate),
 		bot.WithEventListenerFunc(a.onApplicationCommand),
 		bot.WithEventListenerFunc(a.onAutocompleteInteraction),
+		bot.WithEventListenerFunc(a.onModalSubmit),
 	)
 	if err != nil {
 		return fmt.Errorf("discord: create client: %w", err)
@@ -323,6 +325,11 @@ func (a *DiscordAdapter) Start(ctx context.Context, onMessage func(context.Conte
 		}
 		return fmt.Errorf("discord: open gateway: %w", err)
 	}
+
+	// TOS-only background loops (the checkup expiry DM notifier). A no-op in a
+	// default build; the goroutine stops when runCtx is canceled and the
+	// deferred wg.Wait above waits for it.
+	a.startTOSBackground(runCtx)
 
 	select {
 	case err := <-fatalErrCh:
@@ -726,11 +733,12 @@ func (a *DiscordAdapter) onComponentInteractionCreate(e *events.ComponentInterac
 }
 
 func (a *DiscordAdapter) handleComponentInteraction(e *events.ComponentInteractionCreate) {
-	customID := e.Data.CustomID()
-	if strings.HasPrefix(customID, feedbackCustomIDPrefix) {
-		a.handleFeedbackInteraction(e)
+	// TOS-only component interactions (feedback buttons) are handled behind
+	// the tos build tag; approval buttons stay below in the core handler.
+	if a.handleTOSComponent(e) {
 		return
 	}
+	customID := e.Data.CustomID()
 	if !strings.HasPrefix(customID, approvalCustomIDPrefix) {
 		return
 	}

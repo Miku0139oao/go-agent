@@ -1,3 +1,5 @@
+//go:build tos
+
 // Discord ↔ tos-ai identity bridge and chat quota gate (spec §5.2–5.4).
 //
 // The bot asks tos-mcpd who a Discord user is (linked website account, plan,
@@ -99,6 +101,17 @@ func (a *DiscordAdapter) tosInternalToken() string {
 		name = tosDefaultInternalTokenEnv
 	}
 	return strings.TrimSpace(a.env(name))
+}
+
+// tosStartupCheck refuses to start when the tos integration is half
+// configured: with tos_base_url set, every chat turn fails closed at gate
+// time without the internal bridge token, so refuse to start instead of
+// running a bot that answers only errors.
+func (a *DiscordAdapter) tosStartupCheck() error {
+	if strings.TrimSpace(a.cfg.TOSBaseURL) != "" && a.tosInternalToken() == "" {
+		return fmt.Errorf("discord: tos_base_url 已設定但 %s 為空；請在環境或 env 檔提供內部橋接 token", tosDefaultInternalTokenEnv)
+	}
+	return nil
 }
 
 // tosServiceToken resolves the read-only fallback MCP token.

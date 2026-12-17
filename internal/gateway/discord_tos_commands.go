@@ -1,3 +1,5 @@
+//go:build tos
+
 // Tower of Saviors slash commands for the Discord gateway (spec §5.5–5.6).
 //
 // Two kinds live here:
@@ -82,6 +84,16 @@ func tosSlashCommands() []discord.ApplicationCommandCreate {
 			},
 		},
 		discord.SlashCommandCreate{
+			Name:        "checkup",
+			Description: "健檢中心綁定：查看狀態或更新活動驗證碼（僅你與機器人可見）",
+			Options: []discord.ApplicationCommandOption{
+				discord.ApplicationCommandOptionString{
+					Name: "action", Description: "status（預設）查看狀態；update 輸入新的活動驗證碼", Required: false,
+					Choices: choices("status", "update"),
+				},
+			},
+		},
+		discord.SlashCommandCreate{
 			Name:        "admin",
 			Description: "管理指令（需網站管理員帳號）",
 			Options: []discord.ApplicationCommandOption{
@@ -100,7 +112,7 @@ func tosSlashCommands() []discord.ApplicationCommandCreate {
 // public_commands is on.
 var publicCommandNames = map[string]bool{
 	"help": true, "status": true, "new": true, "reset": true, "stop": true,
-	"ask": true, "card": true, "stage": true, "counter": true, "extreme": true, "admin": true,
+	"ask": true, "card": true, "stage": true, "counter": true, "extreme": true, "checkup": true, "admin": true,
 }
 
 // filterPublicCommands keeps only the member-facing commands.
@@ -116,7 +128,7 @@ func filterPublicCommands(commands []discord.ApplicationCommandCreate) []discord
 
 // tosOnlyCommandNames lists the commands that exist only for public mode.
 var tosOnlyCommandNames = map[string]bool{
-	"ask": true, "card": true, "stage": true, "counter": true, "extreme": true, "admin": true,
+	"ask": true, "card": true, "stage": true, "counter": true, "extreme": true, "checkup": true, "admin": true,
 }
 
 // filterOperatorCommands removes the tos commands for the default (operator)
@@ -136,7 +148,7 @@ func filterOperatorCommands(commands []discord.ApplicationCommandCreate) []disco
 // being translated into gateway text.
 func isTOSSlashCommand(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "ask", "card", "stage", "counter", "extreme", "admin", "help":
+	case "ask", "card", "stage", "counter", "extreme", "admin", "checkup", "help":
 		return true
 	}
 	return false
@@ -161,6 +173,16 @@ func (a *DiscordAdapter) handleTOSSlash(ctx context.Context, e *events.Applicati
 			released = true
 		}
 		a.handleTOSHelp(ctx, e)
+		return
+	}
+	if name == "checkup" {
+		// /checkup answers immediately like /help: it never starts a model
+		// turn and should not wait behind a busy channel's queue.
+		if !released {
+			order.skip(ticket)
+			released = true
+		}
+		a.handleTOSCheckup(ctx, e, data)
 		return
 	}
 	if name == "admin" {
@@ -290,6 +312,7 @@ func (a *DiscordAdapter) handleTOSHelp(ctx context.Context, e *events.Applicatio
 		"`/stage <關卡>` — 查關卡與逐波敵技",
 		"`/counter <敵技>` — 查解盾卡與對策",
 		"`/extreme <關卡>` — 查極限通關排行",
+		"`/checkup` — 查看或更新健檢中心綁定（僅你與機器人可見）",
 		"`/new`、`/reset` — 開新對話；`/stop` — 中止本回合；`/status` — 方案與用量",
 	}
 	if login := strings.TrimSpace(a.cfg.LoginURL); login != "" {
