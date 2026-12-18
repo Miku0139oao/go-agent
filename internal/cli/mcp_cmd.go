@@ -437,6 +437,12 @@ func validateGuestRuntime(rt *Runtime, settings mcpserve.Settings) error {
 	return nil
 }
 
+// guestInlineToolOutputLimit matches the hosted MCP server's per-result
+// ceiling (64 KiB): anything larger has already been structurally pruned
+// upstream, so a guest turn keeps every tool result whole instead of cutting a
+// valid single-line JSON payload at the 16 KiB spill bound.
+const guestInlineToolOutputLimit = 64 * 1024
+
 // mcpGuestTurn adapts the runtime to mcpserve.TurnFunc: one fresh (or
 // resumed) agent session per turn, restricted by tools.enabled, with the
 // runner released afterwards so long-running servers do not accumulate
@@ -457,6 +463,13 @@ func mcpGuestTurn(rt *Runtime) mcpserve.TurnFunc {
 			// back to the service token.
 			ExtraTools:      req.ExtraTools,
 			ReplaceMCPTools: req.ReplaceMCPTools,
+			// The browser guest surface has no read_file tool and must not
+			// leak server paths: never spill tool output to <home>/tmp (the
+			// footer would point the model at a read_file that does not exist),
+			// and keep results in memory bounded at the same 64 KiB ceiling the
+			// hosted MCP server already enforces.
+			DisableToolOutputSpill: true,
+			InlineToolOutputLimit:  guestInlineToolOutputLimit,
 		})
 		if err != nil {
 			return nil, err

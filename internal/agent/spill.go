@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/tools"
@@ -117,11 +118,35 @@ func headTailDigest(text string) string {
 // clampToolOutput byte-clamps text to the spill threshold, keeping the head
 // and tail halves.
 func clampToolOutput(text string) string {
-	if len(text) <= spillThresholdBytes {
+	return clampToolOutputTo(text, spillThresholdBytes)
+}
+
+// clampToolOutputTo shortens text to at most limit bytes, keeping the head and
+// tail on UTF-8 rune boundaries with a middle-omitted marker between them. It
+// is the no-file fallback: a byte slice through the middle of a multi-byte
+// rune would leave U+FFFD in the transcript and, for a single-line JSON
+// payload, cut the structure in half. limit <= 0 keeps text whole.
+func clampToolOutputTo(text string, limit int) string {
+	if limit <= 0 || len(text) <= limit {
 		return text
 	}
-	half := spillThresholdBytes / 2
-	return text[:half] + "\n…[middle omitted]…\n" + text[len(text)-half:]
+	const marker = "\n…[middle omitted]…\n"
+	if limit <= len(marker)+2 {
+		return marker
+	}
+	half := (limit - len(marker)) / 2
+	headEnd := half
+	for headEnd > 0 && !utf8.RuneStart(text[headEnd]) {
+		headEnd--
+	}
+	tailStart := len(text) - half
+	for tailStart < len(text) && !utf8.RuneStart(text[tailStart]) {
+		tailStart++
+	}
+	if tailStart < headEnd {
+		tailStart = headEnd
+	}
+	return text[:headEnd] + marker + text[tailStart:]
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Miku0139oao/go-agent/internal/llm"
 	"github.com/Miku0139oao/go-agent/internal/tools"
@@ -281,6 +282,134 @@ func TestSpillRetentionHelpers(t *testing.T) {
 		t.Fatalf("fresh spill file removed: %v", err)
 	}
 }
+
+func TestClampToolOutputToIsRuneSafeAndBounded(t *testing.T) {
+	// A single-line JSON payload of CJK text, like a tos_get_stage result.
+	text := `{"stage":"承擔罪孽的擁抱","waves":[` +
+		strings.Repeat(`{"技能":"悸動指數 -20，心動臨界"}`, 400) + `]}`
+	if !utf8.ValidString(text) || utf8.RuneCountInString(text) == len(text) {
+		t.Fatalf("fixture is not multi-byte UTF-8")
+	}
+	got := clampToolOutputTo(text, 4096)
+	if len(got) > 4096 {
+		t.Fatalf("clamped to %d bytes, want <= 4096", len(got))
+	}
+	if !utf8.ValidString(got) || strings.ContainsRune(got, utf8.RuneError) {
+		t.Fatal("clamp split a multi-byte rune")
+	}
+	if !strings.Contains(got, "…[middle omitted]…") {
+		t.Fatalf("missing middle marker: %q", got[:80])
+	}
+	if !strings.HasPrefix(got, `{"stage":"承擔罪孽的擁抱"`) || !strings.HasSuffix(got, `]}`) {
+		t.Fatalf("head/tail structure lost: %q … %q", got[:80], got[len(got)-40:])
+	}
+	if clampToolOutputTo(text, 0) != text {
+		t.Fatal("limit 0 must keep the output whole")
+	}
+	if clampToolOutputTo("short", 4096) != "short" {
+		t.Fatal("output under the limit was modified")
+	}
+
+	// Every cut point inside a run of 3-byte runes must still yield valid
+	// UTF-8, never a replacement character, and never exceed the limit.
+	runes := strings.Repeat("心動臨界悸動指數", 50)
+	for limit := 40; limit <= 55; limit++ {
+		c := clampToolOutputTo(runes, limit)
+		if len(c) > limit || !utf8.ValidString(c) || strings.ContainsRune(c, utf8.RuneError) {
+			t.Fatalf("limit %d: len=%d valid=%v", limit, len(c), utf8.ValidString(c))
+		}
+		if !strings.HasPrefix(c, "心") || !strings.HasSuffix(c, "數") {
+			t.Fatalf("limit %d: head/tail lost: %q", limit, c)
+		}
+	}
+}
+
+// TestGuestInlineLimitKeepsOutputInMemoryWithoutReadFileHint mirrors the
+// browser guest surface: no spill file, no read_file footer, no server path,
+// and a 64 KiB inline bound aligned with the hosted MCP server's ceiling.
+func TestGuestInlineLimitKeepsOutputInMemoryWithoutReadFileHint(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+
+	// ~40 KiB single-line JSON: bigger than the 16 KiB spill bound, under the
+	// guest inline limit, so the guest model must receive it whole.
+	medium := `{"waves":[` + strings.Repeat(`{"技能":"悸動指數 -20"}`, 700) + `]}`
+	if len(medium) <= spillThresholdBytes || len(medium) >= guestLimitForTest {
+		t.Fatalf("fixture is %d bytes, want between %d and %d", len(medium), spillThresholdBytes, guestLimitForTest)
+	}
+	// ~88 KiB: over the guest inline limit, so it is clamped in memory.
+	large := strings.Repeat("心動臨界 悸動指數 -20 ", 4000)
+	for _, tc := range []struct {
+		name string
+		text string
+	}{{"medium", medium}, {"large", large}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := h
+			reg := tools.NewRegistry()
+			reg.Register(&bigOutputTool{text: tc.text})
+			provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+				toolReply("", toolCall("call-guest", "big_output", "{}")),
+				textReply("ok"),
+			}}
+			cfg := h.cfg(provider, reg)
+			cfg.DisableToolOutputSpill = true
+			cfg.InlineToolOutputLimit = guestLimitForTest
+			runner, err := NewSessionRunner(ctx, cfg, "")
+			if err != nil {
+				t.Fatalf("NewSessionRunner: %v", err)
+			}
+			if _, err := runner.RunTurn(ctx, "produce a lot", nil); err != nil {
+				t.Fatalf("RunTurn: %v", err)
+			}
+			msgs, err := h.store.GetActiveMessages(ctx, runner.SessionID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var content string
+			for _, m := range msgs {
+				if m.Role == "tool" && m.ToolCallID == "call-guest" {
+					content = m.Content
+				}
+			}
+			if content == "" {
+				t.Fatal("tool result missing")
+			}
+			for _, banned := range []string{"read_file", "saved to", "tool_", "/tmp"} {
+				if strings.Contains(content, banned) {
+					t.Fatalf("guest tool output mentions %q: %q", banned, content[len(content)-200:])
+				}
+			}
+			if !utf8.ValidString(content) || strings.ContainsRune(content, utf8.RuneError) {
+				t.Fatal("guest tool output is not valid UTF-8")
+			}
+			if tc.name == "medium" {
+				if content != tc.text {
+					t.Fatalf("40 KiB result was modified: %d bytes stored, want %d", len(content), len(tc.text))
+				}
+			} else {
+				if len(content) > guestLimitForTest {
+					t.Fatalf("inline clamp left %d bytes, want <= %d", len(content), guestLimitForTest)
+				}
+				if !strings.Contains(content, "…[middle omitted]…") {
+					t.Fatal("large result was not clamped")
+				}
+			}
+			entries, err := os.ReadDir(h.paths.TmpDir)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			for _, e := range entries {
+				if strings.HasPrefix(e.Name(), "tool_") {
+					t.Fatalf("guest turn wrote a spill file: %s", e.Name())
+				}
+			}
+		})
+	}
+}
+
+// guestLimitForTest mirrors cli.guestInlineToolOutputLimit; the two must stay
+// equal (the CLI package cannot be imported from an external-caller test).
+const guestLimitForTest = 64 * 1024
 
 func TestSpillRetentionRefusesSymlinkedDir(t *testing.T) {
 	base := t.TempDir()

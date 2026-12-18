@@ -135,6 +135,11 @@ type RunnerConfig struct {
 	// tool data (logs, IPs, feedback) never touches disk and the model sees the
 	// whole bounded tool result without a read_file tool to fetch the rest.
 	DisableToolOutputSpill bool
+	// InlineToolOutputLimit bounds tool results when DisableToolOutputSpill is
+	// set: results above this many bytes are shortened in memory to a
+	// rune-safe head/tail digest with no file path and no read_file hint.
+	// Zero keeps them whole (ephemeral admin tools are already bounded).
+	InlineToolOutputLimit int
 	// AgentJobs, when non-nil, exposes background subagent jobs (agent_manage
 	// and the /agents view) for this session's registry.
 	AgentJobs *AsyncAgentManager
@@ -2010,8 +2015,11 @@ func (r *SessionRunner) invokeTool(ctx context.Context, call llm.ToolCall) (stri
 		}
 		// Oversized output is spilled to <home>/tmp: the transcript keeps the
 		// head, the tail and the path instead of a blind truncation. Ephemeral
-		// turns opt out so their tool output never reaches disk.
-		if !r.cfg.DisableToolOutputSpill {
+		// turns opt out so their tool output never reaches disk; a configured
+		// inline limit still bounds them rune-safely without a file to fetch.
+		if r.cfg.DisableToolOutputSpill {
+			text = clampToolOutputTo(text, r.cfg.InlineToolOutputLimit)
+		} else {
 			text = r.spillToolOutput(t, call, text)
 		}
 		if r.cfg.Hooks != nil {
