@@ -2499,6 +2499,11 @@ func (r *Router) createRunner(ctx context.Context, ch *chatState, resumeID strin
 		WorkingDir:          res.WorkingDir,
 		Source:              ch.platform,
 		ExternalChatID:      ch.chatID,
+		// turnReply sends only the turn's last assistant text to the chat:
+		// a closing follow-up question is the reply, not a check-in to
+		// auto-answer (auto-continuing would replace the answer with the
+		// continuation).
+		DisableAutoContinue: true,
 	}
 	var agentJobs *agent.AsyncAgentManager
 	if len(res.ExtraTools) > 0 || r.supportsMedia(ch.platform) {

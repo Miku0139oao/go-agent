@@ -112,6 +112,36 @@ func TestAutoContinueSkipsPlanMode(t *testing.T) {
 	}
 }
 
+// TestAutoContinueDisabled pins the chat-surface opt-out: a closing offer
+// such as "要我接著列第 4 到第 9 波嗎？" stays the final answer (one model
+// call) instead of triggering a hidden continuation that would replace the
+// first assistant text for transports that only deliver FinalText.
+func TestAutoContinueDisabled(t *testing.T) {
+	h := newHarness(t)
+	answer := "已整理完第 1 到第 3 波。要我接著列第 4 到第 9 波嗎？"
+	provider := &mockProvider{replies: []func(llm.ChatRequest) *llm.CompletionResponse{
+		textReply(answer),
+		textReply("不應被自動續答。"),
+	}}
+	cfg := h.cfg(provider, nil)
+	cfg.DisableAutoContinue = true
+	runner, err := NewSessionRunner(context.Background(), cfg, "")
+	if err != nil {
+		t.Fatalf("NewSessionRunner: %v", err)
+	}
+
+	result, err := runner.RunTurn(context.Background(), "查關卡", nil)
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if provider.requestCount() != 1 {
+		t.Fatalf("model calls = %d, want 1 (auto-continue disabled)", provider.requestCount())
+	}
+	if result.FinalText != answer {
+		t.Fatalf("FinalText = %q, want the original reply %q", result.FinalText, answer)
+	}
+}
+
 func TestAsksPermissionToContinue(t *testing.T) {
 	positive := []string{
 		"Done with step 1. 要我繼續嗎？",

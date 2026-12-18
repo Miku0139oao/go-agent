@@ -140,6 +140,14 @@ type RunnerConfig struct {
 	// rune-safe head/tail digest with no file path and no read_file hint.
 	// Zero keeps them whole (ephemeral admin tools are already bounded).
 	InlineToolOutputLimit int
+	// DisableAutoContinue turns off the permission-question auto-continue
+	// heuristic: a closing offer to keep going ("要我接著列剩下的嗎？") ends
+	// the turn as the final answer instead of spending another model call on
+	// it. Chat surfaces (web UI, messaging gateways) set it because the offer
+	// is addressed to the user and those transports only deliver the turn's
+	// last assistant text — auto-continuing would replace the visible answer
+	// with the continuation. Coding/agent surfaces keep the heuristic on.
+	DisableAutoContinue bool
 	// AgentJobs, when non-nil, exposes background subagent jobs (agent_manage
 	// and the /agents view) for this session's registry.
 	AgentJobs *AsyncAgentManager
@@ -718,9 +726,11 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 	guard := newTurnGuardrails(guardrailLimitsFrom(r.cfg.Config.Guardrails))
 	var guardrailNotes []string
 	windDownSent := false
-	// Auto-continue: a reply that ends asking permission to continue is a
-	// check-in, not an answer. Bounded per turn so a model that never stops
-	// asking cannot spin forever.
+	// Auto-continue: on surfaces with the heuristic enabled (coding/agent
+	// loops), a reply that ends asking permission to continue is a check-in,
+	// not an answer. Bounded per turn so a model that never stops asking
+	// cannot spin forever. Chat surfaces opt out via DisableAutoContinue and
+	// treat that reply as the final answer.
 	autoContinues := 0
 	autoContinuePending := ""
 	for iter := 0; iter < r.maxIterations; iter++ {
@@ -926,10 +936,13 @@ func (r *SessionRunner) runTurn(ctx context.Context, userMessage string, images 
 			}
 			// A reply that ends by asking permission to continue is the check-in
 			// the autonomy rules forbid, not an answer: continue the turn with
-			// explicit guidance instead of stopping. Plan mode is the exception —
-			// there the proposal is the deliverable — and an explicit
-			// [BLOCKED: reason] inside the detector keeps the sanctioned stop.
-			if autoContinues < defaultMaxAutoContinues && !r.planModeActive() &&
+			// explicit guidance instead of stopping. Surfaces with
+			// DisableAutoContinue (chat transports that deliver only the last
+			// assistant text) return such a reply as the final answer instead;
+			// plan mode is the other exception — there the proposal is the
+			// deliverable — and an explicit [BLOCKED: reason] inside the detector
+			// keeps the sanctioned stop.
+			if autoContinues < defaultMaxAutoContinues && !r.cfg.DisableAutoContinue && !r.planModeActive() &&
 				asksPermissionToContinue(resp.Content) && ctx.Err() == nil {
 				autoContinues++
 				autoContinuePending = autoContinueGuidance
