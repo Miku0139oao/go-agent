@@ -115,10 +115,14 @@ func (a *DiscordAdapter) startTOSBackground(ctx context.Context) {
 	if !a.checkupNotifierEnabled() {
 		return
 	}
-	a.wg.Add(1)
+	a.wg.Add(2)
 	go func() {
 		defer a.wg.Done()
 		a.checkupNotifyLoop(ctx)
+	}()
+	go func() {
+		defer a.wg.Done()
+		a.noteReviewNotifyLoop(ctx)
 	}()
 }
 
