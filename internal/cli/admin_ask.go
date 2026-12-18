@@ -102,6 +102,11 @@ func runAdminEphemeralTurn(rt *Runtime, ctx context.Context, req mcpserve.TurnRe
 		SoulOverride:           req.SoulOverride,
 		DisableToolOutputSpill: true,
 		DisableTitleGeneration: true,
+		// The admin SSE stream emits deltas and then replaces them with
+		// done.reply, which carries only the turn's last assistant text: a
+		// closing follow-up question must end the turn rather than trigger a
+		// hidden continuation that overwrites the answer the admin just read.
+		DisableAutoContinue: true,
 	})
 	if err != nil {
 		return nil, err

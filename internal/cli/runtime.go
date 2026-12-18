@@ -1589,6 +1589,10 @@ type RunnerOptions struct {
 	// DisableTitleGeneration skips the auxiliary title-model call for this
 	// session (ephemeral admin turns must not bill background model calls).
 	DisableTitleGeneration bool
+	// DisableAutoContinue stops a chat turn from auto-answering its own
+	// closing follow-up offer ("要我接著列剩下的嗎？"); the reply stays the
+	// answer the visitor reads.
+	DisableAutoContinue bool
 }
 
 // NewSessionRunner opens a new (or resumed) session wired with the full tool
@@ -1698,6 +1702,7 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		SoulOverride:           opts.SoulOverride,
 		DisableToolOutputSpill: opts.DisableToolOutputSpill,
 		InlineToolOutputLimit:  opts.InlineToolOutputLimit,
+		DisableAutoContinue:    opts.DisableAutoContinue,
 
 		CompressionProvider: rt.CompressionProvider,
 		CompressionModel:    rt.CompressionModel,

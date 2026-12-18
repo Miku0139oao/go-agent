@@ -2826,6 +2826,13 @@ token in `.env` reports as set.
 Config is read at startup; there is no hot reload — restart the gateway after
 changing config.
 
+Gateway chat turns disable the agent loop's permission-question
+auto-continue: a reply that ends by offering to continue (for example
+"要我接著列剩下的嗎？") is delivered as the reply, and the next user message
+continues the work. Each chat reply carries only the turn's final assistant
+text, so the auto-continue continuation would otherwise replace the answer the
+user just received.
+
 ### 15.2 WhatsApp
 
 Enable and allowlist:

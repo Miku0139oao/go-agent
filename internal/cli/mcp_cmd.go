@@ -470,6 +470,12 @@ func mcpGuestTurn(rt *Runtime) mcpserve.TurnFunc {
 			// hosted MCP server already enforces.
 			DisableToolOutputSpill: true,
 			InlineToolOutputLimit:  guestInlineToolOutputLimit,
+			// A closing follow-up offer ("要我接著列剩下的嗎？") is for the
+			// visitor, not a permission check-in to auto-answer: the SSE
+			// done.reply carries only the turn's last assistant text, so
+			// auto-continuing would replace the answer the visitor just read
+			// with the continuation.
+			DisableAutoContinue: true,
 		})
 		if err != nil {
 			return nil, err
