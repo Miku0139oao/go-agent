@@ -1583,6 +1583,9 @@ type RunnerOptions struct {
 	// DisableToolOutputSpill keeps tool output in memory instead of writing
 	// oversized results under Paths.TmpDir (ephemeral admin turns).
 	DisableToolOutputSpill bool
+	// InlineToolOutputLimit, with DisableToolOutputSpill, bounds tool results
+	// in memory (rune-safe head/tail) instead of spilling them to a file.
+	InlineToolOutputLimit int
 	// DisableTitleGeneration skips the auxiliary title-model call for this
 	// session (ephemeral admin turns must not bill background model calls).
 	DisableTitleGeneration bool
@@ -1694,6 +1697,7 @@ func (rt *Runtime) NewSessionRunner(ctx context.Context, opts RunnerOptions) (*a
 		Hooks:                  rt.Hooks,
 		SoulOverride:           opts.SoulOverride,
 		DisableToolOutputSpill: opts.DisableToolOutputSpill,
+		InlineToolOutputLimit:  opts.InlineToolOutputLimit,
 
 		CompressionProvider: rt.CompressionProvider,
 		CompressionModel:    rt.CompressionModel,
