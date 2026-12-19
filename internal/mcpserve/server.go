@@ -285,6 +285,11 @@ func (s *Server) Handler() http.Handler {
 	// The internal calibration endpoint is always mounted: the token check
 	// fails closed, and an unwired LLM answers 503 after authentication.
 	mux.HandleFunc("POST "+ExpertCalibratePath, s.withInternalToken(s.handleExpertCalibrate))
+	// The admin console's read-only conversation log, machine-token guarded
+	// the same way: the co-located site backend authenticates the operator
+	// and forwards here.
+	mux.HandleFunc("GET "+AdminConversationsPath, s.withInternalToken(s.handleInternalAdminConversations))
+	mux.HandleFunc("GET "+AdminConversationsPath+"/{id}", s.withInternalToken(s.handleInternalAdminConversationDetail))
 	if s.deps.WebUI.Enabled {
 		s.mountWebUI(mux)
 	}
