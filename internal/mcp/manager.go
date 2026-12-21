@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -159,6 +160,166 @@ func (m *Manager) ConnectAll(ctx context.Context, servers []ServerConfig) []erro
 	return out
 }
 
+// ConnectAllRetry connects every configured server concurrently like
+// ConnectAll. A plain streamable-HTTP server whose dial fails is retried with
+// exponential backoff until it connects, ctx is done, or the manager closes:
+// a dependency that is briefly unavailable at startup (a local daemon being
+// restarted) must not leave the process without that server's tools for its
+// whole lifetime. Failures that another attempt cannot fix are reported at
+// once instead of burning the budget: invalid configuration, a policy refusal,
+// an HTTP rejection such as 401/403/404, a stdio server (a missing command
+// fails the same way every time) and an OAuth server (every dial builds a new
+// transport, which binds a loopback callback listener and may start an
+// interactive authorization flow; see retryableTransport). It returns the
+// last failure of every server that never connected.
+func (m *Manager) ConnectAllRetry(ctx context.Context, servers []ServerConfig) []error {
+	errs := make([]error, len(servers))
+	base := m.reconnectBase
+	if base <= 0 {
+		base = time.Second
+	}
+	const maxBackoff = 30 * time.Second
+	var wg sync.WaitGroup
+	for i, cfg := range servers {
+		wg.Add(1)
+		go func(i int, cfg ServerConfig) {
+			defer wg.Done()
+			retry := retryableTransport(cfg)
+			backoff := base
+			for {
+				err := m.ConnectServer(ctx, cfg)
+				if err == nil {
+					errs[i] = nil
+					return
+				}
+				// Keep the last failure seen while ctx was still live so an
+				// expired attempt does not hide the real cause (connection
+				// refused, auth, ...).
+				if ctx.Err() == nil || errs[i] == nil {
+					errs[i] = fmt.Errorf("mcp server %q: %w", cfg.Name, err)
+				}
+				if !retry || isPermanentConnectError(err) {
+					return
+				}
+				m.mu.RLock()
+				done := m.done
+				closed := m.closed
+				m.mu.RUnlock()
+				if closed || ctx.Err() != nil {
+					return
+				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-done:
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				if backoff < maxBackoff {
+					backoff *= 2
+				}
+			}
+		}(i, cfg)
+	}
+	wg.Wait()
+	var out []error
+	for _, err := range errs {
+		if err != nil {
+			out = append(out, err)
+		}
+	}
+	return out
+}
+
+// retryableTransport reports whether a failed dial to cfg may succeed on a
+// later attempt. Only plain streamable-HTTP servers are retried: a stdio
+// server that fails to launch, a bad configuration and an OAuth server are
+// attempted once per call, like ConnectAll. OAuth is excluded because every
+// dial builds a fresh transport, and newOAuthHandler binds a loopback
+// callback listener for the authorization redirect; recreating it per attempt
+// leaks listeners and collides on a fixed redirect_url port.
+func retryableTransport(cfg ServerConfig) bool {
+	if cfg.OAuth != nil {
+		return false
+	}
+	transport := strings.ToLower(strings.TrimSpace(cfg.Transport))
+	if transport == "" {
+		switch {
+		case cfg.Command != "":
+			transport = "stdio"
+		case cfg.URL != "":
+			transport = "http"
+		}
+	}
+	switch transport {
+	case "http", "streamable-http", "streamable":
+		return true
+	}
+	return false
+}
+
+// permanentError marks a connect failure that another attempt cannot fix
+// (invalid configuration, a policy refusal). Error and Unwrap keep the
+// original message and error chain.
+type permanentError struct{ err error }
+
+func (e *permanentError) Error() string { return e.err.Error() }
+func (e *permanentError) Unwrap() error { return e.err }
+
+func markPermanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &permanentError{err: err}
+}
+
+// permanentHTTPStatusTexts are the http.StatusText values the go-sdk puts in
+// its errors for non-2xx responses (e.g. `sending "initialize": Unauthorized`)
+// where the server is reachable and rejects this client, so retrying cannot
+// help. Transient statuses (429, 500, 502, 503, 504) are reported as
+// "rejected by transport" by the SDK and deliberately stay retryable.
+var permanentHTTPStatusTexts = []string{
+	http.StatusText(http.StatusBadRequest),
+	http.StatusText(http.StatusUnauthorized),
+	http.StatusText(http.StatusForbidden),
+	http.StatusText(http.StatusNotFound),
+	http.StatusText(http.StatusMethodNotAllowed),
+	http.StatusText(http.StatusNotAcceptable),
+	http.StatusText(http.StatusProxyAuthRequired),
+	http.StatusText(http.StatusGone),
+	http.StatusText(http.StatusUnsupportedMediaType),
+	http.StatusText(http.StatusUnprocessableEntity),
+	http.StatusText(http.StatusUpgradeRequired),
+	http.StatusText(http.StatusRequestHeaderFieldsTooLarge),
+	http.StatusText(http.StatusUnavailableForLegalReasons),
+	http.StatusText(http.StatusNotImplemented),
+	http.StatusText(http.StatusHTTPVersionNotSupported),
+}
+
+// isPermanentConnectError reports whether retrying ConnectServer with the
+// same config cannot succeed. Besides our own configuration errors
+// (permanentError), the go-sdk exports no typed HTTP status error, so a
+// rejected HTTP response is recognised by the status text it embeds.
+func isPermanentConnectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pe *permanentError
+	if errors.As(err, &pe) {
+		return true
+	}
+	msg := err.Error()
+	for _, text := range permanentHTTPStatusTexts {
+		if text != "" && strings.Contains(msg, ": "+text) {
+			return true
+		}
+	}
+	return false
+}
+
 // ConnectServer connects one server, discovers its tools and registers them.
 // An existing connection under the same name is closed and replaced. A server
 // whose session terminates unexpectedly is reconnected in the background
@@ -298,14 +459,14 @@ func (m *Manager) dial(ctx context.Context, cfg ServerConfig) (*serverConn, erro
 		// Defense in depth on top of the runtime/ACP pre-filter: every dial
 		// path — ConnectAll, StartServer, reconnect, embedders — is refused
 		// when the operator disabled the network.
-		return nil, fmt.Errorf("security.network is off and MCP server %q uses a network transport", cfg.Name)
+		return nil, markPermanent(fmt.Errorf("security.network is off and MCP server %q uses a network transport", cfg.Name))
 	}
 	if m.dialFunc != nil {
 		return m.dialFunc(ctx, cfg)
 	}
 	transport, err := transportFor(cfg, env)
 	if err != nil {
-		return nil, err
+		return nil, markPermanent(err)
 	}
 	return m.dialTransport(ctx, cfg, transport)
 }
@@ -511,8 +672,12 @@ func transportFor(cfg ServerConfig, env EnvResolver) (sdk.Transport, error) {
 		cmd.Env = mergedEnv(base, cfg.Env)
 		return &sdk.CommandTransport{Command: cmd}, nil
 	case "http", "streamable-http", "streamable":
-		if strings.TrimSpace(cfg.URL) == "" {
+		rawURL := strings.TrimSpace(cfg.URL)
+		if rawURL == "" {
 			return nil, errors.New("http transport requires a url")
+		}
+		if u, err := url.Parse(rawURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("http transport requires a valid http(s) url: %q", cfg.URL)
 		}
 		httpClient := http.DefaultClient
 		if len(cfg.Headers) > 0 {
