@@ -877,9 +877,12 @@ func (rt *Runtime) ProviderFor(providerKind, _ string) (llm.Provider, error) {
 // connectMCP starts every enabled eager MCP server in the background, at the
 // same time, so startup and time-to-first-token never wait on an MCP
 // handshake. Lazy servers are registered synchronously (no dial, no disk I/O)
-// and connect on first use. Failures are recorded as warnings; the
-// mcp_search/mcp_describe/mcp_call meta tools see a server as soon as it
-// connects.
+// and connect on first use. A server that fails to connect is retried with
+// backoff for the rest of the connect budget, so a daemon that is restarting
+// while the process starts is picked up instead of staying missing for the
+// process's whole lifetime; failures left at the deadline are recorded as
+// warnings. The mcp_search/mcp_describe/mcp_call meta tools see a server as
+// soon as it connects.
 func (rt *Runtime) connectMCP(ctx context.Context) {
 	eager, lazyServers := rt.planMCP()
 	// Register lazy servers before any session can be built, so ExtraTools
@@ -897,16 +900,17 @@ func (rt *Runtime) connectMCP(ctx context.Context) {
 		defer close(ready)
 		connectCtx, cancel := context.WithTimeout(base, mcpConnectTimeout)
 		defer cancel()
-		for _, err := range rt.MCP.ConnectAll(connectCtx, eager) {
+		for _, err := range rt.MCP.ConnectAllRetry(connectCtx, eager) {
 			rt.addWarning(err.Error())
 		}
 	}()
 }
 
 // connectMCPBlocking connects every enabled eager MCP server synchronously
-// within timeout. A routed profile uses it so its first turn already sees the
-// profile's tools; servers that miss the budget are absent for this load
-// (their failure is a warning, not a load failure).
+// within timeout, retrying failed dials until the budget is spent. A routed
+// profile uses it so its first turn already sees the profile's tools; servers
+// that miss the budget are absent for this load (their failure is a warning,
+// not a load failure).
 func (rt *Runtime) connectMCPBlocking(ctx context.Context, timeout time.Duration) {
 	eager, lazyServers := rt.planMCP()
 	rt.MCP.AddLazy(lazyServers)
@@ -915,7 +919,7 @@ func (rt *Runtime) connectMCPBlocking(ctx context.Context, timeout time.Duration
 	}
 	connectCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	for _, err := range rt.MCP.ConnectAll(connectCtx, eager) {
+	for _, err := range rt.MCP.ConnectAllRetry(connectCtx, eager) {
 		rt.addWarning(err.Error())
 	}
 }
