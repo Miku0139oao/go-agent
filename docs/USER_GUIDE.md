@@ -843,6 +843,7 @@ unless `go-agent mcp serve` runs.
 | `limits.per_guest_per_minute` | int | `10` | In-memory burst guard per visitor; negative disables |
 | `limits.global_per_day` | int | `200` | Persisted daily cap across all visitors; negative disables |
 | `limits.per_guest_concurrency` | int | `1` | In-flight turns per visitor; further calls fail fast with `busy` |
+| `limits.pro_concurrency` | int | `3` | In-flight cap replacing `per_guest_concurrency` for signed-in members whose site session reports plan `pro`; negative disables |
 | `limits.global_concurrency` | int | `2` | In-flight turns across all visitors |
 | `turn.timeout_seconds` | int | `240` | Whole-turn budget; expiry is reported as `timeout`; values below 1 take the default (a guest turn is never unbounded) |
 | `turn.max_iterations` | int | `10` | Model calls per turn |

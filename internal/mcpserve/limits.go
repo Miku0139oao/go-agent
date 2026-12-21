@@ -142,13 +142,18 @@ func newConcurrencyLimiter(perGuest, global int) *concurrencyLimiter {
 	return &concurrencyLimiter{perGuest: perGuest, globalCap: global, guest: make(map[Identity]int)}
 }
 
-// acquire reserves a slot for id or reports busy. A non-positive cap is
-// treated as unlimited (SettingsFrom maps zero to the default before this is
-// constructed).
+// acquire reserves a slot for id using the limiter's default per-visitor cap.
 func (c *concurrencyLimiter) acquire(id Identity) bool {
+	return c.acquireLimit(id, c.perGuest)
+}
+
+// acquireLimit reserves a slot for id using an explicit per-visitor cap
+// (e.g. the larger Pro cap). A non-positive cap is treated as unlimited
+// (SettingsFrom maps zero to the default before this is constructed).
+func (c *concurrencyLimiter) acquireLimit(id Identity, perGuest int) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.perGuest > 0 && c.guest[id] >= c.perGuest {
+	if perGuest > 0 && c.guest[id] >= perGuest {
 		return false
 	}
 	if c.globalCap > 0 && c.global >= c.globalCap {

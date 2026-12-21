@@ -838,6 +838,17 @@ func (s *Server) handleWebMeta(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, resp)
 }
 
+// webTurnConcurrency returns the per-identity in-flight cap for a browser
+// session: signed-in members on the site's "pro" plan get limits.pro_concurrency
+// (default 3) so paid accounts can run several turns at once; everyone else
+// keeps limits.per_guest_concurrency.
+func (s *Server) webTurnConcurrency(sess webSession) int {
+	if sess.LoggedIn && strings.EqualFold(strings.TrimSpace(sess.Plan), "pro") && s.deps.Limits.ProConcurrency != 0 {
+		return s.deps.Limits.ProConcurrency
+	}
+	return s.deps.Limits.PerGuestConcurrency
+}
+
 // webDailyQuota returns the effective per-visitor daily request quota for the
 // browser page. A member's chat_daily_quota from the site's session check
 // wins when present (positive = cap, negative = unlimited); otherwise members
@@ -1314,6 +1325,7 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 		ReplaceMCPTools: replaceMCP,
 		PrepareTools:    prepare,
 		Images:          images,
+		Concurrency:     s.webTurnConcurrency(sess),
 	})
 	if turn != nil {
 		if fault != nil {
@@ -1382,7 +1394,7 @@ func (s *Server) handleWebTools(w http.ResponseWriter, r *http.Request) {
 	}
 	// Listing dials the visitor's MCP servers too; hold the concurrency slot so
 	// repeated listings cannot open connections in parallel.
-	if !s.inflight.acquire(id) {
+	if !s.inflight.acquireLimit(id, s.webTurnConcurrency(sess)) {
 		writeJSONError(w, http.StatusServiceUnavailable, errorPayload{Code: "busy", Message: "another request from this visitor is still running; retry shortly", RetryAfter: 2})
 		return
 	}
@@ -1457,7 +1469,7 @@ func (s *Server) handleWebTool(w http.ResponseWriter, r *http.Request) {
 	// visitor's MCP servers: a busy or quota-exhausted visitor must not force a
 	// fresh connection per request. Unknown tool names still consume a unit —
 	// the tool list is the allow-list, and probing names is not free.
-	if !s.inflight.acquire(id) {
+	if !s.inflight.acquireLimit(id, s.webTurnConcurrency(sess)) {
 		writeJSONError(w, http.StatusServiceUnavailable, errorPayload{Code: "busy", Message: "another request from this visitor is still running; retry shortly", RetryAfter: 2})
 		return
 	}

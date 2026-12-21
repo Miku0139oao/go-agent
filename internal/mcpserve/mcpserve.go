@@ -30,13 +30,17 @@ const (
 	DefaultPerGuestPerMinute  = 10
 	DefaultGlobalPerDay       = 200
 	DefaultPerGuestConcurrent = 1
-	DefaultGlobalConcurrent   = 2
-	DefaultTimeoutSeconds     = 240
-	DefaultMaxIterations      = 10
-	DefaultMemoryMessages     = 20
-	DefaultMemoryChars        = 8000
-	DefaultMemoryIdleHours    = 24
-	DefaultMaxMessageChars    = 4000
+	// DefaultProConcurrency lets paid ("pro") members run more than one turn
+	// at the same time while free members and anonymous visitors stay at
+	// PerGuestConcurrency.
+	DefaultProConcurrency   = 3
+	DefaultGlobalConcurrent = 2
+	DefaultTimeoutSeconds   = 240
+	DefaultMaxIterations    = 10
+	DefaultMemoryMessages   = 20
+	DefaultMemoryChars      = 8000
+	DefaultMemoryIdleHours  = 24
+	DefaultMaxMessageChars  = 4000
 	// DefaultWebUICacheSeconds caches a successful identity-only session check
 	// so every message does not pay an extra round trip to the site.
 	DefaultWebUICacheSeconds = 60
@@ -65,7 +69,10 @@ type Limits struct {
 	PerGuestPerMinute   int
 	GlobalPerDay        int
 	PerGuestConcurrency int
-	GlobalConcurrency   int
+	// ProConcurrency replaces PerGuestConcurrency for signed-in members on the
+	// site's "pro" plan. Zero takes DefaultProConcurrency.
+	ProConcurrency    int
+	GlobalConcurrency int
 }
 
 // TurnLimits bounds a single guest turn.
@@ -165,6 +172,7 @@ func SettingsFrom(c config.MCPServeConfig) Settings {
 			PerGuestPerMinute:   defaultInt(c.Limits.PerGuestPerMinute, DefaultPerGuestPerMinute),
 			GlobalPerDay:        defaultInt(c.Limits.GlobalPerDay, DefaultGlobalPerDay),
 			PerGuestConcurrency: defaultInt(c.Limits.PerGuestConcurrency, DefaultPerGuestConcurrent),
+			ProConcurrency:      defaultInt(c.Limits.ProConcurrency, DefaultProConcurrency),
 			GlobalConcurrency:   defaultInt(c.Limits.GlobalConcurrency, DefaultGlobalConcurrent),
 		},
 		MaxMessageChars: defaultInt(c.MaxMessageChars, DefaultMaxMessageChars),
