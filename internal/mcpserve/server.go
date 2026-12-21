@@ -436,6 +436,10 @@ type guestTurnOptions struct {
 	IPClient    string
 	IPHash      string
 	PerIPPerDay int
+	// Concurrency overrides the per-identity in-flight turn cap for this call
+	// (zero uses the server's PerGuestConcurrency). The web UI passes the
+	// larger Pro cap for members on the "pro" plan.
+	Concurrency int
 }
 
 // runGuestTurn applies the whole guest policy — validation, per-minute rate,
@@ -460,7 +464,11 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 		s.logReject(opts, id, "rate_limited")
 		return nil, &errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry}
 	}
-	if !s.inflight.acquire(id) {
+	concurrency := s.inflight.perGuest
+	if opts.Concurrency != 0 {
+		concurrency = opts.Concurrency
+	}
+	if !s.inflight.acquireLimit(id, concurrency) {
 		s.logReject(opts, id, "busy")
 		return nil, &errorPayload{Code: "busy", Message: "another request from this visitor is still running; retry shortly", RetryAfter: 2}
 	}

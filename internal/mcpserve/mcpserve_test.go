@@ -19,6 +19,7 @@ func TestSettingsFromDefaults(t *testing.T) {
 		PerGuestPerMinute:   DefaultPerGuestPerMinute,
 		GlobalPerDay:        DefaultGlobalPerDay,
 		PerGuestConcurrency: DefaultPerGuestConcurrent,
+		ProConcurrency:      DefaultProConcurrency,
 		GlobalConcurrency:   DefaultGlobalConcurrent,
 	}
 	if s.Limits != want {
