@@ -1520,6 +1520,12 @@ type DiscordConfig struct {
 	LoginURL string `yaml:"login_url,omitempty"`
 	// AdminChannelID receives /admin announce posts and operator notices.
 	AdminChannelID string `yaml:"admin_channel_id,omitempty"`
+	// LinkedRoleID is a Discord role kept in sync with website account
+	// linkage: guild members whose active tos-ai.app account is linked to
+	// their Discord ID get the role, everyone else has it removed, so channel
+	// overwrites can gate a channel to registered users. Empty disables the
+	// sync. Requires tos_base_url, the internal bridge token and guild_id.
+	LinkedRoleID string `yaml:"linked_role_id,omitempty"`
 }
 
 // GuildAccess reports whether guild membership is the entry gate. A guild

@@ -112,18 +112,24 @@ func (a *DiscordAdapter) startTOSBackground(ctx context.Context) {
 	if a == nil || ctx == nil {
 		return
 	}
-	if !a.checkupNotifierEnabled() {
-		return
+	if a.checkupNotifierEnabled() {
+		a.wg.Add(2)
+		go func() {
+			defer a.wg.Done()
+			a.checkupNotifyLoop(ctx)
+		}()
+		go func() {
+			defer a.wg.Done()
+			a.noteReviewNotifyLoop(ctx)
+		}()
 	}
-	a.wg.Add(2)
-	go func() {
-		defer a.wg.Done()
-		a.checkupNotifyLoop(ctx)
-	}()
-	go func() {
-		defer a.wg.Done()
-		a.noteReviewNotifyLoop(ctx)
-	}()
+	if a.linkedRoleSyncEnabled() {
+		a.wg.Add(1)
+		go func() {
+			defer a.wg.Done()
+			a.linkedRoleSyncLoop(ctx)
+		}()
+	}
 }
 
 // checkupNotifierEnabled reports whether the expiry DM notifier should run.
