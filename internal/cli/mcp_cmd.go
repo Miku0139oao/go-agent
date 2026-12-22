@@ -246,12 +246,12 @@ func runMCPServe(cmd *cobra.Command, checkOnly bool) error {
 			soulText += " (unreadable: " + err.Error() + ")"
 		}
 		fmt.Fprintf(cmd.OutOrStdout(),
-			"mcp serve: configuration OK\n  listen: %s (allow_external=%t)\n  clients: %s\n  model: %s/%s\n  soul: %s\n  tools: %d (%s)\n  limits: %d/visitor/day, %d/visitor/min, %d/day global, concurrency %d/visitor, %d global\n  turn: %s, max %d iterations\n  memory: %d messages, %d chars, %s idle reset\n  webui: %s\n",
+			"mcp serve: configuration OK\n  listen: %s (allow_external=%t)\n  clients: %s\n  model: %s/%s\n  soul: %s\n  tools: %d (%s)\n  limits: %d/visitor/day, %d/visitor/min, %d/day global, concurrency %d/visitor (%d pro), %d global\n  turn: %s, max %d iterations\n  memory: %d messages, %d chars, %s idle reset\n  webui: %s\n",
 			listen, settings.AllowExternal, strings.Join(clientNames, ", "),
 			rt.Cfg.Provider, rt.Cfg.Model, soulText,
 			len(rt.Cfg.Tools.Enabled), strings.Join(rt.Cfg.Tools.Enabled, ", "),
 			settings.Limits.PerGuestPerDay, settings.Limits.PerGuestPerMinute, settings.Limits.GlobalPerDay,
-			settings.Limits.PerGuestConcurrency, settings.Limits.GlobalConcurrency,
+			settings.Limits.PerGuestConcurrency, settings.Limits.ProConcurrency, settings.Limits.GlobalConcurrency,
 			settings.Turn.Timeout, settings.Turn.MaxIterations,
 			settings.Memory.MaxMessages, settings.Memory.MaxChars, idleText,
 			webuiText)

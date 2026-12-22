@@ -145,8 +145,9 @@ type webSession struct {
 	// attribute feedback forwarded to the site's internal sink. Never
 	// persisted, logged, or returned to the browser.
 	UserID string
-	// Plan is the site's plan label from the session check ("free"/"pro"),
-	// passed through to the page. Informational only.
+	// Plan is the site's plan label from the session check ("free"/"pro"). It
+	// gates limits.pro_concurrency for signed-in members (matched
+	// case-insensitively against "pro") and is passed through to the page.
 	Plan string
 	// ChatDailyQuota overrides the member daily quota: 0 keeps the
 	// configured default, a positive value is the site's daily cap, and a
@@ -841,9 +842,12 @@ func (s *Server) handleWebMeta(w http.ResponseWriter, r *http.Request) {
 // webTurnConcurrency returns the per-identity in-flight cap for a browser
 // session: signed-in members on the site's "pro" plan get limits.pro_concurrency
 // (default 3) so paid accounts can run several turns at once; everyone else
-// keeps limits.per_guest_concurrency.
+// keeps limits.per_guest_concurrency. New resolves an unset ProConcurrency from
+// PerGuestConcurrency (never stricter than it), so a non-positive value here
+// means the per-visitor cap is disabled (negative per_guest, or a zero-valued
+// Deps whose limiter treats zero as unlimited).
 func (s *Server) webTurnConcurrency(sess webSession) int {
-	if sess.LoggedIn && strings.EqualFold(strings.TrimSpace(sess.Plan), "pro") && s.deps.Limits.ProConcurrency != 0 {
+	if sess.LoggedIn && strings.EqualFold(strings.TrimSpace(sess.Plan), "pro") {
 		return s.deps.Limits.ProConcurrency
 	}
 	return s.deps.Limits.PerGuestConcurrency
@@ -1189,19 +1193,6 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 	if in.NewConversation {
 		conv = ""
 	}
-	// Signed-in members get server-side conversation continuity: without an
-	// explicit conversation id, resume their most recent one, so the memory
-	// follows the account across browsers and devices. new_conversation opts
-	// out of that resume. Anonymous visitors rely on the page passing its
-	// conversation id back.
-	if conv == "" && sess.LoggedIn && !in.NewConversation {
-		prefix := id.Client + "|" + id.Guest + "|"
-		if latest, err := s.deps.Store.FindLatestSessionByExternalChatPrefix(r.Context(), SessionSource, prefix); err == nil && latest != nil {
-			if c := conversationFromExternalChatID(latest.ExternalChatID, prefix); c != "" {
-				conv = c
-			}
-		}
-	}
 	perDay := s.webDailyQuota(sess)
 	// The per-address daily cap is charged inside runGuestTurn, after the rate
 	// and concurrency gates so a rejected request does not burn address quota;
@@ -1326,6 +1317,13 @@ func (s *Server) handleWebAsk(w http.ResponseWriter, r *http.Request) {
 		PrepareTools:    prepare,
 		Images:          images,
 		Concurrency:     s.webTurnConcurrency(sess),
+		// Signed-in members get server-side conversation continuity: without an
+		// explicit conversation id, resume their most recent one, so the memory
+		// follows the account across browsers and devices. new_conversation
+		// opts out of that resume. Anonymous visitors rely on the page passing
+		// its conversation id back. runGuestTurn resolves the resume under the
+		// conversation gate so concurrent asks cannot race into two sessions.
+		AutoResumeMember: sess.LoggedIn && !in.NewConversation,
 	})
 	if turn != nil {
 		if fault != nil {
@@ -1393,7 +1391,9 @@ func (s *Server) handleWebTools(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Listing dials the visitor's MCP servers too; hold the concurrency slot so
-	// repeated listings cannot open connections in parallel.
+	// repeated listings cannot open connections in parallel without bound. The
+	// slot is the visitor's plan cap (pro_concurrency for Pro members), shared
+	// with their running turns.
 	if !s.inflight.acquireLimit(id, s.webTurnConcurrency(sess)) {
 		writeJSONError(w, http.StatusServiceUnavailable, errorPayload{Code: "busy", Message: "another request from this visitor is still running; retry shortly", RetryAfter: 2})
 		return

@@ -491,3 +491,64 @@ func TestLimitAdminAskToolsCapsCalls(t *testing.T) {
 		t.Fatalf("inner calls = %d, want 8", got)
 	}
 }
+
+// TestWebAdminAskRespectsConcurrency: the admin debug turn shares the
+// per-visitor in-flight cap with chat turns. While the same admin has a chat
+// turn in flight, /api/admin/ask fails fast with 503 busy instead of running a
+// second unbounded model turn, and succeeds once the turn ends.
+func TestWebAdminAskRespectsConcurrency(t *testing.T) {
+	check := adminCheckServer(t)
+	env := newAdminAskEnv(t, check.URL, "http://127.0.0.1:1", "", func(d *Deps) {
+		d.Limits.PerGuestConcurrency = 1
+		d.Limits.GlobalConcurrency = 4
+		d.TurnLimits.Timeout = 30 * time.Second
+	})
+	started := make(chan string, 4)
+	release := make(chan struct{})
+	var once sync.Once
+	releaseAll := func() { once.Do(func() { close(release) }) }
+	defer releaseAll()
+	env.turn.fn = func(ctx context.Context, resumeID, ext string, req TurnRequest) (*agent.TurnResult, error) {
+		started <- req.Message
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return &agent.TurnResult{FinalText: "ok"}, nil
+	}
+
+	askDone := make(chan webAskResult, 1)
+	go func() {
+		askDone <- postWebAsk(http.DefaultClient, env.ts.URL, "admin",
+			map[string]any{"message": "chat turn", "conversation_id": "conv_admin_ctx"})
+	}()
+	select {
+	case got := <-started:
+		if got != "chat turn" {
+			t.Fatalf("started %q, want chat turn", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("chat turn did not start")
+	}
+
+	resp, body := webDo(t, &http.Client{Timeout: 3 * time.Second}, "POST", env.ts.URL+WebAdminAskPath, adminAskBody(), withCookie("tos_sess", "admin"))
+	if resp.StatusCode != http.StatusServiceUnavailable || decodeWebBody(t, body)["code"] != "busy" {
+		t.Fatalf("admin ask while chat turn in flight = %d %s, want 503 busy", resp.StatusCode, body)
+	}
+	if got := len(env.turn.callsSnapshot()); got != 1 {
+		t.Fatalf("turns = %d, want 1 (busy admin ask must not reach the model)", got)
+	}
+
+	releaseAll()
+	if r := <-askDone; r.status != http.StatusOK {
+		t.Fatalf("chat turn = %+v, want 200", r)
+	}
+	resp, body = webDo(t, http.DefaultClient, "POST", env.ts.URL+WebAdminAskPath, adminAskBody(), withCookie("tos_sess", "admin"))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("admin ask after release = %d %s, want 200", resp.StatusCode, body)
+	}
+	if got := len(env.turn.callsSnapshot()); got != 2 {
+		t.Fatalf("turns = %d, want 2", got)
+	}
+}

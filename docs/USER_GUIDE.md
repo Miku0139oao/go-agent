@@ -842,9 +842,9 @@ unless `go-agent mcp serve` runs.
 | `limits.per_guest_per_day` | int | `20` | Persisted daily request quota per visitor (UTC day); negative disables |
 | `limits.per_guest_per_minute` | int | `10` | In-memory burst guard per visitor; negative disables |
 | `limits.global_per_day` | int | `200` | Persisted daily cap across all visitors; negative disables |
-| `limits.per_guest_concurrency` | int | `1` | In-flight turns per visitor; further calls fail fast with `busy` |
-| `limits.pro_concurrency` | int | `3` | In-flight cap replacing `per_guest_concurrency` for signed-in members whose site session reports plan `pro`; negative disables |
-| `limits.global_concurrency` | int | `2` | In-flight turns across all visitors |
+| `limits.per_guest_concurrency` | int | `1` | In-flight turns per visitor; further calls fail fast with `busy`. Negative disables the per-visitor cap |
+| `limits.pro_concurrency` | int | `3` | In-flight cap replacing `per_guest_concurrency` for signed-in members whose site session reports plan `pro` (case-insensitive). Unset derives from `per_guest_concurrency`: `max(per_guest_concurrency, 3)`, or the same value when `per_guest_concurrency` is negative; negative disables the Pro per-visitor cap (unlimited, still bounded by `global_concurrency`). Web UI routes only — `guest_ask` over `/mcp` never uses it. Turns on the same conversation are never concurrent: a second in-flight turn on one conversation fails fast with `busy` regardless of plan |
+| `limits.global_concurrency` | int | `4` | In-flight turns across all visitors; bounds every plan, including Pro (a Pro member's full cap needs `global_concurrency` at least `pro_concurrency`) |
 | `turn.timeout_seconds` | int | `240` | Whole-turn budget; expiry is reported as `timeout`; values below 1 take the default (a guest turn is never unbounded) |
 | `turn.max_iterations` | int | `10` | Model calls per turn |
 | `memory.max_messages` | int | `20` | Active window per conversation; older complete user-turns are hidden (still stored and searchable) |
@@ -1985,7 +1985,7 @@ Failures are `isError` results whose text content is a JSON object:
 | `bad_request` | empty/oversized message, malformed `conversation_id`, or HTTP-level bad `X-Guest-Id` (the latter as HTTP 400) | fix the request |
 | `rate_limited` | per-visitor minute window exhausted; `retry_after` seconds included | after `retry_after` |
 | `quota_exceeded` | the visitor or the global daily quota is exhausted | next UTC day |
-| `busy` | a concurrency slot is unavailable: this visitor already has an in-flight turn, or the global in-flight cap is saturated | shortly |
+| `busy` | a concurrency slot is unavailable: this visitor already has an in-flight turn, the same conversation already has one in flight, or the global in-flight cap is saturated | shortly |
 | `timeout` | the turn exceeded `turn.timeout_seconds` | simplify or retry |
 | `internal` | unexpected failure; details stay in the server log | later |
 
@@ -2193,16 +2193,25 @@ callable under the service credential. A profile whose MCP servers are all
 stdio cannot carry a per-visitor token and answers members with `502
 auth_unavailable` instead of falling back. The site's
 endpoint (for `tos-ai.app`: `GET /api/session`) answers
-`{"user_id": 42, "username": "…", "role": "user", "mcp_token": "tos_…",
-"mcp_token_expires_at": "2026-12-11T12:15:00Z"}`; a disabled or signed-out
-account is a non-200 answer. Missing token or non-200 → anonymous, fail
+`{"user_id": 42, "username": "…", "role": "user", "plan": "pro",
+"mcp_token": "tos_…", "mcp_token_expires_at": "2026-12-11T12:15:00Z"}`; a
+disabled or signed-out account is a non-200 answer. `plan` is optional and
+matched case-insensitively against `"pro"`: signed-in members on that plan get
+`limits.pro_concurrency` instead of `limits.per_guest_concurrency`; omitting it
+keeps the free cap (and logs nothing — the cap silently stays at
+`per_guest_concurrency`). `chat_daily_quota` is optional the same way. Missing token or non-200 → anonymous, fail
 closed. A transport failure of the check is `502 auth_unavailable` on the data
 routes (`/api/ask`, `/api/tools`, `/api/tool`) — never a silent downgrade,
 which would split a member's quota and could hand them service-credential
 tools; `/api/meta` answers 200 with `auth_error: true` so the page can render
 the "sign-in check unavailable" state.
 
-Successful checks are cached per cookie value: a token-bearing check is reused
+Because the cached identity carries the plan label, a plan change on the site
+takes effect at most one cache lifetime later: up to 15 minutes for a
+token-bearing check that reports an expiry, or the configured `cache_seconds`
+when the site sends no expiry (an expiry-less token check is not bounded by
+the 15-minute cap). Successful checks are cached per cookie value: a
+token-bearing check is reused
 until 30 seconds before `mcp_token_expires_at` (at most 15 minutes), so the
 site's session endpoint (rate-limited per IP) is not hit on every message;
 revocation still takes effect immediately because the site re-validates the
@@ -2228,6 +2237,21 @@ dialed, so a rejected or quota-exhausted request never opens connections; an
 unknown playground name still consumes one unit (probing the allow-list is not
 free). The site's own per-member MCP quota applies on top of the `mcp_token`
 path.
+
+Chat turns, playground tool runs and the admin debug endpoint all take a
+concurrency slot, capped per visitor at `limits.per_guest_concurrency`, or
+`limits.pro_concurrency` for signed-in members whose session check reports
+plan `pro` (case-insensitive). A Pro member can therefore run up to
+`pro_concurrency` turns/requests at once (bounded by `global_concurrency`
+globally) while free members and anonymous visitors keep the free cap. Turns
+on the same conversation are never concurrent: a second in-flight ask for the
+same `conversation_id` — or, for a signed-in member asking without one, the
+same member-level default-conversation resolution — fails fast with the
+`busy` error (HTTP `503` for a non-streaming request; HTTP 200 with an SSE
+`error` event carrying code `busy` on the streaming route, which opens its
+stream before the turn gates run), so two tabs cannot interleave one
+session's history or let a failed turn's rollback remove another turn's
+messages.
 
 Signed-in members get server-side conversation continuity: an ask without a
 `conversation_id` resumes the member's most recent conversation, so memory

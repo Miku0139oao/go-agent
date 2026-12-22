@@ -176,3 +176,45 @@ func (c *concurrencyLimiter) release(id Identity) {
 		c.global--
 	}
 }
+
+// conversationGate serializes turns that act on the same conversation. With a
+// per-visitor concurrency cap above 1 (Pro members) two turns on one
+// conversation would otherwise interleave their rows in the shared session
+// history, and a failed turn's rollback (cleanupFailedTurn) could delete a
+// sibling turn's messages or session. Keys are opaque strings ("<client>|
+// <guest>|<conversation>", plus the "<client>|<guest>|" prefix used while a
+// member's default-conversation lookup runs). Acquisition never blocks: a
+// contender fails fast with busy, matching the concurrency limiter.
+type conversationGate struct {
+	mu     sync.Mutex
+	active map[string]struct{}
+}
+
+func newConversationGate() *conversationGate {
+	return &conversationGate{active: make(map[string]struct{})}
+}
+
+// tryAcquire reserves every key atomically: it reports false without
+// reserving anything when any key is already held.
+func (g *conversationGate) tryAcquire(keys ...string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, k := range keys {
+		if _, busy := g.active[k]; busy {
+			return false
+		}
+	}
+	for _, k := range keys {
+		g.active[k] = struct{}{}
+	}
+	return true
+}
+
+// release frees every key reserved by a successful tryAcquire.
+func (g *conversationGate) release(keys ...string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, k := range keys {
+		delete(g.active, k)
+	}
+}

@@ -1197,7 +1197,7 @@ type MCPServeClient struct {
 
 // MCPServeLimits bounds guest usage. Zero values take the defaults
 // (per_guest_per_day 20, per_guest_per_minute 10, global_per_day 200,
-// per_guest_concurrency 1, pro_concurrency 3, global_concurrency 2); negative
+// per_guest_concurrency 1, pro_concurrency 3, global_concurrency 4); negative
 // disables a limit.
 type MCPServeLimits struct {
 	PerGuestPerDay      int `yaml:"per_guest_per_day,omitempty"`
@@ -1205,7 +1205,9 @@ type MCPServeLimits struct {
 	GlobalPerDay        int `yaml:"global_per_day,omitempty"`
 	PerGuestConcurrency int `yaml:"per_guest_concurrency,omitempty"`
 	// ProConcurrency overrides PerGuestConcurrency for signed-in members whose
-	// site plan is "pro", so paid accounts can run several turns at once.
+	// site plan is "pro", so paid accounts can run several turns at once. Zero
+	// derives from PerGuestConcurrency: max(per_guest_concurrency, 3), or the
+	// same negative (disabled) value; negative disables the Pro cap.
 	ProConcurrency    int `yaml:"pro_concurrency,omitempty"`
 	GlobalConcurrency int `yaml:"global_concurrency,omitempty"`
 }
