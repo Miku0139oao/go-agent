@@ -43,6 +43,9 @@ func (a *DiscordAdapter) tosStartupCheck() error {
 	if a.cfg.MinimalLive() {
 		return errors.New("discord: live_style: minimal 需要以 `go build -tags tos` 編譯的 go-agent")
 	}
+	if strings.TrimSpace(a.cfg.LinkedRoleID) != "" {
+		return errors.New("discord: linked_role_id 需要以 `go build -tags tos` 編譯的 go-agent")
+	}
 	return nil
 }
 
