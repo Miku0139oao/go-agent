@@ -158,6 +158,10 @@ type Server struct {
 	now      func() time.Time
 	limiter  *rateLimiter
 	inflight *concurrencyLimiter
+	// convGate serializes in-flight turns per conversation (and a member's
+	// default-conversation resolution) so concurrent turns can never interleave
+	// rows in one session or roll back each other's messages.
+	convGate *conversationGate
 	// webAuth caches session-check outcomes (members, and brief negative
 	// results). Guarded by webAuthMu.
 	webAuthMu sync.Mutex
@@ -234,12 +238,18 @@ func New(d Deps) (*Server, error) {
 	if d.MaxMessageChars <= 0 {
 		d.MaxMessageChars = DefaultMaxMessageChars
 	}
+	// Resolve the Pro cap here as well as in SettingsFrom so a Deps built
+	// directly (tests, embedders) derives the same cap from its per-visitor
+	// limit: an unset ProConcurrency never ends up stricter than
+	// PerGuestConcurrency (including a zero/unlimited or negative per_guest).
+	d.Limits.ProConcurrency = resolveProConcurrency(d.Limits.PerGuestConcurrency, d.Limits.ProConcurrency)
 	srv := &Server{
 		deps:           d,
 		logger:         d.Logger,
 		now:            d.Now,
 		limiter:        newRateLimiter(),
 		inflight:       newConcurrencyLimiter(d.Limits.PerGuestConcurrency, d.Limits.GlobalConcurrency),
+		convGate:       newConversationGate(),
 		calibrateSlots: make(chan struct{}, expertCalibrateConcurrency),
 	}
 	if d.WebUI.Enabled {
@@ -440,6 +450,13 @@ type guestTurnOptions struct {
 	// (zero uses the server's PerGuestConcurrency). The web UI passes the
 	// larger Pro cap for members on the "pro" plan.
 	Concurrency int
+	// AutoResumeMember makes an empty conversation id resume the visitor's most
+	// recent conversation (the browser page's signed-in member continuity).
+	// The lookup and the turn are serialized with other conversation-less
+	// asks from the same visitor, so two concurrent asks cannot each create a
+	// separate conversation. Only the web UI sets it; MCP callers always get
+	// a fresh conversation when they omit the id.
+	AutoResumeMember bool
 }
 
 // runGuestTurn applies the whole guest policy — validation, per-minute rate,
@@ -453,9 +470,7 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 	if utf8.RuneCountInString(msg) > s.deps.MaxMessageChars {
 		return nil, &errorPayload{Code: "bad_request", Message: fmt.Sprintf("message must be at most %d characters", s.deps.MaxMessageChars)}
 	}
-	if conv == "" {
-		conv = newConversationID()
-	} else if !validConversationID(conv) {
+	if conv != "" && !validConversationID(conv) {
 		return nil, &errorPayload{Code: "bad_request", Message: "conversation_id must be 1-128 characters of [A-Za-z0-9._-]"}
 	}
 
@@ -473,6 +488,40 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 		return nil, &errorPayload{Code: "busy", Message: "another request from this visitor is still running; retry shortly", RetryAfter: 2}
 	}
 	defer s.inflight.release(id)
+
+	// One in-flight turn per conversation. With per-visitor caps above 1
+	// (Pro members) two turns on the same conversation would otherwise
+	// interleave their rows in one session, and a failed turn's rollback
+	// (cleanupFailedTurn) could delete a sibling turn's messages or session.
+	// A signed-in member asking without a conversation id resumes their most
+	// recent conversation; the lookup and the turn hold the visitor prefix key
+	// too, so concurrent asks cannot each mint their own conversation.
+	var gateKeys []string
+	if conv == "" && opts.AutoResumeMember {
+		prefix := id.Client + "|" + id.Guest + "|"
+		if !s.convGate.tryAcquire(prefix) {
+			s.logReject(opts, id, "busy")
+			return nil, &errorPayload{Code: "busy", Message: "another request from this visitor is still running; retry shortly", RetryAfter: 2}
+		}
+		gateKeys = append(gateKeys, prefix)
+		if latest, lerr := s.deps.Store.FindLatestSessionByExternalChatPrefix(ctx, SessionSource, prefix); lerr == nil && latest != nil {
+			conv = conversationFromExternalChatID(latest.ExternalChatID, prefix)
+		}
+	}
+	if conv == "" {
+		conv = newConversationID()
+	}
+	// The session key includes the authenticated client so one caller can
+	// never resume another caller's conversation (parity with the quota and
+	// concurrency keys, which are also (client, guest)).
+	ext := id.Client + "|" + id.Guest + "|" + conv
+	if !s.convGate.tryAcquire(ext) {
+		s.convGate.release(gateKeys...)
+		s.logReject(opts, id, "busy")
+		return nil, &errorPayload{Code: "busy", Message: "another request for this conversation is still running; retry shortly", RetryAfter: 2}
+	}
+	gateKeys = append(gateKeys, ext)
+	defer s.convGate.release(gateKeys...)
 
 	day := now.UTC().Format("2006-01-02")
 	// The per-address daily cap (web UI) is charged after the rate and
@@ -506,7 +555,6 @@ func (s *Server) runGuestTurn(ctx context.Context, reqCtx context.Context, id Id
 	// The session key includes the authenticated client so one caller can
 	// never resume another caller's conversation (parity with the quota and
 	// concurrency keys, which are also (client, guest)).
-	ext := id.Client + "|" + id.Guest + "|" + conv
 	resumeID := ""
 	var prevLastMsgID int64
 	sess, err := s.deps.Store.FindLatestSessionByExternalChat(ctx, SessionSource, ext)

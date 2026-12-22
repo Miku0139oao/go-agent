@@ -253,3 +253,128 @@ func TestValidGuestID(t *testing.T) {
 		t.Fatal("minted conversation id is not valid")
 	}
 }
+
+// TestSettingsFromProConcurrencyDerivation: an unset pro_concurrency never
+// leaves Pro members stricter than other visitors — it takes the Pro default
+// when per_guest_concurrency is at or below it, and inherits a disabled or
+// raised per_guest_concurrency. An explicit value (including negative) wins.
+func TestSettingsFromProConcurrencyDerivation(t *testing.T) {
+	cases := []struct {
+		name     string
+		perGuest int
+		pro      int
+		want     int
+	}{
+		{"default", 0, 0, DefaultProConcurrency},
+		{"per_guest default", 1, 0, DefaultProConcurrency},
+		{"per_guest disabled inherits", -1, 0, -1},
+		{"raised per_guest inherits", 5, 0, 5},
+		{"equal per_guest", 3, 0, 3},
+		{"explicit override wins", 1, 7, 7},
+		{"explicit negative disables", 1, -2, -2},
+		{"explicit override beats disabled per_guest", -1, 7, 7},
+		{"explicit negative beats raised per_guest", 5, -1, -1},
+	}
+	for _, tc := range cases {
+		s := SettingsFrom(config.MCPServeConfig{Limits: config.MCPServeLimits{
+			PerGuestConcurrency: tc.perGuest,
+			ProConcurrency:      tc.pro,
+		}})
+		if s.Limits.ProConcurrency != tc.want {
+			t.Fatalf("%s: ProConcurrency = %d, want %d", tc.name, s.Limits.ProConcurrency, tc.want)
+		}
+	}
+	// The default global cap must leave room for one Pro member's full cap
+	// plus another visitor (a revert to == DefaultProConcurrency starves
+	// free/anonymous turns whenever a Pro member runs at capacity).
+	if got := SettingsFrom(config.MCPServeConfig{}).Limits.GlobalConcurrency; got <= DefaultProConcurrency {
+		t.Fatalf("default GlobalConcurrency = %d, want > DefaultProConcurrency (%d)", got, DefaultProConcurrency)
+	}
+}
+
+// TestWebTurnConcurrencyDefaults: New resolves an unset ProConcurrency against
+// PerGuestConcurrency the same way SettingsFrom's derivation does, even for
+// Deps built directly (zero per_guest keeps the limiter's unlimited meaning for
+// every plan, never stricter for Pro), and webTurnConcurrency matches plan
+// "pro" case-insensitively.
+func TestWebTurnConcurrencyDefaults(t *testing.T) {
+	env := newTestEnv(t, func(d *Deps) {
+		d.Limits.PerGuestConcurrency = 1
+		d.Limits.ProConcurrency = 0
+	})
+	pro := webSession{LoggedIn: true, Plan: "Pro"}
+	if got := env.srv.webTurnConcurrency(pro); got != DefaultProConcurrency {
+		t.Fatalf("pro cap = %d, want %d", got, DefaultProConcurrency)
+	}
+	if got := env.srv.webTurnConcurrency(webSession{LoggedIn: true, Plan: "free"}); got != 1 {
+		t.Fatalf("free cap = %d, want 1", got)
+	}
+	if got := env.srv.webTurnConcurrency(webSession{LoggedIn: false, Plan: "pro"}); got != 1 {
+		t.Fatalf("anonymous cap with pro-looking plan = %d, want 1", got)
+	}
+	disabled := newTestEnv(t, func(d *Deps) {
+		d.Limits.PerGuestConcurrency = -1
+		d.Limits.ProConcurrency = 0
+	})
+	if got := disabled.srv.webTurnConcurrency(pro); got != -1 {
+		t.Fatalf("pro cap with disabled per-guest = %d, want -1 (inherit)", got)
+	}
+	// Zero-valued Deps: the limiter treats a zero cap as unlimited, and Pro
+	// must not be resolved to a stricter concrete cap than free visitors.
+	zero := newTestEnv(t, func(d *Deps) {
+		d.Limits.PerGuestConcurrency = 0
+		d.Limits.ProConcurrency = 0
+	})
+	if got, free := zero.srv.webTurnConcurrency(pro), zero.srv.webTurnConcurrency(webSession{LoggedIn: true, Plan: "free"}); got != free || got != 0 {
+		t.Fatalf("pro cap = %d, free cap = %d with zero-valued Deps, want both 0 (unlimited)", got, free)
+	}
+	// An explicit negative Pro cap is preserved even with a positive free cap.
+	unlimited := newTestEnv(t, func(d *Deps) {
+		d.Limits.PerGuestConcurrency = 1
+		d.Limits.ProConcurrency = -1
+	})
+	if got := unlimited.srv.webTurnConcurrency(pro); got != -1 {
+		t.Fatalf("explicit negative pro cap = %d, want -1", got)
+	}
+}
+
+func TestConcurrencyLimiterAcquireLimit(t *testing.T) {
+	a := Identity{Client: "web", Guest: "a"}
+	b := Identity{Client: "web", Guest: "b"}
+	c := newConcurrencyLimiter(1, 10)
+	for i := 0; i < 3; i++ {
+		if !c.acquireLimit(a, 3) {
+			t.Fatalf("acquireLimit(a, 3) #%d refused", i+1)
+		}
+	}
+	if c.acquireLimit(a, 3) {
+		t.Fatal("acquireLimit(a, 3) allowed a 4th slot above the override")
+	}
+	// A different identity still gets the default cap of 1.
+	if !c.acquireLimit(b, 1) {
+		t.Fatal("acquireLimit(b, 1) refused under global cap")
+	}
+	if c.acquireLimit(b, 1) {
+		t.Fatal("default per-guest cap ignored for b")
+	}
+	// The global cap still bounds override slots.
+	g := newConcurrencyLimiter(1, 2)
+	if !g.acquireLimit(a, 3) || !g.acquireLimit(b, 3) {
+		t.Fatal("global slots refused with override caps")
+	}
+	if g.acquireLimit(b, 3) {
+		t.Fatal("global cap ignored with override caps")
+	}
+	// A non-positive override is unlimited (bounded only by the global cap).
+	u := newConcurrencyLimiter(1, -1)
+	for i := 0; i < 5; i++ {
+		if !u.acquireLimit(a, -1) {
+			t.Fatalf("unlimited override refused #%d", i+1)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		if !u.acquireLimit(b, 0) {
+			t.Fatalf("zero override (= unlimited) refused #%d", i+1)
+		}
+	}
+}

@@ -228,6 +228,16 @@ func (s *Server) handleWebAdminAsk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Count the ephemeral turn against the same per-visitor and global
+	// in-flight caps as a chat turn: this endpoint runs a billable model turn
+	// too, and must not bypass the concurrency limits. Taken before the hourly
+	// gate so a busy rejection does not consume the admin's turn budget.
+	adminID := Identity{Client: WebUIClient, Guest: sess.Guest}
+	if !s.inflight.acquireLimit(adminID, s.webTurnConcurrency(sess)) {
+		writeJSONError(w, http.StatusServiceUnavailable, errorPayload{Code: "busy", Message: "another request from this visitor is still running; retry shortly", RetryAfter: 2})
+		return
+	}
+	defer s.inflight.release(adminID)
 	// 60 turns per hour per admin, bucketed by the raw site user id. This is
 	// separate from the MCP daily quota and from the guest web UI limiters.
 	if s.webAdminAskGate != nil {

@@ -33,8 +33,11 @@ const (
 	// DefaultProConcurrency lets paid ("pro") members run more than one turn
 	// at the same time while free members and anonymous visitors stay at
 	// PerGuestConcurrency.
-	DefaultProConcurrency   = 3
-	DefaultGlobalConcurrent = 2
+	DefaultProConcurrency = 3
+	// DefaultGlobalConcurrent is at least DefaultProConcurrency plus a slot
+	// for another visitor, so one Pro member's full cap is usable out of the
+	// box. The global cap always bounds every plan.
+	DefaultGlobalConcurrent = 4
 	DefaultTimeoutSeconds   = 240
 	DefaultMaxIterations    = 10
 	DefaultMemoryMessages   = 20
@@ -70,9 +73,28 @@ type Limits struct {
 	GlobalPerDay        int
 	PerGuestConcurrency int
 	// ProConcurrency replaces PerGuestConcurrency for signed-in members on the
-	// site's "pro" plan. Zero takes DefaultProConcurrency.
+	// site's "pro" plan. Zero derives from PerGuestConcurrency (see
+	// resolveProConcurrency): it inherits a disabled or higher
+	// PerGuestConcurrency and otherwise takes DefaultProConcurrency. Negative
+	// disables the Pro per-visitor cap (unlimited; still bounded by
+	// GlobalConcurrency).
 	ProConcurrency    int
 	GlobalConcurrency int
+}
+
+// resolveProConcurrency picks the effective Pro per-visitor concurrency cap.
+// A non-zero pro override wins (negative disables the cap). An unset pro never
+// leaves Pro members stricter than other visitors: it inherits a disabled
+// (<= 0) or raised per_guest_concurrency, and otherwise takes
+// DefaultProConcurrency.
+func resolveProConcurrency(perGuest, pro int) int {
+	if pro != 0 {
+		return pro
+	}
+	if perGuest <= 0 || perGuest > DefaultProConcurrency {
+		return perGuest
+	}
+	return DefaultProConcurrency
 }
 
 // TurnLimits bounds a single guest turn.
@@ -164,6 +186,7 @@ type Settings struct {
 // SettingsFrom fills every unset field with its default. Negative day,
 // minute and concurrency limits are preserved (they disable the limit).
 func SettingsFrom(c config.MCPServeConfig) Settings {
+	perGuestConcurrency := defaultInt(c.Limits.PerGuestConcurrency, DefaultPerGuestConcurrent)
 	s := Settings{
 		Listen:        strings.TrimSpace(c.Listen),
 		AllowExternal: c.AllowExternal,
@@ -171,8 +194,8 @@ func SettingsFrom(c config.MCPServeConfig) Settings {
 			PerGuestPerDay:      defaultInt(c.Limits.PerGuestPerDay, DefaultPerGuestPerDay),
 			PerGuestPerMinute:   defaultInt(c.Limits.PerGuestPerMinute, DefaultPerGuestPerMinute),
 			GlobalPerDay:        defaultInt(c.Limits.GlobalPerDay, DefaultGlobalPerDay),
-			PerGuestConcurrency: defaultInt(c.Limits.PerGuestConcurrency, DefaultPerGuestConcurrent),
-			ProConcurrency:      defaultInt(c.Limits.ProConcurrency, DefaultProConcurrency),
+			PerGuestConcurrency: perGuestConcurrency,
+			ProConcurrency:      resolveProConcurrency(perGuestConcurrency, c.Limits.ProConcurrency),
 			GlobalConcurrency:   defaultInt(c.Limits.GlobalConcurrency, DefaultGlobalConcurrent),
 		},
 		MaxMessageChars: defaultInt(c.MaxMessageChars, DefaultMaxMessageChars),
