@@ -170,6 +170,7 @@ func (s *Server) mountWebUI(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/conversations/{id}", s.handleWebConversation)
 	mux.HandleFunc("PATCH /api/conversations/{id}", s.handleWebConversationUpdate)
 	mux.HandleFunc("DELETE /api/conversations/{id}", s.handleWebConversationDelete)
+	mux.HandleFunc("POST /api/conversations/{id}/rewind", s.handleWebConversationRewind)
 	mux.HandleFunc("POST /api/feedback", s.handleWebFeedback)
 	mux.HandleFunc("POST "+WebAdminAskPath, s.handleWebAdminAsk)
 }
