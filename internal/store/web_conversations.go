@@ -3,10 +3,16 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 )
+
+// ErrNoUserTurn reports that an owned web conversation exists but carries no
+// user message to rewind (for example a session that only ever recorded
+// assistant traffic).
+var ErrNoUserTurn = errors.New("store: conversation has no user turn")
 
 // WebConversationSummary is one entry of the browser chat's conversation
 // history: the conversation identifier the page minted, the title derived from
@@ -47,10 +53,32 @@ func (s *Store) ListWebConversations(ctx context.Context, source, client, guest 
 }
 
 // ListWebConversationsFiltered returns webui conversations filtered by archive
-// state, newest first, at most limit rows (non-positive means 50).
+// state, newest first, at most limit rows (non-positive means 50). It is the
+// first page of ListWebConversationsPage with no search query.
 func (s *Store) ListWebConversationsFiltered(ctx context.Context, source, client, guest string, filter WebConversationFilter, limit int) ([]WebConversationSummary, error) {
+	list, _, err := s.ListWebConversationsPage(ctx, source, client, guest, filter, "", limit, 0)
+	return list, err
+}
+
+// ListWebConversationsPage returns one page of a web visitor's conversations
+// filtered by archive state, newest first, together with the total number of
+// matching conversations before pagination.
+//
+// query, when non-empty after trimming, keeps only conversations whose title
+// or any message content (any role, any session of the conversation) contains
+// it. Matching is SQLite LIKE: ASCII case-insensitive, with %, _ and \
+// matched literally. The search is conversation-wide, so a conversation whose
+// newest session is returned still matches on an older session's title or
+// messages, and the returned row always carries the newest session's metadata.
+//
+// limit <= 0 means 50 (the store applies no upper cap; the HTTP layer does);
+// offset < 0 means 0.
+func (s *Store) ListWebConversationsPage(ctx context.Context, source, client, guest string, filter WebConversationFilter, query string, limit, offset int) ([]WebConversationSummary, int, error) {
 	if limit <= 0 {
 		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
 	}
 	prefix := WebConversationsPrefix(client, guest)
 	archiveClause := "AND s.archived_at IS NULL"
@@ -62,7 +90,7 @@ func (s *Store) ListWebConversationsFiltered(ctx context.Context, source, client
 	case WebConversationsAll:
 		archiveClause = ""
 	}
-	query := `SELECT external_chat_id, title, created_at, updated_at, archived_at FROM (
+	cte := `latest AS (
 			SELECT s.external_chat_id AS external_chat_id,
 			       COALESCE(s.title, '') AS title,
 			       s.created_at AS created_at,
@@ -78,13 +106,44 @@ func (s *Store) ListWebConversationsFiltered(ctx context.Context, source, client
 			   ` + archiveClause + `
 			   AND EXISTS (SELECT 1 FROM messages m
 			                WHERE m.session_id = s.id AND m.role = 'user')
-		 )
-		 WHERE rn = 1
+		 )`
+	cteArgs := []any{source, prefix, prefixUpperBound(prefix)}
+	// The search predicate runs on the deduplicated conversation (rn = 1) and
+	// looks across every session of that conversation, so the metadata shown
+	// for a hit is still the newest session's and a match in an older session
+	// (idle-reset continuation) counts for the conversation.
+	searchClause := ""
+	var searchArgs []any
+	if term := strings.TrimSpace(query); term != "" {
+		pattern := "%" + likeTermEscaper.Replace(term) + "%"
+		searchClause = ` AND (EXISTS (
+				SELECT 1 FROM sessions ts
+				 WHERE ts.source = ? AND ts.external_chat_id = latest.external_chat_id
+				   AND COALESCE(ts.title, '') LIKE ? ESCAPE '\')
+			OR EXISTS (
+				SELECT 1 FROM messages tm
+				  JOIN sessions tms ON tms.id = tm.session_id
+				 WHERE tms.source = ? AND tms.external_chat_id = latest.external_chat_id
+				   AND tm.content LIKE ? ESCAPE '\'))`
+		searchArgs = []any{source, pattern, source, pattern}
+	}
+	countQuery := `WITH ` + cte + `
+		SELECT COUNT(*) FROM latest WHERE rn = 1` + searchClause
+	var total int
+	if err := s.db.QueryRowContext(ctx, countQuery, append(append([]any{}, cteArgs...), searchArgs...)...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("store: count web conversations: %w", err)
+	}
+	listQuery := `WITH ` + cte + `
+		SELECT external_chat_id, title, created_at, updated_at, archived_at
+		  FROM latest
+		 WHERE rn = 1` + searchClause + `
 		 ` + orderClause + `
-		 LIMIT ?`
-	rows, err := s.db.QueryContext(ctx, query, source, prefix, prefixUpperBound(prefix), limit)
+		 LIMIT ? OFFSET ?`
+	args := append(append([]any{}, cteArgs...), searchArgs...)
+	args = append(args, limit, offset)
+	rows, err := s.db.QueryContext(ctx, listQuery, args...)
 	if err != nil {
-		return nil, fmt.Errorf("store: list web conversations: %w", err)
+		return nil, 0, fmt.Errorf("store: list web conversations: %w", err)
 	}
 	defer rows.Close()
 	var out []WebConversationSummary
@@ -97,7 +156,7 @@ func (s *Store) ListWebConversationsFiltered(ctx context.Context, source, client
 			archivedAt sql.NullTime
 		)
 		if err := rows.Scan(&ext, &title, &created, &updated, &archivedAt); err != nil {
-			return nil, fmt.Errorf("store: scan web conversation: %w", err)
+			return nil, 0, fmt.Errorf("store: scan web conversation: %w", err)
 		}
 		var archPtr *time.Time
 		if archivedAt.Valid {
@@ -112,7 +171,10 @@ func (s *Store) ListWebConversationsFiltered(ctx context.Context, source, client
 			ArchivedAt: archPtr,
 		})
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
 }
 
 // GetWebConversation returns one web visitor's conversation: its newest
@@ -224,6 +286,148 @@ func (s *Store) DeleteWebConversation(ctx context.Context, source, client, guest
 		return ErrNotFound
 	}
 	return nil
+}
+
+// RewindWebConversation removes the newest user turn from one web visitor's
+// conversation: the latest user message and every message at or after it, so
+// the page can regenerate or edit-and-resend that question under the same
+// conversation id.
+//
+// A conversation can span several session rows (idle-reset continuations), so
+// the anchor is chosen across all of them: sessions are ranked newest-first the
+// same way GetWebConversation picks the conversation's session (updated_at
+// DESC, created_at DESC, id DESC), and within a session messages are ordered by
+// seq (then id). The newest user message wins; everything after it in its
+// session is deleted, as is every message in sessions ranked newer than the
+// anchor session (sessions whose user messages would otherwise sit "after" it
+// in time). Earlier turns — compressed messages and summaries included — are
+// never touched.
+//
+// Sessions left with no messages are deleted together with their subagent job
+// rows (no foreign key), and the newest surviving session's updated_at is
+// bumped so the conversation keeps its place and does not trip the idle-reset
+// on the immediate re-ask.
+//
+// It returns the number of message rows removed. ErrNotFound when the visitor
+// owns no session for the conversation; ErrNoUserTurn when the conversation
+// exists but has no user message. A successful rewind that empties every
+// session removes the conversation itself (later lookups answer ErrNotFound).
+func (s *Store) RewindWebConversation(ctx context.Context, source, client, guest, conv string) (int, error) {
+	conv = strings.TrimSpace(conv)
+	if conv == "" {
+		return 0, ErrNotFound
+	}
+	ext := WebConversationsPrefix(client, guest) + conv
+	var removed int64
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var sessions int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sessions WHERE source = ? AND external_chat_id = ?`,
+			source, ext).Scan(&sessions); err != nil {
+			return err
+		}
+		if sessions == 0 {
+			return ErrNotFound
+		}
+		// Anchor: the newest user message of the conversation, scanning
+		// sessions newest-first and, inside one, from its last message back.
+		var (
+			anchorID     int64
+			anchorSeq    int
+			anchorRank   int
+			anchorSessID string
+		)
+		scanErr := tx.QueryRowContext(ctx,
+			`WITH ranked AS (
+				SELECT id, ROW_NUMBER() OVER (
+				           ORDER BY updated_at DESC, created_at DESC, id DESC
+				       ) AS rnk
+				  FROM sessions
+				 WHERE source = ? AND external_chat_id = ?
+			 )
+			 SELECT m.id, m.seq, r.rnk, m.session_id
+			   FROM ranked r
+			   JOIN messages m ON m.session_id = r.id
+			  WHERE m.role = 'user'
+			  ORDER BY r.rnk ASC, m.seq DESC, m.id DESC
+			  LIMIT 1`,
+			source, ext).Scan(&anchorID, &anchorSeq, &anchorRank, &anchorSessID)
+		if errors.Is(scanErr, sql.ErrNoRows) {
+			return ErrNoUserTurn
+		}
+		if scanErr != nil {
+			return scanErr
+		}
+		// Every message of sessions newer than the anchor session follows the
+		// anchor in time. (The anchor session itself is rnk = anchorRank.)
+		n, err := execRowsAffected(ctx, tx,
+			`DELETE FROM messages
+			  WHERE session_id IN (
+			            SELECT id FROM (
+			                SELECT id, ROW_NUMBER() OVER (
+			                           ORDER BY updated_at DESC, created_at DESC, id DESC
+			                       ) AS rnk
+			                  FROM sessions
+			                 WHERE source = ? AND external_chat_id = ?
+			            ) WHERE rnk < ?
+			        )`,
+			source, ext, anchorRank)
+		if err != nil {
+			return err
+		}
+		removed += n
+		// In the anchor session, the anchor message and everything ordered
+		// after it (assistant, tool, summary, any role).
+		n, err = execRowsAffected(ctx, tx,
+			`DELETE FROM messages
+			  WHERE session_id = ?
+			    AND (seq > ? OR (seq = ? AND id >= ?))`,
+			anchorSessID, anchorSeq, anchorSeq, anchorID)
+		if err != nil {
+			return err
+		}
+		removed += n
+		// Sessions left with no messages are removed. Subagent job rows carry
+		// no foreign key, so they go explicitly (same as DeleteSessionsByExternalChat).
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM subagent_jobs
+			  WHERE session_id IN (
+			            SELECT s.id FROM sessions s
+			             WHERE s.source = ? AND s.external_chat_id = ?
+			               AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = s.id)
+			        )`,
+			source, ext); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM sessions
+			  WHERE source = ? AND external_chat_id = ?
+			    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)`,
+			source, ext); err != nil {
+			return err
+		}
+		// Mark the newest surviving session as touched. No row means the
+		// conversation is gone; the UPDATE then matches nothing.
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE sessions SET updated_at = ?
+			  WHERE id = (
+			            SELECT id FROM sessions
+			             WHERE source = ? AND external_chat_id = ?
+			             ORDER BY updated_at DESC, created_at DESC, id DESC
+			             LIMIT 1
+			        )`,
+			formatDBTime(nowUTC()), source, ext); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrNoUserTurn) {
+			return 0, err
+		}
+		return 0, fmt.Errorf("store: rewind web conversation: %w", err)
+	}
+	return int(removed), nil
 }
 
 // UnarchiveExternalChat clears archived_at for all rows of an external chat id

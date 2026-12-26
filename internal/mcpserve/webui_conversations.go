@@ -1,11 +1,14 @@
 package mcpserve
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,13 +17,20 @@ import (
 )
 
 const (
-	// webConversationsLimit caps one history listing.
+	// webConversationsLimit is the default page size of one history listing.
 	webConversationsLimit = 50
+	// webConversationsMaxLimit caps the page size the list endpoint accepts;
+	// a larger (or non-positive) limit is a bad request, not a silent clamp.
+	webConversationsMaxLimit = 100
+	// webConversationsMaxQueryRunes bounds the search query q; longer input is
+	// truncated to this many runes (same budget as the admin conversation log).
+	webConversationsMaxQueryRunes = 100
 	// webConversationTitleRunes mirrors the agent's stored title budget: the
 	// title is the first user message collapsed to one line and cut to this
 	// many runes (with an ellipsis taking the last slot when it is cut).
 	webConversationTitleRunes = 60
-	// webConversationPatchMaxBytes bounds PATCH /api/conversations/{id}.
+	// webConversationPatchMaxBytes bounds PATCH /api/conversations/{id} and
+	// the body read of POST /api/conversations/{id}/rewind.
 	webConversationPatchMaxBytes = 16 << 10
 )
 
@@ -30,6 +40,17 @@ type webConversationJSON struct {
 	CreatedAt  string `json:"created_at"`
 	UpdatedAt  string `json:"updated_at"`
 	ArchivedAt string `json:"archived_at,omitempty"`
+}
+
+// webConversationListJSON is GET /api/conversations' response. total counts
+// the matching conversations (one per conversation id) before pagination;
+// has_more reports whether a further page exists after this one.
+type webConversationListJSON struct {
+	Conversations []webConversationJSON `json:"conversations"`
+	Total         int                   `json:"total"`
+	HasMore       bool                  `json:"has_more"`
+	Limit         int                   `json:"limit"`
+	Offset        int                   `json:"offset"`
 }
 
 type webConversationMessageJSON struct {
@@ -84,6 +105,15 @@ func parseWebConversationFilter(raw string) (store.WebConversationFilter, bool) 
 // The identity is the same one /api/ask uses (signed-in member or the
 // anonymous go_agent_web visitor), so a visitor can only ever see their own
 // history; an unknown or empty one answers an empty array.
+//
+// Query: archived (existing active/archived/all forms), q (optional search
+// over the conversation's titles and every message body; trimmed and
+// truncated to webConversationsMaxQueryRunes runes), limit (1..100, default
+// 50) and offset (>= 0, default 0). A malformed limit or offset, or an unknown
+// archived value, answers 400 bad_request. The response carries the page plus
+// total (matching conversations before pagination), has_more, limit and
+// offset; with no new parameters the conversations array is what it always
+// was.
 func (s *Server) handleWebConversations(w http.ResponseWriter, r *http.Request) {
 	setWebHeaders(w)
 	defer func() {
@@ -101,12 +131,35 @@ func (s *Server) handleWebConversations(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusTooManyRequests, errorPayload{Code: "rate_limited", Message: "too many requests; retry shortly", RetryAfter: retry})
 		return
 	}
-	filter, validFilter := parseWebConversationFilter(r.URL.Query().Get("archived"))
+	params := r.URL.Query()
+	filter, validFilter := parseWebConversationFilter(params.Get("archived"))
 	if !validFilter {
 		writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "bad_request", Message: "archived must be true, false, or all"})
 		return
 	}
-	list, err := s.deps.Store.ListWebConversationsFiltered(r.Context(), SessionSource, WebUIClient, sess.Guest, filter, webConversationsLimit)
+	limit := webConversationsLimit
+	if raw := strings.TrimSpace(params.Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > webConversationsMaxLimit {
+			writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "bad_request", Message: fmt.Sprintf("limit must be an integer between 1 and %d", webConversationsMaxLimit)})
+			return
+		}
+		limit = n
+	}
+	offset := 0
+	if raw := strings.TrimSpace(params.Get("offset")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "bad_request", Message: "offset must be an integer of at least 0"})
+			return
+		}
+		offset = n
+	}
+	query := strings.TrimSpace(params.Get("q"))
+	if utf8.RuneCountInString(query) > webConversationsMaxQueryRunes {
+		query = string([]rune(query)[:webConversationsMaxQueryRunes])
+	}
+	list, total, err := s.deps.Store.ListWebConversationsPage(r.Context(), SessionSource, WebUIClient, sess.Guest, filter, query, limit, offset)
 	if err != nil {
 		s.logger.Printf("webui: list conversations: %v", err)
 		writeJSONError(w, http.StatusInternalServerError, errorPayload{Code: "internal", Message: "the conversations are unavailable; retry shortly"})
@@ -122,7 +175,16 @@ func (s *Server) handleWebConversations(w http.ResponseWriter, r *http.Request) 
 			ArchivedAt: webOptionalRFC3339(c.ArchivedAt),
 		})
 	}
-	writeJSON(w, map[string]any{"conversations": out})
+	// Guard the offset comparison first: an offset past the end can be huge
+	// and must not overflow when the page length is added.
+	hasMore := offset < total && offset+len(out) < total
+	writeJSON(w, webConversationListJSON{
+		Conversations: out,
+		Total:         total,
+		HasMore:       hasMore,
+		Limit:         limit,
+		Offset:        offset,
+	})
 }
 
 func (s *Server) prepareWebConversationRequest(w http.ResponseWriter, r *http.Request) (webSession, string, bool) {
@@ -280,5 +342,66 @@ func (s *Server) handleWebConversationDelete(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, map[string]any{
 		"id":      conv,
 		"deleted": true,
+	})
+}
+
+// handleWebConversationRewind removes the newest user turn from one owned
+// conversation (the last user message and every message after it, across all
+// of the conversation's sessions) so the page can regenerate the answer or
+// edit and resend the question under the same conversation id.
+//
+// It accepts the same request checks as PATCH (Content-Type application/json
+// and same-host Origin); the JSON body may be empty or {} and is bounded like
+// PATCH's. Responses: 200 {"ok":true,"removed":N,"conversation_id":id};
+// 404 not_found for an unknown or foreign conversation; 409 no_turn when the
+// conversation exists but has no user message to remove.
+func (s *Server) handleWebConversationRewind(w http.ResponseWriter, r *http.Request) {
+	setWebHeaders(w)
+	defer func() {
+		if p := recover(); p != nil {
+			s.logger.Printf("webui conversation rewind panic: %v\n%s", p, debug.Stack())
+			writeJSONError(w, http.StatusInternalServerError, errorPayload{Code: "internal", Message: "the conversation rewind failed; retry shortly"})
+		}
+	}()
+	if !webPostAllowed(w, r) {
+		return
+	}
+	sess, conv, ok := s.prepareWebConversationRequest(w, r)
+	if !ok {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, webConversationPatchMaxBytes+1))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "bad_request", Message: "invalid request body"})
+		return
+	}
+	if len(body) > webConversationPatchMaxBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, errorPayload{Code: "body_too_large", Message: "request body is too large"})
+		return
+	}
+	if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
+		var in struct{}
+		if err := json.Unmarshal(trimmed, &in); err != nil {
+			writeJSONError(w, http.StatusBadRequest, errorPayload{Code: "bad_request", Message: "request body must be empty or a JSON object"})
+			return
+		}
+	}
+	removed, err := s.deps.Store.RewindWebConversation(r.Context(), SessionSource, WebUIClient, sess.Guest, conv)
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, errorPayload{Code: "not_found", Message: "no such conversation"})
+		case errors.Is(err, store.ErrNoUserTurn):
+			writeJSONError(w, http.StatusConflict, errorPayload{Code: "no_turn", Message: "the conversation has no user message to remove"})
+		default:
+			s.logger.Printf("webui: rewind conversation: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, errorPayload{Code: "internal", Message: "the conversation rewind failed; retry shortly"})
+		}
+		return
+	}
+	writeJSON(w, map[string]any{
+		"ok":              true,
+		"removed":         removed,
+		"conversation_id": conv,
 	})
 }
